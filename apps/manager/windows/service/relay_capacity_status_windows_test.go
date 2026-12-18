@@ -61,4 +61,10 @@ func TestWindowsRelayCapacityCutoverStatusRetainedMarker(t *testing.T) {
 	if got := string(owner.capacityCutoverObservation(context.Background())); !strings.Contains(got, "RELAY_OLD_SERVER_STOP_UNVERIFIED") {
 		t.Fatal(got)
 	}
+	owner.capacityCutoverStatus.Store(windowsRelayCutoverCommunityRunning)
+	owner.capacityContinueFailed.Store(2)
+	if got := string(owner.capacityCutoverObservation(context.Background())); !strings.Contains(got, `"lastFailure":"CONTINUE_NATIVE_PIN_UNAVAILABLE"`) ||
+		!strings.Contains(got, `"nativePinned":false`) {
+		t.Fatal(got)
+	}
 }

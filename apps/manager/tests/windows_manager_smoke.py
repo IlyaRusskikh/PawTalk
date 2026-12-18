@@ -363,11 +363,12 @@ def native_capacity_cutover_qa(controller, archive_sha):
         status = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
                                 capture_output=True, timeout=20)
         assert status.returncode == 0, 'Installed cutover status became unavailable'
-        reason = json.loads(status.stdout)['reason']
-        if reason == 'COMMUNITY_RUNNING_RELAY_QUARANTINED':
+        state = json.loads(status.stdout)
+        reason = state['reason']
+        if reason == 'COMMUNITY_RUNNING_RELAY_QUARANTINED' and state.get('nativePinned') is True:
             break
         assert reason not in ('RELAY_OLD_SERVER_STOP_UNVERIFIED', 'COMMUNITY_RESTART_UNVERIFIED'), reason
-        assert time.monotonic() < deadline, 'Installed cutover did not restart Community'
+        assert time.monotonic() < deadline, f'Installed native Community pin did not become ready: {reason}'
         time.sleep(2)
 
     new_pid = service_pid()
@@ -395,7 +396,13 @@ def native_capacity_cutover_qa(controller, archive_sha):
                                'operationID': operation}, separators=(',', ':')).encode()
     continued = subprocess.run(command+['relay-capacity-continue-native', str(root)], input=continuation,
                                capture_output=True, timeout=60)
-    assert continued.returncode == 0, 'Installed native rebound was rejected'
+    if continued.returncode != 0:
+        observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                  capture_output=True, timeout=20)
+        state = json.loads(observed.stdout) if observed.returncode == 0 else {}
+        raise AssertionError('Installed native rebound was rejected: '
+                             f'reason={state.get("reason")!r}, last_failure={state.get("lastFailure")!r}, '
+                             f'native_pinned={state.get("nativePinned")!r}, stderr={continued.stderr[:256]!r}')
     assert json.loads(continued.stdout)['phase'] == 'RUNTIME_REBOUND'
     database = controller.runtime.data(controller.state())/'membership-v2.sqlite'
     confirmed = controller.directory.parent/'pawtalk-relay-capacity-schema'/'relay-capacity-schema.confirmed'

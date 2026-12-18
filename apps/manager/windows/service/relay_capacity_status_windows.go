@@ -41,6 +41,19 @@ func windowsRelayCapacityPrepareReason(stage uint32) string {
 	return ""
 }
 
+func windowsRelayCapacityContinueReason(stage uint32) string {
+	stages := [...]string{"", "CONTINUE_REQUEST_UNVERIFIED", "CONTINUE_NATIVE_PIN_UNAVAILABLE",
+		"CONTINUE_NATIVE_PLAN_UNVERIFIED", "CONTINUE_OPERATOR_UNVERIFIED",
+		"CONTINUE_INTENT_UNVERIFIED", "CONTINUE_FRESH_OBSERVATION_UNVERIFIED",
+		"CONTINUE_SESSION_UNAVAILABLE", "CONTINUE_HOST_LOCK_UNAVAILABLE",
+		"CONTINUE_HOST_REBOUND_UNVERIFIED", "CONTINUE_HOST_IDENTITY_UNVERIFIED",
+		"CONTINUE_SCHEMA_JOURNAL_UNVERIFIED", "CONTINUE_SCHEMA_PHASE_UNVERIFIED"}
+	if stage > 0 && stage < uint32(len(stages)) {
+		return stages[stage]
+	}
+	return ""
+}
+
 // This read-only result reports a stable reason code, never a process ID,
 // artifact path, key or protected authority value. A resident restart loses
 // RAM detail but the retained cutover marker still reports quarantine.
@@ -131,10 +144,21 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 	lastFailure := ""
 	if status == "OPERATOR_REQUESTED_RELAY_CLOSED" {
 		lastFailure = windowsRelayCapacityPrepareReason(owner.capacityPrepareFailed.Load())
+	} else if status == "COMMUNITY_RUNNING_RELAY_QUARANTINED" {
+		lastFailure = windowsRelayCapacityContinueReason(owner.capacityContinueFailed.Load())
+	}
+	nativePinned := false
+	if active := owner.communityCurrent.Load(); active != nil && active.plan.native &&
+		active.session != nil && active.live() {
+		active.session.mu.Lock()
+		issued := active.session.issued
+		active.session.mu.Unlock()
+		nativePinned = issued && owner.communityCurrent.Load() == active && active.live()
 	}
 	body, _ := json.Marshal(struct {
-		Reason      string `json:"reason"`
-		LastFailure string `json:"lastFailure,omitempty"`
-	}{status, lastFailure})
+		Reason       string `json:"reason"`
+		LastFailure  string `json:"lastFailure,omitempty"`
+		NativePinned bool   `json:"nativePinned"`
+	}{status, lastFailure, nativePinned})
 	return body
 }

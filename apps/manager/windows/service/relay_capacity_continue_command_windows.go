@@ -102,26 +102,34 @@ func verifyWindowsRelayCapacityNativeReboundHeld(lease *windowsRelayHostOperatio
 // one-use first-intent high-water, then initializes Host identity and a virgin schema journal.
 func (owner *windowsRelayResidentOwner) continueCapacityNative(ctx context.Context, raw string,
 	authorizedOperator func() bool) ([]byte, error) {
+	if owner == nil {
+		return nil, errWindowsRelayCapacityContinue
+	}
+	owner.capacityContinueStage.Store(1)
 	command, valid := parseWindowsRelayCapacityContinueCommand(raw)
-	if !valid || owner == nil || ctx == nil || ctx.Err() != nil || owner.life.Err() != nil ||
+	if !valid || ctx == nil || ctx.Err() != nil || owner.life.Err() != nil ||
 		authorizedOperator == nil || !authorizedOperator() {
 		return nil, errWindowsRelayCapacityContinue
 	}
+	owner.capacityContinueStage.Store(2)
 	active := owner.communityCurrent.Load()
 	if active == nil || !active.plan.native || !active.live() ||
 		active.plan.binding.Project != command.Project || active.plan.binding.RelayID != command.RelayID ||
 		active.plan.binding.Generation != command.Generation {
 		return nil, errWindowsRelayCapacityContinue
 	}
+	owner.capacityContinueStage.Store(3)
 	current, err := owner.inspectInstalledPlan(ctx)
 	if err != nil || !windowsRelayCapacitySameNativePlan(active.plan, current) ||
 		owner.communityCurrent.Load() != active || !active.live() {
 		return nil, errWindowsRelayCapacityContinue
 	}
+	owner.capacityContinueStage.Store(4)
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil || !user.User.Sid.IsValid() {
 		return nil, errWindowsRelayCapacityContinue
 	}
+	owner.capacityContinueStage.Store(5)
 	control := filepath.Join(owner.root, "var", "lib", "pawtalk-manager")
 	prior, err := readWindowsRelayCapacityOperatorIntent(control, user.User.Sid)
 	if err != nil || prior.Activation.Project != command.Project || prior.Activation.RelayID != command.RelayID ||
@@ -130,11 +138,13 @@ func (owner *windowsRelayResidentOwner) continueCapacityNative(ctx context.Conte
 		prior.Activation.RuntimeID == active.session.runtimeID {
 		return nil, errWindowsRelayCapacityContinue
 	}
+	owner.capacityContinueStage.Store(6)
 	current.binding.RuntimeID = active.plan.binding.RuntimeID
 	fresh, err := owner.awaitFreshPinnedCapacityObservation(ctx, current.binding, true)
 	if err != nil || fresh.active != active || fresh.snapshot == nil {
 		return nil, errWindowsRelayCapacityContinue
 	}
+	owner.capacityContinueStage.Store(7)
 	active.session.mu.Lock()
 	if active.session.schemaInFlight || active.session.capacityNonce != "" ||
 		active.session.capacitySnapshot.Load() != fresh.snapshot ||
@@ -149,11 +159,13 @@ func (owner *windowsRelayResidentOwner) continueCapacityNative(ctx context.Conte
 		active.session.schemaInFlight = false
 		active.session.mu.Unlock()
 	}()
+	owner.capacityContinueStage.Store(8)
 	lease, err := acquireWindowsRelayHostOperationLock(ctx, owner.root)
 	if err != nil {
 		return nil, errWindowsRelayCapacityContinue
 	}
 	defer lease.close()
+	owner.capacityContinueStage.Store(9)
 	requested := prior.Activation
 	requested.RuntimeID = active.session.runtimeID
 	verified := func(record windowsRelayCapacityRuntimeRebound) bool {
@@ -170,6 +182,7 @@ func (owner *windowsRelayResidentOwner) continueCapacityNative(ctx context.Conte
 	if err != nil || permit == nil {
 		return nil, errWindowsRelayCapacityContinue
 	}
+	owner.capacityContinueStage.Store(10)
 	identity, err := initializeWindowsRelayCapacityHostIdentity(lease, permit, user.User.Sid,
 		func(activation windowsRelayCapacityFirstIntent) bool {
 			return activation == permit.record.Activation && verified(permit.record)
@@ -177,10 +190,12 @@ func (owner *windowsRelayResidentOwner) continueCapacityNative(ctx context.Conte
 	if err != nil || identity == nil {
 		return nil, errWindowsRelayCapacityContinue
 	}
+	owner.capacityContinueStage.Store(11)
 	journal, err := openWindowsRelayCapacitySchemaJournal(identity, user.User.Sid)
 	if err != nil {
 		return nil, errWindowsRelayCapacityContinue
 	}
+	owner.capacityContinueStage.Store(12)
 	phase, _, err := journal.read()
 	if err != nil || phase != "VIRGIN" {
 		return nil, errWindowsRelayCapacityContinue
