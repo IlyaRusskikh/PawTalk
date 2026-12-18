@@ -165,6 +165,11 @@ func (owner *windowsRelayResidentOwner) awaitFreshLegacyCapacityObservation(ctx 
 
 func (owner *windowsRelayResidentOwner) awaitFreshPinnedCapacityObservation(ctx context.Context,
 	expected windowsRelayWorkerBinding, native bool) (windowsRelayFreshPinnedObservation, error) {
+	return owner.awaitFreshPinnedCapacityObservationState(ctx, expected, native, "ABSENT")
+}
+
+func (owner *windowsRelayResidentOwner) awaitFreshPinnedCapacityObservationState(ctx context.Context,
+	expected windowsRelayWorkerBinding, native bool, state string) (windowsRelayFreshPinnedObservation, error) {
 	denied := windowsRelayFreshPinnedObservation{}
 	if owner == nil || ctx == nil || ctx.Err() != nil {
 		return denied, errWindowsRelayCapacityPinnedActivation
@@ -202,7 +207,7 @@ func (owner *windowsRelayResidentOwner) awaitFreshPinnedCapacityObservation(ctx 
 		stillCurrent := !owner.closing && owner.community == active
 		owner.mu.Unlock()
 		if snapshot == nil || snapshot.sequence != sequence || snapshot.seenAt != seenAt ||
-			snapshot.f.state != "ABSENT" || !stillCurrent || !active.live() ||
+			snapshot.f.state != state || !stillCurrent || !active.live() ||
 			time.Since(seenAt) > 5*time.Second || ctx.Err() != nil {
 			return denied, errWindowsRelayCapacityPinnedActivation
 		}
