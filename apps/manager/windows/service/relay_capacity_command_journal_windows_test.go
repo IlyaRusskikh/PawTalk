@@ -178,6 +178,11 @@ func TestWindowsRelayCapacityCommandJournalFirstWitnessAndRecovery(t *testing.T)
 	open["authorityEpoch"] = identity.record.AuthorityEpoch
 	open["policyDigest"] = command["policyDigest"]
 	if _, err := j.appendLocked(lease, "OPEN_INTENT", open, "0", windowsRelayCapacityZeroDigest,
+		nil, approve); err == nil {
+		t.Fatal("OPEN reused the DRAIN operation ID")
+	}
+	open["operationID"] = strings.Repeat("9", 64)
+	if _, err := j.appendLocked(lease, "OPEN_INTENT", open, "0", windowsRelayCapacityZeroDigest,
 		nil, approve); err != nil {
 		t.Fatal(err)
 	}

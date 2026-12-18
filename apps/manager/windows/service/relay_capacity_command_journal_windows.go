@@ -170,6 +170,19 @@ func windowsRelayCapacitySameCommand(a, b map[string]any) bool {
 	return true
 }
 
+func windowsRelayCapacityNewCommandID(record map[string]any, used map[string]struct{}) bool {
+	phase := windowsRelayCapacityRecordString(record, "phase")
+	if phase != "DRAIN_INTENT" && phase != "OPEN_INTENT" {
+		return true
+	}
+	operation := windowsRelayCapacityRecordString(record["command"].(map[string]any), "operationID")
+	if _, reused := used[operation]; reused {
+		return false
+	}
+	used[operation] = struct{}{}
+	return true
+}
+
 func (j *windowsRelayCapacityCommandJournal) policyMatches(command map[string]any) bool {
 	policy, err := openWindowsRelayCapacityPolicyJournal(j.control, j.owner)
 	if err != nil {
@@ -209,11 +222,13 @@ func (j *windowsRelayCapacityCommandJournal) readLocked() ([]map[string]any, err
 		return nil, errWindowsRelayCapacityCommandJournal
 	}
 	records := make([]map[string]any, 0, len(frames))
+	used := make(map[string]struct{}, len(frames))
 	previous := windowsRelayCapacityZeroDigest
 	for _, frame := range frames {
 		record, err := windowsRelayCapacityDecodeRecord(frame)
 		if err != nil || !windowsRelayCapacityCommandRecordValid(record, j.identity, previous) ||
-			!windowsRelayCapacityCommandTransition(records, record) {
+			!windowsRelayCapacityCommandTransition(records, record) ||
+			!windowsRelayCapacityNewCommandID(record, used) {
 			return nil, errWindowsRelayCapacityCommandJournal
 		}
 		records = append(records, record)
@@ -392,8 +407,13 @@ func (j *windowsRelayCapacityCommandJournal) appendLocked(lease *windowsRelayHos
 		"previousRecordDigest": previous, "observedServerRevision": observedRevision,
 		"observedServerDigest": observedDigest}
 	record["recordDigest"] = windowsRelayCapacityCommandRecordDigest(record)
+	used := make(map[string]struct{}, len(records))
+	for _, prior := range records {
+		windowsRelayCapacityNewCommandID(prior, used)
+	}
 	if !windowsRelayCapacityCommandRecordValid(record, j.identity, previous) ||
-		!windowsRelayCapacityCommandTransition(records, record) {
+		!windowsRelayCapacityCommandTransition(records, record) ||
+		!windowsRelayCapacityNewCommandID(record, used) {
 		return nil, errWindowsRelayCapacityCommandJournal
 	}
 	raw, _ := json.Marshal(record)
