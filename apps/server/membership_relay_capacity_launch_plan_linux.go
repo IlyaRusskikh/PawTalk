@@ -3,11 +3,9 @@
 package main
 
 import (
-	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -46,59 +44,9 @@ func readRelayCapacityLaunchPlan(mount, relayID, generation, runtime, session st
 	if err != nil || len(raw) != int(info.Size) {
 		return nil, errRelayCapacityNeutral
 	}
-	record, err := decodeRelayCapacityRecord(raw)
-	if err != nil || !relayCapacityFields(record, []string{"schemaVersion", "binding", "limits", "operatorPlan", "brokerBudgets"}) ||
-		relayCapacityString(record, "schemaVersion") != "2" {
+	launch, err := decodeRelayCapacityLaunchPlan(raw, relayID, generation, runtime, session)
+	if err != nil {
 		return nil, errRelayCapacityNeutral
 	}
-	binding, ok := record["binding"].(map[string]any)
-	if !ok || !relayCapacityFields(binding, []string{"relayID", "relayGeneration", "runtimeInstanceID", "sessionNonce"}) ||
-		relayCapacityString(binding, "relayID") != relayID ||
-		relayCapacityString(binding, "relayGeneration") != generation ||
-		relayCapacityString(binding, "runtimeInstanceID") != runtime ||
-		relayCapacityString(binding, "sessionNonce") != session {
-		return nil, errRelayCapacityNeutral
-	}
-	limits, ok := record["limits"].(map[string]any)
-	if !ok {
-		return nil, errRelayCapacityNeutral
-	}
-	plan, ok := record["operatorPlan"].(map[string]any)
-	if !ok || validateRelayCapacityOperatorPlan(plan, limits) != nil {
-		return nil, errRelayCapacityNeutral
-	}
-	budgets, ok := record["brokerBudgets"].(map[string]any)
-	if !ok || relayCapacityString(budgets, "state") != "PINNED" {
-		return nil, errRelayCapacityNeutral
-	}
-	budgetRaw, err := json.Marshal(budgets)
-	if err != nil || relayCapacityString(plan, "brokerBudgetDigest") !=
-		relayCapacityDigest("pawtalk/relay-capacity/broker-budget/v1", budgetRaw) {
-		return nil, errRelayCapacityNeutral
-	}
-	if !relayCapacityFields(budgets, []string{"state", "device", "firstContact"}) {
-		return nil, errRelayCapacityNeutral
-	}
-	device, ok := budgets["device"].(map[string]any)
-	if !ok || !relayCapacityFields(device, []string{"streamID", "maxRecords", "maxBytes", "payloadOverheadBytes", "markerBytes"}) ||
-		!relayCapacityHex(strings.TrimPrefix(relayCapacityString(device, "streamID"), "PAWTALK_MAILBOX_"), false) ||
-		!strings.HasPrefix(relayCapacityString(device, "streamID"), "PAWTALK_MAILBOX_") {
-		return nil, errRelayCapacityNeutral
-	}
-	for _, field := range []string{"maxRecords", "maxBytes", "payloadOverheadBytes", "markerBytes"} {
-		if !relayCapacityDecimal(relayCapacityString(device, field), true) {
-			return nil, errRelayCapacityNeutral
-		}
-	}
-	first, ok := budgets["firstContact"].(map[string]any)
-	if !ok || !relayCapacityFields(first, []string{"maxEnvelopeBytes", "maxReservedBytes", "maxReservations", "maxRetainedReservations", "resolutions"}) {
-		return nil, errRelayCapacityNeutral
-	}
-	friend := plan["friendRequest"].(map[string]any)
-	for _, field := range []string{"maxEnvelopeBytes", "maxReservedBytes", "maxReservations", "maxRetainedReservations", "resolutions"} {
-		if relayCapacityString(first, field) != relayCapacityString(friend, field) {
-			return nil, errRelayCapacityNeutral
-		}
-	}
-	return &relayCapacityLaunchPlan{limits: limits, plan: plan, brokerBudgets: budgets, runtime: runtime, session: session}, nil
+	return launch, nil
 }

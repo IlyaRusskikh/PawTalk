@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"pawtalk/server/internal/relaypolicy"
 )
 
 func TestRelayCapacityLaunchPlanExactBindingAndFile(t *testing.T) {
@@ -24,10 +25,14 @@ func TestRelayCapacityLaunchPlanExactBindingAndFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan, limits := testRelayCapacityOperatorPlan()
-	budgets := map[string]any{"state": "PINNED", "device": map[string]any{"streamID": "PAWTALK_MAILBOX_" + strings.Repeat("a", 64), "maxRecords": "1", "maxBytes": "4096", "payloadOverheadBytes": "1", "markerBytes": "1"}, "firstContact": map[string]any{"maxEnvelopeBytes": "1024", "maxReservedBytes": "2048", "maxReservations": "1", "maxRetainedReservations": "1", "resolutions": "1"}}
+	relay, generation, runtime, session := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64), strings.Repeat("d", 64)
+	stream, err := relaypolicy.DeviceMailboxBrokerStreamID(relaypolicy.FriendCodeScope{RelayID: relay, GenerationID: generation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	budgets := map[string]any{"state": "PINNED", "device": map[string]any{"streamID": stream, "maxRecords": "1", "maxBytes": "4096", "payloadOverheadBytes": "1", "markerBytes": "1"}, "firstContact": map[string]any{"maxEnvelopeBytes": "1024", "maxReservedBytes": "2048", "maxReservations": "1", "maxRetainedReservations": "1", "resolutions": "1"}}
 	budgetRaw, _ := json.Marshal(budgets)
 	plan["brokerBudgetDigest"] = relayCapacityDigest("pawtalk/relay-capacity/broker-budget/v1", budgetRaw)
-	relay, generation, runtime, session := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64), strings.Repeat("d", 64)
 	record := map[string]any{"schemaVersion": "2", "binding": map[string]any{"relayID": relay, "relayGeneration": generation, "runtimeInstanceID": runtime, "sessionNonce": session}, "limits": limits, "operatorPlan": plan, "brokerBudgets": budgets}
 	raw, _ := json.Marshal(record)
 	path := filepath.Join(mount, "plan.json")
