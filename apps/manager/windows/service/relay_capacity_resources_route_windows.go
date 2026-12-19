@@ -73,8 +73,9 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeResources(ctx co
 	}
 	session.resourceRouteStage.Store(3)
 	current, err := owner.inspectInstalledPlan(ctx)
+	// The inspector issues a new RuntimeID on every read. Compare the stable
+	// installed plan here; the offer below remains bound to the pinned session.
 	if err != nil || !windowsRelayCapacitySameNativePlan(active.plan, current) ||
-		current.binding.RuntimeID != active.plan.binding.RuntimeID ||
 		owner.communityCurrent.Load() != active || !active.live() {
 		return nil, errWindowsRelayCapacityResources
 	}
