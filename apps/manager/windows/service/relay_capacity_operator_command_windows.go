@@ -49,7 +49,9 @@ func windowsRelayCapacityCurrentWitnessMatches(expected windowsRelayFreshPinnedO
 	if expected.policy == nil {
 		return policy == nil
 	}
-	return policy != nil && policy.f == expected.policy.f && policy.f == current.f &&
+	return policy != nil && policy.f == expected.policy.f &&
+		policy.f.revision == current.f.revision &&
+		policy.f.operation == current.f.operation && policy.f.digest == current.f.digest &&
 		policy.policyDigest == expected.policy.policyDigest &&
 		!policy.seenAt.Before(expected.policy.seenAt) && !policy.seenAt.After(current.seenAt) &&
 		!now.Before(policy.seenAt) && now.Sub(policy.seenAt) <= 5*time.Second

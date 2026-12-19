@@ -34,9 +34,11 @@ func TestWindowsRelayCapacityCurrentWitnessAcceptsOnlySameFreshSignedState(t *te
 		windowsRelayCapacityCurrentWitnessMatches(expected, nil, nil, now) {
 		t.Fatal("changed, stale or absent signed F was accepted")
 	}
-	policy := &windowsRelayCapacityPolicySnapshot{seenAt: now.Add(-500 * time.Millisecond), f: f, policyDigest: strings.Repeat("c", 64)}
+	// A real v3 policy capability signs the F head, without its schema state.
+	policyHead := windowsRelaySchemaObservation{revision: f.revision, operation: f.operation, digest: f.digest}
+	policy := &windowsRelayCapacityPolicySnapshot{seenAt: now.Add(-500 * time.Millisecond), f: policyHead, policyDigest: strings.Repeat("c", 64)}
 	expected.policy = policy
-	updated := &windowsRelayCapacityPolicySnapshot{seenAt: now.Add(-200 * time.Millisecond), f: f, policyDigest: policy.policyDigest}
+	updated := &windowsRelayCapacityPolicySnapshot{seenAt: now.Add(-200 * time.Millisecond), f: policyHead, policyDigest: policy.policyDigest}
 	if !windowsRelayCapacityCurrentWitnessMatches(expected, refreshed, updated, now) {
 		t.Fatal("same fresh signed policy was rejected after ordinary refresh")
 	}
@@ -44,6 +46,11 @@ func TestWindowsRelayCapacityCurrentWitnessAcceptsOnlySameFreshSignedState(t *te
 	if windowsRelayCapacityCurrentWitnessMatches(expected, refreshed, updated, now) ||
 		windowsRelayCapacityCurrentWitnessMatches(expected, refreshed, nil, now) {
 		t.Fatal("changed or absent policy proof was accepted")
+	}
+	updated.policyDigest = policy.policyDigest
+	updated.f.operation = strings.Repeat("e", 64)
+	if windowsRelayCapacityCurrentWitnessMatches(expected, refreshed, updated, now) {
+		t.Fatal("policy proof for a foreign F operation was accepted")
 	}
 }
 
