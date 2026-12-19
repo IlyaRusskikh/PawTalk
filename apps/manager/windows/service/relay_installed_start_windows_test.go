@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/windows"
@@ -15,22 +16,44 @@ import (
 
 func TestWindowsRelayInstalledLaunchPinsExactConfig(t *testing.T) {
 	owner, access := fixtureWindowsRelayInstalledStart(t, true, true)
-	plan, err := access.inspect(t.Context())
+	config := []byte("PAWTALK_PUBLIC_IP=127.0.0.1\nPAWTALK_PORT=18443\nPAWTALK_CHAT_MAX_MB=128\nPAWTALK_UPDATE_PROXY=true\n")
+	path := filepath.Join(owner.root, "etc", "pawtalk", "config.env")
+	fixtureWindowsRelayPlanWrite(t, path, config)
+	digest := sha256.Sum256(config)
+	request, err := newWindowsRelayInstalledPlanRequest(owner.root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	config := []byte("PAWTALK_PUBLIC_IP=127.0.0.1\nPAWTALK_PORT=18443\nPAWTALK_CHAT_MAX_MB=128\nPAWTALK_UPDATE_PROXY=true\n")
-	path := filepath.Join(owner.root, "etc", "config.env")
-	fixtureWindowsRelayPlanWrite(t, path, config)
-	digest := sha256.Sum256(config)
-	plan.configSHA256, plan.publicIP, plan.port, plan.chatMaxMB, plan.updateProxy =
-		hex.EncodeToString(digest[:]), "127.0.0.1", "18443", "128", "true"
+	request.Schema = windowsRelayRuntimePlanSchema
+	fields := fixtureWindowsRelayInstalledPlanFields(request)
+	fields["authorityMode"], fields["floorSHA256"] = "native", strings.Repeat("a", 64)
+	fields["serverSHA256"] = fixtureWindowsRelayPlanDigest([]byte("fixture Server"))
+	fields["livekitSHA256"] = fixtureWindowsRelayPlanDigest([]byte("fixture LiveKit"))
+	installed, err := os.ReadFile(filepath.Join(owner.root, "var", "lib", "pawtalk-manager", "installed.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields["installedSHA256"] = fixtureWindowsRelayPlanDigest(installed)
+	fields["configSHA256"], fields["publicIP"], fields["port"] = hex.EncodeToString(digest[:]), "127.0.0.1", "18443"
+	fields["chatMaxMB"], fields["updateProxy"] = "128", "true"
+	reply, err := decodeWindowsRelayInstalledPlan(request, fixtureWindowsRelayPlanJSON(t, fields))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := qualifyWindowsRelayInstalledPlan(owner.root, reply, access.readOnly, access.volumeOwner)
+	if err != nil || plan.configSHA256 != fields["configSHA256"] {
+		t.Fatalf("installed config qualification failed: %v", err)
+	}
 	pins, err := pinWindowsRelayInstalledStart(plan, access.readOnly, access.volumeOwner)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pins.close()
+	fixtureWindowsRelayPlanWrite(t, filepath.Join(owner.root, "etc", "config.env"), config)
 	fixtureWindowsRelayPlanWrite(t, path, []byte("PAWTALK_PUBLIC_IP=127.0.0.2\n"))
+	if _, err := qualifyWindowsRelayInstalledPlan(owner.root, reply, access.readOnly, access.volumeOwner); err == nil {
+		t.Fatal("wrong config path satisfied installed qualification")
+	}
 	if pins, err = pinWindowsRelayInstalledStart(plan, access.readOnly, access.volumeOwner); err == nil {
 		pins.close()
 		t.Fatal("changed installed config accepted")

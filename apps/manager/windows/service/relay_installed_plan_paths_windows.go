@@ -47,7 +47,7 @@ func qualifyWindowsRelayInstalledPlan(root string, reply windowsRelayInstalledPl
 		floorSHA256: reply.FloorSHA256,
 	}
 	if reply.ConfigSHA256 != "" {
-		config, err := readWindowsRelayPlanFile(filepath.Join(root, "etc", "config.env"), 4096, readOnly)
+		config, err := readWindowsRelayPlanFile(filepath.Join(root, "etc", "pawtalk", "config.env"), 4096, readOnly)
 		if err != nil {
 			return denied, err
 		}

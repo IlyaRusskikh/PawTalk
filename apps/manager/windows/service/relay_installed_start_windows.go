@@ -231,7 +231,7 @@ func pinWindowsRelayInstalledStart(plan windowsRelayQualifiedInstalledPlan,
 		return nil, errors.Join(errWindowsRelayInstalledPlan, err)
 	}
 	if plan.configSHA256 != "" {
-		pins.configFile, pins.configParents, err = pinWindowsRelayPlanFile(filepath.Join(plan.root, "etc", "config.env"), readOnly)
+		pins.configFile, pins.configParents, err = pinWindowsRelayPlanFile(filepath.Join(plan.root, "etc", "pawtalk", "config.env"), readOnly)
 		if err != nil {
 			return nil, err
 		}
