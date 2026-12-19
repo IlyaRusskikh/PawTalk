@@ -44,6 +44,7 @@ func (owner *windowsRelayResidentOwner) selectCapacityPlan(ctx context.Context, 
 		authorizedOperator == nil || !authorizedOperator() {
 		return nil, errWindowsRelayCapacitySelect
 	}
+	owner.capacitySelectStage.Store(2)
 	var identity struct {
 		RelayID    string `json:"relayID"`
 		Generation string `json:"relayGeneration"`
@@ -56,42 +57,50 @@ func (owner *windowsRelayResidentOwner) selectCapacityPlan(ctx context.Context, 
 	if _, err := decodeWindowsRelayCapacitySelectedPlan(command.Plan, identity.RelayID, identity.Generation); err != nil {
 		return nil, errWindowsRelayCapacitySelect
 	}
+	owner.capacitySelectStage.Store(3)
 	active := owner.communityCurrent.Load()
 	if active == nil || !active.plan.native || !active.live() ||
 		active.plan.binding.Project != command.Project || active.plan.binding.RelayID != identity.RelayID ||
 		active.plan.binding.Generation != identity.Generation {
 		return nil, errWindowsRelayCapacitySelect
 	}
+	owner.capacitySelectStage.Store(4)
 	current, err := owner.inspectInstalledPlan(ctx)
 	if err != nil || !windowsRelayCapacitySameNativePlan(active.plan, current) ||
 		owner.communityCurrent.Load() != active || !active.live() {
 		return nil, errWindowsRelayCapacitySelect
 	}
+	owner.capacitySelectStage.Store(5)
 	current.binding.RuntimeID = active.plan.binding.RuntimeID
 	fresh, err := owner.awaitFreshPinnedCapacityObservationState(ctx, current.binding, true, "EMPTY")
 	if err != nil || fresh.active != active || fresh.snapshot == nil {
 		return nil, errWindowsRelayCapacitySelect
 	}
+	owner.capacitySelectStage.Store(6)
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil || !user.User.Sid.IsValid() {
 		return nil, errWindowsRelayCapacitySelect
 	}
+	owner.capacitySelectStage.Store(7)
 	lease, err := acquireWindowsRelayHostOperationLock(ctx, owner.root)
 	if err != nil {
 		return nil, errWindowsRelayCapacitySelect
 	}
 	defer lease.close()
+	owner.capacitySelectStage.Store(8)
 	if !authorizedOperator() || ctx.Err() != nil || owner.life.Err() != nil ||
 		owner.communityCurrent.Load() != active || !active.live() ||
 		active.session.capacitySnapshot.Load() != fresh.snapshot ||
 		time.Since(fresh.snapshot.seenAt) < 0 || time.Since(fresh.snapshot.seenAt) > 5*time.Second {
 		return nil, errWindowsRelayCapacitySelect
 	}
+	owner.capacitySelectStage.Store(9)
 	_, _, phase, ok := readWindowsRelayCapacitySchemaScope(owner.root, user.User.Sid,
 		active.plan.binding, active.session.runtimeID, windowsRelayInstalledArtifactDigest(current.imageSHA256))
 	if !ok || phase != "SCHEMA_CONFIRMED" {
 		return nil, errWindowsRelayCapacitySelect
 	}
+	owner.capacitySelectStage.Store(10)
 	dir, err := openWindowsRelayFloorDirectoryReadOnly(lease.control, windowsRelayFloorControlSecurity)
 	if err != nil {
 		return nil, errWindowsRelayCapacitySelect
@@ -101,6 +110,7 @@ func (owner *windowsRelayResidentOwner) selectCapacityPlan(ctx context.Context, 
 	if err != nil {
 		return nil, errWindowsRelayCapacitySelect
 	}
+	owner.capacitySelectStage.Store(11)
 	view, err := qualifyWindowsRelayNativeFloorSnapshot(floor)
 	if err != nil || view.floor.Project != command.Project ||
 		view.floor.Authority.RelayID != identity.RelayID ||
@@ -112,15 +122,18 @@ func (owner *windowsRelayResidentOwner) selectCapacityPlan(ctx context.Context, 
 		view.floor.Authority.Committed.Digest != fresh.snapshot.f.digest {
 		return nil, errWindowsRelayCapacitySelect
 	}
+	owner.capacitySelectStage.Store(12)
 	policy, err := openWindowsRelayCapacityPolicyJournal(filepath.Join(owner.root, "var", "lib", "pawtalk-manager"), user.User.Sid)
 	if err != nil {
 		return nil, errWindowsRelayCapacitySelect
 	}
 	defer clear(policy.key[:])
+	owner.capacitySelectStage.Store(13)
 	if err := stageWindowsRelayCapacitySelectedPlan(lease, user.User.Sid, policy,
 		command.Plan, identity.RelayID, identity.Generation); err != nil {
 		return nil, errWindowsRelayCapacitySelect
 	}
+	owner.capacitySelectStage.Store(0)
 	return json.Marshal(struct {
 		Phase      string `json:"phase"`
 		RelayID    string `json:"relayId"`

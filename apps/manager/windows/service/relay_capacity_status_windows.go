@@ -61,6 +61,20 @@ func windowsRelayCapacityContinueReason(stage uint32) string {
 	return ""
 }
 
+func windowsRelayCapacitySelectReason(stage uint32) string {
+	stages := [...]string{"", "SELECT_REQUEST_UNVERIFIED", "SELECT_PLAN_UNVERIFIED",
+		"SELECT_NATIVE_SESSION_UNAVAILABLE", "SELECT_INSTALLED_PLAN_UNVERIFIED",
+		"SELECT_FRESH_OBSERVATION_UNVERIFIED", "SELECT_HOST_OWNER_UNAVAILABLE",
+		"SELECT_HOST_LOCK_UNAVAILABLE", "SELECT_SESSION_CHANGED",
+		"SELECT_SCHEMA_UNVERIFIED", "SELECT_FLOOR_UNAVAILABLE",
+		"SELECT_FLOOR_READ_UNVERIFIED", "SELECT_FLOOR_HEAD_UNVERIFIED",
+		"SELECT_POLICY_UNAVAILABLE", "SELECT_WRITE_UNVERIFIED"}
+	if stage > 0 && stage < uint32(len(stages)) {
+		return stages[stage]
+	}
+	return ""
+}
+
 func windowsRelayCapacityQuiesceReason(stage uint32) string {
 	stages := [...]string{"", "QUIESCE_PRECHECK_UNVERIFIED", "QUIESCE_SESSION_UNVERIFIED",
 		"QUIESCE_REQUEST_UNVERIFIED", "QUIESCE_OPERATOR_PROOF_UNVERIFIED",
@@ -215,12 +229,14 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		Reason                string `json:"reason"`
 		LastFailure           string `json:"lastFailure,omitempty"`
 		QuiesceFailure        string `json:"quiesceFailure,omitempty"`
+		SelectFailure         string `json:"selectFailure,omitempty"`
 		NativeProcessPinned   bool   `json:"nativeProcessPinned"`
 		NativeBootstrapIssued bool   `json:"nativeBootstrapIssued"`
 		NativePinned          bool   `json:"nativePinned"`
 		SchemaPhase           string `json:"schemaPhase,omitempty"`
 		PinStage              uint32 `json:"pinStage"`
 	}{status, lastFailure, windowsRelayCapacityQuiesceReason(owner.capacityQuiesceFailed.Load()),
+		windowsRelayCapacitySelectReason(owner.capacitySelectFailed.Load()),
 		nativeProcessPinned, nativeBootstrapIssued, nativePinned, schemaPhase, pinStage})
 	return body
 }

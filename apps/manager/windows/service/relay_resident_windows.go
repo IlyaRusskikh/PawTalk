@@ -50,6 +50,8 @@ type windowsRelayResidentOwner struct {
 	capacityPrepareFailed  atomic.Uint32
 	capacityContinueStage  atomic.Uint32
 	capacityContinueFailed atomic.Uint32
+	capacitySelectStage    atomic.Uint32
+	capacitySelectFailed   atomic.Uint32
 	capacityQuiesceStage   atomic.Uint32
 	capacityQuiesceFailed  atomic.Uint32
 	capacityCutoverStatus  atomic.Uint32

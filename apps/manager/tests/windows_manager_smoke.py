@@ -520,7 +520,12 @@ def native_capacity_cutover_qa(controller, archive_sha):
                              separators=(',', ':')).encode('ascii')
     staged = subprocess.run(command+['relay-capacity-select-plan-native', str(root)],
                             input=select_wire, capture_output=True, timeout=60)
-    assert staged.returncode == 0, f'Installed operator selection failed: {staged.stderr[:512]!r}'
+    if staged.returncode != 0:
+        observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                  capture_output=True, timeout=20)
+        status = json.loads(observed.stdout) if observed.returncode == 0 else {}
+        raise AssertionError('Installed operator selection failed: '
+                             f'{staged.stderr[:512]!r}; status={status!r}')
     assert json.loads(staged.stdout)['phase'] == 'PLAN_STAGED_RELAY_CLOSED'
     deadline = time.monotonic()+90
     counts = None
