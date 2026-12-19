@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"log"
 	"path/filepath"
 	"strconv"
 
@@ -220,6 +221,12 @@ func validateRelayWindowsTransferredResources(session *relayWindowsOrdinaryAutho
 func (session *relayWindowsOrdinaryAuthoritySession) claimCapacityResources(ctx context.Context,
 	store *membershipStore, launch *relayCapacityLaunchPlan, root, room string) (relayWindowsTransferredResources, string, error) {
 	var empty relayWindowsTransferredResources
+	stage := "SESSION"
+	defer func() {
+		if stage != "COMPLETE" {
+			log.Printf("DM Relay Windows scoped resource transfer stopped at %s; Relay remains closed.", stage)
+		}
+	}()
 	if session == nil || session.client == nil || session.client.discovery == nil ||
 		session.genesis != "" || session.secret == [32]byte{} || store == nil ||
 		ctx == nil || ctx.Err() != nil ||
@@ -233,6 +240,7 @@ func (session *relayWindowsOrdinaryAuthoritySession) claimCapacityResources(ctx 
 		!relayCapacityHex(planDigest, false) {
 		return empty, "", errRelayWindowsCapacityWire
 	}
+	stage = "EMPTY_SCHEMA"
 	var random [32]byte
 	if _, err := rand.Read(random[:]); err != nil || random == [32]byte{} {
 		return empty, "", errRelayWindowsCapacityWire
@@ -244,9 +252,11 @@ func (session *relayWindowsOrdinaryAuthoritySession) claimCapacityResources(ctx 
 	if !relayWindowsResourcesSchemaEmpty(ctx, store, session.binding) {
 		return empty, "", errRelayWindowsCapacityWire
 	}
+	stage = "SIGNED_OBSERVATION"
 	if _, err := session.observeCapacityNonceMode(ctx, store, false); err != nil {
 		return empty, "", errRelayWindowsCapacityWire
 	}
+	stage = "OFFER_REQUEST"
 	request := map[string]any{"operation": "capacity-resources", "nonce": nonce,
 		"runtimeInstanceID": runtime, "sessionNonce": sessionNonce, "planDigest": planDigest}
 	wire, err := relayWindowsResourcesFrame(request, relayWindowsResourcesRequestDomain, session.secret)
@@ -257,16 +267,19 @@ func (session *relayWindowsOrdinaryAuthoritySession) claimCapacityResources(ctx 
 	if err != nil || ctx.Err() != nil || !session.client.discovery.current() {
 		return empty, "", errRelayWindowsCapacityWire
 	}
+	stage = "OFFER_DECODE"
 	resources, stateBinding, offerDigest, err := decodeRelayWindowsResourcesOffer(reply,
 		nonce, runtime, sessionNonce, planDigest, session.binding, session.secret)
 	if err != nil {
 		return empty, "", err
 	}
+	stage = "HANDLE_VALIDATION"
 	if validateRelayWindowsTransferredResources(session, resources, root, room, stateBinding) != nil {
 		// Numeric IDs are not proven to be ours. Host owns cleanup of the
 		// unclaimed offer; closing them here could close a Community handle.
 		return empty, "", errRelayWindowsCapacityWire
 	}
+	stage = "CLAIM_OBSERVATION"
 	// Handle validation may take longer than the Host's five-second
 	// observation lease on a slow disk. Refresh the signed EMPTY snapshot
 	// before CLAIM without changing the exact offered handles or plan.
@@ -276,6 +289,7 @@ func (session *relayWindowsOrdinaryAuthoritySession) claimCapacityResources(ctx 
 	if _, err := session.observeCapacityNonceMode(ctx, store, false); err != nil {
 		return empty, "", errRelayWindowsCapacityWire
 	}
+	stage = "CLAIM_REQUEST"
 	claim := map[string]any{"operation": "capacity-resources-claim", "nonce": nonce,
 		"runtimeInstanceID": runtime, "sessionNonce": sessionNonce, "planDigest": planDigest,
 		"offerDigest": offerDigest}
@@ -298,6 +312,7 @@ func (session *relayWindowsOrdinaryAuthoritySession) claimCapacityResources(ctx 
 		if exchangeErr != nil || !session.client.discovery.current() {
 			continue
 		}
+		stage = "CLAIM_CONFIRMATION"
 		confirmed, decodeErr := decodeRelayWindowsResourcesFrame(confirmedWire,
 			[]string{"operation", "nonce", "runtimeInstanceID", "sessionNonce", "planDigest", "offerDigest", "mac"},
 			relayWindowsResourcesConfirmedDomain, session.secret)
@@ -310,6 +325,7 @@ func (session *relayWindowsOrdinaryAuthoritySession) claimCapacityResources(ctx 
 			validateRelayWindowsTransferredResources(session, resources, root, room, stateBinding) != nil {
 			return empty, "", errRelayWindowsCapacityWire
 		}
+		stage = "COMPLETE"
 		return resources, stateBinding, nil
 	}
 	// A lost CONFIRMED may leave Host-owned handles in this process. Keep

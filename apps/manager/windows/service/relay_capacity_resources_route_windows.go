@@ -23,6 +23,9 @@ const windowsRelayResourcesOfferLifetime = 30 * time.Second
 func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeResources(ctx context.Context,
 	session *windowsRelayCommunityAuthoritySession, raw []byte, live func() bool,
 	hostOwner *windows.SID, artifactSHA string) ([]byte, error) {
+	if session != nil {
+		session.resourceRouteStage.Store(1)
+	}
 	if owner == nil || session == nil || ctx == nil || ctx.Err() != nil || owner.life.Err() != nil ||
 		live == nil || !live() || hostOwner == nil || !hostOwner.IsValid() ||
 		len(raw) > windowsRelayFrameLimit || rejectDuplicateJSON(raw) != nil {
@@ -38,6 +41,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeResources(ctx co
 		active.process == nil || !active.process.live() {
 		return nil, errWindowsRelayCapacityResources
 	}
+	session.resourceRouteStage.Store(2)
 	var envelope struct {
 		Operation string `json:"operation"`
 	}
@@ -67,12 +71,14 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeResources(ctx co
 	if request.SessionNonce != hex.EncodeToString(mac.Sum(nil)) {
 		return nil, errWindowsRelayCapacityResources
 	}
+	session.resourceRouteStage.Store(3)
 	current, err := owner.inspectInstalledPlan(ctx)
 	if err != nil || !windowsRelayCapacitySameNativePlan(active.plan, current) ||
 		current.binding.RuntimeID != active.plan.binding.RuntimeID ||
 		owner.communityCurrent.Load() != active || !active.live() {
 		return nil, errWindowsRelayCapacityResources
 	}
+	session.resourceRouteStage.Store(4)
 	// The Server sends a fresh signed v2 EMPTY observation before the first
 	// resource offer. Broker budgets are pinned only after this handshake.
 	snapshot := session.capacitySnapshot.Load()
@@ -80,12 +86,14 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeResources(ctx co
 		time.Since(snapshot.seenAt) < 0 || time.Since(snapshot.seenAt) > 5*time.Second {
 		return nil, errWindowsRelayCapacityResources
 	}
+	session.resourceRouteStage.Store(5)
 	if !windowsRelayCapacityCommandCurrentF(owner.root,
 		filepath.Join(owner.root, "var", "lib", "pawtalk-manager"), binding.Project,
 		map[string]any{"relayID": binding.RelayID, "relayGeneration": binding.Generation,
 			"hostAuthorityHead": snapshot.f.digest}) {
 		return nil, errWindowsRelayCapacityResources
 	}
+	session.resourceRouteStage.Store(6)
 	active.resourceMu.Lock()
 	defer active.resourceMu.Unlock()
 	if existing := active.resourceOffer; existing != nil {
@@ -100,6 +108,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeResources(ctx co
 		return nil, errWindowsRelayCapacityResources
 	}
 	defer lease.close()
+	session.resourceRouteStage.Store(7)
 	if owner.communityCurrent.Load() != active || !active.live() || !live() || ctx.Err() != nil ||
 		session.capacitySnapshot.Load() != snapshot || time.Since(snapshot.seenAt) > 5*time.Second {
 		return nil, errWindowsRelayCapacityResources
@@ -108,6 +117,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeResources(ctx co
 		binding, runtime, artifactSHA); !ok || phase != "SCHEMA_CONFIRMED" {
 		return nil, errWindowsRelayCapacityResources
 	}
+	session.resourceRouteStage.Store(8)
 	selected, err := readWindowsRelayCapacitySelectedPlan(lease.control, hostOwner,
 		binding.RelayID, binding.Generation)
 	if err != nil {
@@ -122,6 +132,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeResources(ctx co
 	if err != nil || digest != request.PlanDigest {
 		return nil, errWindowsRelayCapacityResources
 	}
+	session.resourceRouteStage.Store(9)
 	policy, err := openWindowsRelayCapacityPolicyJournal(lease.control, hostOwner)
 	if err != nil {
 		return nil, errWindowsRelayCapacityResources
@@ -131,6 +142,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeResources(ctx co
 	if err != nil || state != "EMPTY" || revision != 0 {
 		return nil, errWindowsRelayCapacityResources
 	}
+	session.resourceRouteStage.Store(10)
 	commandRoot, valid := windowsRelayCapacityProtectedRoot(lease.control, windowsRelayCapacityCommandRoot)
 	if !valid {
 		return nil, errWindowsRelayCapacityResources
@@ -169,6 +181,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeResources(ctx co
 		view.floor.Authority.Committed.Digest != snapshot.f.digest {
 		return nil, errWindowsRelayCapacityResources
 	}
+	session.resourceRouteStage.Store(11)
 	target, err := pinWindowsRelayResourceTarget(active)
 	if err != nil {
 		return nil, errWindowsRelayCapacityResources
@@ -184,10 +197,12 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeResources(ctx co
 		active.plan.stateBinding, snapshot.f, pid); err != nil {
 		return nil, errWindowsRelayCapacityResources
 	}
+	session.resourceRouteStage.Store(12)
 	offer, err := provisionWindowsRelayScopedResources(active, selected)
 	if err != nil || offer == nil {
 		return nil, errWindowsRelayCapacityResources
 	}
+	session.resourceRouteStage.Store(13)
 	offer.request, offer.created, offer.f = request, time.Now(), snapshot.f
 	sources := [4]windows.Handle{offer.payload, offer.checkpoint.broker,
 		offer.checkpoint.peer, offer.checkpoint.stage}
@@ -200,6 +215,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeResources(ctx co
 			return nil, errWindowsRelayCapacityResources
 		}
 	}
+	session.resourceRouteStage.Store(14)
 	values := windowsRelayResourcesHandles{Payload: strconv.FormatUint(uint64(offer.remote[0]), 10),
 		Broker:          strconv.FormatUint(uint64(offer.remote[1]), 10),
 		CheckpointPipe:  strconv.FormatUint(uint64(offer.remote[2]), 10),
@@ -214,6 +230,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeResources(ctx co
 		offer.closeLocal()
 		return nil, errWindowsRelayCapacityResources
 	}
+	session.resourceRouteStage.Store(0)
 	offer.offerDigest = windowsRelayCapacityRecordDigest(windowsRelayResourcesOfferDomain, offer.offer)
 	active.resourceOffer = offer
 	// The process handle belongs to this offer. Unclaimed handles are revoked
@@ -226,6 +243,7 @@ func (owner *windowsRelayResidentOwner) claimWindowsRelayNativeResources(ctx con
 	active *windowsRelayPinnedCommunitySession, raw []byte, live func() bool,
 	hostOwner *windows.SID, runtime string, binding windowsRelayWorkerBinding,
 	secret [32]byte) ([]byte, error) {
+	active.session.resourceRouteStage.Store(21)
 	object, ok := windowsRelayResourcesVerify(raw, secret, windowsRelayResourcesClaimDomain, 7)
 	if !ok || !windowsRelayCapacityExactFields(object,
 		[]string{"operation", "nonce", "runtimeInstanceID", "sessionNonce", "planDigest", "offerDigest", "mac"}) {
@@ -248,11 +266,13 @@ func (owner *windowsRelayResidentOwner) claimWindowsRelayNativeResources(ctx con
 		!windowsRelayCommunityServiceIdentity(offer.target, active.process.service) {
 		return nil, errWindowsRelayCapacityResources
 	}
+	active.session.resourceRouteStage.Store(22)
 	lease, err := acquireWindowsRelayHostOperationLock(ctx, owner.root)
 	if err != nil {
 		return nil, errWindowsRelayCapacityResources
 	}
 	defer lease.close()
+	active.session.resourceRouteStage.Store(23)
 	snapshot := active.session.capacitySnapshot.Load()
 	if owner.communityCurrent.Load() != active || !active.live() || !live() || snapshot == nil ||
 		snapshot.f != offer.f || !windowsRelayResourcesCurrentV2Empty(active.session, snapshot) ||
@@ -260,6 +280,7 @@ func (owner *windowsRelayResidentOwner) claimWindowsRelayNativeResources(ctx con
 		time.Since(snapshot.seenAt) > 5*time.Second {
 		return nil, errWindowsRelayCapacityResources
 	}
+	active.session.resourceRouteStage.Store(24)
 	dir, err := openWindowsRelayFloorDirectoryReadOnly(lease.control, windowsRelayFloorControlSecurity)
 	if err != nil {
 		return nil, errWindowsRelayCapacityResources
@@ -276,6 +297,7 @@ func (owner *windowsRelayResidentOwner) claimWindowsRelayNativeResources(ctx con
 		view.floor.Authority.Committed.Digest != snapshot.f.digest {
 		return nil, errWindowsRelayCapacityResources
 	}
+	active.session.resourceRouteStage.Store(25)
 	selected, err := readWindowsRelayCapacitySelectedPlan(lease.control, hostOwner, binding.RelayID, binding.Generation)
 	if err != nil {
 		return nil, errWindowsRelayCapacityResources
@@ -289,6 +311,7 @@ func (owner *windowsRelayResidentOwner) claimWindowsRelayNativeResources(ctx con
 	if err != nil || planDigest != claim.PlanDigest {
 		return nil, errWindowsRelayCapacityResources
 	}
+	active.session.resourceRouteStage.Store(26)
 	if !offer.claimed {
 		policy, err := openWindowsRelayCapacityPolicyJournal(lease.control, hostOwner)
 		if err != nil {
@@ -305,10 +328,15 @@ func (owner *windowsRelayResidentOwner) claimWindowsRelayNativeResources(ctx con
 		windows.CloseHandle); err != nil {
 		return nil, errWindowsRelayCapacityResources
 	}
+	active.session.resourceRouteStage.Store(27)
 	response := claim
 	response.Operation = "capacity-resources-confirmed"
 	response.MAC = ""
-	return windowsRelayResourcesSign(response, secret, windowsRelayResourcesConfirmedDomain)
+	result, err := windowsRelayResourcesSign(response, secret, windowsRelayResourcesConfirmedDomain)
+	if err == nil {
+		active.session.resourceRouteStage.Store(0)
+	}
+	return result, err
 }
 
 // Persist before consuming the Host's local pipe peer. A transient storage
