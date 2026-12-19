@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 
 	"pawtalk/server/internal/relaypolicy"
 )
@@ -28,7 +29,7 @@ func bootstrapWindowsSelectedBrokerBudgets(ctx context.Context, store *membershi
 		requirePaused: func(relayHostBinding) error { return errRelayCapacityLifecycle },
 	})
 	if err != nil {
-		return errRelayCapacityLifecycle
+		return fmt.Errorf("selected broker policy: %w", err)
 	}
 	policy.openEmbeddedPayload = func(requested relaypolicy.FriendCodeScope) (standaloneRelayEmbeddedPayload, error) {
 		if requested != scope || !session.client.discovery.current() ||
@@ -48,6 +49,9 @@ func bootstrapWindowsSelectedBrokerBudgets(ctx context.Context, store *membershi
 		return standaloneRelayEmbeddedPayload{brokerDir: broker.path, files: files,
 			close: func() { broker.close(); _ = files.close() }}, nil
 	}
-	return bootstrapInstalledRelayBrokerBudgets(ctx, store, session.binding, session.secret,
-		session.client.transport, policy)
+	if err := bootstrapInstalledRelayBrokerBudgets(ctx, store, session.binding, session.secret,
+		session.client.transport, policy); err != nil {
+		return fmt.Errorf("embedded broker setup: %w", err)
+	}
+	return nil
 }
