@@ -24,6 +24,9 @@ const windowsRelayCapacityPlanResponseDomain = "pawtalk/relay-capacity/windows-p
 // Caller runs on the exact native Community pipe, outside session.handle's lock.
 func handleWindowsRelayNativePlanCall(ctx context.Context, session *windowsRelayCommunityAuthoritySession,
 	request []byte, live func() bool, root string, owner *windows.SID, artifactSHA string) ([]byte, error) {
+	if session != nil {
+		session.planRouteStage.Store(1)
+	}
 	if session == nil || ctx == nil || ctx.Err() != nil || live == nil || !live() ||
 		owner == nil || !owner.IsValid() || len(request) > windowsRelayFrameLimit ||
 		rejectDuplicateJSON(request) != nil {
@@ -41,6 +44,7 @@ func handleWindowsRelayNativePlanCall(ctx context.Context, session *windowsRelay
 	if !bytes.Equal(canonical, request) {
 		return nil, errWindowsRelayCapacityPlanRoute
 	}
+	session.planRouteStage.Store(2)
 	session.mu.Lock()
 	issued, native := session.issued, session.genesis == ""
 	binding, runtime, secret := session.binding, session.runtimeID, session.secret
@@ -53,20 +57,24 @@ func handleWindowsRelayNativePlanCall(ctx context.Context, session *windowsRelay
 		!windowsRelayCapacityRecordHex(runtime, false) {
 		return nil, errWindowsRelayCapacityPlanRoute
 	}
+	session.planRouteStage.Store(3)
 	lease, err := acquireWindowsRelayHostOperationLock(ctx, root)
 	if err != nil {
 		return nil, errWindowsRelayCapacityPlanRoute
 	}
 	defer lease.close()
+	session.planRouteStage.Store(4)
 	_, _, phase, ok := readWindowsRelayCapacitySchemaScope(root, owner, binding, runtime, artifactSHA)
 	if !ok || phase != "SCHEMA_CONFIRMED" {
 		return nil, errWindowsRelayCapacityPlanRoute
 	}
+	session.planRouteStage.Store(5)
 	selected, err := readWindowsRelayCapacitySelectedPlan(lease.control, owner,
 		binding.RelayID, binding.Generation)
 	if err != nil {
 		return nil, errWindowsRelayCapacityPlanRoute
 	}
+	session.planRouteStage.Store(6)
 	dir, err := openWindowsRelayFloorDirectoryReadOnly(lease.control, windowsRelayFloorControlSecurity)
 	if err != nil {
 		return nil, errWindowsRelayCapacityPlanRoute
@@ -76,6 +84,7 @@ func handleWindowsRelayNativePlanCall(ctx context.Context, session *windowsRelay
 	if err != nil {
 		return nil, errWindowsRelayCapacityPlanRoute
 	}
+	session.planRouteStage.Store(7)
 	view, err := qualifyWindowsRelayNativeFloorSnapshot(floor)
 	if err != nil || view.floor.Project != binding.Project ||
 		view.floor.Authority.RelayID != binding.RelayID ||
@@ -85,15 +94,18 @@ func handleWindowsRelayNativePlanCall(ctx context.Context, session *windowsRelay
 		view.floor.MinimumProtocol < 2 {
 		return nil, errWindowsRelayCapacityPlanRoute
 	}
+	session.planRouteStage.Store(8)
 	policy, err := openWindowsRelayCapacityPolicyJournal(filepath.Join(root, "var", "lib", "pawtalk-manager"), owner)
 	if err != nil {
 		return nil, errWindowsRelayCapacityPlanRoute
 	}
 	defer clear(policy.key[:])
+	session.planRouteStage.Store(9)
 	state, _, err := policy.storageState()
 	if err != nil || state != "EMPTY" && state != "READY" {
 		return nil, errWindowsRelayCapacityPlanRoute
 	}
+	session.planRouteStage.Store(10)
 	if state == "READY" {
 		policies, err := policy.read("policy")
 		if err != nil || len(policies) == 0 {
@@ -105,6 +117,7 @@ func handleWindowsRelayNativePlanCall(ctx context.Context, session *windowsRelay
 			return nil, errWindowsRelayCapacityPlanRoute
 		}
 	}
+	session.planRouteStage.Store(11)
 	mac := hmac.New(sha256.New, secret[:])
 	_, _ = mac.Write([]byte(windowsRelayCapacityPlanSessionDomain))
 	_, _ = mac.Write([]byte(runtime))
@@ -120,6 +133,7 @@ func handleWindowsRelayNativePlanCall(ctx context.Context, session *windowsRelay
 	if err != nil || len(payload) > windowsRelayFrameLimit-128 {
 		return nil, errWindowsRelayCapacityPlanRoute
 	}
+	session.planRouteStage.Store(12)
 	response["mac"] = windowsRelayCapacityRecordMAC(secret, windowsRelayCapacityPlanResponseDomain, payload)
 	encoded, err := json.Marshal(response)
 	session.mu.Lock()
@@ -129,6 +143,7 @@ func handleWindowsRelayNativePlanCall(ctx context.Context, session *windowsRelay
 	if err != nil || len(encoded) > windowsRelayFrameLimit || !stillCurrent || !live() || ctx.Err() != nil {
 		return nil, errWindowsRelayCapacityPlanRoute
 	}
+	session.planRouteStage.Store(0)
 	return encoded, nil
 }
 

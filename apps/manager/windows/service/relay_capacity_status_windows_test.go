@@ -11,6 +11,9 @@ import (
 )
 
 func TestWindowsRelayCapacityCutoverStatusRetainedMarker(t *testing.T) {
+	if got := windowsRelayCapacityPlanRouteReason(8); got != "PLAN_POLICY_UNAVAILABLE" {
+		t.Fatalf("Host plan failure stage mislabeled: %s", got)
+	}
 	root := t.TempDir()
 	owner := &windowsRelayResidentOwner{root: root}
 	if got := string(owner.capacityCutoverObservation(context.Background())); !strings.Contains(got, "NO_CUTOVER_ATTEMPT") {

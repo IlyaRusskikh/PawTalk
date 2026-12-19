@@ -75,6 +75,19 @@ func windowsRelayCapacitySelectReason(stage uint32) string {
 	return ""
 }
 
+func windowsRelayCapacityPlanRouteReason(stage uint32) string {
+	stages := [...]string{"", "PLAN_REQUEST_UNVERIFIED", "PLAN_SESSION_UNAVAILABLE",
+		"PLAN_HOST_LOCK_UNAVAILABLE", "PLAN_SCHEMA_UNVERIFIED",
+		"PLAN_SELECTION_UNVERIFIED", "PLAN_FLOOR_UNAVAILABLE",
+		"PLAN_FLOOR_UNVERIFIED", "PLAN_POLICY_UNAVAILABLE",
+		"PLAN_POLICY_STATE_UNVERIFIED", "PLAN_POLICY_MATCH_UNVERIFIED",
+		"PLAN_RESPONSE_LIMIT_UNVERIFIED", "PLAN_SESSION_CHANGED"}
+	if stage > 0 && stage < uint32(len(stages)) {
+		return stages[stage]
+	}
+	return ""
+}
+
 func windowsRelayCapacityQuiesceReason(stage uint32) string {
 	stages := [...]string{"", "QUIESCE_PRECHECK_UNVERIFIED", "QUIESCE_SESSION_UNVERIFIED",
 		"QUIESCE_REQUEST_UNVERIFIED", "QUIESCE_OPERATOR_PROOF_UNVERIFIED",
@@ -198,11 +211,13 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 	}
 	nativeProcessPinned := false
 	nativeBootstrapIssued := false
+	planRouteFailure := ""
 	var nativeActive *windowsRelayPinnedCommunitySession
 	if active := owner.communityCurrent.Load(); active != nil && active.plan.native &&
 		active.session != nil && active.live() {
 		nativeActive = active
 		nativeProcessPinned = true
+		planRouteFailure = windowsRelayCapacityPlanRouteReason(active.session.planRouteStage.Load())
 		active.session.mu.Lock()
 		nativeBootstrapIssued = active.session.issued
 		active.session.mu.Unlock()
@@ -230,6 +245,7 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		LastFailure           string `json:"lastFailure,omitempty"`
 		QuiesceFailure        string `json:"quiesceFailure,omitempty"`
 		SelectFailure         string `json:"selectFailure,omitempty"`
+		PlanRouteFailure      string `json:"planRouteFailure,omitempty"`
 		NativeProcessPinned   bool   `json:"nativeProcessPinned"`
 		NativeBootstrapIssued bool   `json:"nativeBootstrapIssued"`
 		NativePinned          bool   `json:"nativePinned"`
@@ -237,6 +253,7 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		PinStage              uint32 `json:"pinStage"`
 	}{status, lastFailure, windowsRelayCapacityQuiesceReason(owner.capacityQuiesceFailed.Load()),
 		windowsRelayCapacitySelectReason(owner.capacitySelectFailed.Load()),
+		planRouteFailure,
 		nativeProcessPinned, nativeBootstrapIssued, nativePinned, schemaPhase, pinStage})
 	return body
 }

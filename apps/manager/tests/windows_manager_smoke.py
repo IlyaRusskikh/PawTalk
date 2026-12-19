@@ -542,7 +542,15 @@ def native_capacity_cutover_qa(controller, archive_sha):
         if counts == (1, 1):
             break
         time.sleep(1)
-    assert counts == (1, 1), f'Installed Server did not pin both broker budgets: {counts!r}'
+    if counts != (1, 1):
+        observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                  capture_output=True, timeout=20)
+        status = json.loads(observed.stdout) if observed.returncode == 0 else {}
+        server_log = root/'var/log/pawtalk/server.log'
+        recent = server_log.read_text(encoding='utf-8', errors='replace')[-65536:] if server_log.is_file() else ''
+        events = [line.strip()[-256:] for line in recent.splitlines() if 'DM Relay' in line][-12:]
+        raise AssertionError('Installed Server did not pin both broker budgets: '
+                             f'{counts!r}; host={status!r}; server_events={events!r}')
     assert service_pid() == new_pid, 'Budget pin replaced the exact ordinary Server process'
     assert community_status('/api/config') == 200
     assert_relay_closed()

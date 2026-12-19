@@ -37,6 +37,7 @@ type windowsRelayCommunityAuthoritySession struct {
 	capacitySnapshot      atomic.Pointer[windowsRelayCapacitySignedSnapshot]
 	populatedSnapshot     atomic.Pointer[windowsRelayCapacityPopulatedSnapshot]
 	policySnapshot        atomic.Pointer[windowsRelayCapacityPolicySnapshot]
+	planRouteStage        atomic.Uint32
 	schemaNonce           string
 	schemaDigest          string
 	schemaIssued          time.Time
