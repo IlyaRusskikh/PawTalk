@@ -241,6 +241,7 @@ func (session *relayWindowsOrdinaryAuthoritySession) claimCapacityResources(ctx 
 		return empty, "", errRelayWindowsCapacityWire
 	}
 	stage = "EMPTY_SCHEMA"
+	log.Print("DM Relay Windows scoped resource transfer checking the closed schema.")
 	var random [32]byte
 	if _, err := rand.Read(random[:]); err != nil || random == [32]byte{} {
 		return empty, "", errRelayWindowsCapacityWire
@@ -253,10 +254,12 @@ func (session *relayWindowsOrdinaryAuthoritySession) claimCapacityResources(ctx 
 		return empty, "", errRelayWindowsCapacityWire
 	}
 	stage = "SIGNED_OBSERVATION"
+	log.Print("DM Relay Windows scoped resource transfer refreshing the signed observation.")
 	if _, err := session.observeCapacityNonceMode(ctx, store, false); err != nil {
 		return empty, "", errRelayWindowsCapacityWire
 	}
 	stage = "OFFER_REQUEST"
+	log.Print("DM Relay Windows scoped resource transfer requesting Host resources.")
 	request := map[string]any{"operation": "capacity-resources", "nonce": nonce,
 		"runtimeInstanceID": runtime, "sessionNonce": sessionNonce, "planDigest": planDigest}
 	wire, err := relayWindowsResourcesFrame(request, relayWindowsResourcesRequestDomain, session.secret)
