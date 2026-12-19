@@ -230,8 +230,12 @@ func (owner *windowsRelayResidentOwner) prepareCapacityNative(ctx context.Contex
 			requested.FOperation != fresh.snapshot.f.operation || requested.FDigest != fresh.snapshot.f.digest ||
 			artifact != windowsRelayInstalledArtifactDigest(current.imageSHA256) ||
 			ctx.Err() != nil || owner.life.Err() != nil || owner.communityCurrent.Load() != active ||
-			!active.live() || !windowsRelayCapacityCurrentWitnessMatches(fresh,
+			!active.live() {
+			return false
+		}
+		if !windowsRelayCapacityCurrentWitnessMatches(fresh,
 			active.session.capacitySnapshot.Load(), active.session.policySnapshot.Load(), time.Now()) {
+			owner.capacityPrepareStage.Store(50)
 			return false
 		}
 		owner.capacityPrepareStage.Store(8)

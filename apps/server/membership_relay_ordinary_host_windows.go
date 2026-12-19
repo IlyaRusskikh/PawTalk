@@ -451,6 +451,7 @@ func startWindowsOrdinaryRelayAuthorityObservationWithLifecycle(ctx context.Cont
 				}
 				if err == nil {
 					verified = true
+					pending = "CAPACITY_SESSION_REQUALIFYING"
 					log.Print("DM Relay Host authority verified for ordinary Community; Relay remains closed without capacity and storage qualification.")
 					planFailureLast := time.Time{}
 					budgetBootstrapLast := time.Time{}
@@ -516,6 +517,7 @@ func startWindowsOrdinaryRelayAuthorityObservationWithLifecycle(ctx context.Cont
 						}
 						operationID, cutover, waitErr := session.waitCapacityAction(checkCtx)
 						if waitErr != nil {
+							pending = "CAPACITY_WAIT_UNVERIFIED"
 							err = waitErr
 							break
 						}
@@ -554,11 +556,13 @@ func startWindowsOrdinaryRelayAuthorityObservationWithLifecycle(ctx context.Cont
 								if protocol3 {
 									err = session.verifyOrdinaryDenyPolicy(checkCtx, store)
 									if err != nil {
+										pending = "CAPACITY_DENY_REFRESH_UNVERIFIED"
 										break
 									}
 								}
 								err = session.observeCapacity(checkCtx, store)
 								if err != nil {
+									pending = "CAPACITY_OBSERVATION_REFRESH_UNVERIFIED"
 									break
 								}
 							}
@@ -604,9 +608,6 @@ func startWindowsOrdinaryRelayAuthorityObservationWithLifecycle(ctx context.Cont
 			// one-use genesis floor. Reconnect and verify the replacement plan,
 			// authority and F from scratch. A started transition must never be
 			// retried as an idle observation.
-			if verified && !transitionStarted {
-				pending = "CAPACITY_SESSION_REQUALIFYING"
-			}
 			if checkCtx.Err() == nil {
 				if session == nil {
 					if stage, ok := err.(relayWindowsCapacityStage); ok {
