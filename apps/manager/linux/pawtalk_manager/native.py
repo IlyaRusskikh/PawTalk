@@ -387,7 +387,10 @@ class NativeRuntime:
                                 cwd=binary.parent, env=self.env(state, {}), input=wire,
                                 capture_output=True, timeout=45)
         if result.returncode or not 1 < len(result.stdout) <= FRAME_LIMIT or not result.stdout.endswith(b'\n'):
-            raise RuntimeError('Windows Relay policy export failed')
+            # The worker writes only its bounded error classification to stderr.
+            # Never include the request, its MAC key, or partial projection.
+            reason = result.stderr[:256].decode('utf-8', errors='replace').strip().replace('\n', ' ').replace('\r', ' ')
+            raise RuntimeError(f'Windows Relay policy export failed ({result.returncode}): {reason}')
         if (host('status-server', self.root).returncode == 0
                 or host('status-manager', self.root).returncode == 0):
             raise RuntimeError('Windows Relay service started during policy export')
