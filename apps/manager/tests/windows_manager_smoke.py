@@ -337,6 +337,8 @@ def native_capacity_cutover_qa(controller, archive_sha):
         observed_schema = observed_db.execute('PRAGMA user_version').fetchone()[0]
         observed_journal = observed_db.execute('PRAGMA journal_mode').fetchone()[0]
     print(f'Windows installed stopped Relay database: schema={observed_schema}, journal={observed_journal}')
+    stopped_status = json.loads(controller.runtime.command(installed, controller.config(), 'status'))
+    print(f'Windows installed stopped Server read-only status: schema={stopped_status["dataSchema"]}')
     with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', allowed):
         promoted = controller.establish_relay_deny_policy()
         assert promoted['status'] == 'activated', 'Stopped v2 deny policy was not promoted'

@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"time"
 
+	"modernc.org/sqlite"
 	"pawtalk/server/internal/relaypolicy"
 )
 
@@ -102,6 +104,10 @@ func runRelayDenyBootstrapWorker(ctx context.Context, dataDir string, input io.R
 	defer db.Close()
 	var version int
 	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		var failure *sqlite.Error
+		if errors.As(err, &failure) {
+			return fmt.Errorf("deny export database read code %d: %w", failure.Code(), errRelayServerAuthorityMismatch)
+		}
 		return fmt.Errorf("deny export database read: %w", errRelayServerAuthorityMismatch)
 	}
 	if version != membershipSchemaVersion && version != protectedDataSchemaVersion && version != protectedStandaloneSchemaVersion {
