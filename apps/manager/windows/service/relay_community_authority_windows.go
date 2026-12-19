@@ -25,6 +25,7 @@ type windowsRelayCommunityAuthoritySession struct {
 	runtimeID             string
 	binding               windowsRelayWorkerBinding
 	genesis               string
+	native                bool
 	secret                [32]byte
 	issued                bool
 	capacityNonce         string
@@ -251,13 +252,18 @@ func (session *windowsRelayCommunityAuthoritySession) handle(ctx context.Context
 		if session.issued {
 			return nil, errWindowsRelayCommunityAuthority
 		}
+		version := "1"
+		if session.native {
+			version = "2"
+		}
 		reply, err := json.Marshal(struct {
 			SchemaVersion     string                    `json:"schemaVersion"`
 			RuntimeInstanceID string                    `json:"runtimeInstanceID"`
 			Binding           windowsRelayWorkerBinding `json:"binding"`
 			Genesis           string                    `json:"genesis"`
+			Native            bool                      `json:"native,omitempty"`
 			Secret            string                    `json:"secret"`
-		}{"1", session.runtimeID, session.binding, session.genesis, hex.EncodeToString(session.secret[:])})
+		}{version, session.runtimeID, session.binding, session.genesis, session.native, hex.EncodeToString(session.secret[:])})
 		if err != nil || !live() {
 			return nil, errWindowsRelayCommunityAuthority
 		}

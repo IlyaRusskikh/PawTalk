@@ -42,9 +42,10 @@ func TestWindowsRelayCommunityAuthoritySessionRequiresExactRuntimeAndLivePeer(t 
 		RuntimeInstanceID string                    `json:"runtimeInstanceID"`
 		Binding           windowsRelayWorkerBinding `json:"binding"`
 		Genesis           string                    `json:"genesis"`
+		Native            bool                      `json:"native,omitempty"`
 		Secret            string                    `json:"secret"`
 	}
-	if json.Unmarshal(reply, &decoded) != nil || decoded.SchemaVersion != "1" ||
+	if json.Unmarshal(reply, &decoded) != nil || decoded.SchemaVersion != "1" || decoded.Native ||
 		decoded.RuntimeInstanceID != runtimeID || decoded.Binding != binding || decoded.Genesis != "" ||
 		!windowsRelayLaunchHex(decoded.Secret, 64) || decoded.Secret == strings.Repeat("0", 64) {
 		t.Fatal("incorrect ordinary Host bootstrap")
@@ -71,6 +72,33 @@ func TestWindowsRelayCommunityAuthoritySessionRequiresExactRuntimeAndLivePeer(t 
 	session.clear()
 	if _, err := session.handle(t.Context(), request, func() bool { return true }); err == nil {
 		t.Fatal("cleared session key was reused")
+	}
+}
+
+func TestWindowsRelayNativeCommunityBootstrapIdentifiesNativeMode(t *testing.T) {
+	binding := windowsRelayWorkerBinding{Project: "pawtalk-123456789abc", RelayID: strings.Repeat("a", 64),
+		Generation: strings.Repeat("b", 64), RuntimeID: strings.Repeat("c", 32)}
+	runtimeID := strings.Repeat("d", 64)
+	session, err := newWindowsRelayCommunityAuthoritySession(runtimeID, binding, "",
+		func(context.Context, []byte, func() bool) ([]byte, error) {
+			return nil, errWindowsRelayCommunityAuthority
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.clear()
+	session.native = true
+	reply, err := session.handle(t.Context(), []byte(`{"operation":"bootstrap","runtimeInstanceID":"`+runtimeID+`"}`),
+		func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		SchemaVersion string `json:"schemaVersion"`
+		Native        bool   `json:"native"`
+	}
+	if json.Unmarshal(reply, &decoded) != nil || decoded.SchemaVersion != "2" || !decoded.Native {
+		t.Fatal("native Host bootstrap did not identify native mode")
 	}
 }
 

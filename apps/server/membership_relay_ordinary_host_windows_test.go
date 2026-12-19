@@ -22,12 +22,23 @@ func TestRelayWindowsOrdinaryBootstrapRejectsReplayAndAmbiguousFields(t *testing
 	if err != nil || parsed.Binding != binding || key == [32]byte{} {
 		t.Fatalf("valid exact-process bootstrap failed: %v", err)
 	}
+	record.SchemaVersion, record.Native = "2", true
+	native, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, _, err = decodeRelayWindowsOrdinaryBootstrap(native, runtimeID)
+	if err != nil || !parsed.Native {
+		t.Fatalf("native exact-process bootstrap failed: %v", err)
+	}
 	for name, raw := range map[string][]byte{
 		"foreign runtime": valid,
 		"duplicate field": append(bytes.Clone(valid[:len(valid)-1]), []byte(`,"secret":"`+strings.Repeat("f", 64)+`"}`)...),
 		"unknown field":   append(bytes.Clone(valid[:len(valid)-1]), []byte(`,"extra":true}`)...),
 		"trailing object": append(bytes.Clone(valid), []byte(`{}`)...),
 		"zero secret":     bytes.Replace(valid, []byte(strings.Repeat("e", 64)), []byte(strings.Repeat("0", 64)), 1),
+		"native in v1":    bytes.Replace(valid, []byte(`"secret":`), []byte(`"native":true,"secret":`), 1),
+		"v2 not native":   bytes.Replace(native, []byte(`"native":true`), []byte(`"native":false`), 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			claimed := runtimeID

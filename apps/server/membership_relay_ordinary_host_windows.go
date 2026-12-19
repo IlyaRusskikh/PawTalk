@@ -22,6 +22,7 @@ type relayWindowsOrdinaryAuthoritySession struct {
 	client  *relayWindowsCapacityClient
 	binding relayHostBinding
 	genesis string
+	native  bool
 	secret  [32]byte
 }
 
@@ -30,6 +31,7 @@ type relayWindowsOrdinaryBootstrap struct {
 	RuntimeInstanceID string           `json:"runtimeInstanceID"`
 	Binding           relayHostBinding `json:"binding"`
 	Genesis           string           `json:"genesis"`
+	Native            bool             `json:"native,omitempty"`
 	Secret            string           `json:"secret"`
 }
 
@@ -37,8 +39,10 @@ func decodeRelayWindowsOrdinaryBootstrap(reply []byte, runtimeID string) (relayW
 	var response relayWindowsOrdinaryBootstrap
 	var secret [32]byte
 	if len(reply) == 0 || len(reply) > relayWindowsFrameLimit ||
-		json.Unmarshal(reply, &response) != nil || response.SchemaVersion != "1" ||
+		json.Unmarshal(reply, &response) != nil ||
+		!(response.SchemaVersion == "1" && !response.Native || response.SchemaVersion == "2" && response.Native) ||
 		response.RuntimeInstanceID != runtimeID || !response.Binding.valid() ||
+		(response.Native && response.Genesis != "") ||
 		(response.Genesis != "" && !validHexID(response.Genesis, 64)) ||
 		!validHexID(response.Secret, 64) {
 		return relayWindowsOrdinaryBootstrap{}, [32]byte{}, errRelayHostObservationDenied
@@ -92,7 +96,7 @@ func openRelayWindowsOrdinaryAuthoritySession(ctx context.Context, root string) 
 	if err != nil {
 		return nil, errRelayHostObservationDenied
 	}
-	session := &relayWindowsOrdinaryAuthoritySession{client: client, binding: response.Binding, genesis: response.Genesis}
+	session := &relayWindowsOrdinaryAuthoritySession{client: client, binding: response.Binding, genesis: response.Genesis, native: response.Native}
 	session.secret = secret
 	keep = true
 	return session, nil
@@ -454,7 +458,7 @@ func startWindowsOrdinaryRelayAuthorityObservationWithLifecycle(ctx context.Cont
 					// first schema transition starts with a new F+ABSENT observe
 					// and separate Host PREPARE/CONFIRM challenges. No startup DDL.
 					for checkCtx.Err() == nil {
-						if selected == nil {
+						if session.native && selected == nil {
 							candidate, planErr := session.readCapacityLaunchPlan(checkCtx)
 							if planErr == nil {
 								selected = candidate

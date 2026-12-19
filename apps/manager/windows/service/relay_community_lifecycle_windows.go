@@ -126,6 +126,7 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		_ = discovery.close()
 		return err
 	}
+	session.native = plan.native
 	defer session.clear()
 	active := &windowsRelayPinnedCommunitySession{session: session, process: process, host: discovery.host.transport, plan: plan,
 		cutoverCommitted: make(chan struct{}), cutoverAttempt: make(chan struct{}),
