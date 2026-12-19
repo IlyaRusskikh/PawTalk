@@ -24,4 +24,15 @@ func TestWindowsRelayDenyBootstrapPinsOnlyExactSingleLinkDatabase(t *testing.T) 
 		release()
 		t.Fatal("accepted a multiply linked database")
 	}
+	if err := os.Remove(other); err != nil {
+		t.Fatal(err)
+	}
+	release, err := pinRelayDenyBootstrapSource(room, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if err := os.Rename(path, path+"-moved"); err == nil {
+		t.Fatal("replaced pinned database path")
+	}
 }

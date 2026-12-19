@@ -108,7 +108,7 @@ func runRelayDenyBootstrapWorker(ctx context.Context, dataDir string, input io.R
 		if errors.As(err, &failure) {
 			return fmt.Errorf("deny export database read code %d: %w", failure.Code(), errRelayServerAuthorityMismatch)
 		}
-		return fmt.Errorf("deny export database read: %w", errRelayServerAuthorityMismatch)
+		return fmt.Errorf("deny export database read type %T: %w", err, errRelayServerAuthorityMismatch)
 	}
 	if version != membershipSchemaVersion && version != protectedDataSchemaVersion && version != protectedStandaloneSchemaVersion {
 		return fmt.Errorf("deny export database schema %d: %w", version, errRelayServerAuthorityMismatch)
