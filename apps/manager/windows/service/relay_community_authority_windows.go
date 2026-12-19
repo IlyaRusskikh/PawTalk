@@ -36,6 +36,7 @@ type windowsRelayCommunityAuthoritySession struct {
 	capacitySeenAt        time.Time
 	capacityChanged       chan struct{}
 	capacitySnapshot      atomic.Pointer[windowsRelayCapacitySignedSnapshot]
+	capacityWitness       atomic.Pointer[windowsRelayCapacityWitness]
 	populatedSnapshot     atomic.Pointer[windowsRelayCapacityPopulatedSnapshot]
 	policySnapshot        atomic.Pointer[windowsRelayCapacityPolicySnapshot]
 	planRouteStage        atomic.Uint32
@@ -69,6 +70,14 @@ type windowsRelayCapacitySignedSnapshot struct {
 	sequence uint64
 	seenAt   time.Time
 	f        windowsRelaySchemaObservation
+}
+
+// A completed observation publishes its F and policy proof together. A new
+// challenge or policy refresh may temporarily clear the live working slots;
+// this bounded witness remains usable only with a fresh Host floor recheck.
+type windowsRelayCapacityWitness struct {
+	snapshot *windowsRelayCapacitySignedSnapshot
+	policy   *windowsRelayCapacityPolicySnapshot
 }
 
 func validWindowsRelayCapacityObservation(raw []byte, binding windowsRelayWorkerBinding) bool {
@@ -221,6 +230,7 @@ func (session *windowsRelayCommunityAuthoritySession) clear() {
 		clear(session.capacityObserved)
 		session.capacityObserved = nil
 		session.capacitySnapshot.Store(nil)
+		session.capacityWitness.Store(nil)
 		session.populatedSnapshot.Store(nil)
 		session.policySnapshot.Store(nil)
 		if session.capacityChanged != nil {
@@ -337,12 +347,16 @@ func (session *windowsRelayCommunityAuthoritySession) handle(ctx context.Context
 					policy.f.digest != observed.digest) {
 				session.policySnapshot.Store(nil)
 			}
-			session.capacitySnapshot.Store(&windowsRelayCapacitySignedSnapshot{
-				sequence: session.capacitySequence, seenAt: session.capacitySeenAt, f: observed})
+			snapshot := &windowsRelayCapacitySignedSnapshot{
+				sequence: session.capacitySequence, seenAt: session.capacitySeenAt, f: observed}
+			session.capacitySnapshot.Store(snapshot)
+			session.capacityWitness.Store(&windowsRelayCapacityWitness{
+				snapshot: snapshot, policy: session.policySnapshot.Load()})
 			session.populatedSnapshot.Store(nil)
 		} else {
 			session.policySnapshot.Store(nil)
 			session.capacitySnapshot.Store(nil)
+			session.capacityWitness.Store(nil)
 			session.populatedSnapshot.Store(windowsRelayCapacityParsePopulatedSnapshot(
 				session.capacityObserved, session.binding, session.capacitySequence, session.capacitySeenAt))
 		}

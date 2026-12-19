@@ -205,6 +205,11 @@ func TestWindowsRelayCommunityCapacityObservationChallengeIsOneUse(t *testing.T)
 		t.Fatal("no exact challenge")
 	}
 	observation := []byte(`{"wireVersion":"2","f":{"revision":"1","operation":"` + strings.Repeat("e", 64) + `","digest":"` + strings.Repeat("f", 64) + `"},"schema":"ABSENT","s":null,"c":null}`)
+	policy := &windowsRelayCapacityPolicySnapshot{seenAt: time.Now(),
+		f: windowsRelaySchemaObservation{state: "ABSENT", revision: "1",
+			operation: strings.Repeat("e", 64), digest: strings.Repeat("f", 64)},
+		policyDigest: strings.Repeat("a", 64)}
+	session.policySnapshot.Store(policy)
 	frame := windowsRelayCapacityObservationFrame{Operation: "capacity-observe", Nonce: ticket.Nonce, Observation: observation, MAC: windowsRelayCapacityObservationMAC(session.secret, ticket.Nonce, observation)}
 	request, _ := json.Marshal(frame)
 	if reply, err := session.handle(t.Context(), request, func() bool { return true }); err != nil || !bytes.Contains(reply, []byte("capacity-observed")) {
@@ -213,6 +218,10 @@ func TestWindowsRelayCommunityCapacityObservationChallengeIsOneUse(t *testing.T)
 	if !bytes.Equal(session.capacityObserved, observation) ||
 		session.capacityObservedNonce != ticket.Nonce || forwarded != 0 {
 		t.Fatal("observation was forwarded or changed")
+	}
+	witness := session.capacityWitness.Load()
+	if witness == nil || witness.snapshot == nil || witness.snapshot.f.state != "ABSENT" || witness.policy != policy {
+		t.Fatal("completed F observation did not publish a paired witness")
 	}
 	if _, err := session.handle(t.Context(), request, func() bool { return true }); err == nil {
 		t.Fatal("replayed observation")
@@ -224,6 +233,13 @@ func TestWindowsRelayCommunityCapacityObservationChallengeIsOneUse(t *testing.T)
 	if session.capacityObservedNonce != "" {
 		t.Fatal("new challenge retained the prior proof observation")
 	}
+	if session.capacitySnapshot.Load() != nil || session.capacityWitness.Load() != witness {
+		t.Fatal("refresh did not preserve only the last completed witness")
+	}
+	session.policySnapshot.Store(&windowsRelayCapacityPolicySnapshot{seenAt: time.Now(), f: policy.f})
+	if session.capacityWitness.Load().policy != policy {
+		t.Fatal("policy refresh changed the completed witness before the next F observation")
+	}
 	frame.Nonce = ticket.Nonce
 	frame.MAC = windowsRelayCapacityObservationMAC(session.secret, ticket.Nonce, observation)
 	request, _ = json.Marshal(frame)
@@ -233,5 +249,9 @@ func TestWindowsRelayCommunityCapacityObservationChallengeIsOneUse(t *testing.T)
 	}
 	if _, err := session.handle(t.Context(), []byte(`{"operation":"capacity-challenge","extra":true}`), func() bool { return true }); err == nil || forwarded != 0 {
 		t.Fatal("malformed capacity request reached worker")
+	}
+	session.clear()
+	if session.capacityWitness.Load() != nil {
+		t.Fatal("released session retained a capacity witness")
 	}
 }

@@ -200,8 +200,12 @@ func (owner *windowsRelayResidentOwner) awaitFreshPinnedCapacityObservationState
 		session.mu.Lock()
 		sequence, seenAt := session.capacitySequence, session.capacitySeenAt
 		changed = session.capacityChanged
-		snapshot := session.capacitySnapshot.Load()
-		policy := session.policySnapshot.Load()
+		witness := session.capacityWitness.Load()
+		var snapshot *windowsRelayCapacitySignedSnapshot
+		var policy *windowsRelayCapacityPolicySnapshot
+		if witness != nil {
+			snapshot, policy = witness.snapshot, witness.policy
+		}
 		session.mu.Unlock()
 		if sequence <= startSequence || seenAt.Before(startedAt) {
 			continue
@@ -214,7 +218,12 @@ func (owner *windowsRelayResidentOwner) awaitFreshPinnedCapacityObservationState
 			time.Since(seenAt) > 5*time.Second || ctx.Err() != nil {
 			return denied, errWindowsRelayCapacityPinnedActivation
 		}
-		if policy != nil && (policy.seenAt.Before(startedAt) || policy.seenAt.After(seenAt) ||
+		// A periodic F may finish just after the request while its preceding
+		// policy proof predates the request. Wait for the next complete pair.
+		if policy != nil && policy.seenAt.Before(startedAt) {
+			continue
+		}
+		if policy != nil && (policy.seenAt.After(seenAt) ||
 			time.Since(policy.seenAt) > 5*time.Second || policy.f.revision != snapshot.f.revision ||
 			policy.f.operation != snapshot.f.operation || policy.f.digest != snapshot.f.digest) {
 			return denied, errWindowsRelayCapacityPinnedActivation

@@ -17,6 +17,11 @@ import (
 const windowsRelayCapacityWaitResponseDomain = "pawtalk/relay-capacity/wait-response/v1"
 const windowsRelayCapacityWaitLimit = 3 * time.Second
 
+// The legacy bridge has a five-second authenticated pipe deadline and the
+// Server already backs off between idle polls. Keep room for SCM scheduling
+// and both Host readiness checks before returning an idle response.
+const windowsRelayLegacyCapacityWaitLimit = time.Second
+
 type windowsRelayCapacityWaitResponse struct {
 	Operation         string `json:"operation"`
 	Phase             string `json:"phase"`
@@ -145,7 +150,7 @@ func (session *windowsRelayCommunityAuthoritySession) waitWindowsRelayLegacyCapa
 	}
 	intent, ok := ready()
 	if !ok {
-		timer := time.NewTimer(windowsRelayCapacityWaitLimit)
+		timer := time.NewTimer(windowsRelayLegacyCapacityWaitLimit)
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():

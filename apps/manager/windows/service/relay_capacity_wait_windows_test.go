@@ -31,6 +31,18 @@ func testWindowsRelayCapacityWaitSession(t *testing.T, project string) *windowsR
 	return session
 }
 
+func TestWindowsRelayLegacyIdleWaitFinishesWithinPipeMargin(t *testing.T) {
+	session := testWindowsRelayCapacityWaitSession(t, "pawtalk-123456789abc")
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	reply, err := session.waitWindowsRelayLegacyCapacity(ctx,
+		[]byte(`{"operation":"capacity-wait"}`), func() bool { return true },
+		func() (windowsRelayCapacityReadyIntent, bool) { return windowsRelayCapacityReadyIntent{}, false })
+	if err != nil || string(reply) != `{"operation":"capacity-idle"}` {
+		t.Fatalf("legacy idle response missed its transport margin: %q, %v", reply, err)
+	}
+}
+
 func TestWindowsRelayNativeWaitOnlyExactVirginRebound(t *testing.T) {
 	control, owner, lease, identity, journal := testWindowsRelayCapacityFirstSchema(t)
 	root := filepath.Dir(filepath.Dir(filepath.Dir(control)))

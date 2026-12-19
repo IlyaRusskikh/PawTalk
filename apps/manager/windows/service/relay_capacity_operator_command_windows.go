@@ -233,8 +233,9 @@ func (owner *windowsRelayResidentOwner) prepareCapacityNative(ctx context.Contex
 			!active.live() {
 			return false
 		}
-		if !windowsRelayCapacityCurrentWitnessMatches(fresh,
-			active.session.capacitySnapshot.Load(), active.session.policySnapshot.Load(), time.Now()) {
+		witness := active.session.capacityWitness.Load()
+		if witness == nil || !windowsRelayCapacityCurrentWitnessMatches(fresh,
+			witness.snapshot, witness.policy, time.Now()) {
 			owner.capacityPrepareStage.Store(50)
 			return false
 		}
