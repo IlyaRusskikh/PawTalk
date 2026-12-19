@@ -250,7 +250,10 @@ def _inspect_plan(incoming, outgoing):
                 if authority.get('pending') is not None or authority.get('quarantined') or authority.get('reset'):
                     raise ValueError('Native Host authority is not clean')
             else:
-                state, authority = controller._qualified_relay_authority_locked(legacy_launch=True)
+                # The legacy Community launcher stays closed during native
+                # cutover, but a promoted v3 floor must validate its deny
+                # policy before this plan can be handed to the Host.
+                state, authority = controller._qualified_relay_authority_locked(closed_launch=True)
             stage = 'FILES'
             response = _windows_installed_plan_locked(controller, request, state, authority, mark=mark_files)
             if request['schema'] in (_OBSERVATION_PLAN_SCHEMA, _RUNTIME_PLAN_SCHEMA):
