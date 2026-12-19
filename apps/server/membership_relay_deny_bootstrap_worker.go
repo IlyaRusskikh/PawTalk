@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -87,7 +88,7 @@ func runRelayDenyBootstrapWorker(ctx context.Context, dataDir string, input io.R
 	path := filepath.Join(dataDir, membershipDatabaseFile)
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
-		return errRelayServerAuthorityMismatch
+		return fmt.Errorf("deny export database path: %w", errRelayServerAuthorityMismatch)
 	}
 	release, err := pinRelayDenyBootstrapSource(dataDir, path)
 	if err != nil {
@@ -102,7 +103,7 @@ func runRelayDenyBootstrapWorker(ctx context.Context, dataDir string, input io.R
 	var version int
 	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil ||
 		(version != membershipSchemaVersion && version != protectedDataSchemaVersion && version != protectedStandaloneSchemaVersion) {
-		return errRelayServerAuthorityMismatch
+		return fmt.Errorf("deny export database schema: %w", errRelayServerAuthorityMismatch)
 	}
 	scope := relaypolicy.FriendCodeScope{RelayID: request.Binding.RelayID, GenerationID: request.Binding.Generation}
 	authority := relayAuthorityDatabase{db: db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
@@ -113,7 +114,7 @@ func runRelayDenyBootstrapWorker(ctx context.Context, dataDir string, input io.R
 	defer tx.Rollback()
 	head, err := authority.current(ctx, tx)
 	if err != nil || head != request.Head {
-		return errRelayServerAuthorityMismatch
+		return fmt.Errorf("deny export authority head: %w", errRelayServerAuthorityMismatch)
 	}
 	projection, digest, err := readRelayDenyPolicyRows(ctx, tx, relayStartupMaxAuthorityRows)
 	if err != nil {
