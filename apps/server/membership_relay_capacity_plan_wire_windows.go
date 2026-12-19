@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 )
 
 const relayWindowsCapacityPlanSessionDomain = "pawtalk/relay-capacity/windows-plan-session/v1\n"
@@ -33,7 +34,7 @@ func decodeRelayWindowsCapacityLaunchPlanResponse(raw []byte, nonce, runtime, se
 		!relayCapacityHex(session, false) || !relayCapacityHex(relayID, false) ||
 		!relayCapacityHex(generation, false) ||
 		session != relayWindowsCapacityPlanSessionNonce(secret, runtime) {
-		return nil, errRelayWindowsCapacityWire
+		return nil, fmt.Errorf("response scope: %w", errRelayWindowsCapacityWire)
 	}
 	var response map[string]any
 	if json.Unmarshal(raw, &response) != nil || !relayCapacityFields(response,
@@ -42,28 +43,28 @@ func decodeRelayWindowsCapacityLaunchPlanResponse(raw []byte, nonce, runtime, se
 		relayCapacityString(response, "nonce") != nonce ||
 		relayCapacityString(response, "runtimeInstanceID") != runtime ||
 		relayCapacityString(response, "sessionNonce") != session {
-		return nil, errRelayWindowsCapacityWire
+		return nil, fmt.Errorf("response fields: %w", errRelayWindowsCapacityWire)
 	}
 	canonical, err := json.Marshal(response)
 	if err != nil || !bytes.Equal(raw, canonical) {
-		return nil, errRelayWindowsCapacityWire
+		return nil, fmt.Errorf("response encoding: %w", errRelayWindowsCapacityWire)
 	}
 	payload, err := relayCapacityPayload(response, "mac")
 	if err != nil || !relayCapacityValidMAC(relayCapacityString(response, "mac"), secret,
 		relayWindowsCapacityPlanResponseDomain, payload) {
-		return nil, errRelayWindowsCapacityWire
+		return nil, fmt.Errorf("response authentication: %w", errRelayWindowsCapacityWire)
 	}
 	plan, ok := response["plan"].(map[string]any)
 	if !ok {
-		return nil, errRelayWindowsCapacityWire
+		return nil, fmt.Errorf("response plan: %w", errRelayWindowsCapacityWire)
 	}
 	planRaw, err := json.Marshal(plan)
 	if err != nil {
-		return nil, errRelayWindowsCapacityWire
+		return nil, fmt.Errorf("response plan encoding: %w", errRelayWindowsCapacityWire)
 	}
 	selected, err := decodeRelayCapacityLaunchPlan(planRaw, relayID, generation, runtime, session)
 	if err != nil {
-		return nil, errRelayWindowsCapacityWire
+		return nil, fmt.Errorf("response plan validation: %w", errRelayWindowsCapacityWire)
 	}
 	return selected, nil
 }
@@ -74,16 +75,16 @@ func (session *relayWindowsOrdinaryAuthoritySession) readCapacityLaunchPlan(ctx 
 	if session == nil || session.client == nil || session.client.discovery == nil ||
 		session.secret == [32]byte{} || session.genesis != "" || !session.binding.valid() ||
 		ctx == nil || ctx.Err() != nil || !session.client.discovery.current() {
-		return nil, errRelayWindowsCapacityWire
+		return nil, fmt.Errorf("session: %w", errRelayWindowsCapacityWire)
 	}
 	runtime := session.client.discovery.runtimeID
 	sessionNonce := relayWindowsCapacityPlanSessionNonce(session.secret, runtime)
 	if !relayCapacityHex(sessionNonce, false) {
-		return nil, errRelayWindowsCapacityWire
+		return nil, fmt.Errorf("session nonce: %w", errRelayWindowsCapacityWire)
 	}
 	var random [32]byte
 	if _, err := rand.Read(random[:]); err != nil || random == [32]byte{} {
-		return nil, errRelayWindowsCapacityWire
+		return nil, fmt.Errorf("request nonce: %w", errRelayWindowsCapacityWire)
 	}
 	nonce := hex.EncodeToString(random[:])
 	request, _ := json.Marshal(struct {
@@ -92,8 +93,12 @@ func (session *relayWindowsOrdinaryAuthoritySession) readCapacityLaunchPlan(ctx 
 	}{"capacity-launch-plan", nonce})
 	reply, err := session.client.exchangeFrame(ctx, request)
 	if err != nil || ctx.Err() != nil || !session.client.discovery.current() {
-		return nil, errRelayWindowsCapacityWire
+		return nil, fmt.Errorf("host exchange: %w", errRelayWindowsCapacityWire)
 	}
-	return decodeRelayWindowsCapacityLaunchPlanResponse(reply, nonce, runtime, sessionNonce,
+	selected, err := decodeRelayWindowsCapacityLaunchPlanResponse(reply, nonce, runtime, sessionNonce,
 		session.binding.RelayID, session.binding.Generation, session.secret)
+	if err != nil {
+		return nil, fmt.Errorf("response validation: %w", err)
+	}
+	return selected, nil
 }

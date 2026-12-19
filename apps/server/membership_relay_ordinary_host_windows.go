@@ -448,6 +448,7 @@ func startWindowsOrdinaryRelayAuthorityObservationWithLifecycle(ctx context.Cont
 				if err == nil {
 					verified = true
 					log.Print("DM Relay Host authority verified for ordinary Community; Relay remains closed without capacity and storage qualification.")
+					planFailureLast := time.Time{}
 					// The signed wait is only an operator-triggered signal. Each
 					// first schema transition starts with a new F+ABSENT observe
 					// and separate Host PREPARE/CONFIRM challenges. No startup DDL.
@@ -456,6 +457,7 @@ func startWindowsOrdinaryRelayAuthorityObservationWithLifecycle(ctx context.Cont
 							candidate, planErr := session.readCapacityLaunchPlan(checkCtx)
 							if planErr == nil {
 								selected = candidate
+								log.Print("DM Relay selected Host plan verified for the pinned Windows process; Relay remains closed.")
 								budgetPinned, err = relayWindowsCapacityBudgetsPinned(checkCtx, store, session.binding)
 								if err != nil {
 									schemaStage = "BROKER_BUDGET_UNVERIFIED"
@@ -476,6 +478,9 @@ func startWindowsOrdinaryRelayAuthorityObservationWithLifecycle(ctx context.Cont
 									}
 									claimedResources = true
 								}
+							} else if time.Since(planFailureLast) >= 10*time.Second {
+								planFailureLast = time.Now()
+								log.Printf("DM Relay selected Host plan unavailable: %v; Relay remains closed.", planErr)
 							}
 						}
 						if claimedResources && !budgetPinned {
