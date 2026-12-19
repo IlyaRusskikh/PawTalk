@@ -60,6 +60,11 @@ func TestRelayDenyBootstrapWorkerVerifiedExport(t *testing.T) {
 	if err := store.db.Close(); err != nil {
 		t.Fatal(err)
 	}
+	if release, err := pinRelayDenyBootstrapSource(room, filepath.Join(room, membershipDatabaseFile)); err != nil {
+		t.Fatalf("cannot pin stopped bootstrap source: %v", err)
+	} else {
+		release()
+	}
 	var key [32]byte
 	key[0] = 7
 	request := relayDenyBootstrapFrame{Version: 1, Binding: binding, Head: head,
@@ -156,7 +161,7 @@ func TestRelayDenyBootstrapWorkerVerifiedExport(t *testing.T) {
 	if err := json.Unmarshal(output, &response); err != nil || len(response.Rows) != 0 {
 		t.Fatalf("legacy empty ban table projection failed: %s (%v)", output, err)
 	}
-	if _, err := os.Stat(filepath.Join(room, relayPayloadDirectory)); err == nil {
+	if _, err := os.Stat(filepath.Join(room, "relay-payload-v1")); err == nil {
 		t.Fatal("bootstrap created payload state")
 	}
 }

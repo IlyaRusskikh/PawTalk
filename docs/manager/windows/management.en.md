@@ -16,6 +16,13 @@ needs to act. **Technical diagnostics** distinguishes a verified Server
 observation from missing or expired data. A Windows service status alone does not
 prove Relay delivery. Viewing or refreshing these screens does not start recovery.
 
+For a development installation with a provisioned, clean Relay protocol-2 Host,
+an administrator can stop Server and run `pawtalkctl.exe relay-authority
+activate-deny-policy --yes` to verify its current deny list and promote the Host
+to protocol 3. This operation refuses a running Server or changed Host evidence.
+It does not itself open Relay; the restarted Server must verify the protected
+policy again. Installed Windows SCM acceptance remains required before normal use.
+
 Use the Manager UI to inspect the active Server package/version and runtime status. Before editing the address or port, consider that old invitations and remembered server addresses may no longer work; do not manually rewrite TLS identities or server state.
 
 - **User management** (channels, roles, timed invitations, kicks/bans) is done in the **Client** by administrators/moderators, not by granting arbitrary host users the Client role.

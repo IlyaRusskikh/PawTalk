@@ -89,11 +89,11 @@ func runRelayDenyBootstrapWorker(ctx context.Context, dataDir string, input io.R
 	if err != nil || !info.Mode().IsRegular() {
 		return errRelayServerAuthorityMismatch
 	}
-	lease, err := acquireRelayPayloadLease(dataDir)
+	release, err := pinRelayDenyBootstrapSource(dataDir, path)
 	if err != nil {
 		return err
 	}
-	defer lease.close()
+	defer release()
 	db, err := openMembershipReadOnly(path)
 	if err != nil {
 		return err

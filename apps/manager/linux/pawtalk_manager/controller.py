@@ -1528,16 +1528,16 @@ class Controller:
     def establish_relay_deny_policy(self):
         """Promote a stopped, clean v2 Relay using its verified ban projection.
 
-        This intentionally has no ordinary CLI entry point until the stopped
-        Server export and positive protocol-3 runtime have passed together.
+        This must run while the exact installed Server is stopped. The normal
+        runtime remains closed until it proves the resulting protocol-3 policy.
         """
         from .relay_deny_policy import RelayDenyPolicy, _MAX_ROWS
         from .relay_deny_policy_bootstrap import establish_verified, make_request, read_key, verify_response
         from .release import has_relay_deny_policy_evidence
 
         self.relay_recovery._require_admin()
-        if sys.platform != 'linux' or os.geteuid() != 0:
-            raise PermissionError('Relay deny policy bootstrap requires the local Linux Manager')
+        if sys.platform not in ('linux', 'win32') or not admin():
+            raise PermissionError('Relay deny policy bootstrap requires the local Manager administrator')
         recovery = self.relay_recovery
         with (recovery.reset_runtime_lease(), lock(self.directory / 'relay-supervisor.lock', timeout=0),
               self.runtime.relay_reset_daemon()):

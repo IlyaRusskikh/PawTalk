@@ -235,6 +235,7 @@ def native_capacity_cutover_qa(controller, archive_sha):
     with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', allowed):
         controller.provision_relay_authority(relay_id, generation)
         controller.runtime.stop(installed, controller.config())
+        controller.establish_relay_deny_policy()
         controller.runtime.start(installed, controller.config())
         controller.runtime.healthy(installed, controller.config(), installed['identity'])
     server_name = 'PawTalkServer-' + hashlib.sha256(str(root).lower().encode()).hexdigest()[:8]

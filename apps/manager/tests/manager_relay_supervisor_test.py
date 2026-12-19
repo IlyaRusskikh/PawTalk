@@ -45,12 +45,15 @@ class RelaySupervisorCommandTests(unittest.TestCase):
         self.assertEqual((provision.command, provision.action), ('relay-authority', 'provision'))
         self.assertEqual((provision.relay_id, provision.generation), (self.relay_id, self.generation))
         self.assertTrue(provision.no_systemd)
+        deny = self.arguments('activate-deny-policy', '--yes')
+        self.assertTrue(deny.yes)
         for action in ('register', 'start', 'stop', 'restart', 'status', 'supervise'):
             with self.subTest(action=action):
                 self.assertEqual(self.arguments(action).action, action)
         for invalid in (
             ['relay-authority'], ['relay-authority', 'provision'],
             ['relay-authority', 'provision', '--relay-id', self.relay_id],
+            ['relay-authority', 'activate-deny-policy'],
             ['relay-authority', 'register', '--unit', 'other.service'],
             ['relay-authority', 'supervise', '--runtime-root', '/tmp/fake'],
             ['relay-authority', 'checkpoint-room'],

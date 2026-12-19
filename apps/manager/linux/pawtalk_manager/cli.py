@@ -2689,6 +2689,11 @@ def relay_operator_command(controller, args):
 
 def relay_authority_command(controller, args):
     """Dispatch one explicit operation against the installed local Manager."""
+    if WINDOWS and args.action == 'activate-deny-policy':
+        if not admin() or not args.yes:
+            raise ValueError('Relay deny policy activation requires the local Windows administrator')
+        print(json.dumps(controller.establish_relay_deny_policy(), separators=(',', ':')))
+        return 0
     if WINDOWS and args.action == 'provision':
         if not admin():
             raise ValueError('Relay provisioning requires the local Windows host Manager')
@@ -3043,6 +3048,9 @@ def arguments(argv):
     relay_provision = relay_action.add_parser('provision')
     relay_provision.add_argument('--relay-id', required=True)
     relay_provision.add_argument('--generation', required=True)
+    relay_deny = relay_action.add_parser('activate-deny-policy',
+                                         help='Promote a stopped, clean Relay to protected deny policy protocol 3')
+    relay_deny.add_argument('--yes', action='store_true', required=True)
     relay_reset = relay_action.add_parser('reset')
     for name in ('previous-relay-id', 'previous-generation', 'relay-id'):
         relay_reset.add_argument('--'+name, required=True)

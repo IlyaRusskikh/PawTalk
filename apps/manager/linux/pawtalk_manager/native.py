@@ -348,6 +348,54 @@ class NativeRuntime:
             raise RuntimeError('Windows Server Relay genesis plan failed')
         return result.stdout
 
+    @contextmanager
+    def relay_reset_daemon(self):
+        # The stopped Server is the Windows equivalent of the isolated Linux
+        # worker volume. A running SCM wrapper cannot provide a stable export.
+        if not admin() or host('status-server', self.root).returncode == 0:
+            raise RuntimeError('Windows Relay policy export requires a stopped Server')
+        yield
+        if host('status-server', self.root).returncode == 0:
+            raise RuntimeError('Windows Relay Server started during policy export')
+
+    def run_relay_deny_bootstrap_worker(self, state, request):
+        """Export the verified installed Server's exact stopped v2 projection."""
+        from .relay_deny_policy_bootstrap import FRAME_LIMIT
+
+        if not admin() or host('status-server', self.root).returncode == 0:
+            raise RuntimeError('Windows Relay policy export requires a stopped Server')
+        self.relay_launch_files(state)
+        floor = read_relay_recovery_floor(self.control)
+        binding, head = request.get('binding'), request.get('head')
+        authority = floor.get('authority') if floor else None
+        if (floor is None or floor.get('minimumProtocol') != 2 or not isinstance(authority, dict)
+                or not isinstance(binding, dict) or not isinstance(head, dict)
+                or binding.get('project') != state['project']
+                or binding.get('relayId') != authority.get('relayId')
+                or binding.get('generation') != authority.get('generation')
+                or head != authority.get('committed') or authority.get('pending') is not None
+                or 'genesisAvailable' in authority or 'quarantined' in authority or 'reset' in authority):
+            raise ValueError('Windows Relay policy export changed Host scope')
+        binary = self.binary(state)
+        wire = (json.dumps(request, sort_keys=True, separators=(',', ':'), ensure_ascii=True) + '\n').encode('ascii')
+        if len(wire) >= 4096:
+            raise ValueError('Windows Relay policy request is too large')
+        result = subprocess.run([str(binary), 'serve', 'relay-deny-bootstrap-worker'],
+                                cwd=binary.parent, env=self.env(state, {}), input=wire,
+                                capture_output=True, timeout=45)
+        if result.returncode or not 1 < len(result.stdout) <= FRAME_LIMIT or not result.stdout.endswith(b'\n'):
+            raise RuntimeError('Windows Relay policy export failed')
+        if host('status-server', self.root).returncode == 0:
+            raise RuntimeError('Windows Relay Server started during policy export')
+        def unique(pairs):
+            value = {}
+            for name, item in pairs:
+                if name in value:
+                    raise ValueError('Duplicate Windows Relay policy field')
+                value[name] = item
+            return value
+        return json.loads(result.stdout, object_pairs_hook=unique)
+
     def relay_launch_files(self, state, *, include_media=True):
         binary = self.binary(state)
         volume = self.data(state)
