@@ -67,6 +67,9 @@ func TestWindowsRelayCapacityPolicyJournalRequiresConfirmedSchema(t *testing.T) 
 	if _, err := initializeWindowsRelayCapacityPolicyJournal(lease, identity, schema, owner); err == nil {
 		t.Fatal("policy journal initialized before Host schema confirmation")
 	}
+	if _, err := openOrInitializeWindowsRelaySelectedPolicyJournal(lease, schema, owner); err == nil {
+		t.Fatal("operator selection initialized policy before Host schema confirmation")
+	}
 	if _, err := openWindowsRelayCapacityPolicyJournal(control, owner); err == nil {
 		t.Fatal("ordinary open created a missing policy journal")
 	}
@@ -86,11 +89,19 @@ func TestWindowsRelayCapacityPolicyJournalRequiresConfirmedSchema(t *testing.T) 
 		func(windowsRelayCapacitySchemaRecord) bool { return true }); err != nil {
 		t.Fatal(err)
 	}
-	j, err := initializeWindowsRelayCapacityPolicyJournal(lease, identity, schema, owner)
+	j, err := openOrInitializeWindowsRelaySelectedPolicyJournal(lease, schema, owner)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer clear(j.key[:])
+	if reopened, err := openOrInitializeWindowsRelaySelectedPolicyJournal(lease, schema, owner); err != nil {
+		t.Fatalf("exact operator selection retry did not reopen the existing key: %v", err)
+	} else {
+		if reopened.key != j.key {
+			t.Fatal("operator retry changed the protected policy key")
+		}
+		clear(reopened.key[:])
+	}
 	if _, err := initializeWindowsRelayCapacityPolicyJournal(lease, identity, schema, owner); err == nil {
 		t.Fatal("policy journal reinitialized with a new key")
 	}
@@ -105,6 +116,9 @@ func TestWindowsRelayCapacityPolicyJournalRequiresConfirmedSchema(t *testing.T) 
 	}
 	if _, err := initializeWindowsRelayCapacityPolicyJournal(lease, identity, schema, owner); err == nil {
 		t.Fatal("partial Host journal was reinitialized")
+	}
+	if _, err := openOrInitializeWindowsRelaySelectedPolicyJournal(lease, schema, owner); err == nil {
+		t.Fatal("operator selection repaired partial Host policy storage")
 	}
 }
 

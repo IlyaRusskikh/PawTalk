@@ -6,7 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"path/filepath"
+	"os"
 	"strconv"
 	"time"
 
@@ -95,7 +95,7 @@ func (owner *windowsRelayResidentOwner) selectCapacityPlan(ctx context.Context, 
 		return nil, errWindowsRelayCapacitySelect
 	}
 	owner.capacitySelectStage.Store(9)
-	_, _, phase, ok := readWindowsRelayCapacitySchemaScope(owner.root, user.User.Sid,
+	schema, _, phase, ok := readWindowsRelayCapacitySchemaScope(owner.root, user.User.Sid,
 		active.plan.binding, active.session.runtimeID, windowsRelayInstalledArtifactDigest(current.imageSHA256))
 	if !ok || phase != "SCHEMA_CONFIRMED" {
 		return nil, errWindowsRelayCapacitySelect
@@ -123,7 +123,7 @@ func (owner *windowsRelayResidentOwner) selectCapacityPlan(ctx context.Context, 
 		return nil, errWindowsRelayCapacitySelect
 	}
 	owner.capacitySelectStage.Store(12)
-	policy, err := openWindowsRelayCapacityPolicyJournal(filepath.Join(owner.root, "var", "lib", "pawtalk-manager"), user.User.Sid)
+	policy, err := openOrInitializeWindowsRelaySelectedPolicyJournal(lease, schema, user.User.Sid)
 	if err != nil {
 		return nil, errWindowsRelayCapacitySelect
 	}
@@ -139,4 +139,29 @@ func (owner *windowsRelayResidentOwner) selectCapacityPlan(ctx context.Context, 
 		RelayID    string `json:"relayId"`
 		Generation string `json:"generation"`
 	}{"PLAN_STAGED_RELAY_CLOSED", identity.RelayID, identity.Generation})
+}
+
+// Selection is an explicit elevated first activation. It may create the
+// protected empty policy store after SCHEMA_CONFIRMED; an incomplete prior
+// creation is evidence and must never be replaced with a fresh key.
+func openOrInitializeWindowsRelaySelectedPolicyJournal(lease *windowsRelayHostOperationLease,
+	schema *windowsRelayCapacitySchemaJournal, owner *windows.SID) (*windowsRelayCapacityPolicyJournal, error) {
+	if lease == nil || schema == nil || schema.identity == nil || owner == nil || !owner.IsValid() ||
+		lease.control != schema.identity.control {
+		return nil, errWindowsRelayCapacitySelect
+	}
+	if phase, _, err := schema.read(); err != nil || phase != "SCHEMA_CONFIRMED" {
+		return nil, errWindowsRelayCapacitySelect
+	}
+	if journal, err := openWindowsRelayCapacityPolicyJournal(lease.control, owner); err == nil {
+		return journal, nil
+	}
+	root, ok := windowsRelayCapacityProtectedRoot(lease.control, windowsRelayCapacityWitnessRoot)
+	if !ok {
+		return nil, errWindowsRelayCapacitySelect
+	}
+	if _, err := os.Lstat(root); !errors.Is(err, os.ErrNotExist) {
+		return nil, errWindowsRelayCapacitySelect
+	}
+	return initializeWindowsRelayCapacityPolicyJournal(lease, schema.identity, schema, owner)
 }
