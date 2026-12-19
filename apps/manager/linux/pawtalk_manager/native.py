@@ -352,18 +352,21 @@ class NativeRuntime:
     def relay_reset_daemon(self):
         # The stopped Server is the Windows equivalent of the isolated Linux
         # worker volume. A running SCM wrapper cannot provide a stable export.
-        if not admin() or host('status-server', self.root).returncode == 0:
-            raise RuntimeError('Windows Relay policy export requires a stopped Server')
+        if (not admin() or host('status-server', self.root).returncode == 0
+                or host('status-manager', self.root).returncode == 0):
+            raise RuntimeError('Windows Relay policy export requires stopped Server and Manager services')
         yield
-        if host('status-server', self.root).returncode == 0:
-            raise RuntimeError('Windows Relay Server started during policy export')
+        if (host('status-server', self.root).returncode == 0
+                or host('status-manager', self.root).returncode == 0):
+            raise RuntimeError('Windows Relay service started during policy export')
 
     def run_relay_deny_bootstrap_worker(self, state, request):
         """Export the verified installed Server's exact stopped v2 projection."""
         from .relay_deny_policy_bootstrap import FRAME_LIMIT
 
-        if not admin() or host('status-server', self.root).returncode == 0:
-            raise RuntimeError('Windows Relay policy export requires a stopped Server')
+        if (not admin() or host('status-server', self.root).returncode == 0
+                or host('status-manager', self.root).returncode == 0):
+            raise RuntimeError('Windows Relay policy export requires stopped Server and Manager services')
         self.relay_launch_files(state)
         floor = read_relay_recovery_floor(self.control)
         binding, head = request.get('binding'), request.get('head')
@@ -385,8 +388,9 @@ class NativeRuntime:
                                 capture_output=True, timeout=45)
         if result.returncode or not 1 < len(result.stdout) <= FRAME_LIMIT or not result.stdout.endswith(b'\n'):
             raise RuntimeError('Windows Relay policy export failed')
-        if host('status-server', self.root).returncode == 0:
-            raise RuntimeError('Windows Relay Server started during policy export')
+        if (host('status-server', self.root).returncode == 0
+                or host('status-manager', self.root).returncode == 0):
+            raise RuntimeError('Windows Relay service started during policy export')
         def unique(pairs):
             value = {}
             for name, item in pairs:

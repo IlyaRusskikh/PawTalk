@@ -235,7 +235,6 @@ def native_capacity_cutover_qa(controller, archive_sha):
     with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', allowed):
         controller.provision_relay_authority(relay_id, generation)
         controller.runtime.stop(installed, controller.config())
-        controller.establish_relay_deny_policy()
         controller.runtime.start(installed, controller.config())
         controller.runtime.healthy(installed, controller.config(), installed['identity'])
     server_name = 'PawTalkServer-' + hashlib.sha256(str(root).lower().encode()).hexdigest()[:8]
@@ -325,6 +324,27 @@ def native_capacity_cutover_qa(controller, archive_sha):
                                                f'{last_readiness}; elapsed={time.monotonic()-readiness_started:.1f}s; '
                                                f'stages={readiness_history!r}; {last_readiness_error!r}; '
                                                f'evidence={manager_readiness_evidence()!r}')
+        time.sleep(1)
+    # First let the pinned ordinary Host consume the one-use genesis. Only a
+    # clean committed v2 head can be exported into the protected v3 policy.
+    assert control('stop-manager', root).returncode == 0
+    controller.runtime.stop(installed, controller.config())
+    with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', allowed):
+        promoted = controller.establish_relay_deny_policy()
+        assert promoted['status'] == 'activated', 'Stopped v2 deny policy was not promoted'
+        controller.runtime.start(installed, controller.config())
+        controller.runtime.healthy(installed, controller.config(), installed['identity'])
+    assert control('start-manager', root).returncode == 0
+    deadline = time.monotonic() + 60
+    last_readiness = 'unavailable'
+    while True:
+        readiness = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                   capture_output=True, timeout=20)
+        if readiness.returncode == 0:
+            last_readiness = json.loads(readiness.stdout)['reason']
+        if last_readiness == 'COMMUNITY_PINNED_RELAY_CLOSED':
+            break
+        assert time.monotonic() < deadline, f'Protocol-3 Host did not pin Community: {last_readiness}'
         time.sleep(1)
     def service_pid():
         observed = subprocess.run(['sc.exe', 'queryex', server_name], capture_output=True, timeout=15)
