@@ -50,7 +50,31 @@ def _kernel():
     return api
 
 
-def _protected_manager_acl(api, handle, *, data_owner=False):
+def _valid_protected_manager_aces(aces, *, data_owner=False, directory=False):
+    system, local_service, administrators = 22, 23, 26
+    split_read = len(aces) == 4 and not data_owner
+    if len(aces) != 3 and not split_read:
+        return False
+    full = (0x1F01FF, 0x10000000)  # FILE_ALL_ACCESS or GENERIC_ALL
+    local_access = (0x1301BF,) if data_owner else (0x1200A9, 0xA0000000)
+    expected = {system: full, administrators: full, local_service: local_access}
+    for index, (principal, flags, mask) in enumerate(aces):
+        if split_read and index == 3:
+            if principal != local_service or flags != 0x0B or mask != 0xA0000000:
+                return False
+            continue
+        if principal not in expected or flags not in (0, 3):
+            return False
+        if directory and (not split_read or principal != local_service) and flags != 3:
+            return False
+        if split_read and principal == local_service and (flags != 0 or mask != 0x1200A9):
+            return False
+        if mask not in expected.pop(principal):
+            return False
+    return not expected
+
+
+def _protected_manager_acl(api, handle, *, data_owner=False, directory=False):
     from ctypes import POINTER, Structure, WinDLL, addressof, byref, cast, sizeof
     from ctypes import wintypes as w
 
@@ -86,23 +110,23 @@ def _protected_manager_acl(api, handle, *, data_owner=False):
         if (not advapi.GetSecurityDescriptorControl(descriptor, byref(control), byref(revision))
                 or not control.value & 0x1000  # SE_DACL_PROTECTED
                 or not advapi.GetAclInformation(dacl, byref(acl_size), sizeof(acl_size), 2)
-                or acl_size.ace_count != 3):
+                or acl_size.ace_count not in (3, 4) or (data_owner and acl_size.ace_count != 3)):
             return False
-        full = (0x1F01FF, 0x10000000)  # FILE_ALL_ACCESS or GENERIC_ALL
-        local_access = (0x1301BF,) if data_owner else (0x1200A9, 0xA0000000)
-        expected = {system: full, administrators: full, local_service: local_access}
+        # NTFS may split inherited GRGX into a mapped effective ACE plus a
+        # final inherit-only ACE. Match only the native Host's exact form.
+        aces = []
         for index in range(acl_size.ace_count):
             pointer = w.LPVOID()
             if not advapi.GetAce(dacl, index, byref(pointer)) or not pointer:
                 return False
             ace = cast(pointer, POINTER(AccessAllowedAce)).contents
-            if ace.type != 0 or ace.flags not in (0, 3) or ace.size < sizeof(ace):
+            if ace.type != 0 or ace.size < sizeof(ace):
                 return False
             sid = addressof(ace) + AccessAllowedAce.sid_start.offset
-            principal = next((kind for kind in expected if advapi.IsWellKnownSid(sid, kind)), None)
-            if principal is None or ace.mask not in expected.pop(principal):
-                return False
-        return not expected
+            principal = next((kind for kind in (system, administrators, local_service)
+                              if advapi.IsWellKnownSid(sid, kind)), None)
+            aces.append((principal, ace.flags, ace.mask))
+        return _valid_protected_manager_aces(aces, data_owner=data_owner, directory=directory)
     finally:
         if descriptor:
             api.LocalFree(descriptor)
@@ -135,9 +159,9 @@ def _open_pinned(api, path, *, directory, require_acl, data_owner=False):
         if (not api.GetVolumeInformationByHandleW(handle, None, 0, None, None, None, filesystem, len(filesystem))
                 or filesystem.value != 'NTFS'):
             raise ValueError('Unqualified Windows Relay evidence filesystem')
-        if require_acl and not _protected_manager_acl(api, handle):
+        if require_acl and not _protected_manager_acl(api, handle, directory=directory):
             raise ValueError('Unqualified Windows Relay evidence control ACL')
-        if data_owner and not _protected_manager_acl(api, handle, data_owner=True):
+        if data_owner and not _protected_manager_acl(api, handle, data_owner=True, directory=directory):
             raise ValueError('Unqualified Windows Relay evidence data ACL')
         return handle
     except BaseException:

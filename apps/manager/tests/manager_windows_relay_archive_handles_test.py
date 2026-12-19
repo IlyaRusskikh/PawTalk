@@ -12,6 +12,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux
 from pawtalk_manager import windows_relay_archive_handles as evidence
 
 
+class ProtectedRelayAclShapeTests(unittest.TestCase):
+    def test_exact_ntfs_split_read_ace_and_rejections(self):
+        regular = [(22, 3, 0x1F01FF), (26, 3, 0x1F01FF), (23, 3, 0xA0000000)]
+        split = [(22, 3, 0x1F01FF), (26, 3, 0x1F01FF),
+                 (23, 0, 0x1200A9), (23, 0x0B, 0xA0000000)]
+        self.assertTrue(evidence._valid_protected_manager_aces(regular, directory=True))
+        self.assertTrue(evidence._valid_protected_manager_aces(split, directory=True))
+        self.assertTrue(evidence._valid_protected_manager_aces(
+            [(22, 3, 0x1F01FF), (26, 3, 0x1F01FF), (23, 3, 0x1301BF)], data_owner=True))
+        self.assertFalse(evidence._valid_protected_manager_aces(split, data_owner=True, directory=True))
+        for invalid in (split[:-1], split[:-1]+[(23, 3, 0xA0000000)],
+                        split[:-1]+[(23, 0x0B, 0x10000000)],
+                        split[:-1]+[(23, 0x0B, 0xA0000000), (32, 0, 0xA0000000)],
+                        split[:2]+[(23, 0, 0x1301BF), split[-1]]):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(evidence._valid_protected_manager_aces(invalid, directory=True))
+
+
 @unittest.skipUnless(sys.platform == 'win32', 'requires native NTFS handles')
 class WindowsRelayArchiveHandlesTests(unittest.TestCase):
     def setUp(self):
