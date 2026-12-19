@@ -14,7 +14,7 @@ import (
 // The trusted host starts this worker only with its reset lifetime lease, an
 // offline verified room volume, and private stdin/stdout. It opens no listener.
 func runStandaloneRelayResetWorker() error {
-	ctx, stop := standaloneShutdownContext()
+	ctx, stop := standaloneOneShotWorkerContext()
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()

@@ -33,11 +33,8 @@ func pinRelayDenyBootstrapSource(dataDir, path string) (func(), error) {
 		_ = root.Close()
 		return nil, err
 	}
-	// SQLite's Windows VFS may request a writable handle while opening a
-	// read-only connection. Permit that sharing mode for the verified stopped
-	// Server, but never share DELETE: the path cannot be replaced during export.
 	pin, err := windows.CreateFile(name, windows.GENERIC_READ|windows.READ_CONTROL,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
 		_ = root.Close()
 		return nil, fmt.Errorf("bootstrap database pin: %w", err)

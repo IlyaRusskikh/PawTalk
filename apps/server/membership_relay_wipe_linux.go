@@ -46,7 +46,7 @@ func relayWipeMAC(input relayWipeInput, secret [32]byte, action string) ([]byte,
 }
 
 func runStandaloneRelayWipeWorker() error {
-	ctx, stop := standaloneShutdownContext()
+	ctx, stop := standaloneOneShotWorkerContext()
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()

@@ -713,6 +713,12 @@ func standaloneShutdownContext() (context.Context, context.CancelFunc) {
 	return ctx, stop
 }
 
+// One-shot workers read a complete stdin frame through EOF. The managed
+// Server's stdin-close shutdown contract must not cancel their processing.
+func standaloneOneShotWorkerContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+}
+
 func standaloneHTTPServer(handler http.Handler, certificate tls.Certificate) *http.Server {
 	return &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: time.Minute,
 		MaxHeaderBytes: 8192, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{certificate}}}

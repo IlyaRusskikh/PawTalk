@@ -8,7 +8,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,7 +15,6 @@ import (
 	"strconv"
 	"time"
 
-	"modernc.org/sqlite"
 	"pawtalk/server/internal/relaypolicy"
 )
 
@@ -34,11 +32,18 @@ type relayDenyBootstrapFrame struct {
 }
 
 func runStandaloneRelayDenyBootstrapWorker() error {
-	ctx, stop := standaloneShutdownContext()
+	return runStandaloneRelayDenyBootstrapWorkerIO(stateDir(), os.Stdin, os.Stdout)
+}
+
+func runStandaloneRelayDenyBootstrapWorkerIO(dataDir string, input io.Reader, output io.Writer) error {
+	// This one-shot protocol requires stdin EOF after its authenticated frame.
+	// The managed Server lifetime treats EOF as shutdown, which would cancel
+	// the SQLite read before the worker can produce its response.
+	ctx, stop := standaloneOneShotWorkerContext()
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	return runRelayDenyBootstrapWorker(ctx, stateDir(), os.Stdin, os.Stdout)
+	return runRelayDenyBootstrapWorker(ctx, dataDir, input, output)
 }
 
 // The Manager launches this worker only against the stopped, read-only exact
@@ -104,11 +109,7 @@ func runRelayDenyBootstrapWorker(ctx context.Context, dataDir string, input io.R
 	defer db.Close()
 	var version int
 	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		var failure *sqlite.Error
-		if errors.As(err, &failure) {
-			return fmt.Errorf("deny export database read code %d: %w", failure.Code(), errRelayServerAuthorityMismatch)
-		}
-		return fmt.Errorf("deny export database read type %T: %w", err, errRelayServerAuthorityMismatch)
+		return fmt.Errorf("deny export database read: %w", errRelayServerAuthorityMismatch)
 	}
 	if version != membershipSchemaVersion && version != protectedDataSchemaVersion && version != protectedStandaloneSchemaVersion {
 		return fmt.Errorf("deny export database schema %d: %w", version, errRelayServerAuthorityMismatch)

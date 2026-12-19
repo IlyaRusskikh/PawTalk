@@ -15,6 +15,15 @@ import (
 )
 
 func TestRelayDenyBootstrapWorkerVerifiedExport(t *testing.T) {
+	t.Setenv("PAWTALK_MANAGED_STDIN", "true")
+	closedStdin, closeStdin, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = closeStdin.Close()
+	previousStdin := os.Stdin
+	os.Stdin = closedStdin
+	defer func() { os.Stdin = previousStdin; _ = closedStdin.Close() }()
 	room := t.TempDir()
 	store, err := openMembershipStore(filepath.Join(room, membershipDatabaseFile))
 	if err != nil {
@@ -90,7 +99,7 @@ func TestRelayDenyBootstrapWorkerVerifiedExport(t *testing.T) {
 			return nil, err
 		}
 		var output bytes.Buffer
-		err = runRelayDenyBootstrapWorker(t.Context(), room, bytes.NewReader(append(input, '\n')), &output)
+		err = runStandaloneRelayDenyBootstrapWorkerIO(room, bytes.NewReader(append(input, '\n')), &output)
 		return output.Bytes(), err
 	}
 	output, err := call(request)
