@@ -101,9 +101,11 @@ func runRelayDenyBootstrapWorker(ctx context.Context, dataDir string, input io.R
 	}
 	defer db.Close()
 	var version int
-	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil ||
-		(version != membershipSchemaVersion && version != protectedDataSchemaVersion && version != protectedStandaloneSchemaVersion) {
-		return fmt.Errorf("deny export database schema: %w", errRelayServerAuthorityMismatch)
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return fmt.Errorf("deny export database read: %w", errRelayServerAuthorityMismatch)
+	}
+	if version != membershipSchemaVersion && version != protectedDataSchemaVersion && version != protectedStandaloneSchemaVersion {
+		return fmt.Errorf("deny export database schema %d: %w", version, errRelayServerAuthorityMismatch)
 	}
 	scope := relaypolicy.FriendCodeScope{RelayID: request.Binding.RelayID, GenerationID: request.Binding.Generation}
 	authority := relayAuthorityDatabase{db: db, scope: scope, maxRows: relayStartupMaxAuthorityRows}

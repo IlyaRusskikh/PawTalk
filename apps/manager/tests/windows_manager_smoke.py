@@ -329,6 +329,14 @@ def native_capacity_cutover_qa(controller, archive_sha):
     # clean committed v2 head can be exported into the protected v3 policy.
     assert control('stop-manager', root).returncode == 0
     controller.runtime.stop(installed, controller.config())
+    # This disposable installed fixture reports only non-secret SQLite metadata.
+    # It distinguishes an unsupported schema from a Windows read-only handle
+    # failure without weakening the production export gate.
+    observed_db_path = controller.runtime.data(installed)/'membership-v2.sqlite'
+    with closing(sqlite3.connect(observed_db_path.as_uri()+'?mode=ro', uri=True)) as observed_db:
+        observed_schema = observed_db.execute('PRAGMA user_version').fetchone()[0]
+        observed_journal = observed_db.execute('PRAGMA journal_mode').fetchone()[0]
+    print(f'Windows installed stopped Relay database: schema={observed_schema}, journal={observed_journal}')
     with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', allowed):
         promoted = controller.establish_relay_deny_policy()
         assert promoted['status'] == 'activated', 'Stopped v2 deny policy was not promoted'

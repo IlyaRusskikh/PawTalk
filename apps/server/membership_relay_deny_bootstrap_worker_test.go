@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,6 +113,27 @@ func TestRelayDenyBootstrapWorkerVerifiedExport(t *testing.T) {
 	if err != nil || !bytes.Equal(proof, want) {
 		t.Fatal("response proof does not bind the exact current authority and rows")
 	}
+	for _, schema := range []int{protectedDataSchemaVersion, protectedStandaloneSchemaVersion} {
+		writer, err := openExistingMembershipDatabase(filepath.Join(room, membershipDatabaseFile), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writer.ExecContext(t.Context(), fmt.Sprintf("PRAGMA user_version=%d", schema)); err != nil {
+			t.Fatal(err)
+		}
+		_ = writer.Close()
+		if output, err := call(request); err != nil || len(output) == 0 {
+			t.Fatalf("protected schema %d export failed: %v", schema, err)
+		}
+	}
+	writer, err := openExistingMembershipDatabase(filepath.Join(room, membershipDatabaseFile), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.ExecContext(t.Context(), fmt.Sprintf("PRAGMA user_version=%d", membershipSchemaVersion)); err != nil {
+		t.Fatal(err)
+	}
+	_ = writer.Close()
 	request.Head.Revision--
 	if output, err := call(request); err == nil || len(output) != 0 {
 		t.Fatal("accepted stale authority head")
