@@ -171,16 +171,24 @@ func validateRelayWindowsTransferredResources(session *relayWindowsOrdinaryAutho
 			return errRelayWindowsCapacityWire
 		}
 	}
+	log.Print("DM Relay Windows scoped resource validation checking payload identity.")
 	if !windowsRelayPayloadSecurity(resources.payload, owner) ||
-		!windowsRelayPayloadMatchesScope(resources.payload, session.binding) ||
-		!windowsRelayCheckpointStageMatches(resources.broker, resources.payload) ||
+		!windowsRelayPayloadMatchesScope(resources.payload, session.binding) {
+		return errRelayWindowsCapacityWire
+	}
+	log.Print("DM Relay Windows scoped resource validation checking checkpoint identity.")
+	if !windowsRelayCheckpointStageMatches(resources.broker, resources.payload) ||
 		!windowsRelayCheckpointStageMatches(resources.checkpointStage, resources.payload) ||
 		!windowsRelayCheckpointStageMatches(resources.broker, resources.checkpointStage) ||
 		!windowsRelayCheckpointStageSecurity(resources.broker, owner, root) ||
-		!windowsRelayCheckpointStageSecurity(resources.checkpointStage, owner, root) ||
-		!windowsRelayCheckpointPipeMatchesPID(resources.checkpointPipe, session.client.transport.pid, owner) {
+		!windowsRelayCheckpointStageSecurity(resources.checkpointStage, owner, root) {
 		return errRelayWindowsCapacityWire
 	}
+	log.Print("DM Relay Windows scoped resource validation checking the Host pipe.")
+	if !windowsRelayCheckpointPipeMatchesPID(resources.checkpointPipe, session.client.transport.pid, owner) {
+		return errRelayWindowsCapacityWire
+	}
+	log.Print("DM Relay Windows scoped resource validation checking the installed snapshot.")
 	snapshot, err := pinWindowsRelayInstalledSnapshot(root, room, session.binding.Project,
 		verifyWindowsRelayInstalledFileSecurity)
 	if err != nil {
@@ -190,6 +198,7 @@ func validateRelayWindowsTransferredResources(session *relayWindowsOrdinaryAutho
 	if snapshot.digest != stateBinding {
 		return errRelayWindowsCapacityWire
 	}
+	log.Print("DM Relay Windows scoped resource validation checking exact installed paths.")
 	for _, item := range []struct {
 		path   string
 		handle windows.Handle
@@ -271,18 +280,21 @@ func (session *relayWindowsOrdinaryAuthoritySession) claimCapacityResources(ctx 
 		return empty, "", errRelayWindowsCapacityWire
 	}
 	stage = "OFFER_DECODE"
+	log.Print("DM Relay Windows scoped resource offer received; validating its authenticated contents.")
 	resources, stateBinding, offerDigest, err := decodeRelayWindowsResourcesOffer(reply,
 		nonce, runtime, sessionNonce, planDigest, session.binding, session.secret)
 	if err != nil {
 		return empty, "", err
 	}
 	stage = "HANDLE_VALIDATION"
+	log.Print("DM Relay Windows scoped resource offer authenticated; validating exact handles.")
 	if validateRelayWindowsTransferredResources(session, resources, root, room, stateBinding) != nil {
 		// Numeric IDs are not proven to be ours. Host owns cleanup of the
 		// unclaimed offer; closing them here could close a Community handle.
 		return empty, "", errRelayWindowsCapacityWire
 	}
 	stage = "CLAIM_OBSERVATION"
+	log.Print("DM Relay Windows scoped resource handles validated; refreshing claim observation.")
 	// Handle validation may take longer than the Host's five-second
 	// observation lease on a slow disk. Refresh the signed EMPTY snapshot
 	// before CLAIM without changing the exact offered handles or plan.
@@ -293,6 +305,7 @@ func (session *relayWindowsOrdinaryAuthoritySession) claimCapacityResources(ctx 
 		return empty, "", errRelayWindowsCapacityWire
 	}
 	stage = "CLAIM_REQUEST"
+	log.Print("DM Relay Windows scoped resource transfer claiming authenticated handles.")
 	claim := map[string]any{"operation": "capacity-resources-claim", "nonce": nonce,
 		"runtimeInstanceID": runtime, "sessionNonce": sessionNonce, "planDigest": planDigest,
 		"offerDigest": offerDigest}

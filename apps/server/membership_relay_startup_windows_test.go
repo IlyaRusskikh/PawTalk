@@ -146,6 +146,51 @@ func TestRelayWindowsStartupTransportUsesFramedAuthorityAndChecksPipeOwner(t *te
 		}
 	})
 
+	t.Run("accepted-pipe-withheld-reply-honors-deadline", func(t *testing.T) {
+		name, pipe := fixture(t)
+		transport, err := relayWindowsTransportForProcess(name, windows.CurrentProcess(), user.User.Sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer windows.CloseHandle(transport.host)
+		release := make(chan struct{})
+		ready := make(chan error, 1)
+		go func() {
+			if err := windows.ConnectNamedPipe(pipe, nil); err != nil && !errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
+				ready <- err
+				return
+			}
+			var frame [relayWindowsFrameLimit + 4]byte
+			var n uint32
+			ready <- windows.ReadFile(pipe, frame[:], &n, nil)
+			<-release
+		}()
+		defer close(release)
+		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			_, err := transport.exchangeFrame(ctx, []byte(`{"operation":"capacity-wait"}`))
+			result <- err
+		}()
+		select {
+		case err := <-ready:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("the Host did not read the accepted request")
+		}
+		select {
+		case err := <-result:
+			if !errors.Is(err, errRelayHostObservationDenied) || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				t.Fatalf("withheld Host reply escaped deadline: exchange = %v, context = %v", err, ctx.Err())
+			}
+		case <-time.After(time.Second):
+			t.Fatal("accepted Windows pipe read remained blocked after its deadline")
+		}
+	})
+
 	for _, test := range []struct {
 		name, response string
 		allowed        bool
