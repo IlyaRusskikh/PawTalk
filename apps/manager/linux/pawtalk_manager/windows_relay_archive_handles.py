@@ -128,12 +128,17 @@ def _open_pinned(api, path, *, directory, require_acl, data_owner=False):
         length = api.GetFinalPathNameByHandleW(handle, reached, len(reached), 0)
         if (api.GetFileType(handle) != 1 or info.attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
                 or bool(info.attributes & stat.FILE_ATTRIBUTE_DIRECTORY) != directory
-                or not (info.indexHigh or info.indexLow) or (not directory and info.links != 1)
-                or not 0 < length < len(reached) or ntpath.normcase(reached.value) != ntpath.normcase(extended)
-                or not api.GetVolumeInformationByHandleW(handle, None, 0, None, None, None, filesystem, len(filesystem))
-                or filesystem.value != 'NTFS' or (require_acl and not _protected_manager_acl(api, handle))
-                or (data_owner and not _protected_manager_acl(api, handle, data_owner=True))):
-            raise ValueError('Unqualified Windows Relay evidence path')
+                or not (info.indexHigh or info.indexLow) or (not directory and info.links != 1)):
+            raise ValueError('Unqualified Windows Relay evidence object')
+        if not 0 < length < len(reached) or ntpath.normcase(reached.value) != ntpath.normcase(extended):
+            raise ValueError('Unqualified Windows Relay evidence location')
+        if (not api.GetVolumeInformationByHandleW(handle, None, 0, None, None, None, filesystem, len(filesystem))
+                or filesystem.value != 'NTFS'):
+            raise ValueError('Unqualified Windows Relay evidence filesystem')
+        if require_acl and not _protected_manager_acl(api, handle):
+            raise ValueError('Unqualified Windows Relay evidence control ACL')
+        if data_owner and not _protected_manager_acl(api, handle, data_owner=True):
+            raise ValueError('Unqualified Windows Relay evidence data ACL')
         return handle
     except BaseException:
         api.CloseHandle(handle)
