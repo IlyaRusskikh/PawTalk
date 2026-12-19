@@ -425,6 +425,11 @@ def native_capacity_cutover_qa(controller, archive_sha):
             host_events = {'verified': recent.count('DM Relay Host authority verified'),
                            'pending': list(dict.fromkeys(re.findall(
                                r'DM Relay Host observation pending: (CAPACITY_[A-Z_]+)', recent)))[-8:]}
+            host_events['last_transition'] = [line[-400:] for line in recent.splitlines()
+                if 'DM Relay Host schema transition stopped' in line or
+                   'DM Relay Host cutover is waiting' in line][-4:]
+            host_events['last_relay_lines'] = [line[-300:] for line in recent.splitlines()
+                if 'DM Relay' in line][-8:]
             control_root = root/'var/lib/pawtalk-manager'
             artifacts = {name: (control_root/name).exists() for name in (
                 'relay-host-authority-cutover-v1.json', 'relay-floor-lineage.journal', 'relay-host-authority')}
