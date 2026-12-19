@@ -21,7 +21,7 @@ test('Windows installer bootstrap stages the complete EAR-09 Host modules withou
       .filter(name => name.endsWith('.py')));
     for (const name of [
       'relay_deny_policy.py', 'relay_deny_policy_reset.py', 'relay_deny_policy_commit.py',
-      'relay_deny_policy_bootstrap.py',
+      'relay_deny_policy_bootstrap.py', 'relay_capacity_records.py', 'relay_capacity_operator_plan.py',
     ]) {
       assert.ok(modules.has(name), `installed Windows bootstrap lacks ${name}`);
       assert.ok(!legacyModules.has(name), `legacy transitional tar unexpectedly contains ${name}`);
@@ -29,7 +29,16 @@ test('Windows installer bootstrap stages the complete EAR-09 Host modules withou
     assert.ok(modules.has('windows_relay_recovery.py'));
     assert.ok(!legacyModules.has('windows_relay_recovery.py'));
     assert.ok(!modules.has('relay_checkpoint_operator.py'), 'Linux-only operator leaked into Windows bootstrap');
-    assert.equal(modules.size, 11 + 13 + 4);
+    assert.equal(modules.size, 11 + 13 + 4 + 2);
+    const python = process.env.PAWTALK_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+    const probe = String.raw`import pathlib, sys
+sys.path.insert(0, str(pathlib.Path(sys.argv[1]) / 'manager'))
+from pawtalk_manager import relay_capacity_operator_plan
+assert pathlib.Path(relay_capacity_operator_plan.__file__).resolve().is_relative_to(pathlib.Path(sys.argv[1]).resolve())
+print('PASS installed Windows capacity plan import')`;
+    assert.match(execFileSync(python, ['-B', '-X', 'utf8', '-c', probe, installed], {
+      encoding: 'utf8', timeout: 60000, windowsHide: true,
+    }), /PASS installed Windows capacity plan import/);
   } finally {
     assert.equal(path.dirname(destination), path.resolve(os.tmpdir()));
     assert.ok(path.basename(destination).startsWith('pawtalk-manager-windows-layout-'));

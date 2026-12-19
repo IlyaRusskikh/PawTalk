@@ -28,7 +28,8 @@ const windowsDenyPolicyModules = ['relay_deny_policy', 'relay_deny_policy_reset'
   'relay_deny_policy_bootstrap'];
 const windowsBootstrapFiles = {
   ...managerSourceFiles,
-  ...Object.fromEntries([...windowsRelayModules, ...windowsDenyPolicyModules].map(name =>
+  ...Object.fromEntries([...windowsRelayModules, ...windowsDenyPolicyModules,
+    'relay_capacity_records', 'relay_capacity_operator_plan'].map(name =>
     ['manager/pawtalk_manager/' + name + '.py', 'apps/manager/linux/pawtalk_manager/' + name + '.py'])),
 };
 
