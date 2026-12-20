@@ -32,6 +32,7 @@ func answerWindowsRelayNativeOrdinaryObservation(ctx context.Context, request []
 	}
 	view, err := readFloor(ctx)
 	if err != nil || ctx.Err() != nil || !live() || time.Now().UnixMilli() >= int64(verified.deadline) ||
+		view.floor.MinimumProtocol != 2 ||
 		view.floor.Project != binding.Project || view.floor.Authority.RelayID != binding.RelayID ||
 		view.floor.Authority.Generation != binding.Generation ||
 		view.floor.Authority.Committed != verified.command.Head ||

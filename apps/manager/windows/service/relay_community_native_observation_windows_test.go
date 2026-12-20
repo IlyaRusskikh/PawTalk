@@ -59,7 +59,7 @@ func TestWindowsRelayNativeOrdinaryObservationReadOnlyExactF(t *testing.T) {
 	if json.Unmarshal(response, &decoded) != nil || !windowsRelayLaunchHex(decoded.MAC, 64) {
 		t.Fatal("unsigned native F response")
 	}
-	for _, variant := range []string{"dead peer", "peer lost during read", "foreign runtime", "foreign F", "pending F", "genesis unspent", "write command", "expired"} {
+	for _, variant := range []string{"dead peer", "peer lost during read", "foreign runtime", "foreign F", "protocol 3", "pending F", "genesis unspent", "write command", "expired"} {
 		t.Run(variant, func(t *testing.T) {
 			candidate, selected, current, peer := request, binding, view, live
 			readCount := 0
@@ -72,6 +72,8 @@ func TestWindowsRelayNativeOrdinaryObservationReadOnlyExactF(t *testing.T) {
 				selected.RuntimeID = strings.Repeat("e", 32)
 			case "foreign F":
 				current.floor.Authority.Committed.Digest = strings.Repeat("0", 64)
+			case "protocol 3":
+				current.floor.MinimumProtocol = 3
 			case "pending F":
 				pending := current.floor.Authority.Committed
 				current.floor.Authority.Pending = &pending
