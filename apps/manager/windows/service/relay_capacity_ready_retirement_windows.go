@@ -22,6 +22,7 @@ func (owner *windowsRelayResidentOwner) recoverReadyStoppedSCM(ctx context.Conte
 	if owner == nil || ctx == nil || ctx.Err() != nil || owner.life.Err() != nil {
 		return errWindowsRelayCapacityReadyRetirement
 	}
+	owner.readyRecoveryStage.Store(1)
 	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
 		return errWindowsRelayCapacityReadyRetirement
@@ -35,6 +36,7 @@ func (owner *windowsRelayResidentOwner) recoverReadyStoppedSCM(ctx context.Conte
 	}
 	service := &mgr.Service{Name: name, Handle: handle}
 	defer service.Close()
+	owner.readyRecoveryStage.Store(2)
 	status, err := service.Query()
 	if err != nil {
 		return errWindowsRelayCapacityReadyRetirement
@@ -42,12 +44,15 @@ func (owner *windowsRelayResidentOwner) recoverReadyStoppedSCM(ctx context.Conte
 	if status.ProcessId != 0 {
 		return nil // An active or ambiguous SCM process is never retired here.
 	}
+	owner.readyRecoveryStage.Store(3)
 	if !verifyWindowsRelayCapacityReadySCM(service, executable(), owner.root, 0) {
 		return nil // An operator-disabled service is not an automatic restart.
 	}
+	owner.readyRecoveryStage.Store(4)
 	if windowsCommunityStartPreflight(owner.root) != nil {
 		return errWindowsRelayCapacityReadyRetirement
 	}
+	owner.readyRecoveryStage.Store(5)
 	control := filepath.Join(owner.root, "var", "lib", "pawtalk-manager")
 	commandRoot, ok := windowsRelayCapacityProtectedRoot(control, windowsRelayCapacityCommandRoot)
 	if !ok {
@@ -58,6 +63,7 @@ func (owner *windowsRelayResidentOwner) recoverReadyStoppedSCM(ctx context.Conte
 	} else if err != nil {
 		return errWindowsRelayCapacityReadyRetirement
 	}
+	owner.readyRecoveryStage.Store(6)
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil || user.User.Sid == nil || !user.User.Sid.IsValid() {
 		return errWindowsRelayCapacityReadyRetirement
@@ -66,21 +72,25 @@ func (owner *windowsRelayResidentOwner) recoverReadyStoppedSCM(ctx context.Conte
 	if err != nil {
 		return errWindowsRelayCapacityReadyRetirement
 	}
+	owner.readyRecoveryStage.Store(7)
 	rebound, err := readWindowsRelayCapacityRuntimeRebound(lease.control, user.User.Sid)
 	if err != nil {
 		lease.close()
 		return errWindowsRelayCapacityReadyRetirement
 	}
+	owner.readyRecoveryStage.Store(8)
 	identity, err := openWindowsRelayCapacityHostIdentity(lease.control, rebound.Activation.Project, user.User.Sid)
 	if err != nil {
 		lease.close()
 		return errWindowsRelayCapacityReadyRetirement
 	}
+	owner.readyRecoveryStage.Store(9)
 	journal, err := openWindowsRelayCapacityCommandJournal(lease.control, identity, user.User.Sid)
 	if err != nil {
 		lease.close()
 		return errWindowsRelayCapacityReadyRetirement
 	}
+	owner.readyRecoveryStage.Store(10)
 	defer clear(journal.key[:])
 	records, err := journal.readLocked()
 	if err != nil || len(records) == 0 {
@@ -93,6 +103,7 @@ func (owner *windowsRelayResidentOwner) recoverReadyStoppedSCM(ctx context.Conte
 		lease.close()
 		return nil
 	}
+	owner.readyRecoveryStage.Store(11)
 	epoch := windowsRelayCapacityEpochFromRecord(last)
 	verified := func() bool {
 		return ctx.Err() == nil && owner.life.Err() == nil &&
@@ -103,6 +114,7 @@ func (owner *windowsRelayResidentOwner) recoverReadyStoppedSCM(ctx context.Conte
 		lease.close()
 		return errWindowsRelayCapacityReadyRetirement
 	}
+	owner.readyRecoveryStage.Store(12)
 	if phase == "OPEN_CONFIRMED" {
 		last, err = journal.appendRetirementLocked(lease, "RETIRE_INTENT", epoch, verified)
 		if err != nil {
@@ -118,12 +130,14 @@ func (owner *windowsRelayResidentOwner) recoverReadyStoppedSCM(ctx context.Conte
 			return errWindowsRelayCapacityReadyRetirement
 		}
 	}
+	owner.readyRecoveryStage.Store(14)
 	// Consume the exact retired epoch before SCM can start a successor. A
 	// failed Start or a successor that exits must not trigger another start.
 	if writeWindowsRelayReadyStartIntent(lease, user.User.Sid, identity.record, last) != nil {
 		lease.close()
 		return errWindowsRelayCapacityReadyRetirement
 	}
+	owner.readyRecoveryStage.Store(15)
 	lease.close()
 	if ctx.Err() != nil || owner.life.Err() != nil ||
 		!verifyWindowsRelayCapacityReadySCM(service, executable(), owner.root, 0) ||
@@ -131,5 +145,6 @@ func (owner *windowsRelayResidentOwner) recoverReadyStoppedSCM(ctx context.Conte
 		service.Start() != nil {
 		return errWindowsRelayCapacityReadyRetirement
 	}
+	owner.readyRecoveryStage.Store(16)
 	return nil
 }

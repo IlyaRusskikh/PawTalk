@@ -739,7 +739,15 @@ def native_capacity_cutover_qa(controller, archive_sha):
             except AssertionError:
                 pass
             time.sleep(1)
-        assert successor_pid > 0, 'Host did not retire the old READY process and start a successor'
+        if successor_pid <= 0:
+            observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                      capture_output=True, timeout=20)
+            state = json.loads(observed.stdout) if observed.returncode == 0 else {}
+            scm_state = subprocess.run(['sc.exe', 'queryex', server_name],
+                                       capture_output=True, timeout=20)
+            raise AssertionError('Host did not retire the old READY process and start a successor: '
+                                 f'host={state!r}; scm={scm_state.stdout[-800:]!r}; '
+                                 f'host_error={observed.stderr[:256]!r}')
         controller.runtime.healthy(installed, controller.config(), installed['identity'])
         assert community_status('/api/config') == 200
         assert community_status('/rtc/') == 200

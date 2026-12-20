@@ -68,10 +68,12 @@ func TestWindowsRelayCapacityCutoverStatusRetainedMarker(t *testing.T) {
 	owner.capacityContinueFailed.Store(2)
 	owner.capacityQuiesceFailed.Store(21)
 	owner.capacitySelectFailed.Store(5)
+	owner.readyRecoveryStage.Store(12)
 	if got := string(owner.capacityCutoverObservation(context.Background())); !strings.Contains(got, `"lastFailure":"CONTINUE_NATIVE_PIN_UNAVAILABLE"`) ||
 		!strings.Contains(got, `"quiesceFailure":"QUIESCE_FLOOR_AUTHORITY_UNVERIFIED"`) ||
 		!strings.Contains(got, `"selectFailure":"SELECT_FRESH_OBSERVATION_UNVERIFIED"`) ||
-		!strings.Contains(got, `"nativePinned":false`) {
+		!strings.Contains(got, `"nativePinned":false`) ||
+		!strings.Contains(got, `"readyRecoveryStage":12`) {
 		t.Fatal(got)
 	}
 }
