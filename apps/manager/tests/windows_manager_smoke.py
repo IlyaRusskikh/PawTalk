@@ -38,6 +38,8 @@ if '--installer' in sys.argv and not scm:
 if '--ear23-community-scm' in sys.argv and not scm:
     raise RuntimeError('--ear23-community-scm requires isolated real SCM')
 native_cutover_qa = '--ear23-native-cutover-scm' in sys.argv
+native_restart_qa = '--ear23-native-restart-scm' in sys.argv
+native_cutover_qa = native_cutover_qa or native_restart_qa
 if native_cutover_qa and not scm:
     raise RuntimeError('Native Relay cutover QA requires isolated real SCM')
 if not scm:
@@ -719,6 +721,84 @@ def native_capacity_cutover_qa(controller, archive_sha):
     assert community_status('/rtc/') == 200
     print('PASS isolated SCM native cutover: operator, quiesce, Community-only restart, '
           'rebound, EMPTY S/C, Host resources, broker budgets, first policy and verified OPEN')
+    if native_restart_qa:
+        # This path is intentionally gated on a real first OPEN. The Host must
+        # retire the exact exited READY process and start a different SCM PID.
+        resource_root = root/'var/lib/pawtalk-manager/pawtalk-relay-capacity-resources'
+        first_intents = tuple(resource_root.glob('relay-resources-*.intent'))
+        assert len(first_intents) == 1, 'First OPEN has no unique protected resource intent'
+        stopped = subprocess.run(['sc.exe', 'stop', server_name], capture_output=True, timeout=30)
+        assert stopped.returncode == 0, f'Installed READY Server stop failed: {stopped.stderr[:512]!r}'
+        deadline = time.monotonic()+120
+        successor_pid = 0
+        while time.monotonic() < deadline:
+            try:
+                candidate = service_pid()
+                if candidate > 0 and candidate != new_pid:
+                    successor_pid = candidate
+                    break
+            except AssertionError:
+                pass
+            time.sleep(1)
+        assert successor_pid > 0, 'Host did not retire the old READY process and start a successor'
+        controller.runtime.healthy(installed, controller.config(), installed['identity'])
+        assert community_status('/api/config') == 200
+        assert community_status('/rtc/') == 200
+        assert_relay_closed()
+        # The old operator command and old resource intent cannot reopen this
+        # process. Successor P2 is the only supported route to a second OPEN.
+        stale = subprocess.run(command+['relay-capacity-begin-first-open-native', str(root)],
+                               input=open_wire, capture_output=True, timeout=30)
+        assert stale.returncode != 0, 'Old first-generation OPEN was accepted by successor'
+        assert_relay_closed()
+        successor_wire = json.dumps({'action': 'commit-successor-policy-native',
+                                     'project': installed['project'], 'relayId': relay_id,
+                                     'generation': generation}, separators=(',', ':')).encode('ascii')
+        deadline = time.monotonic()+120
+        while True:
+            successor = subprocess.run(command+['relay-capacity-commit-successor-policy-native', str(root)],
+                                       input=successor_wire, capture_output=True, timeout=60)
+            assert community_status('/api/config') == 200
+            assert community_status('/rtc/') == 200
+            assert_relay_closed()
+            if successor.returncode != 0:
+                assert time.monotonic() < deadline, (
+                    f'Installed successor P2 rejected (RESTART_CLOSED, fresh resource claim or '
+                    f'Host ancestry unavailable): {successor.stderr[:512]!r}')
+                time.sleep(1)
+                continue
+            phase = json.loads(successor.stdout)['phase']
+            if phase == 'POLICY_COMMITTED_RELAY_CLOSED':
+                break
+            assert phase == 'WAIT_DRAINED' and time.monotonic() < deadline, \
+                f'Successor P2 did not finish DRAIN: {phase!r}'
+            time.sleep(1)
+        restart_intents = tuple(resource_root.glob('relay-restart-resources-*.intent'))
+        assert len(restart_intents) == 1 and tuple(resource_root.glob('relay-resources-*.intent')) == first_intents, \
+            'Successor reused or changed the first-generation resource intent'
+        assert restart_intents[0].with_name(restart_intents[0].name+'.claimed').is_file(), \
+            'Successor P2 proceeded without a durable resource claim'
+        second_open_wire = json.dumps({'action': 'begin-successor-open-native',
+                                       'project': installed['project'], 'relayId': relay_id,
+                                       'generation': generation}, separators=(',', ':')).encode('ascii')
+        second_open = subprocess.run(command+['relay-capacity-begin-successor-open-native', str(root)],
+                                     input=second_open_wire, capture_output=True, timeout=60)
+        assert second_open.returncode == 0 and json.loads(second_open.stdout)['phase'] == \
+            'OPEN_INTENT_RELAY_CLOSED', f'Installed second OPEN intent failed: {second_open.stderr[:512]!r}'
+        assert community_status('/api/config') == 200
+        assert_relay_closed()
+        deadline = time.monotonic()+90
+        while time.monotonic() < deadline:
+            if community_status('/api/dm/v1/capabilities') == 200:
+                break
+            time.sleep(1)
+        else:
+            raise AssertionError('Successor never reached verified second OPEN')
+        assert service_pid() == successor_pid, 'Second OPEN replaced the pinned successor process'
+        assert community_status('/api/config') == 200
+        assert community_status('/rtc/') == 200
+        print('PASS installed READY restart: retired old process, RESTART_CLOSED, fresh resources, '
+              'successor P2 DRAIN and verified second OPEN')
 
 try:
     with patch.object(native,'host',side_effect=control),patch.object(bundles,'host',side_effect=control),patch.object(native,'fetch',side_effect=fetch):
@@ -1283,9 +1363,16 @@ finally:
                             payloads.extend(p for p in room.iterdir() if
                                             re.fullmatch(r'relay-payload-[0-9a-f]{64}-[0-9a-f]{64}',p.name) and
                                             p.is_dir() and not p.is_symlink() and not p.is_junction())
+                    control_parent=target/'var/lib/pawtalk-manager'
+                    control_dirs=[]
+                    if control_parent.is_dir() and not control_parent.is_symlink() and not control_parent.is_junction():
+                        control_dirs.extend(p for p in control_parent.iterdir() if
+                                            (re.fullmatch(r'relay-broker-[0-9a-f]{64}',p.name) or
+                                             re.fullmatch(r'relay-checkpoint-stage-[0-9a-f]{64}',p.name)) and
+                                            p.is_dir() and not p.is_symlink() and not p.is_junction())
                     for evidence in (target/'var/lib/pawtalk-manager/relay-host-authority',
                                      target/'var/lib/pawtalk-host-identity',
-                                     target/'var/lib/pawtalk-relay-capacity-schema',*payloads):
+                                     target/'var/lib/pawtalk-relay-capacity-schema',*payloads,*control_dirs):
                         if not os.path.lexists(evidence):
                             continue
                         if not evidence.resolve().is_relative_to(target.resolve()) or evidence.is_symlink() or \

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os/exec"
 	"time"
@@ -27,6 +28,11 @@ func runWindowsRelayCommunityHostLifecycle(ctx context.Context, owner *windowsRe
 	}
 	runWindowsRelayCommunityHostAttempts(ctx, windowsRelayCommunityObservationInterval,
 		func(ctx context.Context) {
+			// An exited READY process is retired under Host before SCM may start
+			// its successor. Partial C or process evidence keeps Relay closed.
+			// A damaged or ambiguous Relay recovery must not stop ordinary
+			// Community observation. Relay remains closed until Host proof passes.
+			_ = owner.recoverReadyStoppedSCM(ctx)
 			if err := serveWindowsRelayCommunityHostSession(ctx, owner); err != nil && ctx.Err() == nil {
 				// The current stage is overwritten at the start of the next retry.
 				// Keep the last completed refusal for the read-only status endpoint.
@@ -159,7 +165,23 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 			return errWindowsRelayCommunityCommandsUnavailable
 		}
 		return discovery.serve(ctx, func(call context.Context, request []byte, live func() bool) ([]byte, error) {
+			if bytes.Contains(request, []byte(`"operation":"capacity-restart-f-confirm"`)) {
+				return owner.handleWindowsRelayNativeRestartFConfirm(call, active, request, live, user.User.Sid)
+			}
+			if bytes.Contains(request, []byte(`"operation":"capacity-restart-f"`)) {
+				return owner.handleWindowsRelayNativeRestartF(call, active, request, live, user.User.Sid)
+			}
 			if bytes.Contains(request, []byte(`"operation":"capacity-open-confirm"`)) {
+				var confirm struct {
+					CommandRevision string `json:"commandRevision"`
+				}
+				if json.Unmarshal(request, &confirm) != nil {
+					return nil, errWindowsRelayCapacityOpenConfirm
+				}
+				if confirm.CommandRevision == "4" {
+					return owner.handleWindowsRelayNativeSuccessorOpenConfirm(call, active, request, live,
+						user.User.Sid, windowsRelayInstalledArtifactDigest(plan.imageSHA256))
+				}
 				return owner.handleWindowsRelayNativeOpenConfirm(call, active, request, live,
 					user.User.Sid, windowsRelayInstalledArtifactDigest(plan.imageSHA256))
 			}
@@ -167,13 +189,17 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 				return owner.handleWindowsRelayNativeIntakePause(call, active, request, live,
 					user.User.Sid, windowsRelayInstalledArtifactDigest(plan.imageSHA256))
 			}
+			if bytes.Contains(request, []byte(`"operation":"capacity-restart-resources"`)) ||
+				bytes.Contains(request, []byte(`"operation":"capacity-restart-resources-claim"`)) {
+				return owner.handleWindowsRelayNativeRestartResources(call, active, request, live, user.User.Sid)
+			}
 			if bytes.Contains(request, []byte(`"operation":"capacity-resources"`)) ||
 				bytes.Contains(request, []byte(`"operation":"capacity-resources-claim"`)) {
 				return owner.handleWindowsRelayNativeResources(call, session, request, live,
 					user.User.Sid, windowsRelayInstalledArtifactDigest(plan.imageSHA256))
 			}
 			return handleWindowsRelayNativeCommunityCall(call, session, request, live, owner.root,
-				user.User.Sid, windowsRelayInstalledArtifactDigest(plan.imageSHA256))
+				user.User.Sid, windowsRelayInstalledArtifactDigest(plan.imageSHA256), active)
 		})
 	}
 	owner.communityPinStage.Store(10)

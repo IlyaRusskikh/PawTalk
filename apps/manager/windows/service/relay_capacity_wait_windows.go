@@ -200,8 +200,15 @@ func windowsRelayInstalledArtifactDigest(image [sha256.Size]byte) string {
 // The installed native-only lane delegates ordinary calls to the existing
 // session handler. Neither this dispatch nor capacity-ready routes DDL.
 func handleWindowsRelayNativeCommunityCall(ctx context.Context, session *windowsRelayCommunityAuthoritySession,
-	request []byte, live func() bool, root string, owner *windows.SID, artifactSHA string) ([]byte, error) {
+	request []byte, live func() bool, root string, owner *windows.SID, artifactSHA string,
+	active ...*windowsRelayPinnedCommunitySession) ([]byte, error) {
 	if session == nil {
+		return nil, errWindowsRelayCommunityCommandsUnavailable
+	}
+	var pinned *windowsRelayPinnedCommunitySession
+	if len(active) == 1 {
+		pinned = active[0]
+	} else if len(active) != 0 {
 		return nil, errWindowsRelayCommunityCommandsUnavailable
 	}
 	if windowsRelayIsDenyCapability(request) {
@@ -216,16 +223,16 @@ func handleWindowsRelayNativeCommunityCall(ctx context.Context, session *windows
 		return handleWindowsRelayNativeSchemaCall(ctx, session, request, live, root, owner, artifactSHA)
 	}
 	if bytes.Contains(request, []byte(`"operation":"capacity-poll"`)) {
-		return handleWindowsRelayNativeCommandPoll(ctx, session, request, live, root, owner, artifactSHA)
+		return handleWindowsRelayNativeCommandPoll(ctx, session, request, live, root, owner, artifactSHA, pinned)
 	}
 	if bytes.Contains(request, []byte(`"operation":"capacity-drained"`)) {
-		return handleWindowsRelayNativeDrained(ctx, session, request, live, root, owner, artifactSHA)
+		return handleWindowsRelayNativeDrained(ctx, session, request, live, root, owner, artifactSHA, pinned)
 	}
 	if bytes.Contains(request, []byte(`"operation":"capacity-proof"`)) {
-		return handleWindowsRelayNativeProof(ctx, session, request, live, root, owner, artifactSHA)
+		return handleWindowsRelayNativeProof(ctx, session, request, live, root, owner, artifactSHA, pinned)
 	}
 	if bytes.Contains(request, []byte(`"operation":"capacity-launch-plan"`)) {
-		return handleWindowsRelayNativePlanCall(ctx, session, request, live, root, owner, artifactSHA)
+		return handleWindowsRelayNativePlanCall(ctx, session, request, live, root, owner, artifactSHA, pinned)
 	}
 	if !bytes.Equal(request, []byte(`{"operation":"capacity-wait"}`)) {
 		return session.handle(ctx, request, live)

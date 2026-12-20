@@ -45,6 +45,20 @@ func windowsRelayCapacityPollCommand(records []map[string]any, runtime string,
 	}
 	last := records[len(records)-1]
 	phase := windowsRelayCapacityRecordString(last, "phase")
+	if phase == "RESTART_CLOSED" {
+		// The retired P1 OPEN belongs to another process. Until the operator
+		// publishes P2 DRAIN, the successor has no command to execute.
+		old, ok := last["command"].(map[string]any)
+		if !ok || windowsRelayCapacityRecordString(last, "restartRuntimeInstanceID") != runtime ||
+			currentF == nil || !currentF(map[string]any{
+			"relayID":           windowsRelayCapacityRecordString(old, "relayID"),
+			"relayGeneration":   windowsRelayCapacityRecordString(old, "relayGeneration"),
+			"hostAuthorityHead": windowsRelayCapacityRecordString(last, "restartFHead"),
+		}) {
+			return "", nil, "", errWindowsRelayCapacityCommandWire
+		}
+		return "IDLE", nil, windowsRelayCapacityZeroDigest, nil
+	}
 	command, ok := last["command"].(map[string]any)
 	digest, digestErr := windowsRelayCapacityCommandDigest(command)
 	if !ok || windowsRelayCapacityRecordString(command, "runtimeInstanceID") != runtime ||
@@ -91,7 +105,8 @@ func windowsRelayCapacityCommandCurrentF(root, control, project string, command 
 // A poll returns a command descriptor, never a capacity proof. The Server
 // must independently qualify OPEN through the Host proof route before use.
 func handleWindowsRelayNativeCommandPoll(ctx context.Context, session *windowsRelayCommunityAuthoritySession,
-	raw []byte, live func() bool, root string, owner *windows.SID, artifactSHA string) ([]byte, error) {
+	raw []byte, live func() bool, root string, owner *windows.SID, artifactSHA string,
+	active ...*windowsRelayPinnedCommunitySession) ([]byte, error) {
 	if ctx == nil || ctx.Err() != nil || session == nil || live == nil || !live() ||
 		owner == nil || !owner.IsValid() || len(raw) > windowsRelayFrameLimit || rejectDuplicateJSON(raw) != nil {
 		return nil, errWindowsRelayCapacityCommandWire
@@ -118,7 +133,10 @@ func handleWindowsRelayNativeCommandPoll(ctx context.Context, session *windowsRe
 	defer lease.close()
 	_, _, phase, ok := readWindowsRelayCapacitySchemaScope(root, owner, binding, runtime, artifactSHA)
 	if !ok || phase != "SCHEMA_CONFIRMED" {
-		return nil, errWindowsRelayCapacityCommandWire
+		if len(active) != 1 || !windowsRelayCapacitySuccessorScopeLocked(lease, root, owner,
+			binding, runtime, artifactSHA, active[0], session) {
+			return nil, errWindowsRelayCapacityCommandWire
+		}
 	}
 	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
 	identity, err := openWindowsRelayCapacityHostIdentity(control, binding.Project, owner)

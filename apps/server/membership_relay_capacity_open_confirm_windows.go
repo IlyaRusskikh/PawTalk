@@ -63,16 +63,23 @@ func (response relayWindowsCapacityOpenConfirmResponse) fields() []string {
 		response.RuntimeInstanceID, response.CommandDigest, response.Phase}
 }
 
-// Confirmation is a distinct durable Host transition after the first S/C
+func relayWindowsCapacityConfirmableOpen(command *relayCapacityCommand) bool {
+	if command == nil || relayCapacityString(command.record, "desiredState") != "OPEN" {
+		return false
+	}
+	return command.revision == 2 && relayCapacityString(command.record, "capacityRevision") == "1" ||
+		command.revision == 4 && relayCapacityString(command.record, "capacityRevision") == "2"
+}
+
+// Confirmation is a distinct durable Host transition after each S/C OPEN
 // commit. This reply does not open Relay: the managed driver must obtain a
 // fresh Host proof and recheck exact S/C before publishing an owner.
-func (session *relayWindowsOrdinaryAuthoritySession) confirmCapacityFirstOpen(
+func (session *relayWindowsOrdinaryAuthoritySession) confirmCapacityOpen(
 	ctx context.Context, store *membershipStore, command *relayCapacityCommand) error {
 	if session == nil || session.client == nil || session.secret == [32]byte{} ||
 		store == nil || command == nil || ctx == nil || ctx.Err() != nil ||
 		session.genesis != "" || !session.client.discovery.current() ||
-		command.revision != 2 || relayCapacityString(command.record, "capacityRevision") != "1" ||
-		relayCapacityString(command.record, "desiredState") != "OPEN" ||
+		!relayWindowsCapacityConfirmableOpen(command) ||
 		!relayWindowsCapacityCommandBound(command, session.binding,
 			session.client.discovery.runtimeID,
 			relayWindowsCapacityPlanSessionNonce(session.secret, session.client.discovery.runtimeID)) {

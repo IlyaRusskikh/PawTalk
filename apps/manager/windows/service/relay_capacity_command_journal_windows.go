@@ -35,6 +35,14 @@ var windowsRelayCapacityCommandRecordFields = []string{"schemaVersion", "project
 	"recordDigest", "observedServerRevision", "observedServerDigest"}
 var windowsRelayCapacityOpenEpochFields = append(append([]string(nil), windowsRelayCapacityCommandRecordFields...),
 	"serverPID", "serverCreatedFiletime", "serverServiceSID", "serverImageSHA256")
+var windowsRelayCapacityRestartIntentFields = append(append([]string(nil), windowsRelayCapacityCommandRecordFields...),
+	"restartRuntimeInstanceID", "restartSessionNonce", "restartSourceFRevision", "restartSourceFOperation",
+	"restartSourceFHead", "restartServerSDigest", "restartBrokerBudgetDigest", "renewOperationID",
+	"restartServerPID", "restartServerCreatedFiletime", "restartServerServiceSID", "restartServerImageSHA256")
+var windowsRelayCapacityRestartClosedFields = append(append([]string(nil), windowsRelayCapacityCommandRecordFields...),
+	"restartRuntimeInstanceID", "restartSessionNonce", "restartFRevision", "restartFOperation",
+	"restartFHead", "restartServerSDigest", "restartBrokerBudgetDigest", "restartIntentDigest",
+	"restartServerPID", "restartServerCreatedFiletime", "restartServerServiceSID", "restartServerImageSHA256")
 
 type windowsRelayCapacityCommandJournal struct {
 	control  string
@@ -90,12 +98,17 @@ func windowsRelayCapacityCommandRecordValid(record map[string]any, identity wind
 	phase := windowsRelayCapacityRecordString(record, "phase")
 	schema := windowsRelayCapacityRecordString(record, "schemaVersion")
 	fields := windowsRelayCapacityCommandRecordFields
-	if phase == "OPEN_CONFIRMED" && schema == "2" {
+	if (phase == "OPEN_CONFIRMED" || phase == "RETIRE_INTENT" || phase == "RETIRED") && schema == "2" {
 		fields = windowsRelayCapacityOpenEpochFields
+	} else if phase == "RESTART_F_INTENT" && schema == "3" {
+		fields = windowsRelayCapacityRestartIntentFields
+	} else if phase == "RESTART_CLOSED" && schema == "2" {
+		fields = windowsRelayCapacityRestartClosedFields
 	}
 	if !windowsRelayCapacityExactFields(record, fields) ||
-		(schema != "1" && schema != "2") ||
-		(phase == "OPEN_CONFIRMED") != (schema == "2") ||
+		(schema != "1" && schema != "2" && schema != "3") ||
+		((phase == "OPEN_CONFIRMED" || phase == "RETIRE_INTENT" || phase == "RETIRED" || phase == "RESTART_CLOSED") != (schema == "2")) ||
+		(phase == "RESTART_F_INTENT") != (schema == "3") ||
 		windowsRelayCapacityRecordString(record, "project") != identity.Project ||
 		windowsRelayCapacityRecordString(record, "hostAuthorityID") != identity.HostAuthorityID ||
 		windowsRelayCapacityRecordString(record, "authorityEpoch") != identity.AuthorityEpoch ||
@@ -108,7 +121,7 @@ func windowsRelayCapacityCommandRecordValid(record map[string]any, identity wind
 	if _, ok := windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(record, "observedServerRevision"), false); !ok {
 		return false
 	}
-	if phase == "OPEN_CONFIRMED" && schema == "2" {
+	if (phase == "OPEN_CONFIRMED" || phase == "RETIRE_INTENT" || phase == "RETIRED") && schema == "2" {
 		pid, pidOK := windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(record, "serverPID"), true)
 		created := windowsRelayCapacityRecordString(record, "serverCreatedFiletime")
 		if !pidOK || pid > 1<<32-1 || len(created) != 16 ||
@@ -116,6 +129,40 @@ func windowsRelayCapacityCommandRecordValid(record map[string]any, identity wind
 			!windowsRelayCapacityRecordHex(windowsRelayCapacityRecordString(record, "serverImageSHA256"), false) ||
 			windowsRelayCapacityRecordString(record, "serverServiceSID") == "" {
 			return false
+		}
+	}
+	if phase == "RESTART_F_INTENT" || phase == "RESTART_CLOSED" {
+		for _, field := range []string{"restartRuntimeInstanceID", "restartSessionNonce", "restartServerSDigest", "restartBrokerBudgetDigest"} {
+			if !windowsRelayCapacityRecordHex(windowsRelayCapacityRecordString(record, field), false) {
+				return false
+			}
+		}
+		pid, pidOK := windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(record, "restartServerPID"), true)
+		created := windowsRelayCapacityRecordString(record, "restartServerCreatedFiletime")
+		if !pidOK || pid > 1<<32-1 || len(created) != 16 ||
+			!windowsRelayLaunchHex(created, 16) || created == "0000000000000000" ||
+			!windowsRelayCapacityRecordHex(windowsRelayCapacityRecordString(record, "restartServerImageSHA256"), false) ||
+			windowsRelayCapacityRecordString(record, "restartServerServiceSID") == "" {
+			return false
+		}
+		if phase == "RESTART_F_INTENT" {
+			if _, ok := windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(record, "restartSourceFRevision"), true); !ok {
+				return false
+			}
+			for _, field := range []string{"restartSourceFOperation", "restartSourceFHead", "renewOperationID"} {
+				if !windowsRelayCapacityRecordHex(windowsRelayCapacityRecordString(record, field), false) {
+					return false
+				}
+			}
+		} else {
+			if _, ok := windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(record, "restartFRevision"), true); !ok {
+				return false
+			}
+			for _, field := range []string{"restartFOperation", "restartFHead", "restartIntentDigest"} {
+				if !windowsRelayCapacityRecordHex(windowsRelayCapacityRecordString(record, field), false) {
+					return false
+				}
+			}
 		}
 	}
 	command, ok := record["command"].(map[string]any)
@@ -147,7 +194,80 @@ func windowsRelayCapacityCommandTransition(records []map[string]any, record map[
 	currentRevision, _ := windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(command, "commandRevision"), true)
 	priorRevision, _ := windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(priorCommand, "commandRevision"), true)
 	switch phase {
+	case "RESTART_F_INTENT":
+		if windowsRelayCapacityRecordString(last, "phase") != "RETIRED" ||
+			!windowsRelayCapacitySameCommand(command, priorCommand) ||
+			windowsRelayCapacityRecordString(record, "observedServerRevision") != windowsRelayCapacityRecordString(last, "observedServerRevision") ||
+			windowsRelayCapacityRecordString(record, "observedServerDigest") != windowsRelayCapacityRecordString(last, "observedServerDigest") ||
+			windowsRelayCapacityRecordString(record, "restartRuntimeInstanceID") == windowsRelayCapacityRecordString(command, "runtimeInstanceID") ||
+			windowsRelayCapacityRecordString(record, "restartSessionNonce") == windowsRelayCapacityRecordString(command, "sessionNonce") ||
+			windowsRelayCapacityRecordString(record, "renewOperationID") == windowsRelayCapacityRecordString(record, "restartSourceFOperation") {
+			return false
+		}
+		return windowsRelayCapacityRecordString(record, "restartServerPID") != windowsRelayCapacityRecordString(last, "serverPID") ||
+			windowsRelayCapacityRecordString(record, "restartServerCreatedFiletime") != windowsRelayCapacityRecordString(last, "serverCreatedFiletime")
+	case "RESTART_CLOSED":
+		if windowsRelayCapacityRecordString(last, "phase") != "RESTART_F_INTENT" ||
+			!windowsRelayCapacitySameCommand(command, priorCommand) ||
+			windowsRelayCapacityRecordString(record, "observedServerRevision") != windowsRelayCapacityRecordString(last, "observedServerRevision") ||
+			windowsRelayCapacityRecordString(record, "observedServerDigest") != windowsRelayCapacityRecordString(last, "observedServerDigest") ||
+			windowsRelayCapacityRecordString(record, "restartIntentDigest") != windowsRelayCapacityRecordString(last, "recordDigest") ||
+			windowsRelayCapacityRecordString(record, "restartRuntimeInstanceID") != windowsRelayCapacityRecordString(last, "restartRuntimeInstanceID") ||
+			windowsRelayCapacityRecordString(record, "restartSessionNonce") != windowsRelayCapacityRecordString(last, "restartSessionNonce") ||
+			windowsRelayCapacityRecordString(record, "restartFOperation") != windowsRelayCapacityRecordString(last, "renewOperationID") ||
+			windowsRelayCapacityRecordString(record, "restartFHead") == windowsRelayCapacityRecordString(last, "restartSourceFHead") ||
+			windowsRelayCapacityRecordString(record, "restartServerSDigest") != windowsRelayCapacityRecordString(last, "restartServerSDigest") ||
+			windowsRelayCapacityRecordString(record, "restartBrokerBudgetDigest") != windowsRelayCapacityRecordString(last, "restartBrokerBudgetDigest") {
+			return false
+		}
+		for _, field := range []string{"restartServerPID", "restartServerCreatedFiletime", "restartServerServiceSID", "restartServerImageSHA256"} {
+			if record[field] != last[field] {
+				return false
+			}
+		}
+		fRevision, _ := windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(record, "restartFRevision"), true)
+		priorF, _ := windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(last, "restartSourceFRevision"), true)
+		return fRevision == priorF+1
+	case "RETIRE_INTENT", "RETIRED":
+		expected := "OPEN_CONFIRMED"
+		if phase == "RETIRED" {
+			expected = "RETIRE_INTENT"
+		}
+		if windowsRelayCapacityRecordString(last, "phase") != expected ||
+			windowsRelayCapacityRecordString(last, "schemaVersion") != "2" ||
+			!windowsRelayCapacitySameCommand(command, priorCommand) ||
+			windowsRelayCapacityRecordString(record, "observedServerRevision") != windowsRelayCapacityRecordString(last, "observedServerRevision") ||
+			windowsRelayCapacityRecordString(record, "observedServerDigest") != windowsRelayCapacityRecordString(last, "observedServerDigest") {
+			return false
+		}
+		for _, field := range []string{"serverPID", "serverCreatedFiletime", "serverServiceSID", "serverImageSHA256"} {
+			if record[field] != last[field] {
+				return false
+			}
+		}
+		return true
 	case "DRAIN_INTENT":
+		if windowsRelayCapacityRecordString(last, "phase") == "RESTART_CLOSED" {
+			// The successor has renewed F but inherited the last committed P and C.
+			// A new DRAIN must target only that exact process/session and F head;
+			// it proposes the next P revision. The old OPEN command remains history.
+			capacityRevision, capacityOK := windowsRelayCapacityRecordDecimal(
+				windowsRelayCapacityRecordString(command, "capacityRevision"), true)
+			priorCapacity, priorOK := windowsRelayCapacityRecordDecimal(
+				windowsRelayCapacityRecordString(priorCommand, "capacityRevision"), true)
+			if windowsRelayCapacityRecordString(command, "desiredState") != "DRAIN" ||
+				currentRevision != priorRevision+1 || !capacityOK || !priorOK ||
+				capacityRevision != priorCapacity+1 ||
+				windowsRelayCapacityRecordString(command, "runtimeInstanceID") != windowsRelayCapacityRecordString(last, "restartRuntimeInstanceID") ||
+				windowsRelayCapacityRecordString(command, "sessionNonce") != windowsRelayCapacityRecordString(last, "restartSessionNonce") ||
+				windowsRelayCapacityRecordString(command, "hostAuthorityHead") != windowsRelayCapacityRecordString(last, "restartFHead") {
+				return false
+			}
+			return windowsRelayCapacityRecordString(record, "observedServerRevision") ==
+				windowsRelayCapacityRecordString(last, "observedServerRevision") &&
+				windowsRelayCapacityRecordString(record, "observedServerDigest") ==
+					windowsRelayCapacityRecordString(last, "observedServerDigest")
+		}
 		return windowsRelayCapacityRecordString(last, "phase") == "OPEN_CONFIRMED" &&
 			windowsRelayCapacityRecordString(command, "desiredState") == "DRAIN" && currentRevision == priorRevision+1 &&
 			windowsRelayCapacityRecordString(record, "observedServerRevision") == windowsRelayCapacityRecordString(priorCommand, "commandRevision") &&

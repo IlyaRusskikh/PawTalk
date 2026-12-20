@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -36,5 +37,27 @@ func TestWindowsOpenConfirmRejectsForeignOrUnconfirmedHost(t *testing.T) {
 	wire, _ = json.Marshal(response)
 	if decodeRelayWindowsOpenConfirmResponse(wire, request, secret) {
 		t.Fatal("foreign process response accepted")
+	}
+}
+
+func TestWindowsOpenConfirmationRequiresExactCommittedPolicyRevision(t *testing.T) {
+	for _, candidate := range []struct {
+		command, capacity uint64
+		allowed           bool
+	}{
+		{2, 1, true}, {4, 2, true}, {1, 1, false}, {3, 2, false},
+		{4, 1, false}, {4, 3, false},
+	} {
+		command := &relayCapacityCommand{revision: candidate.command,
+			record: map[string]any{"desiredState": "OPEN",
+				"capacityRevision": strconv.FormatUint(candidate.capacity, 10)}}
+		if relayWindowsCapacityConfirmableOpen(command) != candidate.allowed {
+			t.Fatalf("confirmation eligibility mismatch for command %d / policy %d",
+				candidate.command, candidate.capacity)
+		}
+		command.record["desiredState"] = "DRAIN"
+		if relayWindowsCapacityConfirmableOpen(command) {
+			t.Fatal("DRAIN accepted as an OPEN confirmation")
+		}
 	}
 }

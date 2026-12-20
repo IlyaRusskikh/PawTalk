@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"time"
@@ -81,9 +82,18 @@ func (host *windowsRelayCapacityManagedHost) getCapacity(ctx context.Context, co
 	if !host.currentCommand(command) || host.store == nil || ctx == nil || ctx.Err() != nil {
 		return nil, errRelayCapacityLifecycle
 	}
-	if command.revision == 2 && relayCapacityString(command.record, "capacityRevision") == "1" {
-		if len(priorProjection) == 0 || host.session.confirmCapacityFirstOpen(ctx, host.store, command) != nil {
-			return nil, errRelayCapacityFirstConfirmationPending
+	if relayWindowsCapacityConfirmableOpen(command) {
+		local, err := host.store.readRelayCapacityProjection(ctx)
+		if err != nil {
+			return nil, errRelayCapacityLifecycle
+		}
+		// OPEN_INTENT precedes the new S/C commit. Confirmation is valid only
+		// after this exact command has become the local durable head.
+		if local.revision == command.revision {
+			if local.digest != command.digest || !bytes.Equal(local.projection, priorProjection) ||
+				host.session.confirmCapacityOpen(ctx, host.store, command) != nil {
+				return nil, errRelayCapacityFirstConfirmationPending
+			}
 		}
 	}
 	return host.session.getCapacityProof(ctx, host.store, command, localF, priorProjection, clock)

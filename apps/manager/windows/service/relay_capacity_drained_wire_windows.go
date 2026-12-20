@@ -38,7 +38,8 @@ func windowsRelayCapacityDrainedFields(frame windowsRelayCapacityDrainedFrame) [
 // Only the pinned Server process may report its own completed drain. This
 // durable DRAINED transition cannot grant OPEN and never publishes a policy.
 func handleWindowsRelayNativeDrained(ctx context.Context, session *windowsRelayCommunityAuthoritySession,
-	raw []byte, live func() bool, root string, owner *windows.SID, artifactSHA string) ([]byte, error) {
+	raw []byte, live func() bool, root string, owner *windows.SID, artifactSHA string,
+	active ...*windowsRelayPinnedCommunitySession) ([]byte, error) {
 	if ctx == nil || ctx.Err() != nil || session == nil || live == nil || !live() ||
 		owner == nil || !owner.IsValid() || len(raw) > windowsRelayFrameLimit || rejectDuplicateJSON(raw) != nil {
 		return nil, errWindowsRelayCapacityDrainedWire
@@ -74,7 +75,10 @@ func handleWindowsRelayNativeDrained(ctx context.Context, session *windowsRelayC
 	defer lease.close()
 	_, _, phase, ok := readWindowsRelayCapacitySchemaScope(root, owner, binding, runtime, artifactSHA)
 	if !ok || phase != "SCHEMA_CONFIRMED" {
-		return nil, errWindowsRelayCapacityDrainedWire
+		if len(active) != 1 || !windowsRelayCapacitySuccessorScopeLocked(lease, root, owner,
+			binding, runtime, artifactSHA, active[0], session) {
+			return nil, errWindowsRelayCapacityDrainedWire
+		}
 	}
 	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
 	identity, err := openWindowsRelayCapacityHostIdentity(control, binding.Project, owner)

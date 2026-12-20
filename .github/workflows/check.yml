@@ -28,7 +28,7 @@ on:
         type: boolean
         default: false
       ear23_native_cutover_scm_qa:
-        description: Run isolated installed Windows Relay operator cutover on exact current-source artifact
+        description: Run isolated installed Windows Relay cutover and READY restart on exact current-source artifact
         type: boolean
         default: false
       ear23_compose_qa:
@@ -309,7 +309,7 @@ jobs:
         run: node apps/manager/windows/scripts/build-manager-windows.mjs --runtime-only
       - name: Verify native Relay capacity cutover with isolated Windows SCM
         if: inputs.ear23_native_cutover_scm_qa && steps.scope.outputs.host == 'true' && matrix.runner == 'windows-2025'
-        run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-native-cutover-scm
+        run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-native-cutover-scm --ear23-native-restart-scm
         timeout-minutes: 25
       - name: Verify standalone Manager TUI bootstrap
         if: steps.scope.outputs.manager == 'true' && !(inputs.component == 'manager' && inputs.ear23_native_cutover_scm_qa)

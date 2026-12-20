@@ -3,6 +3,7 @@
 package main
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -214,6 +215,150 @@ func TestWindowsRelayCapacityCommandJournalFirstWitnessAndRecovery(t *testing.T)
 	} else if last := records[len(records)-1]; windowsRelayCapacityRecordString(last, "schemaVersion") != "2" ||
 		windowsRelayCapacityRecordString(last, "serverCreatedFiletime") != epoch["serverCreatedFiletime"] {
 		t.Fatal("OPEN confirmation lost exact process epoch")
+	}
+	if _, err := j.appendRetirementLocked(lease, "RETIRE_INTENT", epoch, func() bool { return false }); err == nil {
+		t.Fatal("retirement intent accepted without exact process fence")
+	}
+	if _, err := j.appendRetirementLocked(lease, "RETIRE_INTENT", epoch, func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.appendRetirementLocked(lease, "RETIRED", epoch, func() bool { return false }); err == nil {
+		t.Fatal("retirement accepted before exact predecessor exit")
+	}
+	if _, err := j.appendRetirementLocked(lease, "RETIRED", epoch, func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if records, err := j.readLocked(); err != nil || len(records) != 7 {
+		t.Fatalf("retirement chain: %v", err)
+	}
+	changedEpoch := map[string]string{"serverPID": "9999", "serverCreatedFiletime": epoch["serverCreatedFiletime"],
+		"serverServiceSID": epoch["serverServiceSID"], "serverImageSHA256": epoch["serverImageSHA256"]}
+	if _, err := j.appendRetirementLocked(lease, "RETIRED", changedEpoch, func() bool { return true }); err == nil {
+		t.Fatal("retirement retry accepted a different process epoch")
+	}
+	successor := map[string]string{"serverPID": "5678", "serverCreatedFiletime": "01dafe22deadbeef",
+		"serverServiceSID": epoch["serverServiceSID"], "serverImageSHA256": epoch["serverImageSHA256"]}
+	sourceF := windowsRelaySchemaObservation{state: "POPULATED", revision: "1",
+		operation: strings.Repeat("6", 64), digest: strings.Repeat("3", 64)}
+	if _, err := j.appendRestartFIntentLocked(lease, strings.Repeat("c", 64), strings.Repeat("d", 64),
+		sourceF, strings.Repeat("5", 64), strings.Repeat("8", 64), successor,
+		func() bool { return false }); err == nil {
+		t.Fatal("restart F intent accepted without successor proof")
+	}
+	intent, err := j.appendRestartFIntentLocked(lease, strings.Repeat("c", 64), strings.Repeat("d", 64),
+		sourceF, strings.Repeat("5", 64), strings.Repeat("8", 64), successor,
+		func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repeated, err := j.appendRestartFIntentLocked(lease, strings.Repeat("c", 64), strings.Repeat("d", 64),
+		sourceF, strings.Repeat("5", 64), strings.Repeat("8", 64), successor,
+		func() bool { return true }); err != nil || repeated["recordDigest"] != intent["recordDigest"] {
+		t.Fatalf("restart retry changed renewal operation: %v", err)
+	}
+	newF := windowsRelaySchemaObservation{state: "POPULATED", revision: "2",
+		operation: windowsRelayCapacityRecordString(intent, "renewOperationID"), digest: strings.Repeat("4", 64)}
+	if _, err := j.appendRestartClosedLocked(lease, windowsRelayCapacityRecordString(intent, "recordDigest"),
+		newF, func() bool { return false }); err == nil {
+		t.Fatal("restart closed without Host and Server proof")
+	}
+	closed, err := j.appendRestartClosedLocked(lease, windowsRelayCapacityRecordString(intent, "recordDigest"),
+		newF, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if records, err := j.readLocked(); err != nil || len(records) != 9 ||
+		closed["restartIntentDigest"] != intent["recordDigest"] {
+		t.Fatalf("closed restart chain: %v", err)
+	}
+	successorDrain := maps.Clone(open)
+	successorDrain["commandRevision"] = "3"
+	successorDrain["desiredState"] = "DRAIN"
+	successorDrain["operationID"] = strings.Repeat("f", 64)
+	successorDrain["runtimeInstanceID"] = closed["restartRuntimeInstanceID"]
+	successorDrain["sessionNonce"] = closed["restartSessionNonce"]
+	successorDrain["hostAuthorityHead"] = closed["restartFHead"]
+	successorDrain["capacityRevision"] = "2"
+	successorDrain["policyDigest"] = strings.Repeat("e", 64)
+	successorRecord := map[string]any{"phase": "DRAIN_INTENT", "command": successorDrain,
+		"observedServerRevision": closed["observedServerRevision"],
+		"observedServerDigest":   closed["observedServerDigest"]}
+	if !windowsRelayCapacityCommandTransition([]map[string]any{closed}, successorRecord) {
+		t.Fatal("exact successor DRAIN was rejected")
+	}
+	for field, changed := range map[string]any{
+		"runtimeInstanceID": strings.Repeat("1", 64), "sessionNonce": strings.Repeat("2", 64),
+		"hostAuthorityHead": strings.Repeat("3", 64), "capacityRevision": "3",
+		"commandRevision": "4",
+	} {
+		foreign := maps.Clone(successorDrain)
+		foreign[field] = changed
+		candidate := maps.Clone(successorRecord)
+		candidate["command"] = foreign
+		if windowsRelayCapacityCommandTransition([]map[string]any{closed}, candidate) {
+			t.Fatalf("foreign successor %s was accepted", field)
+		}
+	}
+	policies, err := policy.read("policy")
+	if err != nil || len(policies) != 1 {
+		t.Fatalf("first policy: %v", err)
+	}
+	p1, err := windowsRelayCapacityDecodeRecord(policies[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	successorDigest, err := windowsRelayCapacitySuccessorPolicyDigest(identity.record, policy, p1,
+		newF.digest, windowsRelayCapacityRecordString(successorDrain, "operationID"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	successorDrain["policyDigest"] = successorDigest
+	if _, err := j.appendLocked(lease, "DRAIN_INTENT", successorDrain,
+		windowsRelayCapacityRecordString(closed, "observedServerRevision"),
+		windowsRelayCapacityRecordString(closed, "observedServerDigest"),
+		verifyC, approve); err != nil {
+		t.Fatalf("successor DRAIN: %v", err)
+	}
+	if _, err := j.appendLocked(lease, "POLICY_COMMITTED", successorDrain,
+		windowsRelayCapacityRecordString(closed, "observedServerRevision"),
+		windowsRelayCapacityRecordString(closed, "observedServerDigest"), nil, approve); err == nil {
+		t.Fatal("successor advanced without DRAINED and P2")
+	}
+	// Host command 3 is not Server C3. DRAIN closes the Relay without writing
+	// a new S/C row, so a purported C3 is not evidence for the receipt.
+	if _, err := j.appendLocked(lease, "DRAINED", successorDrain, "3",
+		strings.Repeat("d", 64), nil, approve); err == nil {
+		t.Fatal("successor DRAINED accepted invented Server C3")
+	}
+	if _, err := j.appendLocked(lease, "DRAINED", successorDrain,
+		windowsRelayCapacityRecordString(closed, "observedServerRevision"),
+		windowsRelayCapacityRecordString(closed, "observedServerDigest"), nil, approve); err != nil {
+		t.Fatalf("successor DRAINED: %v", err)
+	}
+	committed, err := policy.commitAfterDrainedLocked(lease, identity, schema, strings.Repeat("a", 64),
+		strings.Repeat("b", 64), newF.revision, newF.operation, newF.digest,
+		windowsRelayCapacityRecordString(successorDrain, "operationID"), 1, limits, plan,
+		func(string, string, string) bool { return true }, func(string) bool { return true })
+	if err != nil || committed != successorDigest {
+		t.Fatalf("successor P2: %s %v", committed, err)
+	}
+	if _, err := j.appendLocked(lease, "POLICY_COMMITTED", successorDrain,
+		windowsRelayCapacityRecordString(closed, "observedServerRevision"),
+		windowsRelayCapacityRecordString(closed, "observedServerDigest"), nil, approve); err != nil {
+		t.Fatalf("successor policy command: %v", err)
+	}
+	successorOpen := maps.Clone(successorDrain)
+	successorOpen["desiredState"] = "OPEN"
+	successorOpen["commandRevision"] = "4"
+	successorOpen["operationID"] = strings.Repeat("1", 64)
+	if _, err := j.appendLocked(lease, "OPEN_INTENT", successorOpen, "3",
+		strings.Repeat("d", 64), nil, approve); err == nil {
+		t.Fatal("successor OPEN accepted invented Server C3")
+	}
+	if _, err := j.appendLocked(lease, "OPEN_INTENT", successorOpen,
+		windowsRelayCapacityRecordString(closed, "observedServerRevision"),
+		windowsRelayCapacityRecordString(closed, "observedServerDigest"), nil, approve); err != nil {
+		t.Fatalf("successor OPEN intent: %v", err)
 	}
 	if reopened, err := openWindowsRelayCapacityCommandJournal(lease.control, identity, owner); err != nil {
 		t.Fatalf("protected reopen: %v", err)

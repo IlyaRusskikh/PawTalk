@@ -1,0 +1,196 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"strconv"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc/mgr"
+)
+
+// Before the successor has its own F, its launch plan may only inherit the
+// selected P1 from an exactly retired, exited predecessor. This is data for
+// the pinned process, never an OPEN or F permit.
+func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRelayHostOperationLease,
+	active *windowsRelayPinnedCommunitySession, session *windowsRelayCommunityAuthoritySession,
+	live func() bool, root string, owner *windows.SID, binding windowsRelayWorkerBinding,
+	runtime, _ string) bool {
+	if ctx == nil || ctx.Err() != nil || lease == nil || active == nil || session == nil ||
+		active.session != session || !active.live() || !active.plan.native || !live() ||
+		active.process == nil || !active.process.live() || active.session.runtimeID != runtime ||
+		active.session.binding != binding || active.plan.serverImage == "" {
+		return false
+	}
+	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
+	identity, err := openWindowsRelayCapacityHostIdentity(control, binding.Project, owner)
+	if err != nil {
+		return false
+	}
+	schema, err := openWindowsRelayCapacitySchemaJournal(identity, owner)
+	if err != nil {
+		return false
+	}
+	if phase, _, readErr := schema.read(); readErr != nil || phase != "SCHEMA_CONFIRMED" {
+		return false
+	}
+	journal, err := openWindowsRelayCapacityCommandJournal(control, identity, owner)
+	if err != nil {
+		return false
+	}
+	defer clear(journal.key[:])
+	records, err := journal.readLocked()
+	if err != nil || len(records) < 2 {
+		return false
+	}
+	retired, command, preRestart := windowsRelaySuccessorPlanRetiredCommand(records)
+	closed, closedRetired, postRestart := windowsRelaySuccessorPlanClosedCommand(records)
+	if !preRestart && !postRestart {
+		return false
+	}
+	if preRestart && (!windowsRelayCapacityOldEpochExited(retired) || !journal.policyMatches(command)) {
+		return false
+	}
+	epoch, err := windowsRelayCapacityPinnedProcessEpoch(active)
+	if err != nil || (preRestart && !windowsRelayCapacityRestartEpochDifferent(retired, epoch)) ||
+		(postRestart && !windowsRelayCapacityRestartEpochMatches(closed, epoch)) {
+		return false
+	}
+	policy, err := openWindowsRelayCapacityPolicyJournal(control, owner)
+	if err != nil {
+		return false
+	}
+	defer clear(policy.key[:])
+	state, revision, err := policy.storageState()
+	if err != nil || state != "READY" || (preRestart && revision != 1) ||
+		(postRestart && revision != 1 && revision != 2) {
+		return false
+	}
+	selected, err := readWindowsRelayCapacitySelectedPlan(control, owner, binding.RelayID, binding.Generation)
+	if err != nil {
+		return false
+	}
+	policies, err := policy.read("policy")
+	if err != nil || len(policies) != int(revision) {
+		return false
+	}
+	p, err := windowsRelayCapacityDecodeRecord(policies[len(policies)-1])
+	if err != nil || !windowsRelayCapacityPlanPolicyMatches(selected, p) ||
+		(preRestart && windowsRelayCapacityRecordString(command, "policyDigest") !=
+			windowsRelayCapacityRecordString(p, "policyDigest")) {
+		return false
+	}
+	if postRestart {
+		latestCommand, ok := records[len(records)-1]["command"].(map[string]any)
+		if !ok || !journal.policyMatches(latestCommand) {
+			return false
+		}
+	}
+	dir, err := openWindowsRelayFloorDirectoryReadOnly(control, windowsRelayFloorControlSecurity)
+	if err != nil {
+		return false
+	}
+	floor, floorErr := dir.readHostVerifiedSnapshot(root)
+	dir.close()
+	view, viewErr := qualifyWindowsRelayNativeFloorSnapshot(floor)
+	if floorErr != nil || viewErr != nil || view.floor.Project != binding.Project ||
+		view.floor.Authority.RelayID != binding.RelayID ||
+		view.floor.Authority.Generation != binding.Generation ||
+		view.floor.Authority.Pending != nil || view.floor.Authority.Quarantined != nil ||
+		view.floor.Authority.Reset != nil || view.floor.Authority.GenesisAvailable != nil {
+		return false
+	}
+	if preRestart && view.floor.Authority.Committed.Digest != windowsRelayCapacityRecordString(command, "hostAuthorityHead") {
+		return false
+	}
+	if postRestart {
+		f := windowsRelaySchemaObservation{state: "POPULATED", revision: windowsRelayCapacityRecordString(closed, "restartFRevision"),
+			operation: windowsRelayCapacityRecordString(closed, "restartFOperation"), digest: windowsRelayCapacityRecordString(closed, "restartFHead")}
+		if strconv.FormatUint(view.floor.Authority.Committed.Revision, 10) != f.revision ||
+			view.floor.Authority.Committed.Operation != f.operation || view.floor.Authority.Committed.Digest != f.digest ||
+			!windowsRelayCapacityOldEpochExited(closedRetired) {
+			return false
+		}
+		plan := map[string]any{"schemaVersion": "2", "binding": map[string]any{
+			"relayID": binding.RelayID, "relayGeneration": binding.Generation,
+			"runtimeInstanceID": runtime, "sessionNonce": windowsRelayCapacityPinnedSessionNonce(runtime, session.secret)},
+			"limits": selected["limits"], "operatorPlan": selected["operatorPlan"], "brokerBudgets": selected["brokerBudgets"]}
+		planDigest, digestErr := windowsRelayResourcesPlanDigest(plan)
+		_, path, pathOK := windowsRelayRestartResourcesIntentPath(lease.control, runtime)
+		if digestErr != nil || !pathOK {
+			return false
+		}
+		raw, readErr := windowsRelayCapacityReadProtected(path, owner, 2048)
+		if readErr != nil || !windowsRelayCapacityJournalCanonical(raw) {
+			return false
+		}
+		var intent map[string]any
+		if json.Unmarshal(raw, &intent) != nil {
+			return false
+		}
+		claimed, claimErr := windowsRelayCapacityReadProtected(path+".claimed", owner, 64)
+		if claimErr != nil || !windowsRelayCapacityRecordHex(string(claimed), false) {
+			return false
+		}
+		request := windowsRelayRestartResourcesRequest{Operation: "capacity-restart-resources", Nonce: windowsRelayCapacityRecordString(intent, "nonce"),
+			RuntimeInstanceID: runtime, SessionNonce: windowsRelayCapacityPinnedSessionNonce(runtime, session.secret),
+			PlanDigest: planDigest, RestartIntentDigest: windowsRelayCapacityRecordString(closed, "restartIntentDigest")}
+		if !windowsRelayRestartResourcesIntentMatches(lease, owner, request, binding, active.plan.stateBinding,
+			windowsRelayCapacityRecordString(closed, "recordDigest"), f, active.process.serverPID, string(claimed)) {
+			return false
+		}
+	}
+	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseServiceHandle(scm)
+	name := serviceName("server", root)
+	handle, err := windows.OpenService(scm, wide(name), windows.SERVICE_QUERY_CONFIG|windows.SERVICE_QUERY_STATUS)
+	if err != nil {
+		return false
+	}
+	service := &mgr.Service{Name: name, Handle: handle}
+	defer service.Close()
+	return verifyWindowsRelayCapacityReadySCM(service, executable(), root, active.process.wrapperPID) &&
+		active.live() && live() && ctx.Err() == nil
+}
+
+func windowsRelaySuccessorPlanClosedCommand(records []map[string]any) (map[string]any, map[string]any, bool) {
+	if len(records) < 3 {
+		return nil, nil, false
+	}
+	last := windowsRelayCapacityRecordString(records[len(records)-1], "phase")
+	if last != "RESTART_CLOSED" && last != "DRAIN_INTENT" && last != "DRAINED" &&
+		last != "POLICY_COMMITTED" && last != "OPEN_INTENT" && last != "OPEN_CONFIRMED" {
+		return nil, nil, false
+	}
+	for i := len(records) - 1; i >= 2; i-- {
+		if windowsRelayCapacityRecordString(records[i], "phase") == "RESTART_CLOSED" &&
+			windowsRelayCapacityRecordString(records[i-1], "phase") == "RESTART_F_INTENT" &&
+			windowsRelayCapacityRecordString(records[i-2], "phase") == "RETIRED" {
+			return records[i], records[i-2], true
+		}
+	}
+	return nil, nil, false
+}
+
+func windowsRelaySuccessorPlanRetiredCommand(records []map[string]any) (map[string]any, map[string]any, bool) {
+	if len(records) < 2 {
+		return nil, nil, false
+	}
+	retired, intent := records[len(records)-1], records[len(records)-2]
+	command, ok := retired["command"].(map[string]any)
+	if !ok || windowsRelayCapacityRecordString(retired, "phase") != "RETIRED" ||
+		windowsRelayCapacityRecordString(intent, "phase") != "RETIRE_INTENT" ||
+		windowsRelayCapacityRecordString(command, "commandRevision") != "2" ||
+		windowsRelayCapacityRecordString(command, "capacityRevision") != "1" ||
+		windowsRelayCapacityRecordString(command, "desiredState") != "OPEN" ||
+		windowsRelayCapacityRecordString(retired, "recordDigest") == "" {
+		return nil, nil, false
+	}
+	return retired, command, true
+}

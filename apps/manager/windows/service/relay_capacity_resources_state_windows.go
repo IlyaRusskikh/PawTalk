@@ -16,16 +16,17 @@ import (
 const windowsRelayResourcesRoot = "pawtalk-relay-capacity-resources"
 
 type windowsRelayScopedResourceOffer struct {
-	target      windows.Handle
-	payload     windows.Handle
-	checkpoint  *windowsRelayCheckpointLaunch
-	remote      [4]windows.Handle
-	request     windowsRelayResourcesRequest
-	f           windowsRelaySchemaObservation
-	offer       []byte
-	offerDigest string
-	claimed     bool
-	created     time.Time
+	target              windows.Handle
+	payload             windows.Handle
+	checkpoint          *windowsRelayCheckpointLaunch
+	remote              [4]windows.Handle
+	request             windowsRelayResourcesRequest
+	f                   windowsRelaySchemaObservation
+	offer               []byte
+	offerDigest         string
+	restartIntentDigest string
+	claimed             bool
+	created             time.Time
 }
 
 func windowsRelayResourcesIntentPath(control, runtime string) (string, string, bool) {

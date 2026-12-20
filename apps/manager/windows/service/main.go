@@ -919,6 +919,26 @@ func main() {
 				_, err = fmt.Fprintln(os.Stdout, result)
 			}
 		}
+	} else if len(args) == 2 && args[0] == "relay-capacity-commit-successor-policy-native" {
+		var input []byte
+		input, err = io.ReadAll(io.LimitReader(os.Stdin, windowsRelayOperatorCommandLimit+1))
+		if err == nil {
+			var result string
+			result, err = requestWindowsRelayRecoveryAction(args[1], windowsRelayCommitSuccessorCapacityPolicy, string(input))
+			if err == nil {
+				_, err = fmt.Fprintln(os.Stdout, result)
+			}
+		}
+	} else if len(args) == 2 && args[0] == "relay-capacity-begin-successor-open-native" {
+		var input []byte
+		input, err = io.ReadAll(io.LimitReader(os.Stdin, windowsRelayOperatorCommandLimit+1))
+		if err == nil {
+			var result string
+			result, err = requestWindowsRelayRecoveryAction(args[1], windowsRelayBeginSuccessorCapacityOpen, string(input))
+			if err == nil {
+				_, err = fmt.Fprintln(os.Stdout, result)
+			}
+		}
 	} else if len(args) == 2 && args[0] == "relay-capacity-cutover-status" {
 		var result string
 		result, err = requestWindowsRelayRecoveryAction(args[1], windowsRelayObserveCapacityCutover, "")

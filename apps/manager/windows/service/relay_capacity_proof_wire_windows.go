@@ -57,7 +57,8 @@ func windowsRelayCapacityProofResponseFields(value windowsRelayCapacityProofResp
 // cannot be retried with the same signed Server snapshot; the Server must
 // obtain a new one-use challenge and read its F/S/C again.
 func handleWindowsRelayNativeProof(ctx context.Context, session *windowsRelayCommunityAuthoritySession,
-	raw []byte, live func() bool, root string, owner *windows.SID, artifactSHA string) ([]byte, error) {
+	raw []byte, live func() bool, root string, owner *windows.SID, artifactSHA string,
+	active ...*windowsRelayPinnedCommunitySession) ([]byte, error) {
 	if ctx == nil || ctx.Err() != nil || session == nil || live == nil || !live() ||
 		owner == nil || !owner.IsValid() || len(raw) > windowsRelayFrameLimit || rejectDuplicateJSON(raw) != nil {
 		return nil, errWindowsRelayCapacityProofWire
@@ -110,7 +111,10 @@ func handleWindowsRelayNativeProof(ctx context.Context, session *windowsRelayCom
 	defer lease.close()
 	_, _, phase, ok := readWindowsRelayCapacitySchemaScope(root, owner, binding, runtime, artifactSHA)
 	if !ok || phase != "SCHEMA_CONFIRMED" {
-		return nil, errWindowsRelayCapacityProofWire
+		if len(active) != 1 || !windowsRelayCapacitySuccessorScopeLocked(lease, root, owner,
+			binding, runtime, artifactSHA, active[0], session) {
+			return nil, errWindowsRelayCapacityProofWire
+		}
 	}
 	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
 	identity, err := openWindowsRelayCapacityHostIdentity(control, binding.Project, owner)

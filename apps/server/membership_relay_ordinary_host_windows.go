@@ -504,10 +504,20 @@ func startWindowsOrdinaryRelayAuthorityObservationWithLifecycle(ctx context.Cont
 								}
 								log.Print("DM Relay Windows broker budget observation completed; Relay remains closed.")
 								if budgetPinned {
-									// A later process can report its pinned F/S/C to Host,
-									// but cannot reuse the first-generation resource offer.
-									// Restart owner recovery remains a separate gate.
-									log.Print("DM Relay broker budgets already pinned; managed owner recovery remains closed.")
+									// Established policy requires a distinct retired-predecessor
+									// permit, exact F renewal and new scoped resources.
+									if lifecycle == nil {
+										log.Print("DM Relay broker budgets already pinned; managed owner recovery remains closed.")
+									} else {
+										resources, stateBinding, err = restartWindowsCapacityManaged(checkCtx,
+											store, session, selected, root, roomDir)
+										if err != nil {
+											transitionStarted = true
+											schemaStage = "RESTART_CLOSED"
+											break
+										}
+										claimedResources = true
+									}
 								} else {
 									claimCtx, cancelClaim := context.WithTimeout(checkCtx, 30*time.Second)
 									resources, stateBinding, err = session.claimCapacityResources(claimCtx,

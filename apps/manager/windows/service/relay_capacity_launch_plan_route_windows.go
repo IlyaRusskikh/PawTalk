@@ -23,7 +23,8 @@ const windowsRelayCapacityPlanResponseDomain = "pawtalk/relay-capacity/windows-p
 // The plan is process-bound data, never a permit to create P or open Relay.
 // Caller runs on the exact native Community pipe, outside session.handle's lock.
 func handleWindowsRelayNativePlanCall(ctx context.Context, session *windowsRelayCommunityAuthoritySession,
-	request []byte, live func() bool, root string, owner *windows.SID, artifactSHA string) ([]byte, error) {
+	request []byte, live func() bool, root string, owner *windows.SID, artifactSHA string,
+	active ...*windowsRelayPinnedCommunitySession) ([]byte, error) {
 	if session != nil {
 		session.planRouteStage.Store(1)
 	}
@@ -64,8 +65,10 @@ func handleWindowsRelayNativePlanCall(ctx context.Context, session *windowsRelay
 	}
 	defer lease.close()
 	session.planRouteStage.Store(4)
-	_, _, phase, ok := readWindowsRelayCapacitySchemaScope(root, owner, binding, runtime, artifactSHA)
-	if !ok || phase != "SCHEMA_CONFIRMED" {
+	_, _, phase, firstScope := readWindowsRelayCapacitySchemaScope(root, owner, binding, runtime, artifactSHA)
+	if (!firstScope || phase != "SCHEMA_CONFIRMED") &&
+		(len(active) != 1 || !qualifyWindowsRelaySuccessorPlanScope(ctx, lease, active[0],
+			session, live, root, owner, binding, runtime, artifactSHA)) {
 		return nil, errWindowsRelayCapacityPlanRoute
 	}
 	session.planRouteStage.Store(5)
