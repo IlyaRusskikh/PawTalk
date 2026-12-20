@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"database/sql"
 	"encoding/hex"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -238,6 +239,9 @@ func (gate *relayAuthorityGate) change(ctx context.Context, operation string, mu
 	defer fence.Unlock()
 	_, observation, err := gate.observeCurrent(ctx)
 	if err != nil {
+		if gate.denyPolicy != nil {
+			return relayHostAuthorityHead{}, fmt.Errorf("v3 authority before mutation: %w", err)
+		}
 		return relayHostAuthorityHead{}, err
 	}
 	return gate.changeObserved(ctx, observation, operation, mutate)
@@ -278,6 +282,9 @@ func (gate *relayAuthorityGate) changeObservedWithDeny(ctx context.Context, obse
 	}
 	if (gate.transition == nil && gate.denyPolicy == nil) ||
 		!gate.runtime.matchesHostObservation(gate.project, predecessor, observation) {
+		if gate.denyPolicy != nil {
+			return relayHostAuthorityHead{}, fmt.Errorf("v3 authority after planning: %w", errRelayHostObservationDenied)
+		}
 		return relayHostAuthorityHead{}, errRelayHostObservationDenied
 	}
 
@@ -302,6 +309,9 @@ func (gate *relayAuthorityGate) changeObservedWithDeny(ctx context.Context, obse
 		return relayHostAuthorityHead{}, err
 	}
 	if !gate.runtime.matchesHostObservation(gate.project, predecessor, observation) {
+		if gate.denyPolicy != nil {
+			return relayHostAuthorityHead{}, fmt.Errorf("v3 authority after Host PREPARE: %w", errRelayHostObservationDenied)
+		}
 		return relayHostAuthorityHead{}, errRelayHostObservationDenied
 	}
 	if err := gate.authority.commitPrepared(ctx, predecessor, successor, mutate); err != nil {
