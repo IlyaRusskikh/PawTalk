@@ -38,6 +38,9 @@ func restartWindowsCapacityManaged(ctx context.Context, store *membershipStore,
 	}
 	permit, err := session.getRestartF(ctx, store)
 	if err != nil || permit == nil {
+		if err != nil {
+			return empty, "", fmt.Errorf("RESTART_F_PERMIT: %w", err)
+		}
 		return empty, "", fmt.Errorf("RESTART_F_PERMIT: %w", errRelayCapacityLifecycle)
 	}
 	if err := renewWindowsRelayCapacityCoverage(ctx, store, session, policy, permit); err != nil {

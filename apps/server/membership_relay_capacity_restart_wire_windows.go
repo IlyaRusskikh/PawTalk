@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strconv"
 )
 
@@ -114,15 +115,15 @@ func (session *relayWindowsOrdinaryAuthoritySession) getRestartF(ctx context.Con
 	}
 	observationNonce, err := session.observeCapacityNonceMode(ctx, store, true)
 	if err != nil {
-		return nil, errRelayCapacityLifecycle
+		return nil, fmt.Errorf("RESTART_F_OBSERVE: %w", errRelayCapacityLifecycle)
 	}
 	local, err := readRelayWindowsCapacityProofObservation(ctx, store, session.binding)
 	if err != nil {
-		return nil, errRelayCapacityLifecycle
+		return nil, fmt.Errorf("RESTART_F_LOCAL: %w", errRelayCapacityLifecycle)
 	}
 	f, cRevision, cDigest, sDigest, budgetDigest, ok := relayWindowsRestartLocalState(local, session.binding)
 	if !ok {
-		return nil, errRelayCapacityLifecycle
+		return nil, fmt.Errorf("RESTART_F_STATE: %w", errRelayCapacityLifecycle)
 	}
 	var nonce [32]byte
 	if _, err := rand.Read(nonce[:]); err != nil || nonce == [32]byte{} {
@@ -141,11 +142,11 @@ func (session *relayWindowsOrdinaryAuthoritySession) getRestartF(ctx context.Con
 	}
 	reply, err := session.client.exchangeFrame(ctx, wire)
 	if err != nil || ctx.Err() != nil || !session.client.discovery.current() {
-		return nil, errRelayCapacityLifecycle
+		return nil, fmt.Errorf("RESTART_F_HOST: %w", errRelayCapacityLifecycle)
 	}
 	response, ok := decodeRelayWindowsRestartFResponse(reply, request, session.secret)
 	if !ok {
-		return nil, errRelayCapacityLifecycle
+		return nil, fmt.Errorf("RESTART_F_RESPONSE: %w", errRelayCapacityLifecycle)
 	}
 	return &windowsRelayCapacityRestartPermit{phase: "INTENT", sourceF: f,
 		sourceCRevision: cRevision, sourceCDigest: cDigest,
