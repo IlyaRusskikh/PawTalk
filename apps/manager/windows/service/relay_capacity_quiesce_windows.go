@@ -175,6 +175,7 @@ func (owner *windowsRelayResidentOwner) handleLegacyCapacityQuiesce(ctx context.
 	}
 	defer dir.close()
 	owner.capacityQuiesceStage.Store(12)
+	owner.capacityMarkerStage.Store(0)
 	verifiedLive := func(raw []byte) bool {
 		rawDigest := sha256.Sum256(raw)
 		if !active.live() ||
@@ -210,7 +211,8 @@ func (owner *windowsRelayResidentOwner) handleLegacyCapacityQuiesce(ctx context.
 			active.markCutoverCommitted()
 		}
 	}()
-	if err := dir.prepareHostCutoverIntentForOwner(user.User.Sid, lineageOperation, verifiedLive); err != nil {
+	if err := dir.prepareHostCutoverIntentForOwnerWithStage(user.User.Sid, lineageOperation,
+		verifiedLive, owner.capacityMarkerStage.Store); err != nil {
 		return nil, errWindowsRelayCapacityQuiesce
 	}
 	owner.capacityQuiesceStage.Store(13)

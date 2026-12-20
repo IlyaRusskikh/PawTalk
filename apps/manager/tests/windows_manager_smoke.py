@@ -414,8 +414,12 @@ def native_capacity_cutover_qa(controller, archive_sha):
         state = json.loads(status.stdout)
         reason = state['reason']
         if state.get('quiesceFailure'):
+            control_root = root/'var/lib/pawtalk-manager'
+            artifacts = {name: (control_root/name).exists() for name in (
+                'relay-host-authority-cutover-v1.json', 'relay-floor-lineage.journal', 'relay-host-authority')}
             raise AssertionError(f'Installed Host quiesce was rejected: {state["quiesceFailure"]}; '
-                                 f'reason={reason}, native_pinned={state.get("nativePinned")!r}')
+                                 f'marker_stage={state.get("quiesceMarkerStage")!r}, '
+                                 f'artifacts={artifacts!r}, reason={reason}, native_pinned={state.get("nativePinned")!r}')
         if reason == 'COMMUNITY_RUNNING_RELAY_QUARANTINED' and state.get('nativePinned') is True:
             break
         assert reason not in ('RELAY_OLD_SERVER_STOP_UNVERIFIED', 'COMMUNITY_RESTART_UNVERIFIED'), reason

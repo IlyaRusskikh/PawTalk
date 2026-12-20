@@ -71,34 +71,51 @@ func (dir *windowsRelayFloorDirectory) requireHostCutoverIntent(owner *windows.S
 // An existing or partial marker is never overwritten with a new operation.
 func (dir *windowsRelayFloorDirectory) prepareHostCutoverIntentForOwner(owner *windows.SID,
 	operation string, verifyLive func([]byte) bool) error {
+	return dir.prepareHostCutoverIntentForOwnerWithStage(owner, operation, verifyLive, nil)
+}
+
+func (dir *windowsRelayFloorDirectory) prepareHostCutoverIntentForOwnerWithStage(owner *windows.SID,
+	operation string, verifyLive func([]byte) bool, stage func(uint32)) error {
+	mark := func(value uint32) {
+		if stage != nil {
+			stage(value)
+		}
+	}
+	mark(1)
 	if dir == nil || !dir.writable || dir.handle == 0 || dir.lock == 0 || dir.verify == nil ||
 		owner == nil || !owner.IsValid() || !windowsRelayFloorOperation.MatchString(operation) ||
 		verifyLive == nil || !dir.verify(dir.handle) {
 		return errWindowsRelayFloorKey
 	}
+	mark(2)
 	current, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil || !current.User.Sid.Equals(owner) {
 		return errWindowsRelayFloorKey
 	}
+	mark(3)
 	prior, err := dir.readCurrent()
 	if err != nil || !validWindowsRelayFloorBaseline(prior, operation) || !verifyLive(prior) {
 		return errWindowsRelayFloorKey
 	}
+	mark(4)
 	records, err := dir.readLineage()
 	if err != nil || records != nil {
 		return errWindowsRelayFloorKey
 	}
+	mark(5)
 	// A key directory is itself evidence of a prior cutover attempt. It cannot
 	// be treated as an empty installation if the intent went missing.
 	if _, err := os.Lstat(filepath.Join(dir.path, windowsRelayFloorKeyDirectory)); !errors.Is(err, os.ErrNotExist) {
 		return errWindowsRelayFloorKey
 	}
 	path := filepath.Join(dir.path, windowsRelayHostCutoverFilename)
+	mark(6)
 	if _, err := os.Lstat(path); err == nil {
 		return dir.requireHostCutoverIntent(owner, operation, prior)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return errWindowsRelayFloorKey
 	}
+	mark(7)
 	security, err := windows.SecurityDescriptorFromString("O:" + owner.String() +
 		"D:P(A;;GA;;;" + owner.String() + ")")
 	if err != nil {
@@ -106,11 +123,13 @@ func (dir *windowsRelayFloorDirectory) prepareHostCutoverIntentForOwner(owner *w
 	}
 	attributes := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
 		SecurityDescriptor: security}
+	mark(8)
 	handle, err := windows.CreateFile(wide(path), windows.GENERIC_READ|windows.GENERIC_WRITE|windows.READ_CONTROL,
 		0, &attributes, windows.CREATE_NEW, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_WRITE_THROUGH, 0)
 	if err != nil {
 		return errors.Join(errWindowsRelayFloorKey, err)
 	}
+	mark(9)
 	// Any failure after CREATE_NEW leaves a visible fence for manual recovery.
 	if _, exact := windowsRelayFinalLaunchPath(handle, path, false); !exact ||
 		!windowsRelayFloorKeySecurity(handle, owner, false) {
@@ -121,6 +140,7 @@ func (dir *windowsRelayFloorDirectory) prepareHostCutoverIntentForOwner(owner *w
 		windows.CloseHandle(handle)
 		return errors.Join(errWindowsRelayFloorKey, err)
 	}
+	mark(10)
 	encoded, err := json.Marshal(windowsRelayHostCutoverIntent{Schema: 1, Phase: "PREPARED",
 		Operation: operation, Floor: windowsRelayFloorDigest(prior)})
 	if err != nil || len(encoded) > 512 {
@@ -128,6 +148,7 @@ func (dir *windowsRelayFloorDirectory) prepareHostCutoverIntentForOwner(owner *w
 		return errWindowsRelayFloorKey
 	}
 	file := os.NewFile(uintptr(handle), path)
+	mark(11)
 	count, writeErr := file.Write(encoded)
 	if writeErr == nil && count == len(encoded) {
 		writeErr = file.Sync()
@@ -136,9 +157,11 @@ func (dir *windowsRelayFloorDirectory) prepareHostCutoverIntentForOwner(owner *w
 	if writeErr != nil || closeErr != nil || count != len(encoded) {
 		return errors.Join(errWindowsRelayFloorKey, writeErr, closeErr)
 	}
+	mark(12)
 	if err := windows.FlushFileBuffers(dir.handle); err != nil {
 		return errors.Join(errWindowsRelayFloorKey, err)
 	}
+	mark(13)
 	if !verifyLive(prior) || dir.requireHostCutoverIntent(owner, operation, prior) != nil {
 		return errWindowsRelayFloorKey
 	}

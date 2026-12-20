@@ -149,6 +149,13 @@ func TestWindowsRelayNativeGenesisBaselineIsNarrow(t *testing.T) {
 	}
 }
 
+func TestWindowsRelayPromotedDenyPolicyFloorIsCutoverBaseline(t *testing.T) {
+	valid := strings.Replace(string(testWindowsFloorRaw()), `"minimumProtocol":2`, `"minimumProtocol":3`, 1)
+	if !validWindowsRelayFloorBaseline([]byte(valid), testWindowsFloorOperation) {
+		t.Fatal("clean v3 floor denied as a native cutover baseline")
+	}
+}
+
 func TestWindowsRelayNativeObservationRequiresCommittedCleanHead(t *testing.T) {
 	before := testWindowsFloorRaw()
 	floor, err := relayfloor.Decode(before)
