@@ -45,7 +45,7 @@ func restartWindowsCapacityManaged(ctx context.Context, store *membershipStore,
 	}
 	if err := renewWindowsRelayCapacityCoverage(ctx, store, session, policy, permit); err != nil {
 		// A failed F commit can be ambiguous. Never retry the mutation blindly.
-		return empty, "", fmt.Errorf("RESTART_F_COVERAGE: %w", errRelayCapacityLifecycle)
+		return empty, "", fmt.Errorf("RESTART_F_COVERAGE: %w", err)
 	}
 	if err := session.confirmRestartF(ctx, store, permit); err != nil || permit.phase != "CLOSED" ||
 		!validHexID(permit.restartClosedDigest, 64) {
