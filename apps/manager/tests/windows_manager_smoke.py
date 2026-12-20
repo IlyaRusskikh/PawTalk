@@ -698,7 +698,15 @@ def native_capacity_cutover_qa(controller, archive_sha):
             break
         time.sleep(1)
     else:
-        raise AssertionError('Installed Relay never reached first verified OPEN')
+        observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                  capture_output=True, timeout=20)
+        state = json.loads(observed.stdout) if observed.returncode == 0 else {}
+        server_log = root/'var/log/pawtalk/server.log'
+        recent = server_log.read_text(encoding='utf-8', errors='replace')[-65536:] if server_log.is_file() else ''
+        relay_lines = [line.strip()[-300:] for line in recent.splitlines() if 'DM Relay' in line][-16:]
+        raise AssertionError('Installed Relay never reached first verified OPEN: '
+                             f'host={state!r}, host_status_code={observed.returncode}, '
+                             f'host_status_error={observed.stderr[:256]!r}, server_lines={relay_lines!r}')
     with closing(http.client.HTTPSConnection('127.0.0.1', int(controller.config()['PAWTALK_PORT']),
                                              context=context, timeout=10)) as connection:
         connection.request('GET', '/api/dm/v1/capabilities')
