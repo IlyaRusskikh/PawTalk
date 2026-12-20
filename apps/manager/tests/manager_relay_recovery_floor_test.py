@@ -589,7 +589,11 @@ class RecoveryFloorTests(unittest.TestCase):
                     source, output = BytesIO(), BytesIO()
                     relay_host_worker._write_frame(source, json.dumps(request).encode())
                     source.seek(0)
-                    with self.assertRaisesRegex(ValueError, 'requires the negotiated deny policy bridge'):
+                    # The current closed-launch path checks the protected deny
+                    # policy key before rejecting the legacy plan. Both
+                    # failures must precede executable qualification.
+                    with self.assertRaisesRegex(ValueError,
+                            'Relay deny policy startup key is missing|requires the negotiated deny policy bridge'):
                         relay_host_worker._inspect_plan(source, output)
                     self.assertEqual(output.getvalue(), b'')
             qualify.assert_not_called()

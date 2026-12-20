@@ -42,24 +42,50 @@ func parseWindowsRelayCapacityFirstPolicyCommand(raw string) (windowsRelayCapaci
 
 func windowsRelayCapacityEmptyWitnessMatches(expected windowsRelayFreshPinnedObservation,
 	current *windowsRelayCapacitySignedSnapshot, policy *windowsRelayCapacityPolicySnapshot) bool {
+	return windowsRelayCapacityEmptyWitnessFailure(expected, current, policy) == 0
+}
+
+func windowsRelayCapacityEmptyWitnessFailure(expected windowsRelayFreshPinnedObservation,
+	current *windowsRelayCapacitySignedSnapshot, policy *windowsRelayCapacityPolicySnapshot) uint32 {
 	now := time.Now()
-	if expected.snapshot == nil || current == nil ||
-		current.sequence < expected.snapshot.sequence || current.seenAt.Before(expected.snapshot.seenAt) ||
-		current.f != expected.snapshot.f || current.f.state != "EMPTY" ||
-		now.Before(current.seenAt) || now.Sub(current.seenAt) > 5*time.Second {
-		return false
+	if expected.snapshot == nil || current == nil {
+		return 1
+	}
+	if current.sequence < expected.snapshot.sequence || current.seenAt.Before(expected.snapshot.seenAt) {
+		return 2
+	}
+	if current.f != expected.snapshot.f || current.f.state != "EMPTY" {
+		return 3
+	}
+	if now.Before(current.seenAt) || now.Sub(current.seenAt) > 5*time.Second {
+		return 4
 	}
 	if expected.policy == nil {
-		return policy == nil
+		if policy != nil {
+			return 5
+		}
+		return 0
 	}
 	// The managed Server refreshes its policy proof before each signed F
 	// observation. Its next proof may arrive while the operator waits for the
 	// Host lock, so the current proof can be newer than the last observation.
 	// The exact F and policy digest must still match and both remain fresh.
-	return policy != nil && policy.f == expected.policy.f && policy.f == current.f &&
-		policy.policyDigest == expected.policy.policyDigest &&
-		!policy.seenAt.Before(expected.policy.seenAt) &&
-		!now.Before(policy.seenAt) && now.Sub(policy.seenAt) <= 5*time.Second
+	if policy == nil {
+		return 6
+	}
+	if policy.f != expected.policy.f || policy.f != current.f {
+		return 7
+	}
+	if policy.policyDigest != expected.policy.policyDigest {
+		return 8
+	}
+	if policy.seenAt.Before(expected.policy.seenAt) {
+		return 9
+	}
+	if now.Before(policy.seenAt) || now.Sub(policy.seenAt) > 5*time.Second {
+		return 10
+	}
+	return 0
 }
 
 // An elevated operator action has two durable phases. The first call writes
@@ -110,10 +136,18 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 	}
 	defer lease.close()
 	owner.capacityFirstPolicyStage.Store(6)
-	if !authorizedOperator() || ctx.Err() != nil || owner.life.Err() != nil ||
-		owner.communityCurrent.Load() != active || !active.live() ||
-		!windowsRelayCapacityEmptyWitnessMatches(fresh, active.session.capacitySnapshot.Load(),
-			active.session.policySnapshot.Load()) {
+	if !authorizedOperator() || ctx.Err() != nil || owner.life.Err() != nil {
+		owner.capacityFirstPolicyStage.Store(601)
+		return nil, errWindowsRelayCapacityFirstPolicy
+	}
+	if owner.communityCurrent.Load() != active || !active.live() {
+		owner.capacityFirstPolicyStage.Store(602)
+		return nil, errWindowsRelayCapacityFirstPolicy
+	}
+	// Expose only a bounded reason code; never publish the protected proof.
+	if reason := windowsRelayCapacityEmptyWitnessFailure(fresh, active.session.capacitySnapshot.Load(),
+		active.session.policySnapshot.Load()); reason != 0 {
+		owner.capacityFirstPolicyStage.Store(610 + reason)
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
 	owner.capacityFirstPolicyStage.Store(7)
