@@ -627,6 +627,19 @@ def native_capacity_cutover_qa(controller, archive_sha):
                               'generation': generation}, separators=(',', ':')).encode('ascii')
     first = subprocess.run(command+['relay-capacity-commit-first-policy-native', str(root)],
                            input=policy_wire, capture_output=True, timeout=60)
+    if first.returncode != 0:
+        observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                  capture_output=True, timeout=20)
+        state = json.loads(observed.stdout) if observed.returncode == 0 else {}
+        manager = control('status-manager', root)
+        server_log = root/'var/log/pawtalk/server.log'
+        recent = server_log.read_text(encoding='utf-8', errors='replace')[-32768:] if server_log.is_file() else ''
+        relay_lines = [line.strip()[-300:] for line in recent.splitlines() if 'DM Relay' in line][-8:]
+        raise AssertionError('Installed first DRAIN intent failed: '
+                             f'command={first.stderr[:512]!r}, host={state!r}, '
+                             f'host_status_code={observed.returncode}, host_status_error={observed.stderr[:256]!r}, '
+                             f'manager_status_code={manager.returncode}, manager_status={manager.stdout[:256]!r}, '
+                             f'server_lines={relay_lines!r}')
     assert first.returncode == 0 and json.loads(first.stdout)['phase'] == 'WAIT_DRAINED', \
         f'Installed first DRAIN intent failed: {first.stderr[:512]!r}'
     assert_relay_closed()

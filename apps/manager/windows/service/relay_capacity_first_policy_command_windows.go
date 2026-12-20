@@ -69,23 +69,27 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 		authorizedOperator == nil || !authorizedOperator() {
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
+	owner.capacityFirstPolicyStage.Store(2)
 	active := owner.communityCurrent.Load()
 	if active == nil || active.session == nil || !active.plan.native || !active.live() ||
 		active.plan.binding.Project != command.Project || active.plan.binding.RelayID != command.RelayID ||
 		active.plan.binding.Generation != command.Generation {
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
+	owner.capacityFirstPolicyStage.Store(3)
 	current, err := owner.inspectInstalledPlan(ctx)
 	if err != nil || !windowsRelayCapacitySameNativePlan(active.plan, current) ||
 		owner.communityCurrent.Load() != active || !active.live() {
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
+	owner.capacityFirstPolicyStage.Store(4)
 	current.binding.RuntimeID = active.plan.binding.RuntimeID
 	// Never wait for Server IPC while the Host operation lock is held.
 	fresh, err := owner.awaitFreshPinnedCapacityObservationState(ctx, current.binding, true, "EMPTY")
 	if err != nil || fresh.active != active || fresh.snapshot == nil {
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
+	owner.capacityFirstPolicyStage.Store(5)
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil || !user.User.Sid.IsValid() {
 		return nil, errWindowsRelayCapacityFirstPolicy
@@ -95,12 +99,14 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
 	defer lease.close()
+	owner.capacityFirstPolicyStage.Store(6)
 	if !authorizedOperator() || ctx.Err() != nil || owner.life.Err() != nil ||
 		owner.communityCurrent.Load() != active || !active.live() ||
 		!windowsRelayCapacityEmptyWitnessMatches(fresh, active.session.capacitySnapshot.Load(),
 			active.session.policySnapshot.Load()) {
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
+	owner.capacityFirstPolicyStage.Store(7)
 	runtime := active.session.runtimeID
 	artifact := windowsRelayInstalledArtifactDigest(current.imageSHA256)
 	schema, _, schemaPhase, ok := readWindowsRelayCapacitySchemaScope(owner.root, user.User.Sid,
@@ -108,10 +114,12 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 	if !ok || schemaPhase != "SCHEMA_CONFIRMED" {
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
+	owner.capacityFirstPolicyStage.Store(8)
 	identity, err := openWindowsRelayCapacityHostIdentity(lease.control, command.Project, user.User.Sid)
 	if err != nil {
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
+	owner.capacityFirstPolicyStage.Store(9)
 	selected, err := readWindowsRelayCapacitySelectedPlan(lease.control, user.User.Sid,
 		command.RelayID, command.Generation)
 	if err != nil {
@@ -135,6 +143,7 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 		!validWindowsRelayCapacityBrokerBudgets(observed.BrokerBudgets) {
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
+	owner.capacityFirstPolicyStage.Store(10)
 	active.session.mu.Lock()
 	resourceSecret := active.session.secret
 	resourceRuntime := active.session.runtimeID
@@ -158,6 +167,7 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 		resourceSessionNonce, resourcePlanDigest, fresh.snapshot.f, active.process.serverPID) {
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
+	owner.capacityFirstPolicyStage.Store(11)
 	policy, err := openWindowsRelayCapacityPolicyJournal(lease.control, user.User.Sid)
 	if err != nil {
 		return nil, errWindowsRelayCapacityFirstPolicy
@@ -181,6 +191,7 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 		view.floor.MinimumProtocol < 2 {
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
+	owner.capacityFirstPolicyStage.Store(12)
 	journal, err := openWindowsRelayCapacityCommandJournal(lease.control, identity, user.User.Sid)
 	if err != nil {
 		state, _, stateErr := policy.storageState()
@@ -197,6 +208,7 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 	if err != nil {
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
+	owner.capacityFirstPolicyStage.Store(13)
 	active.session.mu.Lock()
 	secret := active.session.secret
 	issued := active.session.issued && active.session.genesis == ""
@@ -205,6 +217,7 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 	if !issued || secret == [32]byte{} {
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
+	owner.capacityFirstPolicyStage.Store(14)
 	mac := hmac.New(sha256.New, secret[:])
 	_, _ = mac.Write([]byte(windowsRelayCapacityPlanSessionDomain))
 	_, _ = mac.Write([]byte(runtime))
@@ -222,6 +235,7 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 	}
 	var planned map[string]any
 	if len(records) == 0 {
+		owner.capacityFirstPolicyStage.Store(15)
 		var operation [32]byte
 		if _, err := rand.Read(operation[:]); err != nil || operation == [32]byte{} {
 			return nil, errWindowsRelayCapacityFirstPolicy
@@ -241,6 +255,7 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 		if !stillCurrent() || !windowsRelayCapacityCommandCurrentF(owner.root, lease.control, command.Project, planned) {
 			return nil, errWindowsRelayCapacityFirstPolicy
 		}
+		owner.capacityFirstPolicyStage.Store(16)
 		_, err = journal.appendLocked(lease, "DRAIN_INTENT", planned, "0", windowsRelayCapacityZeroDigest,
 			func(_ map[string]any, revision, digest string) bool {
 				return revision == "0" && digest == windowsRelayCapacityZeroDigest && stillCurrent()
@@ -251,6 +266,7 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 		if err != nil {
 			return nil, errWindowsRelayCapacityFirstPolicy
 		}
+		owner.capacityFirstPolicyStage.Store(17)
 		return json.Marshal(map[string]string{"phase": "WAIT_DRAINED", "operationID": operationID})
 	}
 	last := records[len(records)-1]

@@ -37,26 +37,28 @@ const (
 var errWindowsRelayResidentOccupied = errors.New("Windows Relay resident Manager already owns an unreconciled run")
 
 type windowsRelayResidentOwner struct {
-	root                   string
-	life                   context.Context
-	mu                     sync.Mutex
-	closing                bool
-	run                    *windowsRelayResidentRun
-	community              *windowsRelayPinnedCommunitySession
-	communityCurrent       atomic.Pointer[windowsRelayPinnedCommunitySession]
-	communityPinStage      atomic.Uint32
-	communityPinLastFailed atomic.Uint32
-	capacityPrepareStage   atomic.Uint32
-	capacityPrepareFailed  atomic.Uint32
-	capacityContinueStage  atomic.Uint32
-	capacityContinueFailed atomic.Uint32
-	capacityContinueProof  atomic.Uint32
-	capacitySelectStage    atomic.Uint32
-	capacitySelectFailed   atomic.Uint32
-	capacityQuiesceStage   atomic.Uint32
-	capacityQuiesceFailed  atomic.Uint32
-	capacityMarkerStage    atomic.Uint32
-	capacityCutoverStatus  atomic.Uint32
+	root                      string
+	life                      context.Context
+	mu                        sync.Mutex
+	closing                   bool
+	run                       *windowsRelayResidentRun
+	community                 *windowsRelayPinnedCommunitySession
+	communityCurrent          atomic.Pointer[windowsRelayPinnedCommunitySession]
+	communityPinStage         atomic.Uint32
+	communityPinLastFailed    atomic.Uint32
+	capacityPrepareStage      atomic.Uint32
+	capacityPrepareFailed     atomic.Uint32
+	capacityContinueStage     atomic.Uint32
+	capacityContinueFailed    atomic.Uint32
+	capacityContinueProof     atomic.Uint32
+	capacitySelectStage       atomic.Uint32
+	capacitySelectFailed      atomic.Uint32
+	capacityFirstPolicyStage  atomic.Uint32
+	capacityFirstPolicyFailed atomic.Uint32
+	capacityQuiesceStage      atomic.Uint32
+	capacityQuiesceFailed     atomic.Uint32
+	capacityMarkerStage       atomic.Uint32
+	capacityCutoverStatus     atomic.Uint32
 }
 
 type windowsRelayResidentRun struct {
