@@ -19,11 +19,12 @@ import (
 )
 
 type relayWindowsOrdinaryAuthoritySession struct {
-	client  *relayWindowsCapacityClient
-	binding relayHostBinding
-	genesis string
-	native  bool
-	secret  [32]byte
+	client      *relayWindowsCapacityClient
+	binding     relayHostBinding
+	genesis     string
+	native      bool
+	secret      [32]byte
+	policyProof relayDenyPolicyCapability
 }
 
 type relayWindowsOrdinaryBootstrap struct {
@@ -66,6 +67,7 @@ func decodeRelayWindowsOrdinaryBootstrap(reply []byte, runtimeID string) (relayW
 func (session *relayWindowsOrdinaryAuthoritySession) close() {
 	if session != nil {
 		clear(session.secret[:])
+		session.policyProof = relayDenyPolicyCapability{}
 		session.client.close()
 	}
 }
@@ -170,7 +172,14 @@ func (session *relayWindowsOrdinaryAuthoritySession) verifyOrdinaryDenyPolicy(ct
 		!capability.observation.matches(session.binding, authority.scope, current, time.Now()) {
 		return errRelayDenyPolicyWire
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// This proof is bound to the exact Host session, F and short deadline.
+	// Cutover can reuse it while fresh; Host independently verifies current
+	// policy and F before writing the negative legacy marker.
+	session.policyProof = capability
+	return nil
 }
 
 const relayWindowsCapacityObservationDomain = "pawtalk/windows/ordinary-capacity-observation/v1\x00"

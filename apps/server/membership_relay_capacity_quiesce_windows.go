@@ -178,8 +178,15 @@ func (session *relayWindowsOrdinaryAuthoritySession) quiesceCapacityCutoverWithE
 		return nil, err
 	}
 	if protocol3 {
-		capability, capErr := queryRelayDenyPolicyCapability(callCtx, session.binding, f, session.secret,
-			time.Now, exchange)
+		scope := relaypolicy.FriendCodeScope{RelayID: session.binding.RelayID,
+			GenerationID: session.binding.Generation}
+		capability := session.policyProof
+		var capErr error
+		if !capability.Available || capability.PolicyDigest != policyDigest ||
+			!capability.observation.matches(session.binding, scope, f, time.Now()) {
+			capability, capErr = queryRelayDenyPolicyCapability(callCtx, session.binding, f, session.secret,
+				time.Now, exchange)
+		}
 		if capErr != nil {
 			lease.releaseAfterShutdownOrAbort()
 			return nil, fmt.Errorf("%w: cutover capability exchange: %v", errRelayDenyPolicyWire, capErr)

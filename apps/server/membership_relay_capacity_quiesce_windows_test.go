@@ -72,6 +72,64 @@ func TestWindowsCapacityQuiesceV3ChecksCurrentPolicyDigest(t *testing.T) {
 	lease.releaseAfterShutdownOrAbort()
 }
 
+func TestWindowsCapacityQuiesceReusesOnlyFreshExactV3Proof(t *testing.T) {
+	for _, variant := range []string{"exact", "wrong digest", "expired"} {
+		t.Run(variant, func(t *testing.T) {
+			store, session, signal := testWindowsQuiesceSession(t)
+			f, digest, err := session.readQuiesceSnapshot(t.Context(), store, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			proof := verifiedRelayHostObservation{binding: session.binding, head: f,
+				issuedAtMS:  now.Add(-time.Second).UnixMilli(),
+				expiresAtMS: now.Add(4 * time.Second).UnixMilli(), deadline: now.Add(4 * time.Second)}
+			if variant == "expired" {
+				proof.deadline = now.Add(-time.Second)
+			}
+			if variant == "wrong digest" {
+				session.policyProof.PolicyDigest = strings.Repeat("f", 64)
+			} else {
+				session.policyProof.PolicyDigest = digest
+			}
+			session.policyProof.Available = true
+			session.policyProof.observation = proof
+			called := 0
+			exchange := func(_ context.Context, wire []byte) ([]byte, error) {
+				called++
+				var envelope struct {
+					Operation string                             `json:"operation"`
+					Request   relayWindowsCapacityQuiesceRequest `json:"request"`
+				}
+				if json.Unmarshal(wire, &envelope) != nil || envelope.Operation != "capacity-quiesce" {
+					return nil, errRelayDenyPolicyWire
+				}
+				if envelope.Request.PolicyDigest != digest {
+					t.Fatal("quiesce sent a foreign policy digest")
+				}
+				return json.Marshal(struct {
+					Operation    string `json:"operation"`
+					Nonce        string `json:"nonce"`
+					IntentDigest string `json:"intentDigest"`
+					MAC          string `json:"mac"`
+				}{"capacity-quiesced", envelope.Request.Nonce, envelope.Request.IntentDigest,
+					relayWindowsSchemaMAC(session.secret, relayWindowsCapacityQuiesceResponseDomain,
+						append(envelope.Request.fields(), "QUIESCED")...)})
+			}
+			lease, err := session.quiesceCapacityCutoverWithExchange(t.Context(), store, signal,
+				true, signal.runtimeID, exchange)
+			if variant == "exact" {
+				if err != nil || lease == nil || called != 1 {
+					t.Fatalf("fresh exact proof rejected: lease=%v calls=%d err=%v", lease, called, err)
+				}
+				lease.releaseAfterShutdownOrAbort()
+			} else if lease != nil || !errors.Is(err, errRelayDenyPolicyWire) || called != 1 {
+				t.Fatalf("foreign or expired proof reused: lease=%v calls=%d err=%v", lease, called, err)
+			}
+		})
+	}
+}
+
 func testWindowsQuiesceSession(t *testing.T) (*membershipStore, *relayWindowsOrdinaryAuthoritySession,
 	*relayWindowsCapacityCutoverSignal) {
 	t.Helper()
