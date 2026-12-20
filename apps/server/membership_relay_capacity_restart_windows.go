@@ -78,6 +78,8 @@ type windowsRelayCapacityAuthorityTransport struct {
 	session *relayWindowsOrdinaryAuthoritySession
 }
 
+var _ relayDenyPolicyRuntimeTransport = windowsRelayCapacityAuthorityTransport{}
+
 func (t windowsRelayCapacityAuthorityTransport) observe(ctx context.Context,
 	r relayHostObservationRequest) (relayHostObservationResponse, error) {
 	return t.session.exchange(ctx, "observe", r)
@@ -89,6 +91,11 @@ func (t windowsRelayCapacityAuthorityTransport) genesis(ctx context.Context,
 func (t windowsRelayCapacityAuthorityTransport) transition(ctx context.Context,
 	r relayHostTransitionRequest) (relayHostObservationResponse, error) {
 	return t.session.exchange(ctx, "transition", r)
+}
+
+func (t windowsRelayCapacityAuthorityTransport) exchangeDenyPolicy(ctx context.Context,
+	request []byte) ([]byte, error) {
+	return t.session.exchangeDenyPolicy(ctx, request)
 }
 
 // The successor has no Relay owner. It may advance F exactly once only after
