@@ -769,9 +769,19 @@ def native_capacity_cutover_qa(controller, archive_sha):
             assert community_status('/rtc/') == 200
             assert_relay_closed()
             if successor.returncode != 0:
-                assert time.monotonic() < deadline, (
-                    f'Installed successor P2 rejected (RESTART_CLOSED, fresh resource claim or '
-                    f'Host ancestry unavailable): {successor.stderr[:512]!r}')
+                if time.monotonic() >= deadline:
+                    observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                              capture_output=True, timeout=20)
+                    status = json.loads(observed.stdout) if observed.returncode == 0 else {}
+                    manager = control('status-manager', root)
+                    server_log = root/'var/log/pawtalk/server.log'
+                    recent = server_log.read_text(encoding='utf-8', errors='replace')[-65536:] \
+                        if server_log.is_file() else ''
+                    events = [line.strip()[-360:] for line in recent.splitlines()
+                              if 'DM Relay' in line][-16:]
+                    raise AssertionError('Installed successor P2 rejected: '
+                                         f'host={status!r}; manager_status={manager.returncode}; '
+                                         f'server_events={events!r}; command={successor.stderr[:512]!r}')
                 time.sleep(1)
                 continue
             phase = json.loads(successor.stdout)['phase']
