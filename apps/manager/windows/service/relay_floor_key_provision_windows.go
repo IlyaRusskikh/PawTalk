@@ -94,9 +94,18 @@ func (dir *windowsRelayFloorDirectory) prepareHostCutoverIntentForOwnerWithStage
 	}
 	mark(3)
 	prior, err := dir.readCurrent()
-	if err != nil || !validWindowsRelayFloorBaseline(prior, operation) || !verifyLive(prior) {
+	if err != nil {
 		return errWindowsRelayFloorKey
 	}
+	mark(31)
+	if !validWindowsRelayFloorBaseline(prior, operation) {
+		return errWindowsRelayFloorKey
+	}
+	mark(32)
+	if !verifyLive(prior) {
+		return errWindowsRelayFloorKey
+	}
+	mark(33)
 	mark(4)
 	records, err := dir.readLineage()
 	if err != nil || records != nil {
