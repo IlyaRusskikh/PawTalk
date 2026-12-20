@@ -50,6 +50,19 @@ func verifyWindowsRelayCapacityNativeReboundHeld(lease *windowsRelayHostOperatio
 	root string, active *windowsRelayPinnedCommunitySession,
 	snapshot *windowsRelayCapacitySignedSnapshot, policy *windowsRelayCapacityPolicySnapshot,
 	prior windowsRelayCapacityOperatorIntent) bool {
+	return verifyWindowsRelayCapacityNativeReboundHeldWithStage(lease, root, active, snapshot, policy, prior, nil)
+}
+
+func verifyWindowsRelayCapacityNativeReboundHeldWithStage(lease *windowsRelayHostOperationLease,
+	root string, active *windowsRelayPinnedCommunitySession,
+	snapshot *windowsRelayCapacitySignedSnapshot, policy *windowsRelayCapacityPolicySnapshot,
+	prior windowsRelayCapacityOperatorIntent, stage func(uint32)) bool {
+	mark := func(value uint32) {
+		if stage != nil {
+			stage(value)
+		}
+	}
+	mark(1)
 	if lease == nil || lease.file == 0 || active == nil || snapshot == nil ||
 		active.session == nil || !active.plan.native || !active.live() ||
 		snapshot.f.state != "ABSENT" || snapshot.f.revision != prior.Activation.FRevision ||
@@ -59,15 +72,18 @@ func verifyWindowsRelayCapacityNativeReboundHeld(lease *windowsRelayHostOperatio
 		time.Since(snapshot.seenAt) < 0 || time.Since(snapshot.seenAt) > 5*time.Second {
 		return false
 	}
+	mark(2)
 	dir, err := openWindowsRelayFloorDirectoryReadOnly(lease.control, windowsRelayFloorControlSecurity)
 	if err != nil {
 		return false
 	}
 	defer dir.close()
+	mark(3)
 	floorSnapshot, err := dir.readHostVerifiedSnapshot(root)
 	if err != nil {
 		return false
 	}
+	mark(4)
 	view, err := qualifyWindowsRelayNativeFloorSnapshot(floorSnapshot)
 	if err != nil || view.floor.Project != prior.Activation.Project ||
 		view.floor.Authority.RelayID != prior.Activation.RelayID ||
@@ -80,6 +96,7 @@ func verifyWindowsRelayCapacityNativeReboundHeld(lease *windowsRelayHostOperatio
 		(view.floor.MinimumProtocol != 2 && view.floor.MinimumProtocol != 3) {
 		return false
 	}
+	mark(5)
 	if view.floor.MinimumProtocol == 3 {
 		if policy == nil || active.session.policySnapshot.Load() != policy ||
 			policy.f.revision != snapshot.f.revision || policy.f.operation != snapshot.f.operation ||
@@ -87,6 +104,7 @@ func verifyWindowsRelayCapacityNativeReboundHeld(lease *windowsRelayHostOperatio
 			time.Since(policy.seenAt) > 5*time.Second {
 			return false
 		}
+		mark(6)
 		digest, err := readWindowsRelayCapacityDenyPolicyDigestHeld(lease,
 			prior.Activation.Project, prior.Activation.RelayID, prior.Activation.Generation, snapshot.f)
 		if err != nil || digest != policy.policyDigest {
@@ -95,7 +113,12 @@ func verifyWindowsRelayCapacityNativeReboundHeld(lease *windowsRelayHostOperatio
 	} else if policy != nil {
 		return false
 	}
-	return active.live() && active.session.capacitySnapshot.Load() == snapshot
+	mark(7)
+	if !active.live() || active.session.capacitySnapshot.Load() != snapshot {
+		return false
+	}
+	mark(8)
+	return true
 }
 
 // Explicit elevated continuation only. This creates RUNTIME_REBOUND and the
@@ -166,6 +189,7 @@ func (owner *windowsRelayResidentOwner) continueCapacityNative(ctx context.Conte
 	}
 	defer lease.close()
 	owner.capacityContinueStage.Store(9)
+	owner.capacityContinueProof.Store(0)
 	requested := prior.Activation
 	requested.RuntimeID = active.session.runtimeID
 	verified := func(record windowsRelayCapacityRuntimeRebound) bool {
@@ -174,7 +198,8 @@ func (owner *windowsRelayResidentOwner) continueCapacityNative(ctx context.Conte
 			record.Activation.RuntimeID == active.session.runtimeID &&
 			owner.communityCurrent.Load() == active && ctx.Err() == nil && owner.life.Err() == nil &&
 			windowsRelayCapacitySameNativePlan(active.plan, current) &&
-			verifyWindowsRelayCapacityNativeReboundHeld(lease, owner.root, active, fresh.snapshot, fresh.policy, prior)
+			verifyWindowsRelayCapacityNativeReboundHeldWithStage(lease, owner.root, active,
+				fresh.snapshot, fresh.policy, prior, owner.capacityContinueProof.Store)
 	}
 	permit, err := prepareWindowsRelayCapacityRuntimeReboundForOwner(lease, user.User.Sid, requested,
 		windowsRelayInstalledArtifactDigest(current.imageSHA256),

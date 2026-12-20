@@ -470,9 +470,18 @@ def native_capacity_cutover_qa(controller, archive_sha):
         observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
                                   capture_output=True, timeout=20)
         state = json.loads(observed.stdout) if observed.returncode == 0 else {}
+        control_root = root/'var/lib/pawtalk-manager'
+        artifacts = {name: (control_root/name).exists() for name in (
+            'relay-capacity-first-intent.v1.json', 'relay-capacity-runtime-rebound.v1.json',
+            'relay-capacity.key', 'relay-capacity-policy.journal')}
+        server_log = root/'var/log/pawtalk/server.log'
+        recent = server_log.read_text(encoding='utf-8', errors='replace')[-65536:] if server_log.is_file() else ''
+        last_relay_lines = [line[-300:] for line in recent.splitlines() if 'DM Relay' in line][-8:]
         raise AssertionError('Installed native rebound was rejected: '
                              f'reason={state.get("reason")!r}, last_failure={state.get("lastFailure")!r}, '
-                             f'native_pinned={state.get("nativePinned")!r}, stderr={continued.stderr[:256]!r}')
+                             f'proof_stage={state.get("continueProofStage")!r}, artifacts={artifacts!r}, '
+                             f'native_pinned={state.get("nativePinned")!r}, '
+                             f'server_lines={last_relay_lines!r}, stderr={continued.stderr[:256]!r}')
     assert json.loads(continued.stdout)['phase'] == 'RUNTIME_REBOUND'
     database = controller.runtime.data(controller.state())/'membership-v2.sqlite'
     deadline = time.monotonic()+60
