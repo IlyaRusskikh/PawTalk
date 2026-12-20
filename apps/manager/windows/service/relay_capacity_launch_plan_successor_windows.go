@@ -56,10 +56,18 @@ func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRe
 	retired, command, preRestart := windowsRelaySuccessorPlanRetiredCommand(records)
 	closed, closedRetired, postRestart := windowsRelaySuccessorPlanClosedCommand(records)
 	if !preRestart && !postRestart {
+		session.planRouteStage.Store(440)
 		return false
 	}
-	if preRestart && (!windowsRelayCapacityOldEpochExited(retired) || !journal.policyMatches(command)) {
-		return false
+	if preRestart {
+		if !windowsRelayCapacityOldEpochExited(retired) {
+			session.planRouteStage.Store(441)
+			return false
+		}
+		if !journal.policyMatches(command) {
+			session.planRouteStage.Store(442)
+			return false
+		}
 	}
 	session.planRouteStage.Store(45)
 	epoch, err := windowsRelayCapacityPinnedProcessEpoch(active)
