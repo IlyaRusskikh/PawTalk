@@ -116,6 +116,7 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyTransition
 		floor.Authority.Committed != predecessor {
 		return nil, errWindowsRelayCapacityDenyPolicy
 	}
+	session.denyTransitionStage.Store(stage*10 + 31)
 	document, err := readWindowsRelayDenyPolicyDocument(lease, request.Project, request.RelayID, request.Generation)
 	if err != nil {
 		return nil, err

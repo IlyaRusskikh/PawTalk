@@ -24,14 +24,32 @@ type windowsRelayDenyPolicyDocument struct {
 }
 
 func readWindowsRelayDenyPolicyDocument(lease *windowsRelayHostOperationLease,
-	project, relayID, generation string) (_ windowsRelayDenyPolicyDocument, err error) {
-	var denied windowsRelayDenyPolicyDocument
+	project, relayID, generation string) (windowsRelayDenyPolicyDocument, error) {
 	if lease == nil || lease.file == 0 {
-		return denied, errWindowsRelayCapacityDenyPolicy
+		return windowsRelayDenyPolicyDocument{}, errWindowsRelayCapacityDenyPolicy
 	}
 	keyRaw, err := readWindowsRelayPlanFile(filepath.Join(lease.control, "relay-deny-policy-key-v1"),
 		64, windowsRelayFloorControlSecurity)
-	if err != nil || !windowsRelayLaunchHex(string(keyRaw), 64) {
+	if err != nil {
+		return windowsRelayDenyPolicyDocument{}, errWindowsRelayCapacityDenyPolicy
+	}
+	marker, err := readWindowsRelayPlanFile(filepath.Join(lease.control, "relay-deny-policy-activated-v1.json"),
+		1024, windowsRelayFloorControlSecurity)
+	if err != nil {
+		return windowsRelayDenyPolicyDocument{}, errWindowsRelayCapacityDenyPolicy
+	}
+	raw, err := readWindowsRelayPlanFile(filepath.Join(lease.control, "relay-deny-policy-v1.json"),
+		12_000_000, windowsRelayFloorControlSecurity)
+	if err != nil {
+		return windowsRelayDenyPolicyDocument{}, errWindowsRelayCapacityDenyPolicy
+	}
+	return decodeWindowsRelayDenyPolicyDocument(keyRaw, marker, raw, project, relayID, generation)
+}
+
+func decodeWindowsRelayDenyPolicyDocument(keyRaw, marker, raw []byte,
+	project, relayID, generation string) (_ windowsRelayDenyPolicyDocument, err error) {
+	var denied windowsRelayDenyPolicyDocument
+	if !windowsRelayLaunchHex(string(keyRaw), 64) || len(marker) > 1024 || len(raw) > 12_000_000 {
 		return denied, errWindowsRelayCapacityDenyPolicy
 	}
 	keyBytes, err := hex.DecodeString(string(keyRaw))
@@ -47,11 +65,6 @@ func readWindowsRelayDenyPolicyDocument(lease *windowsRelayHostOperationLease,
 			clear(denied.key[:])
 		}
 	}()
-	marker, err := readWindowsRelayPlanFile(filepath.Join(lease.control, "relay-deny-policy-activated-v1.json"),
-		1024, windowsRelayFloorControlSecurity)
-	if err != nil {
-		return denied, errWindowsRelayCapacityDenyPolicy
-	}
 	activation := map[string]any{"schema": 1, "project": project, "relayId": relayID}
 	activationRaw, _ := json.Marshal(activation)
 	activationMAC, err := windowsRelayHostFrameMAC(denied.key, windowsRelayCapacityDenyDomain+"-activation",
@@ -64,9 +77,7 @@ func readWindowsRelayDenyPolicyDocument(lease *windowsRelayHostOperationLease,
 	if !hmac.Equal(marker, wantMarker) {
 		return denied, errWindowsRelayCapacityDenyPolicy
 	}
-	raw, err := readWindowsRelayPlanFile(filepath.Join(lease.control, "relay-deny-policy-v1.json"),
-		12_000_000, windowsRelayFloorControlSecurity)
-	if err != nil || rejectDuplicateJSON(raw) != nil {
+	if rejectDuplicateJSON(raw) != nil {
 		return denied, errWindowsRelayCapacityDenyPolicy
 	}
 	var envelope map[string]any

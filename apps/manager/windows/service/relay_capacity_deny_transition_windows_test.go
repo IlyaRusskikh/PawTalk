@@ -5,6 +5,9 @@ package main
 import (
 	"encoding/hex"
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -88,5 +91,69 @@ func TestWindowsRelayDenyTransitionPolicyProjectsExactRows(t *testing.T) {
 	change.ExpectedRevision = 1
 	if _, _, err := doc.projectedRows(change); err == nil {
 		t.Fatal("accepted stale moderation revision")
+	}
+}
+
+func TestWindowsRelayDenyTransitionDecodesEstablishedPolicy(t *testing.T) {
+	key, marker, policy, head, digest := testWindowsRelayDenyPolicyFixture(t)
+	project := "pawtalk-" + strings.Repeat("a", 12)
+	relayID, generation := strings.Repeat("b", 64), strings.Repeat("c", 64)
+	doc, err := decodeWindowsRelayDenyPolicyDocument(key, marker, policy, project, relayID, generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(doc.key[:])
+	parsed, valid := windowsRelayDenyPolicyHead(doc.state["head"])
+	if !valid || parsed.Revision != 1 || parsed.Operation != head.operation || parsed.Digest != head.digest {
+		t.Fatal("established policy head changed")
+	}
+	_, actual, err := doc.projectedRows(nil)
+	if err != nil || actual != digest {
+		t.Fatal("established policy projection changed", err)
+	}
+}
+
+func TestWindowsRelayDenyTransitionDecodesPythonPolicy(t *testing.T) {
+	python, err := exec.LookPath("python")
+	if err != nil {
+		t.Skip("Python Manager fixture runner is unavailable")
+	}
+	script := `import json, tempfile
+from pathlib import Path
+from unittest.mock import patch
+from pawtalk_manager import config, controller, relay_deny_policy
+with tempfile.TemporaryDirectory() as root:
+    project='pawtalk-'+'1'*12
+    relay_id='2'*64
+    generation='3'*64
+    head={'revision':1,'operation':'4'*64,'digest':'5'*64}
+    key=bytes(range(32))
+    policy=relay_deny_policy.RelayDenyPolicy(Path(root),project,relay_id,key,max_rows=100000)
+    with patch.object(config,'secure'), patch.object(controller,'admin',return_value=True), patch.object(policy,'_require_confirmed_anchor'):
+        policy.establish_verified(generation,head,[],relay_deny_policy.deny_policy_digest([]))
+    print(json.dumps({'key':key.hex(), 'marker':policy._marker.read_text(),
+        'policy':policy._path.read_text(), 'project':project,
+        'relayId':relay_id, 'generation':generation}))
+`
+	command := exec.Command(python, "-c", script)
+	command.Env = append(os.Environ(), "PYTHONPATH="+filepath.Join("..", "..", "linux"),
+		"PYTHONDONTWRITEBYTECODE=1")
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Python established deny store failed: %v: %s", err, output)
+	}
+	var fixture struct{ Key, Marker, Policy, Project, RelayID, Generation string }
+	if json.Unmarshal(output, &fixture) != nil {
+		t.Fatal("invalid Python policy fixture")
+	}
+	doc, err := decodeWindowsRelayDenyPolicyDocument([]byte(fixture.Key), []byte(fixture.Marker),
+		[]byte(fixture.Policy), fixture.Project, fixture.RelayID, fixture.Generation)
+	if err != nil {
+		t.Fatal("native transition rejected Python policy", err)
+	}
+	defer clear(doc.key[:])
+	_, digest, err := doc.projectedRows(nil)
+	if err != nil || digest != "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945" {
+		t.Fatal("empty Python policy projection changed", err)
 	}
 }
