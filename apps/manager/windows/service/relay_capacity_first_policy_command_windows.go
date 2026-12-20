@@ -199,6 +199,7 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 	active.session.mu.Unlock()
 	defer clear(resourceSecret[:])
 	if resourceSecret == [32]byte{} || active.process == nil || active.process.serverPID == 0 {
+		owner.capacityFirstPolicyStage.Store(1001)
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
 	resourceMAC := hmac.New(sha256.New, resourceSecret[:])
@@ -211,9 +212,34 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 		"limits": selected["limits"], "operatorPlan": selected["operatorPlan"],
 		"brokerBudgets": selected["brokerBudgets"]}
 	resourcePlanDigest, digestErr := windowsRelayResourcesPlanDigest(resourcePlan)
-	if digestErr != nil || !windowsRelayResourcesClaimedForProcess(lease, user.User.Sid,
+	if digestErr != nil {
+		owner.capacityFirstPolicyStage.Store(1002)
+		return nil, errWindowsRelayCapacityFirstPolicy
+	}
+	// The one-use resource claim was pinned before broker bootstrap advanced F.
+	// Its original head must match the confirmed schema epoch; the protected
+	// Host chain below proves that this head leads to the current signed F.
+	confirmedPhase, confirmedSchema, schemaErr := schema.read()
+	if schemaErr != nil || confirmedPhase != "SCHEMA_CONFIRMED" || confirmedSchema == nil ||
+		confirmedSchema.Project != command.Project || confirmedSchema.RelayID != command.RelayID ||
+		confirmedSchema.Generation != command.Generation || confirmedSchema.Runtime != resourceRuntime {
+		owner.capacityFirstPolicyStage.Store(1003)
+		return nil, errWindowsRelayCapacityFirstPolicy
+	}
+	resourceF := windowsRelaySchemaObservation{state: "EMPTY", revision: confirmedSchema.FRevision,
+		operation: confirmedSchema.FOperation, digest: confirmedSchema.FDigest}
+	originRevision, originOK := windowsRelayCapacityRecordDecimal(resourceF.revision, true)
+	currentRevision, currentOK := windowsRelayCapacityRecordDecimal(fresh.snapshot.f.revision, true)
+	if !originOK || !currentOK || currentRevision != originRevision+1 ||
+		fresh.snapshot.f.operation == resourceF.operation || fresh.snapshot.f.digest == resourceF.digest {
+		owner.capacityFirstPolicyStage.Store(1004)
+		return nil, errWindowsRelayCapacityFirstPolicy
+	}
+	// This code reports which protected claim field failed without exposing its value.
+	if reason := windowsRelayResourcesClaimFailure(lease, user.User.Sid,
 		resourceRuntime, active.plan.binding, active.plan.stateBinding,
-		resourceSessionNonce, resourcePlanDigest, fresh.snapshot.f, active.process.serverPID) {
+		resourceSessionNonce, resourcePlanDigest, resourceF, active.process.serverPID); reason != 0 {
+		owner.capacityFirstPolicyStage.Store(1100 + reason)
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
 	owner.capacityFirstPolicyStage.Store(11)
@@ -229,7 +255,14 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 	floor, floorErr := dir.readHostVerifiedSnapshot(owner.root)
 	dir.close()
 	view, viewErr := qualifyWindowsRelayNativeFloorSnapshot(floor)
+	ancestor, ancestorErr := windowsRelayCapacityProveFloorAncestor(floor,
+		command.Project, command.RelayID, command.Generation, map[string]any{
+			"anchorFRevision": resourceF.revision, "anchorFOperation": resourceF.operation,
+			"anchorFHead": resourceF.digest})
 	if floorErr != nil || viewErr != nil || view.floor.Project != command.Project ||
+		ancestorErr != nil || ancestor.Authority.Committed.Revision != currentRevision ||
+		ancestor.Authority.Committed.Operation != fresh.snapshot.f.operation ||
+		ancestor.Authority.Committed.Digest != fresh.snapshot.f.digest ||
 		view.floor.Authority.RelayID != command.RelayID ||
 		view.floor.Authority.Generation != command.Generation ||
 		view.floor.Authority.Pending != nil || view.floor.Authority.GenesisAvailable != nil ||

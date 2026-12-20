@@ -121,36 +121,54 @@ func writeWindowsRelayResourcesClaim(lease *windowsRelayHostOperationLease, owne
 func windowsRelayResourcesClaimedForProcess(lease *windowsRelayHostOperationLease,
 	owner *windows.SID, runtime string, binding windowsRelayWorkerBinding,
 	stateBinding, sessionNonce, planDigest string, f windowsRelaySchemaObservation, targetPID uint32) bool {
+	return windowsRelayResourcesClaimFailure(lease, owner, runtime, binding,
+		stateBinding, sessionNonce, planDigest, f, targetPID) == 0
+}
+
+func windowsRelayResourcesClaimFailure(lease *windowsRelayHostOperationLease,
+	owner *windows.SID, runtime string, binding windowsRelayWorkerBinding,
+	stateBinding, sessionNonce, planDigest string, f windowsRelaySchemaObservation, targetPID uint32) uint32 {
 	if lease == nil || lease.file == 0 || owner == nil || targetPID == 0 {
-		return false
+		return 1
 	}
 	_, path, ok := windowsRelayResourcesIntentPath(lease.control, runtime)
 	if !ok {
-		return false
+		return 2
 	}
 	raw, err := windowsRelayCapacityReadProtected(path, owner, 2048)
-	if err != nil || !windowsRelayCapacityJournalCanonical(raw) {
-		return false
+	if err != nil {
+		return 3
+	}
+	if !windowsRelayCapacityJournalCanonical(raw) {
+		return 4
 	}
 	var record map[string]any
 	if json.Unmarshal(raw, &record) != nil || !windowsRelayCapacityExactFields(record,
 		[]string{"schemaVersion", "project", "relayID", "relayGeneration", "runtimeInstanceID",
-			"sessionNonce", "nonce", "planDigest", "stateBinding", "targetPID", "fRevision", "fOperation", "fDigest"}) ||
-		windowsRelayCapacityRecordString(record, "schemaVersion") != "1" ||
-		windowsRelayCapacityRecordString(record, "project") != binding.Project ||
-		windowsRelayCapacityRecordString(record, "relayID") != binding.RelayID ||
-		windowsRelayCapacityRecordString(record, "relayGeneration") != binding.Generation ||
-		windowsRelayCapacityRecordString(record, "runtimeInstanceID") != runtime ||
-		windowsRelayCapacityRecordString(record, "sessionNonce") != sessionNonce ||
-		windowsRelayCapacityRecordString(record, "planDigest") != planDigest ||
-		windowsRelayCapacityRecordString(record, "stateBinding") != stateBinding ||
-		windowsRelayCapacityRecordString(record, "fRevision") != f.revision ||
-		windowsRelayCapacityRecordString(record, "fOperation") != f.operation ||
-		windowsRelayCapacityRecordString(record, "fDigest") != f.digest ||
-		windowsRelayCapacityRecordString(record, "targetPID") != strconv.FormatUint(uint64(targetPID), 10) ||
-		!windowsRelayCapacityRecordHex(windowsRelayCapacityRecordString(record, "nonce"), false) {
-		return false
+			"sessionNonce", "nonce", "planDigest", "stateBinding", "targetPID", "fRevision", "fOperation", "fDigest"}) {
+		return 5
+	}
+	for index, expected := range []struct{ field, value string }{
+		{"schemaVersion", "1"}, {"project", binding.Project}, {"relayID", binding.RelayID},
+		{"relayGeneration", binding.Generation}, {"runtimeInstanceID", runtime},
+		{"sessionNonce", sessionNonce}, {"planDigest", planDigest},
+		{"stateBinding", stateBinding}, {"fRevision", f.revision},
+		{"fOperation", f.operation}, {"fDigest", f.digest},
+		{"targetPID", strconv.FormatUint(uint64(targetPID), 10)},
+	} {
+		if windowsRelayCapacityRecordString(record, expected.field) != expected.value {
+			return uint32(10 + index)
+		}
+	}
+	if !windowsRelayCapacityRecordHex(windowsRelayCapacityRecordString(record, "nonce"), false) {
+		return 22
 	}
 	claimed, err := windowsRelayCapacityReadProtected(path+".claimed", owner, 64)
-	return err == nil && windowsRelayCapacityRecordHex(string(claimed), false)
+	if err != nil {
+		return 23
+	}
+	if !windowsRelayCapacityRecordHex(string(claimed), false) {
+		return 24
+	}
+	return 0
 }
