@@ -8,6 +8,7 @@ import (
 	"crypto/hmac"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -179,9 +180,17 @@ func (session *relayWindowsOrdinaryAuthoritySession) quiesceCapacityCutoverWithE
 	if protocol3 {
 		capability, capErr := queryRelayDenyPolicyCapability(callCtx, session.binding, f, session.secret,
 			time.Now, exchange)
-		if capErr != nil || !capability.Available || capability.PolicyDigest != policyDigest {
+		if capErr != nil {
 			lease.releaseAfterShutdownOrAbort()
-			return nil, errRelayDenyPolicyWire
+			return nil, fmt.Errorf("%w: cutover capability exchange: %v", errRelayDenyPolicyWire, capErr)
+		}
+		if !capability.Available {
+			lease.releaseAfterShutdownOrAbort()
+			return nil, fmt.Errorf("%w: cutover capability unavailable", errRelayDenyPolicyWire)
+		}
+		if capability.PolicyDigest != policyDigest {
+			lease.releaseAfterShutdownOrAbort()
+			return nil, fmt.Errorf("%w: cutover policy digest differs", errRelayDenyPolicyWire)
 		}
 	}
 	confirmedF, confirmedDigest, err := session.readQuiesceSnapshot(callCtx, store, protocol3)

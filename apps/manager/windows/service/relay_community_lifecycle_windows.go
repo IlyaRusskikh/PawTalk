@@ -216,13 +216,6 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 				return intent, ready
 			})
 		}
-		if windowsRelayIsDenyCapability(request) && active.operatorProof.Load() != nil {
-			// Operator preparation established the native Host writer boundary.
-			// Quiesce must recheck the protected v3 policy there, before the old
-			// Python-backed Community session is retired. The native route
-			// verifies the exact signed F, policy digest and floor again.
-			return session.nativeDenyPolicyCapability(call, request, live, owner.root)
-		}
 		return session.handle(call, request, live)
 	}, func() {
 		active.markCutoverExchangeDone()
