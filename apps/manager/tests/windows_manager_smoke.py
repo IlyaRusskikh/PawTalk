@@ -369,6 +369,19 @@ def native_capacity_cutover_qa(controller, archive_sha):
     rejected = subprocess.run(command+['relay-capacity-prepare-native', str(root)], input=foreign,
                               capture_output=True, timeout=20)
     assert rejected.returncode != 0, 'Foreign generation prepared a Host cutover'
+    # The negative request may overlap the ordinary Server's next signed
+    # observation. Start the real operator action from a newly pinned view.
+    deadline = time.monotonic()+30
+    stable = 0
+    while True:
+        observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                  capture_output=True, timeout=20)
+        reason = json.loads(observed.stdout)['reason'] if observed.returncode == 0 else 'status-unavailable'
+        stable = stable+1 if reason == 'COMMUNITY_PINNED_RELAY_CLOSED' else 0
+        if stable == 3:
+            break
+        assert time.monotonic() < deadline, f'Community pin did not recover after foreign request: {reason!r}'
+        time.sleep(1)
     request = json.dumps({'action': 'prepare-native', 'project': installed['project'],
                           'relayId': relay_id, 'generation': generation}, separators=(',', ':')).encode()
     prepared = subprocess.run(command+['relay-capacity-prepare-native', str(root)], input=request,

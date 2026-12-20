@@ -254,6 +254,8 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		QuiesceMarkerStage    uint32 `json:"quiesceMarkerStage,omitempty"`
 		ContinueProofStage    uint32 `json:"continueProofStage,omitempty"`
 		SelectFailure         string `json:"selectFailure,omitempty"`
+		PrepareStage          uint32 `json:"prepareStage,omitempty"`
+		PrepareFailed         uint32 `json:"prepareFailed,omitempty"`
 		FirstPolicyStage      uint32 `json:"firstPolicyStage,omitempty"`
 		FirstPolicyFailed     uint32 `json:"firstPolicyFailed,omitempty"`
 		PlanRouteFailure      string `json:"planRouteFailure,omitempty"`
@@ -268,6 +270,8 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		owner.capacityMarkerStage.Load(),
 		owner.capacityContinueProof.Load(),
 		windowsRelayCapacitySelectReason(owner.capacitySelectFailed.Load()),
+		owner.capacityPrepareStage.Load(),
+		owner.capacityPrepareFailed.Load(),
 		owner.capacityFirstPolicyStage.Load(),
 		owner.capacityFirstPolicyFailed.Load(),
 		planRouteFailure,
