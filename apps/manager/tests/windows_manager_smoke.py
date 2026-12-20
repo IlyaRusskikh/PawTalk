@@ -1365,7 +1365,7 @@ finally:
                     if control_parent.is_dir() and not control_parent.is_symlink() and not control_parent.is_junction():
                         control_dirs.extend(p for p in control_parent.iterdir() if
                                             (re.fullmatch(r'relay-broker-[0-9a-f]{64}',p.name) or
-                                             re.fullmatch(r'relay-checkpoint-stage-[0-9a-f]{64}',p.name)) and
+                                             re.fullmatch(r'relay-checkpoint-stage-[0-9a-f]{32}',p.name)) and
                                             os.path.lexists(p) and not p.is_symlink() and not p.is_junction())
                     for evidence in (target/'var/lib/pawtalk-manager/relay-host-authority',
                                      target/'var/lib/pawtalk-host-identity',
