@@ -619,6 +619,23 @@ def native_capacity_cutover_qa(controller, archive_sha):
         raise AssertionError('Installed Server did not pin both broker budgets: '
                              f'{counts!r}; host={status!r}; server_failures={failures!r}; '
                              f'transition_state={transition_state!r}; server_events={events!r}')
+    # The SQL rows are committed before the closed bootstrap finishes its
+    # exact-runtime F coverage. Wait for that completion, then let the
+    # operator command independently qualify a fresh Host observation.
+    deadline = time.monotonic()+90
+    while True:
+        server_log = root/'var/log/pawtalk/server.log'
+        recent = server_log.read_text(encoding='utf-8', errors='replace')[-65536:] if server_log.is_file() else ''
+        if 'DM Relay broker budgets pinned under the exact Host plan' in recent:
+            break
+        failures = [line.strip()[-512:] for line in recent.splitlines()
+                    if 'DM Relay closed broker budget bootstrap unavailable' in line or
+                       'DM Relay Host schema transition stopped' in line][-8:]
+        if ((failures and 'DM Relay Host schema transition stopped' in failures[-1]) or
+                time.monotonic() >= deadline):
+            raise AssertionError('Installed broker bootstrap did not finish its F coverage: '
+                                 f'budgets={counts!r}; server_failures={failures!r}')
+        time.sleep(1)
     assert service_pid() == new_pid, 'Budget pin replaced the exact ordinary Server process'
     assert community_status('/api/config') == 200
     assert_relay_closed()
