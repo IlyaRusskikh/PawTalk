@@ -207,6 +207,9 @@ func handleWindowsRelayNativeCommunityCall(ctx context.Context, session *windows
 	if windowsRelayIsDenyCapability(request) {
 		return session.nativeDenyPolicyCapability(ctx, request, live, root)
 	}
+	if bytes.Contains(request, []byte(`"deny-policy-transition"`)) {
+		return session.nativeDenyPolicyTransition(ctx, request, live, root, owner)
+	}
 	if bytes.Equal(request, []byte(`{"operation":"schema-challenge"}`)) ||
 		bytes.Contains(request, []byte(`"SCHEMA_PREPARE"`)) ||
 		bytes.Contains(request, []byte(`"SCHEMA_CONFIRM"`)) {
