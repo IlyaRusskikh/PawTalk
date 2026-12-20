@@ -77,8 +77,14 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
 	owner.capacityFirstPolicyStage.Store(3)
-	current, err := owner.inspectInstalledPlan(ctx)
-	if err != nil || !windowsRelayCapacitySameNativePlan(active.plan, current) ||
+	current, err := owner.inspectInstalledPlanWithStage(ctx, func(stage uint32) {
+		owner.capacityFirstPolicyStage.Store(300 + stage)
+	})
+	if err != nil {
+		return nil, errWindowsRelayCapacityFirstPolicy
+	}
+	owner.capacityFirstPolicyStage.Store(390)
+	if !windowsRelayCapacitySameNativePlan(active.plan, current) ||
 		owner.communityCurrent.Load() != active || !active.live() {
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
