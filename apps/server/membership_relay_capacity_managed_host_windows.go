@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -36,7 +37,18 @@ func (host *windowsRelayCapacityManagedHost) currentCommand(command *relayCapaci
 }
 
 func (host *windowsRelayCapacityManagedHost) poll(ctx context.Context) (*relayCapacityCommand, error) {
-	if host == nil || host.session == nil || ctx == nil || ctx.Err() != nil {
+	if host == nil || host.session == nil || host.store == nil || ctx == nil || ctx.Err() != nil {
+		return nil, errRelayCapacityLifecycle
+	}
+	// The operator's DRAIN/OPEN path requires an observation made after its
+	// request. Keep producing authenticated S/C and broker-budget witnesses
+	// after the ordinary bootstrap has handed control to the managed driver.
+	if err := host.session.observeCapacity(ctx, host.store); err != nil {
+		if errors.Is(err, errRelayWindowsCapacityBusy) {
+			// A Host write in progress cannot be treated as an idle lease.
+			// Returning no command makes the driver drain and retry closed.
+			return nil, nil
+		}
 		return nil, errRelayCapacityLifecycle
 	}
 	command, phase, err := host.session.pollCapacityCommand(ctx)
