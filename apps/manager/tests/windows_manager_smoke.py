@@ -1,5 +1,6 @@
 """Disposable native lifecycle; --scm uses real Windows SCM, otherwise console SCM protocol."""
 import ctypes
+from collections import deque
 from contextlib import closing
 import hashlib
 import http.client
@@ -775,16 +776,19 @@ def native_capacity_cutover_qa(controller, archive_sha):
                     status = json.loads(observed.stdout) if observed.returncode == 0 else {}
                     manager = control('status-manager', root)
                     server_log = root/'var/log/pawtalk/server.log'
-                    recent = server_log.read_text(encoding='utf-8', errors='replace')[-65536:] \
-                        if server_log.is_file() else ''
-                    events = [line.strip()[-360:] for line in recent.splitlines()
-                              if 'DM Relay' in line][-16:]
-                    transitions = [line.strip()[-512:] for line in recent.splitlines()
-                                   if 'DM Relay Host schema transition stopped' in line][-8:]
+                    events = deque(maxlen=16)
+                    transitions = deque(maxlen=8)
+                    if server_log.is_file():
+                        with server_log.open(encoding='utf-8', errors='replace') as lines:
+                            for line in lines:
+                                if 'DM Relay' in line:
+                                    events.append(line.strip()[-360:])
+                                if 'DM Relay Host schema transition stopped' in line:
+                                    transitions.append(line.strip()[-512:])
                     raise AssertionError('Installed successor P2 rejected: '
                                          f'host={status!r}; manager_status={manager.returncode}; '
-                                         f'server_transitions={transitions!r}; '
-                                         f'server_events={events!r}; command={successor.stderr[:512]!r}')
+                                         f'server_transitions={list(transitions)!r}; '
+                                         f'server_events={list(events)!r}; command={successor.stderr[:512]!r}')
                 time.sleep(1)
                 continue
             phase = json.loads(successor.stdout)['phase']
