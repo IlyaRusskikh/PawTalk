@@ -602,11 +602,11 @@ def native_capacity_cutover_qa(controller, archive_sha):
                        'DM Relay Windows scoped resource transfer stopped' in line][-8:]
         events = [line.strip()[-256:] for line in recent.splitlines() if 'DM Relay' in line][-6:]
         transition_state = {}
-        control = root/'var/lib/pawtalk-manager'
+        control_root = root/'var/lib/pawtalk-manager'
         for label, name in (('floor', 'relay-recovery-floor.json'),
                             ('policy', 'relay-deny-policy-v1.json')):
             try:
-                document = json.loads((control/name).read_text(encoding='ascii'))
+                document = json.loads((control_root/name).read_text(encoding='ascii'))
                 state = document.get('state', document)
                 authority = state.get('authority', {}) if label == 'floor' else state
                 transition_state[label] = {
