@@ -73,7 +73,12 @@ func windowsRelayCapacityEmptyWitnessFailure(expected windowsRelayFreshPinnedObs
 	if policy == nil {
 		return 6
 	}
-	if policy.f != expected.policy.f || policy.f != current.f {
+	// The policy capability proves the F head, not its EMPTY lifecycle state.
+	// The signed capacity observation above proves EMPTY separately.
+	if policy.f.revision != expected.policy.f.revision ||
+		policy.f.operation != expected.policy.f.operation || policy.f.digest != expected.policy.f.digest ||
+		policy.f.revision != current.f.revision || policy.f.operation != current.f.operation ||
+		policy.f.digest != current.f.digest {
 		return 7
 	}
 	if policy.policyDigest != expected.policy.policyDigest {
