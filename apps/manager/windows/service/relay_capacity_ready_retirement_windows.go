@@ -45,8 +45,9 @@ func (owner *windowsRelayResidentOwner) recoverReadyStoppedSCM(ctx context.Conte
 		return nil // An active or ambiguous SCM process is never retired here.
 	}
 	owner.readyRecoveryStage.Store(3)
-	if !verifyWindowsRelayCapacityReadySCM(service, executable(), owner.root, 0) {
-		return nil // An operator-disabled service is not an automatic restart.
+	if failure := windowsRelayCapacityReadySCMFailure(service, executable(), owner.root, 0); failure != 0 {
+		owner.readyRecoveryStage.Store(30 + failure)
+		return nil // Unverified SCM registration never authorizes an automatic restart.
 	}
 	owner.readyRecoveryStage.Store(4)
 	if windowsCommunityStartPreflight(owner.root) != nil {

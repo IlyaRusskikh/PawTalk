@@ -26,26 +26,47 @@ type windowsRelayCapacityReadySCM interface {
 // permit; a stale enrolled marker cannot prove this state.
 func verifyWindowsRelayCapacityReadySCM(service windowsRelayCapacityReadySCM,
 	launcher, root string, runningPID uint32) bool {
+	return windowsRelayCapacityReadySCMFailure(service, launcher, root, runningPID) == 0
+}
+
+// Failure codes distinguish registration, recovery policy and runtime state
+// without exposing service paths or authority material in Host status.
+func windowsRelayCapacityReadySCMFailure(service windowsRelayCapacityReadySCM,
+	launcher, root string, runningPID uint32) uint32 {
 	if service == nil {
-		return false
+		return 1
 	}
 	config, err := service.Config()
-	if err != nil || verifyWindowsRelayServiceConfig(config, launcher, root) != nil ||
-		config.StartType != windows.SERVICE_DEMAND_START {
-		return false
+	if err != nil {
+		return 2
+	}
+	if verifyWindowsRelayServiceConfig(config, launcher, root) != nil {
+		return 3
+	}
+	if config.StartType != windows.SERVICE_DEMAND_START {
+		return 4
 	}
 	actions, err := service.RecoveryActions()
-	if err != nil || len(actions) != 0 {
-		return false
+	if err != nil {
+		return 5
+	}
+	if len(actions) != 0 {
+		return 6
 	}
 	status, err := service.Query()
 	if err != nil {
-		return false
+		return 7
 	}
 	if runningPID == 0 {
-		return status.State == svc.Stopped && status.ProcessId == 0
+		if status.State != svc.Stopped || status.ProcessId != 0 {
+			return 8
+		}
+		return 0
 	}
-	return status.State == svc.Running && status.ProcessId == runningPID
+	if status.State != svc.Running || status.ProcessId != runningPID {
+		return 9
+	}
+	return 0
 }
 
 // Windows PID reuse is disambiguated by the 64-bit creation FILETIME pinned
