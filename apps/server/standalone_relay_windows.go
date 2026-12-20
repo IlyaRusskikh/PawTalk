@@ -57,7 +57,11 @@ func prepareStandaloneWindowsRelayBootstrap(ctx context.Context, store *membersh
 
 func prepareStandaloneWindowsRelayPayload(ctx context.Context, store *membershipStore, owner *windows.SID,
 	binding relayHostBinding, genesis string, policy standaloneRelayPolicy, bootstrap *relayWindowsBootstrap,
-	openBroker func() (*windowsRelayBrokerLease, error)) (*relayMailboxHTTPHandler, func(), error) {
+	openBroker func() (*windowsRelayBrokerLease, error),
+	transportOverride ...relayWindowsHostTransport) (*relayMailboxHTTPHandler, func(), error) {
+	if len(transportOverride) > 1 {
+		return nil, nil, errRelayHostObservationDenied
+	}
 	if policy.embeddedBroker != (openBroker != nil) || policy.openEmbeddedPayload != nil {
 		return nil, nil, errRelayHostObservationDenied
 	}
@@ -97,21 +101,42 @@ func prepareStandaloneWindowsRelayPayload(ctx context.Context, store *membership
 			_ = payload.close()
 		}
 	}
-	transport, err := relayWindowsTransportForProcess(bootstrap.pipe, bootstrap.manager, owner)
-	if err != nil {
-		closePayload()
-		return nil, nil, err
+	var transport relayWindowsHostTransport
+	var err error
+	borrowed := len(transportOverride) == 1
+	if borrowed {
+		transport = transportOverride[0]
+		// The native capacity session was established through the pinned SCM
+		// service handle. LocalService cannot reopen the SYSTEM process handle.
+		// The qualified owner's transport borrows this handle only while the
+		// managed driver (and its owner) are alive.
+		if bootstrap.manager != 0 || transport.host != 0 || transport.service == 0 ||
+			transport.name != bootstrap.pipe || transport.owner == nil || owner == nil ||
+			!transport.owner.Equals(owner) || !transport.alive() {
+			closePayload()
+			return nil, nil, errRelayHostObservationDenied
+		}
+	} else {
+		transport, err = relayWindowsTransportForProcess(bootstrap.pipe, bootstrap.manager, owner)
+		if err != nil {
+			closePayload()
+			return nil, nil, err
+		}
 	}
 	relay, stopSessions, err := prepareStandaloneRelay(ctx, store, binding, genesis, bootstrap.secret, transport, policy)
 	if err != nil {
-		windows.CloseHandle(transport.host)
+		if !borrowed {
+			windows.CloseHandle(transport.host)
+		}
 		closePayload()
 		return nil, nil, err
 	}
 	return relay, func() {
 		stopSessions()
 		closePayload()
-		windows.CloseHandle(transport.host)
+		if !borrowed {
+			windows.CloseHandle(transport.host)
+		}
 	}, nil
 }
 

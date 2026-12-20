@@ -65,7 +65,7 @@ func windowsRelayCapacityOwnerFactory(store *membershipStore,
 				brokerDirectory: resources.broker,
 			}
 			return prepareScopedWindowsInstalledRelay(ctx, writer, root, room, owner,
-				session.binding, "", policy, bootstrap, nil)
+				session.binding, "", policy, bootstrap, nil, session.client.transport)
 		}, nil
 	}, nil
 }

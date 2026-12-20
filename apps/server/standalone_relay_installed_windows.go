@@ -76,7 +76,11 @@ func prepareStandaloneWindowsInstalledRelay(ctx context.Context, store *membersh
 
 func prepareScopedWindowsInstalledRelay(ctx context.Context, store *membershipStore, root, roomDir string,
 	owner *windows.SID, binding relayHostBinding, genesis string, policy standaloneRelayPolicy,
-	bootstrap *relayWindowsScopedBootstrap, checkpoint *windowsRelayCheckpoint) (*relayMailboxHTTPHandler, func(), error) {
+	bootstrap *relayWindowsScopedBootstrap, checkpoint *windowsRelayCheckpoint,
+	transport ...relayWindowsHostTransport) (*relayMailboxHTTPHandler, func(), error) {
+	if len(transport) > 1 {
+		return nil, nil, errRelayHostObservationDenied
+	}
 	if policy.embeddedBroker != (bootstrap.brokerDirectory != 0) {
 		return nil, nil, fmt.Errorf("match Windows Relay broker policy to launch capability: %w", errRelayHostObservationDenied)
 	}
@@ -101,7 +105,7 @@ func prepareScopedWindowsInstalledRelay(ctx context.Context, store *membershipSt
 		}
 	}
 	relay, stopRelay, err := prepareStandaloneWindowsRelayPayload(ctx, store, owner, binding, genesis, policy,
-		&bootstrap.relayWindowsBootstrap, openBroker)
+		&bootstrap.relayWindowsBootstrap, openBroker, transport...)
 	if err != nil {
 		checkpoint.close()
 		return nil, nil, fmt.Errorf("prepare installed Windows Relay mailbox: %w", err)

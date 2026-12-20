@@ -1273,12 +1273,23 @@ finally:
                     # The real Host deliberately leaves SYSTEM-owned recovery
                     # evidence after uninstall. Reclaim only these exact
                     # disposable CI trees after both services have stopped.
+                    payload_parent=target/'var/lib/pawtalk-data'
+                    payloads=[]
+                    if payload_parent.is_dir() and not payload_parent.is_symlink() and not payload_parent.is_junction():
+                        for room in payload_parent.iterdir():
+                            if not re.fullmatch(r'pawtalk-[0-9a-f]{12}',room.name) or not room.is_dir() or \
+                                    room.is_symlink() or room.is_junction():
+                                continue
+                            payloads.extend(p for p in room.iterdir() if
+                                            re.fullmatch(r'relay-payload-[0-9a-f]{64}-[0-9a-f]{64}',p.name) and
+                                            p.is_dir() and not p.is_symlink() and not p.is_junction())
                     for evidence in (target/'var/lib/pawtalk-manager/relay-host-authority',
                                      target/'var/lib/pawtalk-host-identity',
-                                     target/'var/lib/pawtalk-relay-capacity-schema'):
+                                     target/'var/lib/pawtalk-relay-capacity-schema',*payloads):
                         if not os.path.lexists(evidence):
                             continue
-                        if evidence.is_symlink() or (hasattr(evidence,'is_junction') and evidence.is_junction()):
+                        if not evidence.resolve().is_relative_to(target.resolve()) or evidence.is_symlink() or \
+                                (hasattr(evidence,'is_junction') and evidence.is_junction()):
                             raise ValueError('Linked Host evidence in disposable CI root')
                         subprocess.run(['takeown.exe','/F',str(evidence),'/A','/R','/D','Y'],
                                        check=True,capture_output=True,timeout=90)
