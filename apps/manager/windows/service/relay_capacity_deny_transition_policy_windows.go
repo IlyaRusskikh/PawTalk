@@ -28,18 +28,18 @@ func readWindowsRelayDenyPolicyDocument(lease *windowsRelayHostOperationLease,
 	if lease == nil || lease.file == 0 {
 		return windowsRelayDenyPolicyDocument{}, errWindowsRelayCapacityDenyPolicy
 	}
-	keyRaw, err := readWindowsRelayPlanFile(filepath.Join(lease.control, "relay-deny-policy-key-v1"),
-		64, windowsRelayFloorControlSecurity)
+	keyRaw, err := readWindowsRelayPlanFileWithControlShare(filepath.Join(lease.control, "relay-deny-policy-key-v1"),
+		64, windowsRelayFloorControlSecurity, true)
 	if err != nil {
 		return windowsRelayDenyPolicyDocument{}, errWindowsRelayCapacityDenyPolicy
 	}
-	marker, err := readWindowsRelayPlanFile(filepath.Join(lease.control, "relay-deny-policy-activated-v1.json"),
-		1024, windowsRelayFloorControlSecurity)
+	marker, err := readWindowsRelayPlanFileWithControlShare(filepath.Join(lease.control, "relay-deny-policy-activated-v1.json"),
+		1024, windowsRelayFloorControlSecurity, true)
 	if err != nil {
 		return windowsRelayDenyPolicyDocument{}, errWindowsRelayCapacityDenyPolicy
 	}
-	raw, err := readWindowsRelayPlanFile(filepath.Join(lease.control, "relay-deny-policy-v1.json"),
-		12_000_000, windowsRelayFloorControlSecurity)
+	raw, err := readWindowsRelayPlanFileWithControlShare(filepath.Join(lease.control, "relay-deny-policy-v1.json"),
+		12_000_000, windowsRelayFloorControlSecurity, true)
 	if err != nil {
 		return windowsRelayDenyPolicyDocument{}, errWindowsRelayCapacityDenyPolicy
 	}
@@ -232,7 +232,7 @@ func (document *windowsRelayDenyPolicyDocument) save(lease *windowsRelayHostOper
 		windowsRelayCapacityFlushControl(lease) != nil {
 		return errWindowsRelayCapacityDenyPolicy
 	}
-	actual, err := readWindowsRelayPlanFile(path, 12_000_000, windowsRelayFloorControlSecurity)
+	actual, err := readWindowsRelayPlanFileWithControlShare(path, 12_000_000, windowsRelayFloorControlSecurity, true)
 	if err != nil || !hmac.Equal(actual, raw) {
 		return errWindowsRelayCapacityDenyPolicy
 	}

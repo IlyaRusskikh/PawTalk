@@ -449,7 +449,15 @@ func windowsRelayPlanString(field json.RawMessage, destination *string) bool {
 }
 
 func pinWindowsRelayPlanFile(path string, authorize func(windows.Handle) bool) (*os.File, windowsRelayLaunchDirectories, error) {
-	parents, err := pinWindowsRelayLaunchDirectories(filepath.Dir(path))
+	return pinWindowsRelayPlanFileWithControlShare(path, authorize, false)
+}
+
+// Host writes hold a write-capable handle to the protected control directory.
+// Their own read-only policy checks share writes on that directory only; the
+// file remains pinned without write or delete sharing and is still verified.
+func pinWindowsRelayPlanFileWithControlShare(path string, authorize func(windows.Handle) bool,
+	controlWriteShare bool) (*os.File, windowsRelayLaunchDirectories, error) {
+	parents, err := pinWindowsRelayLaunchDirectoriesWithControlWriteShare(filepath.Dir(path), controlWriteShare)
 	if err != nil {
 		return nil, nil, errors.Join(errWindowsRelayInstalledPlan, err)
 	}
@@ -472,7 +480,12 @@ func pinWindowsRelayPlanFile(path string, authorize func(windows.Handle) bool) (
 }
 
 func readWindowsRelayPlanFile(path string, limit int64, authorize func(windows.Handle) bool) ([]byte, error) {
-	file, parents, err := pinWindowsRelayPlanFile(path, authorize)
+	return readWindowsRelayPlanFileWithControlShare(path, limit, authorize, false)
+}
+
+func readWindowsRelayPlanFileWithControlShare(path string, limit int64,
+	authorize func(windows.Handle) bool, controlWriteShare bool) ([]byte, error) {
+	file, parents, err := pinWindowsRelayPlanFileWithControlShare(path, authorize, controlWriteShare)
 	if err != nil {
 		return nil, err
 	}

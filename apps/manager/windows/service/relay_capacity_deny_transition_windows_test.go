@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 func testWindowsRelayDenyTransitionRequest(t *testing.T, binding windowsRelayWorkerBinding,
@@ -155,5 +158,49 @@ with tempfile.TemporaryDirectory() as root:
 	_, digest, err := doc.projectedRows(nil)
 	if err != nil || digest != "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945" {
 		t.Fatal("empty Python policy projection changed", err)
+	}
+}
+
+func TestWindowsRelayDenyTransitionReadsPolicyWhileHostHoldsWritableControl(t *testing.T) {
+	control, err := os.MkdirTemp(".", ".relay-control-share-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	control, err = filepath.Abs(control)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(control, "policy.json")
+	t.Cleanup(func() { _ = os.Remove(path); _ = os.Remove(control) })
+	if err := os.WriteFile(path, []byte("protected"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := windows.CreateFile(wide(control), windows.GENERIC_READ|windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(handle)
+	if file, parents, err := pinWindowsRelayPlanFile(path, func(windows.Handle) bool { return true }); err == nil {
+		file.Close()
+		parents.close()
+		t.Fatal("read-only directory pin ignored active Host writer")
+	}
+	if pins, pinErr := pinWindowsRelayLaunchDirectoriesWithControlWriteShare(control, true); pinErr != nil {
+		t.Fatalf("control directory pin: %v", pinErr)
+	} else {
+		pins.close()
+	}
+	file, parents, err := pinWindowsRelayPlanFileWithControlShare(path,
+		func(windows.Handle) bool { return true }, true)
+	if err != nil {
+		t.Fatal("Host-held control reader failed", err)
+	}
+	defer parents.close()
+	defer file.Close()
+	content, err := io.ReadAll(file)
+	if err != nil || string(content) != "protected" {
+		t.Fatal("Host-held control reader changed the file", err)
 	}
 }
