@@ -180,7 +180,16 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 }
 
 func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *membershipStore, binding relayHostBinding, genesis string,
-	secret [32]byte, transport standaloneRelayHostTransport, policy standaloneRelayPolicy) (*relayMailboxHTTPHandler, func(), error) {
+	secret [32]byte, transport standaloneRelayHostTransport, policy standaloneRelayPolicy) (_ *relayMailboxHTTPHandler, _ func(), resultErr error) {
+	startupPhase := 0
+	defer func() {
+		// A qualified installed owner has several independent fail-closed
+		// preconditions. Keep the public denial unchanged while making an
+		// otherwise bare denial attributable to one bounded local phase.
+		if policy.qualifiedCapacity != nil && resultErr == errRelayHostObservationDenied {
+			resultErr = fmt.Errorf("qualified Relay startup phase %d: %w", startupPhase, resultErr)
+		}
+	}()
 	if policy.qualifiedCapacity != nil {
 		capacity := policy.qualifiedCapacity
 		if policy.volatileBroker || capacity.relayID != binding.RelayID || capacity.generation != binding.Generation ||
@@ -241,6 +250,7 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 	} else if policy.broker == nil || policy.openEmbeddedPayload != nil || policy.trackGrantActivity {
 		return nil, nil, errRelayHostObservationDenied
 	}
+	startupPhase = 1
 	if policy.grantInactivity != nil {
 		inactivity := *policy.grantInactivity
 		if !policy.trackGrantActivity || inactivity.retirementAge() == 0 || inactivity.drain > policy.maxTTL {
@@ -288,6 +298,7 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 	if directRoute == nil {
 		return nil, nil, errRelayHostObservationDenied
 	}
+	startupPhase = 2
 	sessions, err := newManagedRelaySessionRuntime(store, binding, policy.sessions, time.Now, policy.authorize)
 	if err != nil {
 		return nil, nil, err
@@ -359,6 +370,7 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 	} else if err := gate.openGrantInactivity(ctx, policy.grantInactivity); err != nil {
 		return nil, nil, fmt.Errorf("open Relay inactivity coverage: %w", err)
 	}
+	startupPhase = 3
 	if consent != nil && consent.sibling != nil {
 		if err := gate.withCurrent(ctx, requireStandaloneSiblingBootstrapSchema); err != nil {
 			return nil, nil, err
@@ -374,6 +386,7 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 			return nil, nil, err
 		}
 	}
+	startupPhase = 4
 	if policy.rosterPublication != nil {
 		mailbox.rosterPublisher = &relayRosterPublisher{gate: gate, policy: *policy.rosterPublication}
 	}
@@ -393,6 +406,7 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 			payload.close()
 		}
 	}
+	startupPhase = 5
 	if policy.attachments != nil {
 		files := policy.attachments.files
 		if policy.embeddedBroker {
@@ -409,6 +423,7 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 		}
 		mailbox.attachments.qualifiedCapacity = policy.qualifiedCapacity
 	}
+	startupPhase = 6
 	if consent != nil && consent.fileGalleryCapability {
 		if !mailbox.fileGalleryCapabilityHTTPEnabled() {
 			return nil, nil, errRelayHostObservationDenied
@@ -419,6 +434,7 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 			return nil, nil, err
 		}
 	}
+	startupPhase = 7
 	if pressure := policy.resourcePressure; pressure != nil && pressure.sample == nil {
 		var databasePath string
 		err := store.db.QueryRowContext(ctx, `SELECT file FROM pragma_database_list WHERE name='main'`).Scan(&databasePath)
