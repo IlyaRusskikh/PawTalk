@@ -6,7 +6,32 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestWindowsRelayCapacityEmptyWitnessAcceptsNewerMatchingPolicy(t *testing.T) {
+	now := time.Now()
+	f := windowsRelaySchemaObservation{state: "EMPTY", revision: "1",
+		operation: strings.Repeat("a", 64), digest: strings.Repeat("b", 64)}
+	snapshot := &windowsRelayCapacitySignedSnapshot{sequence: 7, seenAt: now.Add(-time.Second), f: f}
+	policy := &windowsRelayCapacityPolicySnapshot{seenAt: snapshot.seenAt.Add(-time.Second),
+		f: f, policyDigest: strings.Repeat("c", 64)}
+	expected := windowsRelayFreshPinnedObservation{snapshot: snapshot, policy: policy}
+	newer := &windowsRelayCapacityPolicySnapshot{seenAt: now, f: f, policyDigest: policy.policyDigest}
+	if !windowsRelayCapacityEmptyWitnessMatches(expected, snapshot, newer) {
+		t.Fatal("a refreshed proof of the same protected F and policy was rejected")
+	}
+	changed := *newer
+	changed.policyDigest = strings.Repeat("d", 64)
+	if windowsRelayCapacityEmptyWitnessMatches(expected, snapshot, &changed) {
+		t.Fatal("a different protected policy was accepted")
+	}
+	changed = *newer
+	changed.f.revision = "2"
+	if windowsRelayCapacityEmptyWitnessMatches(expected, snapshot, &changed) {
+		t.Fatal("a different F revision was accepted")
+	}
+}
 
 func TestWindowsRelayCapacityFirstPolicyCommandIsExact(t *testing.T) {
 	valid, err := json.Marshal(windowsRelayCapacityFirstPolicyCommand{

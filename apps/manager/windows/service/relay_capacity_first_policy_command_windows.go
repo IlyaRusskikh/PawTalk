@@ -52,9 +52,13 @@ func windowsRelayCapacityEmptyWitnessMatches(expected windowsRelayFreshPinnedObs
 	if expected.policy == nil {
 		return policy == nil
 	}
+	// The managed Server refreshes its policy proof before each signed F
+	// observation. Its next proof may arrive while the operator waits for the
+	// Host lock, so the current proof can be newer than the last observation.
+	// The exact F and policy digest must still match and both remain fresh.
 	return policy != nil && policy.f == expected.policy.f && policy.f == current.f &&
 		policy.policyDigest == expected.policy.policyDigest &&
-		!policy.seenAt.Before(expected.policy.seenAt) && !policy.seenAt.After(current.seenAt) &&
+		!policy.seenAt.Before(expected.policy.seenAt) &&
 		!now.Before(policy.seenAt) && now.Sub(policy.seenAt) <= 5*time.Second
 }
 
