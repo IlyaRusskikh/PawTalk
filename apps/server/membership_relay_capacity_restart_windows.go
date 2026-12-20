@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -22,7 +23,7 @@ func restartWindowsCapacityManaged(ctx context.Context, store *membershipStore,
 	snapshot, err := pinWindowsRelayInstalledSnapshot(root, room, session.binding.Project,
 		verifyWindowsRelayInstalledFileSecurity)
 	if err != nil {
-		return empty, "", errRelayCapacityLifecycle
+		return empty, "", fmt.Errorf("RESTART_SNAPSHOT: %w", errRelayCapacityLifecycle)
 	}
 	stateBinding := snapshot.digest
 	snapshot.close()
@@ -33,26 +34,26 @@ func restartWindowsCapacityManaged(ctx context.Context, store *membershipStore,
 		requirePaused:     func(relayHostBinding) error { return errRelayCapacityLifecycle },
 	})
 	if err != nil {
-		return empty, "", errRelayCapacityLifecycle
+		return empty, "", fmt.Errorf("RESTART_POLICY: %w", errRelayCapacityLifecycle)
 	}
 	permit, err := session.getRestartF(ctx, store)
 	if err != nil || permit == nil {
-		return empty, "", errRelayCapacityLifecycle
+		return empty, "", fmt.Errorf("RESTART_F_PERMIT: %w", errRelayCapacityLifecycle)
 	}
 	if err := renewWindowsRelayCapacityCoverage(ctx, store, session, policy, permit); err != nil {
 		// A failed F commit can be ambiguous. Never retry the mutation blindly.
-		return empty, "", errRelayCapacityLifecycle
+		return empty, "", fmt.Errorf("RESTART_F_COVERAGE: %w", errRelayCapacityLifecycle)
 	}
 	if err := session.confirmRestartF(ctx, store, permit); err != nil || permit.phase != "CLOSED" ||
 		!validHexID(permit.restartClosedDigest, 64) {
-		return empty, "", errRelayCapacityLifecycle
+		return empty, "", fmt.Errorf("RESTART_F_CONFIRM: %w", errRelayCapacityLifecycle)
 	}
 	resources, offeredBinding, err := session.claimRestartResources(ctx, store, launch, permit, root, room)
 	if err != nil || offeredBinding != stateBinding {
 		if err == nil {
 			resources.close()
 		}
-		return empty, "", errRelayCapacityLifecycle
+		return empty, "", fmt.Errorf("RESTART_RESOURCES: %w", errRelayCapacityLifecycle)
 	}
 	return resources, stateBinding, nil
 }
