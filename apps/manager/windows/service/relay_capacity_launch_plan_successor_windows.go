@@ -19,17 +19,22 @@ func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRe
 	active *windowsRelayPinnedCommunitySession, session *windowsRelayCommunityAuthoritySession,
 	live func() bool, root string, owner *windows.SID, binding windowsRelayWorkerBinding,
 	runtime, _ string) bool {
+	if session != nil {
+		session.planRouteStage.Store(40)
+	}
 	if ctx == nil || ctx.Err() != nil || lease == nil || active == nil || session == nil ||
 		active.session != session || !active.live() || !active.plan.native || !live() ||
 		active.process == nil || !active.process.live() || active.session.runtimeID != runtime ||
 		active.session.binding != binding || active.plan.serverImage == "" {
 		return false
 	}
+	session.planRouteStage.Store(41)
 	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
 	identity, err := openWindowsRelayCapacityHostIdentity(control, binding.Project, owner)
 	if err != nil {
 		return false
 	}
+	session.planRouteStage.Store(42)
 	schema, err := openWindowsRelayCapacitySchemaJournal(identity, owner)
 	if err != nil {
 		return false
@@ -37,6 +42,7 @@ func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRe
 	if phase, _, readErr := schema.read(); readErr != nil || phase != "SCHEMA_CONFIRMED" {
 		return false
 	}
+	session.planRouteStage.Store(43)
 	journal, err := openWindowsRelayCapacityCommandJournal(control, identity, owner)
 	if err != nil {
 		return false
@@ -46,6 +52,7 @@ func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRe
 	if err != nil || len(records) < 2 {
 		return false
 	}
+	session.planRouteStage.Store(44)
 	retired, command, preRestart := windowsRelaySuccessorPlanRetiredCommand(records)
 	closed, closedRetired, postRestart := windowsRelaySuccessorPlanClosedCommand(records)
 	if !preRestart && !postRestart {
@@ -54,11 +61,13 @@ func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRe
 	if preRestart && (!windowsRelayCapacityOldEpochExited(retired) || !journal.policyMatches(command)) {
 		return false
 	}
+	session.planRouteStage.Store(45)
 	epoch, err := windowsRelayCapacityPinnedProcessEpoch(active)
 	if err != nil || (preRestart && !windowsRelayCapacityRestartEpochDifferent(retired, epoch)) ||
 		(postRestart && !windowsRelayCapacityRestartEpochMatches(closed, epoch)) {
 		return false
 	}
+	session.planRouteStage.Store(46)
 	policy, err := openWindowsRelayCapacityPolicyJournal(control, owner)
 	if err != nil {
 		return false
@@ -69,10 +78,12 @@ func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRe
 		(postRestart && revision != 1 && revision != 2) {
 		return false
 	}
+	session.planRouteStage.Store(47)
 	selected, err := readWindowsRelayCapacitySelectedPlan(control, owner, binding.RelayID, binding.Generation)
 	if err != nil {
 		return false
 	}
+	session.planRouteStage.Store(48)
 	policies, err := policy.read("policy")
 	if err != nil || len(policies) != int(revision) {
 		return false
@@ -83,6 +94,7 @@ func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRe
 			windowsRelayCapacityRecordString(p, "policyDigest")) {
 		return false
 	}
+	session.planRouteStage.Store(49)
 	if postRestart {
 		latestCommand, ok := records[len(records)-1]["command"].(map[string]any)
 		if !ok || !journal.policyMatches(latestCommand) {
@@ -103,9 +115,11 @@ func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRe
 		view.floor.Authority.Reset != nil || view.floor.Authority.GenesisAvailable != nil {
 		return false
 	}
+	session.planRouteStage.Store(50)
 	if preRestart && view.floor.Authority.Committed.Digest != windowsRelayCapacityRecordString(command, "hostAuthorityHead") {
 		return false
 	}
+	session.planRouteStage.Store(51)
 	if postRestart {
 		f := windowsRelaySchemaObservation{state: "POPULATED", revision: windowsRelayCapacityRecordString(closed, "restartFRevision"),
 			operation: windowsRelayCapacityRecordString(closed, "restartFOperation"), digest: windowsRelayCapacityRecordString(closed, "restartFHead")}
@@ -155,6 +169,7 @@ func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRe
 	}
 	service := &mgr.Service{Name: name, Handle: handle}
 	defer service.Close()
+	session.planRouteStage.Store(52)
 	return verifyWindowsRelayCapacityReadySCM(service, executable(), root, active.process.wrapperPID) &&
 		active.live() && live() && ctx.Err() == nil
 }
