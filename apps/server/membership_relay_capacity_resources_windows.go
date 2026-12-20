@@ -199,7 +199,7 @@ func validateRelayWindowsTransferredResources(session *relayWindowsOrdinaryAutho
 		return errRelayWindowsCapacityWire
 	}
 	log.Print("DM Relay Windows scoped resource validation checking exact installed paths.")
-	for _, item := range []struct {
+	for index, item := range []struct {
 		path   string
 		handle windows.Handle
 	}{
@@ -209,11 +209,13 @@ func validateRelayWindowsTransferredResources(session *relayWindowsOrdinaryAutho
 	} {
 		pin, err := openWindowsRelayPinnedObject(item.path, true)
 		if err != nil {
+			log.Printf("DM Relay Windows scoped resource path %d could not be pinned; Relay remains closed.", index)
 			return errRelayWindowsCapacityWire
 		}
 		match := sameWindowsRelayBrokerDirectory(windows.Handle(pin.Fd()), item.handle)
 		_ = pin.Close()
 		if !match {
+			log.Printf("DM Relay Windows scoped resource path %d differs from the transferred handle; Relay remains closed.", index)
 			return errRelayWindowsCapacityWire
 		}
 	}
