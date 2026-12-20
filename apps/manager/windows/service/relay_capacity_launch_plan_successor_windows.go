@@ -126,7 +126,20 @@ func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRe
 	}
 	session.planRouteStage.Store(50)
 	if preRestart && view.floor.Authority.Committed.Digest != windowsRelayCapacityRecordString(command, "hostAuthorityHead") {
-		return false
+		// A later authenticated F transition can change authority while the
+		// retired C2 still names its original F. The plan is only
+		// process-bound data; prove the complete Host lineage before passing
+		// it to the successor, which must obtain a fresh F before OPEN.
+		anchors, readErr := policy.read("anchor")
+		if readErr != nil || len(anchors) != 1 {
+			return false
+		}
+		anchor, decodeErr := windowsRelayCapacityDecodeRecord(anchors[0])
+		if decodeErr != nil || windowsRelayCapacityVerifyAnchor(anchor, p, policy.key) != nil ||
+			!windowsRelaySuccessorPlanFContinues(floor, binding, anchor,
+				windowsRelayCapacityRecordString(command, "hostAuthorityHead"), view.floor.Authority.Committed.Digest) {
+			return false
+		}
 	}
 	session.planRouteStage.Store(51)
 	if postRestart {
@@ -181,6 +194,17 @@ func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRe
 	session.planRouteStage.Store(52)
 	return verifyWindowsRelayCapacityReadySCM(service, executable(), root, active.process.wrapperPID) &&
 		active.live() && live() && ctx.Err() == nil
+}
+
+func windowsRelaySuccessorPlanFContinues(snapshot windowsRelayFloorSnapshot,
+	binding windowsRelayWorkerBinding, anchor map[string]any, commandHead, currentHead string) bool {
+	if commandHead == "" || currentHead == "" ||
+		windowsRelayCapacityRecordString(anchor, "anchorFHead") != commandHead {
+		return false
+	}
+	latest, err := windowsRelayCapacityProveFloorAncestor(snapshot, binding.Project,
+		binding.RelayID, binding.Generation, anchor)
+	return err == nil && latest.Authority.Committed.Digest == currentHead
 }
 
 func windowsRelaySuccessorPlanClosedCommand(records []map[string]any) (map[string]any, map[string]any, bool) {

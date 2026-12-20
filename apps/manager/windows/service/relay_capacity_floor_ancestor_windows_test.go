@@ -68,6 +68,17 @@ func TestWindowsRelayCapacityFloorAncestorAcrossVerifiedPrepareFinalize(t *testi
 	if err != nil || latest.Authority.Committed != head || latest.Authority.Pending != nil {
 		t.Fatalf("two completed F transitions were not proven: %v", err)
 	}
+	binding := windowsRelayWorkerBinding{Project: project, RelayID: relayID, Generation: generation}
+	if !windowsRelaySuccessorPlanFContinues(verified, binding, anchor,
+		strings.Repeat("c", 64), head.Digest) {
+		t.Fatal("retired command F did not follow the verified Host lineage")
+	}
+	if windowsRelaySuccessorPlanFContinues(verified, binding, anchor,
+		strings.Repeat("f", 64), head.Digest) ||
+		windowsRelaySuccessorPlanFContinues(verified, binding, anchor,
+			strings.Repeat("c", 64), strings.Repeat("f", 64)) {
+		t.Fatal("foreign retired or current F was accepted")
+	}
 	changed := map[string]any{"anchorFRevision": "1", "anchorFOperation": strings.Repeat("b", 64),
 		"anchorFHead": strings.Repeat("f", 64)}
 	if _, err := windowsRelayCapacityProveFloorAncestor(verified, project, relayID, generation, changed); err == nil {
