@@ -61,6 +61,7 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyTransition
 	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	session.denyTransitionStage.Store(1)
 	if session.schemaInFlight {
 		return []byte(`{"operation":"capacity-busy"}`), nil
 	}
@@ -72,6 +73,11 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyTransition
 	if err != nil {
 		return nil, err
 	}
+	stage := uint32(100)
+	if request.Action == "finalize" {
+		stage = 200
+	}
+	session.denyTransitionStage.Store(stage + 1)
 	operation, err := windowsRelayDenyTransitionOperation(request)
 	if err != nil {
 		return nil, err
@@ -80,6 +86,7 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyTransition
 	if err != nil {
 		return nil, errWindowsRelayCapacityDenyPolicy
 	}
+	session.denyTransitionStage.Store(stage + 2)
 	defer lease.close()
 	dir, err := openWindowsRelayFloorDirectoryExistingProtected(lease.control, windowsRelayFloorControlSecurity)
 	if err != nil {
@@ -96,6 +103,7 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyTransition
 		floor.Authority.GenesisAvailable != nil || floor.Authority.Quarantined != nil || floor.Authority.Reset != nil {
 		return nil, errWindowsRelayCapacityDenyPolicy
 	}
+	session.denyTransitionStage.Store(stage + 3)
 	predecessor, successor := request.Predecessor.floor(), request.Successor.floor()
 	if floor.Authority.Committed != predecessor &&
 		!(request.Action == "finalize" && floor.Authority.Committed == successor && floor.Authority.Pending == nil) {
@@ -113,6 +121,7 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyTransition
 		return nil, err
 	}
 	defer clear(document.key[:])
+	session.denyTransitionStage.Store(stage + 4)
 	policyHead, valid := windowsRelayDenyPolicyHead(document.state["head"])
 	if !valid || policyHead != request.Predecessor {
 		return nil, errWindowsRelayCapacityDenyPolicy
@@ -121,6 +130,7 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyTransition
 	if err != nil || digest != request.PolicyDigest {
 		return nil, errWindowsRelayCapacityDenyPolicy
 	}
+	session.denyTransitionStage.Store(stage + 5)
 	pending := document.state["pending"]
 	if pending != nil && !windowsRelayDenyTransitionSamePending(pending, request) {
 		return nil, errWindowsRelayCapacityDenyPolicy
@@ -139,6 +149,7 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyTransition
 	} else if pending == nil || floor.Authority.Pending == nil && floor.Authority.Committed != successor {
 		return nil, errWindowsRelayCapacityDenyPolicy
 	}
+	session.denyTransitionStage.Store(stage + 6)
 	kind := relayfloor.Prepare
 	if request.Action == "finalize" {
 		kind = relayfloor.Finalize
@@ -158,6 +169,7 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyTransition
 	if err != nil {
 		return nil, errWindowsRelayCapacityDenyPolicy
 	}
+	session.denyTransitionStage.Store(stage + 7)
 	if request.Action == "finalize" {
 		document.state["head"] = windowsRelayDenyPolicyHeadMap(request.Successor)
 		document.state["rows"] = rows
@@ -166,6 +178,7 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyTransition
 			return nil, errWindowsRelayCapacityDenyPolicy
 		}
 	}
+	session.denyTransitionStage.Store(stage + 8)
 	if !live() || ctx.Err() != nil || time.Now().UnixMilli() >= request.ExpiresAtMS {
 		return nil, errWindowsRelayCapacityDenyPolicy
 	}
