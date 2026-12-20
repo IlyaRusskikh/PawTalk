@@ -147,9 +147,15 @@ func (owner *windowsRelayResidentOwner) openRecoveryPipe(ctx context.Context, sy
 					})
 					return result
 				}, func(ctx context.Context, command string) []byte {
-					result, _ := owner.commitSuccessorCapacityPolicyNative(ctx, command, func() bool {
+					owner.capacitySuccessorPolicyStage.Store(1)
+					result, err := owner.commitSuccessorCapacityPolicyNative(ctx, command, func() bool {
 						return windowsRelayPipeTokenAllowed(pipe, windowsRelayRecoveryOperatorToken)
 					})
+					if err != nil {
+						owner.capacitySuccessorPolicyFailed.Store(owner.capacitySuccessorPolicyStage.Load())
+					} else {
+						owner.capacitySuccessorPolicyFailed.Store(0)
+					}
 					return result
 				}, func(ctx context.Context, command string) []byte {
 					result, _ := owner.beginSuccessorCapacityOpenNative(ctx, command, func() bool {

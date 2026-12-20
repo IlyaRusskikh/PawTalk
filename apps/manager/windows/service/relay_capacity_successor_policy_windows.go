@@ -237,25 +237,32 @@ func windowsRelayCapacitySuccessorReadySCM(owner *windowsRelayResidentOwner,
 // commit. All Server observation waits happen before the Host operation lock.
 func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx context.Context,
 	raw string, authorized func() bool) ([]byte, error) {
+	if owner != nil {
+		owner.capacitySuccessorPolicyStage.Store(1)
+	}
 	command, valid := parseWindowsRelayCapacitySuccessorCommand(raw, "commit-successor-policy-native")
 	if !valid || owner == nil || ctx == nil || ctx.Err() != nil || owner.life.Err() != nil ||
 		authorized == nil || !authorized() {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorPolicyStage.Store(2)
 	active := owner.communityCurrent.Load()
 	if active == nil || active.session == nil || !active.plan.native || !active.live() ||
 		active.plan.binding.Project != command.Project || active.plan.binding.RelayID != command.RelayID ||
 		active.plan.binding.Generation != command.Generation {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorPolicyStage.Store(3)
 	current, err := owner.inspectInstalledPlan(ctx)
 	if err != nil || !windowsRelayCapacitySameNativePlan(active.plan, current) {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorPolicyStage.Store(4)
 	proof, err := owner.awaitFreshPopulatedCapacityObservation(ctx, active.plan.binding)
 	if err != nil || proof.active != active || proof.snapshot == nil {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorPolicyStage.Store(5)
 	active.session.mu.Lock()
 	secret, runtime := active.session.secret, active.session.runtimeID
 	issued := active.session.issued && active.session.genesis == "" && active.session.capacityNonce == ""
@@ -264,6 +271,7 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 	if !issued || secret == [32]byte{} {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorPolicyStage.Store(6)
 	active.session.mu.Lock()
 	observedRaw := bytes.Clone(active.session.capacityObserved)
 	observedSequence := active.session.capacitySequence
@@ -276,15 +284,18 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 	if err != nil {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorPolicyStage.Store(7)
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil || user.User.Sid == nil || !user.User.Sid.IsValid() {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorPolicyStage.Store(8)
 	lease, err := acquireWindowsRelayHostOperationLock(ctx, owner.root)
 	if err != nil {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
 	defer lease.close()
+	owner.capacitySuccessorPolicyStage.Store(9)
 	control := filepath.Join(owner.root, "var", "lib", "pawtalk-manager")
 	identity, err := openWindowsRelayCapacityHostIdentity(control, command.Project, user.User.Sid)
 	if err != nil {
@@ -311,10 +322,12 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 	if err != nil || len(records) == 0 {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorPolicyStage.Store(10)
 	selected, err := readWindowsRelayCapacitySelectedPlan(control, user.User.Sid, command.RelayID, command.Generation)
 	if err != nil {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorPolicyStage.Store(11)
 	var observation struct {
 		WireVersion   string          `json:"wireVersion"`
 		BrokerBudgets json.RawMessage `json:"brokerBudgets"`
@@ -325,14 +338,19 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 		!validWindowsRelayCapacityBrokerBudgets(observation.BrokerBudgets) {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorPolicyStage.Store(12)
 	closed, p1, ok := windowsRelayCapacitySuccessorPredecessor(records, proof, epoch, policy, selected)
 	if !ok || windowsRelayCapacityRecordString(closed, "restartSessionNonce") != sessionNonce ||
 		windowsRelayCapacityRecordString(closed, "restartBrokerBudgetDigest") !=
-			windowsRelayCapacityRecordDigest("pawtalk/relay-capacity/broker-budget/v1", observation.BrokerBudgets) ||
-		!windowsRelayCapacitySuccessorResourcesClaimed(lease, user.User.Sid, active, closed,
-			proof, selected, sessionNonce) {
+			windowsRelayCapacityRecordDigest("pawtalk/relay-capacity/broker-budget/v1", observation.BrokerBudgets) {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorPolicyStage.Store(13)
+	if !windowsRelayCapacitySuccessorResourcesClaimed(lease, user.User.Sid, active, closed,
+		proof, selected, sessionNonce) {
+		return nil, errWindowsRelayCapacitySuccessorPolicy
+	}
+	owner.capacitySuccessorPolicyStage.Store(14)
 	last := records[len(records)-1]
 	phase := windowsRelayCapacityRecordString(last, "phase")
 	if phase != "RESTART_CLOSED" && phase != "DRAIN_INTENT" && phase != "DRAINED" && phase != "POLICY_COMMITTED" {
@@ -356,8 +374,10 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 	if !stillCurrent() {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorPolicyStage.Store(15)
 	var planned map[string]any
 	if phase == "RESTART_CLOSED" {
+		owner.capacitySuccessorPolicyStage.Store(16)
 		state, revision, stateErr := policy.storageState()
 		if stateErr != nil || state != "READY" || revision != 1 {
 			return nil, errWindowsRelayCapacitySuccessorPolicy
@@ -377,6 +397,7 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 			"authorityEpoch": identity.record.AuthorityEpoch, "hostAuthorityHead": proof.snapshot.f.digest,
 			"relayID": command.RelayID, "relayGeneration": command.Generation, "capacityRevision": "2",
 			"policyDigest": digest, "runtimeInstanceID": runtime, "sessionNonce": sessionNonce}
+		owner.capacitySuccessorPolicyStage.Store(17)
 		_, err = journal.appendLocked(lease, "DRAIN_INTENT", planned, proof.snapshot.cRevision,
 			proof.snapshot.cDigest, func(_ map[string]any, revision, digest string) bool {
 				return revision == proof.snapshot.cRevision && digest == proof.snapshot.cDigest && stillCurrent()
@@ -386,8 +407,10 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 		if err != nil {
 			return nil, errWindowsRelayCapacitySuccessorPolicy
 		}
+		owner.capacitySuccessorPolicyStage.Store(23)
 		return json.Marshal(map[string]string{"phase": "WAIT_DRAINED", "operationID": operationID})
 	}
+	owner.capacitySuccessorPolicyStage.Store(18)
 	planned, ok = last["command"].(map[string]any)
 	if !ok || windowsRelayCapacityRecordString(planned, "commandRevision") != "3" ||
 		windowsRelayCapacityRecordString(planned, "capacityRevision") != "2" ||
@@ -399,15 +422,18 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 		windowsRelayCapacityRecordString(last, "observedServerDigest") != proof.snapshot.cDigest {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorPolicyStage.Store(19)
 	digest, err := windowsRelayCapacitySuccessorPolicyDigest(identity.record, policy, p1,
 		proof.snapshot.f.digest, windowsRelayCapacityRecordString(planned, "operationID"))
 	if err != nil || digest != windowsRelayCapacityRecordString(planned, "policyDigest") {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
 	if phase == "DRAIN_INTENT" {
+		owner.capacitySuccessorPolicyStage.Store(23)
 		return json.Marshal(map[string]string{"phase": "WAIT_DRAINED",
 			"operationID": windowsRelayCapacityRecordString(planned, "operationID")})
 	}
+	owner.capacitySuccessorPolicyStage.Store(20)
 	limits := selected["limits"].(map[string]any)
 	operatorPlan := selected["operatorPlan"].(map[string]any)
 	committed, err := policy.commitAfterDrainedLocked(lease, identity, schema, command.RelayID,
@@ -423,6 +449,7 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 	if err != nil || committed != digest || !journal.policyMatches(planned) {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorPolicyStage.Store(21)
 	if phase == "DRAINED" {
 		if _, err = journal.appendLocked(lease, "POLICY_COMMITTED", planned,
 			proof.snapshot.cRevision, proof.snapshot.cDigest, nil,
@@ -432,6 +459,7 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 			return nil, errWindowsRelayCapacitySuccessorPolicy
 		}
 	}
+	owner.capacitySuccessorPolicyStage.Store(23)
 	return json.Marshal(map[string]string{"phase": "POLICY_COMMITTED_RELAY_CLOSED",
 		"operationID": windowsRelayCapacityRecordString(planned, "operationID"), "policyDigest": digest})
 }
