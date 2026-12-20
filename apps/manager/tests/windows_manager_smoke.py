@@ -779,8 +779,11 @@ def native_capacity_cutover_qa(controller, archive_sha):
                         if server_log.is_file() else ''
                     events = [line.strip()[-360:] for line in recent.splitlines()
                               if 'DM Relay' in line][-16:]
+                    transitions = [line.strip()[-512:] for line in recent.splitlines()
+                                   if 'DM Relay Host schema transition stopped' in line][-8:]
                     raise AssertionError('Installed successor P2 rejected: '
                                          f'host={status!r}; manager_status={manager.returncode}; '
+                                         f'server_transitions={transitions!r}; '
                                          f'server_events={events!r}; command={successor.stderr[:512]!r}')
                 time.sleep(1)
                 continue
