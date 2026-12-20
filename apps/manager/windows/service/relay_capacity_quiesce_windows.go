@@ -177,7 +177,6 @@ func (owner *windowsRelayResidentOwner) handleLegacyCapacityQuiesce(ctx context.
 	owner.capacityQuiesceStage.Store(12)
 	owner.capacityMarkerStage.Store(0)
 	verifiedLive := func(raw []byte) bool {
-		owner.capacityMarkerStage.Store(320)
 		rawDigest := sha256.Sum256(raw)
 		if !active.live() ||
 			owner.communityCurrent.Load() != active || active.operatorProof.Load() != proof ||
@@ -185,7 +184,6 @@ func (owner *windowsRelayResidentOwner) handleLegacyCapacityQuiesce(ctx context.
 			hex.EncodeToString(rawDigest[:]) != proof.plan.floorSHA256 {
 			return false
 		}
-		owner.capacityMarkerStage.Store(321)
 		floor, err := relayfloor.Decode(raw)
 		if err != nil || floor.Project != request.Project || floor.Authority.RelayID != request.RelayID ||
 			floor.Authority.Generation != request.Generation || floor.Authority.Pending != nil ||
@@ -196,17 +194,12 @@ func (owner *windowsRelayResidentOwner) handleLegacyCapacityQuiesce(ctx context.
 			strconv.FormatUint(floor.Authority.Committed.Revision, 10) != request.FRevision {
 			return false
 		}
-		owner.capacityMarkerStage.Store(322)
 		if (floor.MinimumProtocol == 3) != (request.PolicyDigest != "") ||
 			(floor.MinimumProtocol != 2 && floor.MinimumProtocol != 3) {
 			return false
 		}
-		owner.capacityMarkerStage.Store(323)
-		if request.PolicyDigest != "" && verifyWindowsRelayCapacityDenyPolicyHeld(lease,
-			request.Project, request.RelayID, request.Generation, proof.f, request.PolicyDigest) != nil {
-			return false
-		}
-		owner.capacityMarkerStage.Store(324)
+		// The exact deny policy was already verified with this F under the
+		// operation lease above. The lease stays held through marker sync.
 		return true
 	}
 	// A torn marker is already a negative legacy-writer fence. Stop the old
