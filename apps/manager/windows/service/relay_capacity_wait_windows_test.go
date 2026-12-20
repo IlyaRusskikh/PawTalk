@@ -43,6 +43,30 @@ func TestWindowsRelayLegacyIdleWaitFinishesWithinPipeMargin(t *testing.T) {
 	}
 }
 
+func TestWindowsRelayNativeHostKeepsPinnedPipeDuringReboundWrite(t *testing.T) {
+	session := testWindowsRelayCapacityWaitSession(t, "pawtalk-123456789abc")
+	session.schemaInFlight = true
+	readyCalls := 0
+	reply, err := session.waitWindowsRelayCapacity(t.Context(), []byte(`{"operation":"capacity-wait"}`),
+		func() bool { return true }, func() (windowsRelayCapacityReadyIntent, bool) {
+			readyCalls++
+			return windowsRelayCapacityReadyIntent{}, false
+		})
+	if err != nil || string(reply) != `{"operation":"capacity-busy"}` || readyCalls != 0 {
+		t.Fatalf("native wait did not hold the pinned pipe: %q, %v, ready=%d", reply, err, readyCalls)
+	}
+	reply, err = session.handle(t.Context(), []byte(`{"operation":"capacity-challenge"}`),
+		func() bool { return true })
+	if err != nil || string(reply) != `{"operation":"capacity-busy"}` {
+		t.Fatalf("native observation did not hold the pinned pipe: %q, %v", reply, err)
+	}
+	reply, err = session.nativeDenyPolicyCapability(t.Context(),
+		[]byte(`{"operation":"deny-policy-capabilities"}`), func() bool { return true }, "")
+	if err != nil || string(reply) != `{"operation":"capacity-busy"}` {
+		t.Fatalf("native deny refresh did not hold the pinned pipe: %q, %v", reply, err)
+	}
+}
+
 func TestWindowsRelayNativeWaitOnlyExactVirginRebound(t *testing.T) {
 	control, owner, lease, identity, journal := testWindowsRelayCapacityFirstSchema(t)
 	root := filepath.Dir(filepath.Dir(filepath.Dir(control)))

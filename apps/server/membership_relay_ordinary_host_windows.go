@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -17,6 +18,17 @@ import (
 
 	"pawtalk/server/internal/relaypolicy"
 )
+
+var errRelayWindowsCapacityBusy = errors.New("Windows Relay Host capacity operation is in progress")
+
+func waitRelayWindowsCapacityBusy(ctx context.Context) {
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
 
 type relayWindowsOrdinaryAuthoritySession struct {
 	client      *relayWindowsCapacityClient
@@ -122,7 +134,11 @@ func (session *relayWindowsOrdinaryAuthoritySession) exchangeDenyPolicy(ctx cont
 	if session == nil || session.client == nil || session.secret == [32]byte{} {
 		return nil, errRelayDenyPolicyWire
 	}
-	return session.client.exchangeFrame(ctx, request)
+	reply, err := session.client.exchangeFrame(ctx, request)
+	if err == nil && bytes.Equal(reply, []byte(`{"operation":"capacity-busy"}`)) {
+		return nil, errRelayWindowsCapacityBusy
+	}
+	return reply, err
 }
 
 // V2 observation identifies the established authority protocol. A Host that
@@ -155,6 +171,9 @@ func (session *relayWindowsOrdinaryAuthoritySession) verifyOrdinaryDenyPolicy(ct
 	}
 	capability, err := queryRelayDenyPolicyCapability(ctx, session.binding, head, session.secret,
 		time.Now, session.exchangeDenyPolicy)
+	if errors.Is(err, errRelayWindowsCapacityBusy) {
+		return err
+	}
 	if err != nil || !capability.Available {
 		return errRelayDenyPolicyWire
 	}
@@ -334,6 +353,9 @@ func (session *relayWindowsOrdinaryAuthoritySession) observeCapacityNonceMode(ct
 		return "", errRelayHostObservationDenied
 	}
 	challenge, err := session.client.exchangeFrame(ctx, []byte(`{"operation":"capacity-challenge"}`))
+	if err == nil && bytes.Equal(challenge, []byte(`{"operation":"capacity-busy"}`)) {
+		return "", errRelayWindowsCapacityBusy
+	}
 	var ticket struct {
 		Operation string `json:"operation"`
 		Nonce     string `json:"nonce"`
@@ -526,6 +548,10 @@ func startWindowsOrdinaryRelayAuthorityObservationWithLifecycle(ctx context.Cont
 						}
 						operationID, cutover, waitErr := session.waitCapacityAction(checkCtx)
 						if waitErr != nil {
+							if errors.Is(waitErr, errRelayWindowsCapacityBusy) {
+								waitRelayWindowsCapacityBusy(checkCtx)
+								continue
+							}
 							pending = "CAPACITY_WAIT_UNVERIFIED"
 							err = waitErr
 							break
@@ -565,12 +591,20 @@ func startWindowsOrdinaryRelayAuthorityObservationWithLifecycle(ctx context.Cont
 								if protocol3 {
 									err = session.verifyOrdinaryDenyPolicy(checkCtx, store)
 									if err != nil {
+										if errors.Is(err, errRelayWindowsCapacityBusy) {
+											waitRelayWindowsCapacityBusy(checkCtx)
+											continue
+										}
 										pending = "CAPACITY_DENY_REFRESH_UNVERIFIED"
 										break
 									}
 								}
 								err = session.observeCapacity(checkCtx, store)
 								if err != nil {
+									if errors.Is(err, errRelayWindowsCapacityBusy) {
+										waitRelayWindowsCapacityBusy(checkCtx)
+										continue
+									}
 									pending = "CAPACITY_OBSERVATION_REFRESH_UNVERIFIED"
 									break
 								}

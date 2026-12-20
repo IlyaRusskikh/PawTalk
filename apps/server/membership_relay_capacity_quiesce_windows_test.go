@@ -169,6 +169,10 @@ func TestWindowsCapacityCutoverSignalRequiresExactHostMAC(t *testing.T) {
 		session.secret, signal.runtimeID); err != nil || operation != "" || cutover != nil {
 		t.Fatalf("idle became authority: %q %+v %v", operation, cutover, err)
 	}
+	if operation, cutover, err := decodeRelayWindowsCapacityAction([]byte(`{"operation":"capacity-busy"}`),
+		session.secret, signal.runtimeID); !errors.Is(err, errRelayWindowsCapacityBusy) || operation != "" || cutover != nil {
+		t.Fatalf("busy became authority: %q %+v %v", operation, cutover, err)
+	}
 	ready.Operation = "capacity-ready"
 	ready.Phase = "RUNTIME_REBOUND"
 	ready.MAC = relayWindowsSchemaMAC(session.secret, relayWindowsSchemaWaitDomain,

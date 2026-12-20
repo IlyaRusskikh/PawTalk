@@ -134,6 +134,9 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyCapability
 	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	if session.schemaInFlight {
+		return []byte(`{"operation":"capacity-busy"}`), nil
+	}
 	session.policySnapshot.Store(nil)
 	if !session.issued || session.secret == [32]byte{} || !live() {
 		return nil, errWindowsRelayCapacityDenyPolicy

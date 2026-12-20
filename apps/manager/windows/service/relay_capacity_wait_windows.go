@@ -92,6 +92,14 @@ func (session *windowsRelayCommunityAuthoritySession) waitWindowsRelayCapacity(
 		!bytes.Equal(request, []byte(`{"operation":"capacity-wait"}`)) {
 		return nil, errWindowsRelayCommunityCommandsUnavailable
 	}
+	busy := func() bool {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		return session.schemaInFlight
+	}
+	if busy() {
+		return []byte(`{"operation":"capacity-busy"}`), nil
+	}
 	read := func() (windowsRelayCapacityReadyIntent, bool) {
 		session.mu.Lock()
 		defer session.mu.Unlock()
@@ -115,6 +123,9 @@ func (session *windowsRelayCommunityAuthoritySession) waitWindowsRelayCapacity(
 		intent, ok = read()
 	}
 	if !ok {
+		if busy() {
+			return []byte(`{"operation":"capacity-busy"}`), nil
+		}
 		return []byte(`{"operation":"capacity-idle"}`), nil
 	}
 	session.mu.Lock()

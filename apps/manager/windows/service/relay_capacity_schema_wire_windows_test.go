@@ -109,8 +109,10 @@ func TestWindowsRelaySchemaWireSeparateChallengesAndJournalPhases(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.handle(t.Context(), []byte(`{"operation":"capacity-challenge"}`),
-		func() bool { return true }); err == nil {
+	previous := session.capacitySnapshot.Load()
+	if reply, err := session.handle(t.Context(), []byte(`{"operation":"capacity-challenge"}`),
+		func() bool { return true }); err != nil || string(reply) != `{"operation":"capacity-busy"}` ||
+		session.capacitySnapshot.Load() != previous {
 		t.Fatal("in-flight schema claim allowed observation replacement")
 	}
 	if _, err := session.consumeWindowsRelaySchemaRequest(t.Context(), prepare, func() bool { return true }); err == nil {

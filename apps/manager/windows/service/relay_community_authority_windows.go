@@ -292,7 +292,7 @@ func (session *windowsRelayCommunityAuthoritySession) handle(ctx context.Context
 		// A schema claim may be performing a durable Host write after releasing
 		// session.mu. A new observation must not replace its session binding.
 		if session.schemaInFlight {
-			return nil, errWindowsRelayCommunityAuthority
+			return []byte(`{"operation":"capacity-busy"}`), nil
 		}
 		var nonce [32]byte
 		if _, err := rand.Read(nonce[:]); err != nil || nonce == [32]byte{} {

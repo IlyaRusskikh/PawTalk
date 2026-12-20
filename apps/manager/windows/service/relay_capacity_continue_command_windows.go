@@ -163,25 +163,19 @@ func (owner *windowsRelayResidentOwner) continueCapacityNative(ctx context.Conte
 	}
 	owner.capacityContinueStage.Store(6)
 	current.binding.RuntimeID = active.plan.binding.RuntimeID
-	fresh, err := owner.awaitFreshPinnedCapacityObservation(ctx, current.binding, true)
-	if err != nil || fresh.active != active || fresh.snapshot == nil {
+	fresh, err := owner.claimFreshPinnedCapacityObservation(ctx, current.binding)
+	if err != nil || fresh.active == nil {
+		return nil, errWindowsRelayCapacityContinue
+	}
+	defer func() {
+		fresh.active.session.mu.Lock()
+		fresh.active.session.schemaInFlight = false
+		fresh.active.session.mu.Unlock()
+	}()
+	if fresh.active != active || fresh.snapshot == nil {
 		return nil, errWindowsRelayCapacityContinue
 	}
 	owner.capacityContinueStage.Store(7)
-	active.session.mu.Lock()
-	if active.session.schemaInFlight || active.session.capacityNonce != "" ||
-		active.session.capacitySnapshot.Load() != fresh.snapshot ||
-		!active.session.issued || !active.live() {
-		active.session.mu.Unlock()
-		return nil, errWindowsRelayCapacityContinue
-	}
-	active.session.schemaInFlight = true // no further capacity challenge until Host write completes
-	active.session.mu.Unlock()
-	defer func() {
-		active.session.mu.Lock()
-		active.session.schemaInFlight = false
-		active.session.mu.Unlock()
-	}()
 	owner.capacityContinueStage.Store(8)
 	lease, err := acquireWindowsRelayHostOperationLock(ctx, owner.root)
 	if err != nil {

@@ -110,6 +110,9 @@ func decodeRelayWindowsCapacityAction(raw []byte, secret [32]byte, runtimeInstan
 	if bytes.Equal(raw, []byte(`{"operation":"capacity-idle"}`)) {
 		return "", nil, nil
 	}
+	if bytes.Equal(raw, []byte(`{"operation":"capacity-busy"}`)) {
+		return "", nil, errRelayWindowsCapacityBusy
+	}
 	if bytes.Contains(raw, []byte(`"capacity-cutover-ready"`)) {
 		signal, err := decodeRelayWindowsCapacityCutoverSignal(raw, secret, runtimeInstanceID)
 		return "", signal, err

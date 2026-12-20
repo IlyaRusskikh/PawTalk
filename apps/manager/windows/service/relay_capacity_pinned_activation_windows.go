@@ -171,8 +171,21 @@ func (owner *windowsRelayResidentOwner) awaitFreshPinnedCapacityObservation(ctx 
 	return owner.awaitFreshPinnedCapacityObservationState(ctx, expected, native, "ABSENT")
 }
 
+// Rebound freezes the exact post-request witness while Host writes its
+// one-use intent. Ordinary polling receives a closed-only busy response until
+// the caller clears schemaInFlight.
+func (owner *windowsRelayResidentOwner) claimFreshPinnedCapacityObservation(ctx context.Context,
+	expected windowsRelayWorkerBinding) (windowsRelayFreshPinnedObservation, error) {
+	return owner.awaitFreshPinnedCapacityObservationStateClaim(ctx, expected, true, "ABSENT", true)
+}
+
 func (owner *windowsRelayResidentOwner) awaitFreshPinnedCapacityObservationState(ctx context.Context,
 	expected windowsRelayWorkerBinding, native bool, state string) (windowsRelayFreshPinnedObservation, error) {
+	return owner.awaitFreshPinnedCapacityObservationStateClaim(ctx, expected, native, state, false)
+}
+
+func (owner *windowsRelayResidentOwner) awaitFreshPinnedCapacityObservationStateClaim(ctx context.Context,
+	expected windowsRelayWorkerBinding, native bool, state string, claim bool) (windowsRelayFreshPinnedObservation, error) {
 	denied := windowsRelayFreshPinnedObservation{}
 	if owner == nil || ctx == nil || ctx.Err() != nil {
 		return denied, errWindowsRelayCapacityPinnedActivation
@@ -227,6 +240,22 @@ func (owner *windowsRelayResidentOwner) awaitFreshPinnedCapacityObservationState
 			time.Since(policy.seenAt) > 5*time.Second || policy.f.revision != snapshot.f.revision ||
 			policy.f.operation != snapshot.f.operation || policy.f.digest != snapshot.f.digest) {
 			return denied, errWindowsRelayCapacityPinnedActivation
+		}
+		if claim {
+			session.mu.Lock()
+			current := session.capacityWitness.Load() == witness &&
+				session.capacitySequence == sequence && session.capacityNonce == "" &&
+				session.capacitySnapshot.Load() == snapshot && session.policySnapshot.Load() == policy &&
+				!session.schemaInFlight && session.issued && active.live()
+			if current {
+				session.schemaInFlight = true
+			} else {
+				changed = session.capacityChanged
+			}
+			session.mu.Unlock()
+			if !current {
+				continue
+			}
 		}
 		return windowsRelayFreshPinnedObservation{active, snapshot, policy}, nil
 	}
