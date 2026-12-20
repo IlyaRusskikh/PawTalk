@@ -105,7 +105,7 @@ func renewWindowsRelayCapacityCoverage(ctx context.Context, store *membershipSto
 		!validHexID(permit.predecessorRetiredDigest, 64) ||
 		!policy.embeddedBroker || policy.volatileBroker || !policy.trackGrantActivity ||
 		policy.grantInactivity == nil || policy.grantInactivity.retirementAge() == 0 {
-		return errRelayCapacityLifecycle
+		return fmt.Errorf("COVERAGE_INPUT: %w", errRelayCapacityLifecycle)
 	}
 	binding := session.binding
 	transport := windowsRelayCapacityAuthorityTransport{session: session}
@@ -115,25 +115,31 @@ func renewWindowsRelayCapacityCoverage(ctx context.Context, store *membershipSto
 			return relaySessionAuthority{}, errRelaySessionDenied
 		})
 	if err != nil {
-		return errRelayCapacityLifecycle
+		return fmt.Errorf("COVERAGE_SESSION: %w", errRelayCapacityLifecycle)
 	}
 	defer sessions.stop()
 	gate := &relayAuthorityGate{authority: startupRelayAuthority(store, binding), runtime: sessions,
 		project: binding.Project, secret: session.secret, clock: time.Now,
 		observe: transport.observe, transition: transport.transition}
 	v3, err := qualifyRelayDenyPolicyStartup(ctx, gate, transport, "")
-	if err != nil || !v3 || gate.ensureGrantActivitySchema(ctx) != nil {
-		return errRelayCapacityLifecycle
+	if err != nil || !v3 {
+		return fmt.Errorf("COVERAGE_STARTUP: %w", errRelayCapacityLifecycle)
+	}
+	if gate.ensureGrantActivitySchema(ctx) != nil {
+		return fmt.Errorf("COVERAGE_SCHEMA: %w", errRelayCapacityLifecycle)
 	}
 	gate.grantActivity = &relayGrantActivityBuffer{limit: gate.authority.maxRows,
 		pending: make(map[relayGrantActivityKey]relaypolicy.GrantActivity)}
+	stage := "COVERAGE_F_GATE"
 	verify := func(ctx context.Context, tx *sql.Tx) error {
+		stage = "COVERAGE_SQL_PROJECTION"
 		stored, exists, err := readRelayCapacityProjectionTx(ctx, tx)
 		if err != nil || !exists || stored.revision != permit.sourceCRevision ||
 			stored.digest != permit.sourceCDigest ||
 			relayCapacityDigest("pawtalk/relay-capacity/restart-server-s/v1", stored.projection) != permit.serverSDigest {
 			return errRelayCapacityLifecycle
 		}
+		stage = "COVERAGE_SQL_BUDGET"
 		budgets, err := readRelayCapacityBrokerBudgetObservation(ctx, tx, gate.authority.scope)
 		if err != nil || relayCapacityString(budgets, "state") != "PINNED" {
 			return errRelayCapacityLifecycle
@@ -142,12 +148,17 @@ func renewWindowsRelayCapacityCoverage(ctx context.Context, store *membershipSto
 		if err != nil || relayCapacityDigest("pawtalk/relay-capacity/broker-budget/v1", raw) != permit.brokerBudgetDigest {
 			return errRelayCapacityLifecycle
 		}
+		stage = "COVERAGE_SQL_PREVIOUS"
 		previous, err := readRelayInactivityCoverage(ctx, tx, gate.authority.scope)
 		if err != nil || previous.runtime == "" || previous.runtime == gate.runtime.id {
 			return errRelayCapacityLifecycle
 		}
+		stage = "COVERAGE_F_COMMIT"
 		return nil
 	}
-	return gate.openGrantInactivityExact(ctx, policy.grantInactivity,
-		permit.operation, &permit.sourceF, verify)
+	if err := gate.openGrantInactivityExact(ctx, policy.grantInactivity,
+		permit.operation, &permit.sourceF, verify); err != nil {
+		return fmt.Errorf("%s: %w", stage, errRelayCapacityLifecycle)
+	}
+	return nil
 }
