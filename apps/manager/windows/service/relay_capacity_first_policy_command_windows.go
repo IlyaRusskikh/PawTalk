@@ -216,9 +216,9 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 		owner.capacityFirstPolicyStage.Store(1002)
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
-	// The one-use resource claim was pinned before broker bootstrap advanced F.
-	// Its original head must match the confirmed schema epoch; the protected
-	// Host chain below proves that this head leads to the current signed F.
+	// The one-use resource claim was pinned after the schema transition, which
+	// preserved F, and before broker bootstrap advanced F for the broker budgets
+	// and inactivity coverage. Prove the resource head through the Host floor.
 	confirmedPhase, confirmedSchema, schemaErr := schema.read()
 	if schemaErr != nil || confirmedPhase != "SCHEMA_CONFIRMED" || confirmedSchema == nil ||
 		confirmedSchema.Project != command.Project || confirmedSchema.RelayID != command.RelayID ||
@@ -226,12 +226,12 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 		owner.capacityFirstPolicyStage.Store(1003)
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
-	resourceF := windowsRelaySchemaObservation{state: "EMPTY", revision: confirmedSchema.FRevision,
+	schemaF := windowsRelaySchemaObservation{state: "ABSENT", revision: confirmedSchema.FRevision,
 		operation: confirmedSchema.FOperation, digest: confirmedSchema.FDigest}
-	originRevision, originOK := windowsRelayCapacityRecordDecimal(resourceF.revision, true)
+	resourceF, resourceOK := windowsRelayResourcesOriginF(lease, user.User.Sid, resourceRuntime)
 	currentRevision, currentOK := windowsRelayCapacityRecordDecimal(fresh.snapshot.f.revision, true)
-	if !originOK || !currentOK || currentRevision != originRevision+1 ||
-		fresh.snapshot.f.operation == resourceF.operation || fresh.snapshot.f.digest == resourceF.digest {
+	if !resourceOK || !currentOK ||
+		!windowsRelayFirstPolicyFProgression(schemaF, resourceF, fresh.snapshot.f) {
 		owner.capacityFirstPolicyStage.Store(1004)
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}

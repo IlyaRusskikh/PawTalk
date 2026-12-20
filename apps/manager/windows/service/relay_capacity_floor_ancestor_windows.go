@@ -33,22 +33,29 @@ func windowsRelayCapacityProveFloorAncestor(snapshot windowsRelayFloorSnapshot,
 	var previous relayfloor.Head
 	var lastRaw []byte
 	var latest relayfloor.Floor
-	for _, record := range snapshot.records {
+	for index, record := range snapshot.records {
 		if record.Phase != "BASELINE" && record.Phase != "APPLIED" {
 			continue
 		}
-		floor, err := relayfloor.Decode(record.AfterRaw)
+		afterRaw := record.AfterRaw
+		if record.Phase == "APPLIED" {
+			if index == 0 || snapshot.records[index-1].Phase != "INTENT" {
+				return denied, errWindowsRelayCapacityFloorAncestor
+			}
+			afterRaw = snapshot.records[index-1].AfterRaw
+		}
+		floor, err := relayfloor.Decode(afterRaw)
 		if err != nil {
 			return denied, errWindowsRelayCapacityFloorAncestor
 		}
 		head := floor.Authority.Committed
 		if !matched && floor.Project == project && floor.Authority.RelayID == relayID &&
-			floor.Authority.Generation == generation && head == want {
+			floor.Authority.Generation == generation && head == want && floor.Authority.Pending == nil {
 			matched = true
 		}
 		if matched {
 			if floor.Project != project || floor.Authority.RelayID != relayID ||
-				floor.Authority.Generation != generation || floor.Authority.Pending != nil ||
+				floor.Authority.Generation != generation ||
 				floor.Authority.GenesisAvailable != nil || floor.Authority.Quarantined != nil ||
 				floor.Authority.Reset != nil ||
 				previous.Revision != 0 && (head.Revision < previous.Revision ||
@@ -57,9 +64,10 @@ func windowsRelayCapacityProveFloorAncestor(snapshot windowsRelayFloorSnapshot,
 			}
 			previous = head
 		}
-		latest, lastRaw = floor, record.AfterRaw
+		latest, lastRaw = floor, afterRaw
 	}
-	if !matched || !bytes.Equal(lastRaw, snapshot.raw) || latest.Authority.Committed.Revision < revision {
+	if !matched || !bytes.Equal(lastRaw, snapshot.raw) || latest.Authority.Pending != nil ||
+		latest.Authority.Committed.Revision < revision {
 		return denied, errWindowsRelayCapacityFloorAncestor
 	}
 	return latest, nil

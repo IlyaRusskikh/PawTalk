@@ -85,6 +85,9 @@ func TestWindowsRelayResourcesIntentIsOneUseAndClaimExact(t *testing.T) {
 	if _, err := windowsRelayCapacityReadProtected(path, owner, 2048); err != nil {
 		t.Fatal(err)
 	}
+	if origin, ok := windowsRelayResourcesOriginF(lease, owner, runtime); !ok || origin != f {
+		t.Fatal("protected resource origin F was not recovered exactly")
+	}
 	digest := strings.Repeat("5", 64)
 	if err := writeWindowsRelayResourcesClaim(lease, owner, runtime, digest); err != nil {
 		t.Fatal(err)
@@ -110,6 +113,30 @@ func TestWindowsRelayResourcesIntentIsOneUseAndClaimExact(t *testing.T) {
 	}
 	if _, err := os.Stat(path + ".claimed"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWindowsRelayFirstPolicyRequiresBothBootstrapFTransitions(t *testing.T) {
+	schema := windowsRelaySchemaObservation{state: "ABSENT", revision: "4",
+		operation: strings.Repeat("1", 64), digest: strings.Repeat("2", 64)}
+	resource := schema
+	resource.state = "EMPTY"
+	current := windowsRelaySchemaObservation{state: "PINNED", revision: "6",
+		operation: strings.Repeat("3", 64), digest: strings.Repeat("4", 64)}
+	if !windowsRelayFirstPolicyFProgression(schema, resource, current) {
+		t.Fatal("schema, protected resource and two bootstrap F transitions rejected")
+	}
+	for _, revision := range []string{"4", "5", "7"} {
+		foreign := current
+		foreign.revision = revision
+		if windowsRelayFirstPolicyFProgression(schema, resource, foreign) {
+			t.Fatalf("wrong bootstrap F revision accepted: %s", revision)
+		}
+	}
+	foreign := resource
+	foreign.digest = strings.Repeat("5", 64)
+	if windowsRelayFirstPolicyFProgression(schema, foreign, current) {
+		t.Fatal("resource F outside confirmed schema epoch accepted")
 	}
 }
 
