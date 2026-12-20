@@ -212,7 +212,7 @@ func (document *windowsRelayDenyPolicyDocument) save(lease *windowsRelayHostOper
 	}
 	path := filepath.Join(lease.control, "relay-deny-policy-v1.json")
 	temp := filepath.Join(lease.control, ".relay-deny-policy-"+hex.EncodeToString(nonce[:])+".tmp")
-	if windowsRelayCapacityCreateProtected(temp, owner, raw) != nil {
+	if writeWindowsRelayDenyPolicyTemporary(temp, raw) != nil {
 		return errWindowsRelayCapacityDenyPolicy
 	}
 	defer os.Remove(temp)
@@ -223,6 +223,40 @@ func (document *windowsRelayDenyPolicyDocument) save(lease *windowsRelayHostOper
 	}
 	actual, err := readWindowsRelayPlanFile(path, 12_000_000, windowsRelayFloorControlSecurity)
 	if err != nil || !hmac.Equal(actual, raw) {
+		return errWindowsRelayCapacityDenyPolicy
+	}
+	return nil
+}
+
+// The policy lives in the Manager control tree, whose protected DACL gives
+// LocalService read-only access. An owner-only capacity-file DACL would make
+// the committed policy unreadable to the next ordinary Server process.
+func writeWindowsRelayDenyPolicyTemporary(path string, raw []byte) error {
+	security, err := windowsRelayFloorProtectedSecurity()
+	if err != nil {
+		return errWindowsRelayCapacityDenyPolicy
+	}
+	handle, err := windows.CreateFile(wide(path), windows.GENERIC_READ|windows.GENERIC_WRITE|windows.READ_CONTROL,
+		0, security, windows.CREATE_NEW, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_WRITE_THROUGH, 0)
+	if err != nil {
+		return errWindowsRelayCapacityDenyPolicy
+	}
+	if _, exact := windowsRelayFinalLaunchPath(handle, path, false); !exact ||
+		!windowsRelayFloorControlSecurity(handle) {
+		_ = windows.CloseHandle(handle)
+		return errWindowsRelayCapacityDenyPolicy
+	}
+	if _, err := windowsRelayRetirementObject(handle, false); err != nil {
+		_ = windows.CloseHandle(handle)
+		return errWindowsRelayCapacityDenyPolicy
+	}
+	file := os.NewFile(uintptr(handle), path)
+	n, writeErr := file.Write(raw)
+	if writeErr == nil && n == len(raw) {
+		writeErr = file.Sync()
+	}
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil || n != len(raw) {
 		return errWindowsRelayCapacityDenyPolicy
 	}
 	return nil
