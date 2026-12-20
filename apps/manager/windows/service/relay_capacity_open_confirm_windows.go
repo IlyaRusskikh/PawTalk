@@ -215,6 +215,16 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeOpenConfirm(ctx 
 		return nil, errWindowsRelayCapacityOpenConfirm
 	}
 	if phase == "OPEN_INTENT" {
+		if armWindowsRelayCapacityReadySCM(ctx, owner.root, active.process.wrapperPID, stillCurrent) != nil {
+			return nil, errWindowsRelayCapacityOpenConfirm
+		}
+	} else if !windowsRelayCapacityReadySCMForProcess(owner.root, active.process.wrapperPID) {
+		return nil, errWindowsRelayCapacityOpenConfirm
+	}
+	if !stillCurrent() {
+		return nil, errWindowsRelayCapacityOpenConfirm
+	}
+	if phase == "OPEN_INTENT" {
 		_, err = journal.appendLocked(lease, "OPEN_CONFIRMED", command, req.CommandRevision, req.CommandDigest,
 			func(c map[string]any, r, d string) bool {
 				return r == req.CommandRevision && d == req.CommandDigest &&
