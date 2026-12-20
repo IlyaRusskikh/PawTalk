@@ -597,9 +597,13 @@ def native_capacity_cutover_qa(controller, archive_sha):
         status = json.loads(observed.stdout) if observed.returncode == 0 else {}
         server_log = root/'var/log/pawtalk/server.log'
         recent = server_log.read_text(encoding='utf-8', errors='replace')[-65536:] if server_log.is_file() else ''
-        events = [line.strip()[-256:] for line in recent.splitlines() if 'DM Relay' in line][-12:]
+        failures = [line.strip()[-512:] for line in recent.splitlines()
+                    if 'DM Relay closed broker budget bootstrap unavailable' in line or
+                       'DM Relay Windows scoped resource transfer stopped' in line][-8:]
+        events = [line.strip()[-256:] for line in recent.splitlines() if 'DM Relay' in line][-6:]
         raise AssertionError('Installed Server did not pin both broker budgets: '
-                             f'{counts!r}; host={status!r}; server_events={events!r}')
+                             f'{counts!r}; host={status!r}; server_failures={failures!r}; '
+                             f'server_events={events!r}')
     assert service_pid() == new_pid, 'Budget pin replaced the exact ordinary Server process'
     assert community_status('/api/config') == 200
     assert_relay_closed()
