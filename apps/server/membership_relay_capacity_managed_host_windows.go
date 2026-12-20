@@ -40,9 +40,15 @@ func (host *windowsRelayCapacityManagedHost) poll(ctx context.Context) (*relayCa
 	if host == nil || host.session == nil || host.store == nil || ctx == nil || ctx.Err() != nil {
 		return nil, errRelayCapacityLifecycle
 	}
-	// The operator's DRAIN/OPEN path requires an observation made after its
-	// request. Keep producing authenticated S/C and broker-budget witnesses
-	// after the ordinary bootstrap has handed control to the managed driver.
+	// The operator's DRAIN/OPEN path requires a fresh, matching F/policy pair
+	// after its request. Refresh the protected policy proof before publishing
+	// the signed S/C and broker-budget observation in the managed driver.
+	if err := host.session.verifyOrdinaryDenyPolicy(ctx, host.store); err != nil {
+		if errors.Is(err, errRelayWindowsCapacityBusy) {
+			return nil, nil
+		}
+		return nil, errRelayCapacityLifecycle
+	}
 	if err := host.session.observeCapacity(ctx, host.store); err != nil {
 		if errors.Is(err, errRelayWindowsCapacityBusy) {
 			// A Host write in progress cannot be treated as an idle lease.
