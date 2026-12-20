@@ -60,11 +60,12 @@ func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRe
 		return false
 	}
 	if preRestart {
+		session.planRouteStage.Store(4430)
 		if !windowsRelayCapacityOldEpochExited(retired) {
 			session.planRouteStage.Store(441)
 			return false
 		}
-		if !journal.policyMatches(command) {
+		if !journal.policyMatchesTracked(command, session.planRouteStage.Store) {
 			session.planRouteStage.Store(442)
 			return false
 		}

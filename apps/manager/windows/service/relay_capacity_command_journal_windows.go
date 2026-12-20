@@ -323,16 +323,30 @@ func windowsRelayCapacityNewCommandID(record map[string]any, used map[string]str
 }
 
 func (j *windowsRelayCapacityCommandJournal) policyMatches(command map[string]any) bool {
+	return j.policyMatchesTracked(command, nil)
+}
+
+// The optional progress sink exposes only fixed stage numbers for installed
+// recovery diagnostics. It never includes policy or Host authority contents.
+func (j *windowsRelayCapacityCommandJournal) policyMatchesTracked(command map[string]any, progress func(uint32)) bool {
+	mark := func(stage uint32) {
+		if progress != nil {
+			progress(stage)
+		}
+	}
+	mark(4431)
 	policy, err := openWindowsRelayCapacityPolicyJournal(j.control, j.owner)
 	if err != nil {
 		return false
 	}
 	defer clear(policy.key[:])
+	mark(4432)
 	state, revision, err := policy.storageState()
 	claimed, ok := windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(command, "capacityRevision"), true)
 	if err != nil || state != "READY" || !ok || revision != claimed {
 		return false
 	}
+	mark(4433)
 	records, err := policy.read("policy")
 	if err != nil || len(records) != int(revision) {
 		return false
@@ -352,6 +366,7 @@ func (j *windowsRelayCapacityCommandJournal) policyMatches(command map[string]an
 	// Later policy revisions can follow a legitimate F advance. This path
 	// requires the protected A anchor and the independently verified Host F
 	// lineage; a matching digest or Server observation alone is insufficient.
+	mark(4434)
 	anchors, err := policy.read("anchor")
 	if err != nil || len(anchors) != int(revision) {
 		return false
@@ -365,15 +380,18 @@ func (j *windowsRelayCapacityCommandJournal) policyMatches(command map[string]an
 	if filepath.Join(root, "var", "lib", "pawtalk-manager") != j.control {
 		return false
 	}
+	mark(4435)
 	directory, err := openWindowsRelayFloorDirectoryReadOnly(j.control, windowsRelayFloorControlSecurity)
 	if err != nil {
 		return false
 	}
 	defer directory.close()
+	mark(4436)
 	floor, err := directory.readHostVerifiedSnapshot(root)
 	if err != nil {
 		return false
 	}
+	mark(4437)
 	current, err := windowsRelayCapacityProveFloorAncestor(floor, j.identity.Project,
 		windowsRelayCapacityRecordString(command, "relayID"),
 		windowsRelayCapacityRecordString(command, "relayGeneration"), anchor)
