@@ -1370,7 +1370,11 @@ finally:
                     for evidence in (target/'var/lib/pawtalk-manager/relay-host-authority',
                                      target/'var/lib/pawtalk-host-identity',
                                      target/'var/lib/pawtalk-relay-capacity-schema',
+                                     target/'var/lib/pawtalk-relay-capacity-operator-plan',
+                                     target/'var/lib/pawtalk-relay-capacity-witness',
+                                     target/'var/lib/pawtalk-relay-capacity-command',
                                      target/'var/lib/pawtalk-relay-capacity-resources',
+                                     target/'var/lib/pawtalk-relay-capacity-ready-start',
                                      *payloads,*control_dirs):
                         if not os.path.lexists(evidence):
                             continue
