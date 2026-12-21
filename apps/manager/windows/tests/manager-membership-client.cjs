@@ -26,7 +26,8 @@ app.whenReady().then(async()=>{
   const guest=createClient(path.join(profile,'guest-credentials')),saved=await guest.registry();
   if(saved.length)await guest.connect(saved[0]);else await guest.join(await client.invite(state.serverId,'single'),'same-name','Synthetic guest PC');
  }
- const result={serverId:state.serverId,profile,address:client.connections.get(state.serverId).address};
+ const result={serverId:state.serverId,profile,address:client.connections.get(state.serverId).address,
+  deviceId:(await client.identity()).deviceId};
  await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,JSON.stringify(result),{mode:0o600});
  console.log('PASS native OS-protected API 2 client: '+input.mode);app.exit(0);
 }).catch(error=>{console.error(error.stack);app.exit(1);});

@@ -228,7 +228,7 @@ def protected_migration(controller, expected_server, certificate, *, cutover):
         print(f'PASS Windows {backend}: read-only migration check, backup and TLS checkpoint, prepare restart, explicit rollback')
 
 
-def native_capacity_cutover_qa(controller, archive_sha):
+def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     """Disposable installed path; the current-source archive is never production-admitted."""
     assert scm and native_cutover_qa
     installed = controller.state()
@@ -720,6 +720,40 @@ def native_capacity_cutover_qa(controller, archive_sha):
     assert service_pid() == new_pid, 'First Relay OPEN replaced the ordinary Server process'
     assert community_status('/api/config') == 200
     assert community_status('/rtc/') == 200
+    # Assign the actual Community administrator device through the installed
+    # Manager command path. The earlier Client-only Go fixture injects this
+    # assignment into a test database and cannot qualify the Host boundary.
+    operator_entry = [str(stage/'pawtalkctl.exe'), '--root', str(root), 'relay-operator']
+    shown = subprocess.run(operator_entry+['show', operator_device_id], capture_output=True, timeout=30)
+    assert shown.returncode == 0, f'Installed Relay operator show failed: {shown.stderr[:512]!r}'
+    current_assignment = json.loads(shown.stdout)
+    assert current_assignment['deviceId'] == operator_device_id
+    assert current_assignment['scopes'] == []
+    assigned = subprocess.run(operator_entry+['set', operator_device_id,
+                            '--runtime', current_assignment['runtimeId'],
+                            '--binding', current_assignment['binding'],
+                            '--expected-revision', str(current_assignment['assignmentRevision']),
+                            '--scope', 'relay.view', '--scope', 'relay.users.view',
+                            '--scope', 'relay.users.manage', '--scope', 'relay.invites.manage'],
+                            capture_output=True, timeout=30)
+    assert assigned.returncode == 0, f'Installed Relay operator assignment failed: {assigned.stderr[:512]!r}'
+    assigned_result = json.loads(assigned.stdout)
+    assert assigned_result['deviceId'] == operator_device_id
+    assert set(assigned_result['scopes']) == {'relay.view', 'relay.users.view',
+                                               'relay.users.manage', 'relay.invites.manage'}
+    stale = subprocess.run(operator_entry+['set', operator_device_id,
+                           '--runtime', current_assignment['runtimeId'],
+                           '--binding', current_assignment['binding'],
+                           '--expected-revision', str(current_assignment['assignmentRevision']),
+                           '--scope', 'relay.view'], capture_output=True, timeout=30)
+    assert stale.returncode != 0, 'Stale Relay operator revision changed an installed assignment'
+    verified = subprocess.run(operator_entry+['show', operator_device_id], capture_output=True, timeout=30)
+    assert verified.returncode == 0, f'Installed Relay operator reread failed: {verified.stderr[:512]!r}'
+    verified_assignment = json.loads(verified.stdout)
+    assert verified_assignment['assignmentRevision'] == assigned_result['assignmentRevision']
+    assert verified_assignment['scopes'] == assigned_result['scopes']
+    print('PASS installed Manager Relay operator assignment: exact Community device, '
+          'current runtime, explicit scopes and stale-revision refusal')
     print('PASS isolated SCM native cutover: operator, quiesce, Community-only restart, '
           'rebound, EMPTY S/C, Host resources, broker budgets, first policy and verified OPEN')
     if native_restart_qa:
@@ -975,7 +1009,7 @@ try:
             if native_cutover_qa:
                 with patch.object(release, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS',
                                   {'compose': set(), 'windows': {archive_sha}}):
-                    native_capacity_cutover_qa(c, archive_sha)
+                    native_capacity_cutover_qa(c, archive_sha, member['deviceId'])
             raise SystemExit(0)
         assert shared['url'].encode() not in (root/'var/log/pawtalk/server.log').read_bytes()
         assert not (c.directory/'invitation.dpapi').exists()
