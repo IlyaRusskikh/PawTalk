@@ -5,7 +5,9 @@ import (
 	"crypto/hmac"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log"
 	"strconv"
 	"time"
 
@@ -255,7 +257,27 @@ func (gate *relayAuthorityGate) changeObserved(ctx context.Context, observation 
 }
 
 func (gate *relayAuthorityGate) changeObservedWithDeny(ctx context.Context, observation verifiedRelayHostObservation,
-	operation string, mutate relayAuthorityMutation, change *relayDenyPolicyChange) (relayHostAuthorityHead, error) {
+	operation string, mutate relayAuthorityMutation, change *relayDenyPolicyChange) (result relayHostAuthorityHead, resultErr error) {
+	stage := 0
+	defer func() {
+		if gate.denyPolicy == nil || stage < 2 || resultErr == nil {
+			return
+		}
+		reason := "other"
+		switch {
+		case errors.Is(resultErr, context.DeadlineExceeded), errors.Is(ctx.Err(), context.DeadlineExceeded):
+			reason = "deadline"
+		case errors.Is(resultErr, context.Canceled), errors.Is(ctx.Err(), context.Canceled):
+			reason = "canceled"
+		case errors.Is(resultErr, errRelayServerAuthorityMismatch):
+			reason = "server-authority"
+		case errors.Is(resultErr, errRelayDenyPolicyWire):
+			reason = "deny-policy"
+		case errors.Is(resultErr, errRelayHostObservationDenied):
+			reason = "host-observation"
+		}
+		log.Printf("DM Relay protected authority transition stopped: stage=%d reason=%s.", stage, reason)
+	}()
 	predecessor := observation.head
 	var nextPolicyDigest string
 	if gate.denyPolicy != nil {
@@ -280,6 +302,7 @@ func (gate *relayAuthorityGate) changeObservedWithDeny(ctx context.Context, obse
 	if err != nil {
 		return relayHostAuthorityHead{}, err
 	}
+	stage = 2
 	if (gate.transition == nil && gate.denyPolicy == nil) ||
 		!gate.runtime.matchesHostObservation(gate.project, predecessor, observation) {
 		if gate.denyPolicy != nil {
@@ -308,6 +331,7 @@ func (gate *relayAuthorityGate) changeObservedWithDeny(ctx context.Context, obse
 	if err := transition(relayHostPrepare); err != nil {
 		return relayHostAuthorityHead{}, err
 	}
+	stage = 3
 	if !gate.runtime.matchesHostObservation(gate.project, predecessor, observation) {
 		if gate.denyPolicy != nil {
 			return relayHostAuthorityHead{}, fmt.Errorf("v3 authority after Host PREPARE: %w", errRelayHostObservationDenied)
@@ -317,7 +341,9 @@ func (gate *relayAuthorityGate) changeObservedWithDeny(ctx context.Context, obse
 	if err := gate.authority.commitPrepared(ctx, predecessor, successor, mutate); err != nil {
 		return relayHostAuthorityHead{}, err
 	}
+	stage = 4
 	finalizeErr := transition(relayHostFinalize)
+	stage = 5
 	if finalizeErr != nil && gate.denyPolicy == nil {
 		return relayHostAuthorityHead{}, finalizeErr
 	}
@@ -338,12 +364,14 @@ func (gate *relayAuthorityGate) changeObservedWithDeny(ctx context.Context, obse
 	if err != nil {
 		return relayHostAuthorityHead{}, err
 	}
+	stage = 6
 	err = gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, finalized)
 	})
 	if err != nil {
 		return relayHostAuthorityHead{}, err
 	}
+	stage = 7
 	gate.runtime.authorityUncertain = false
 	return successor, nil
 }

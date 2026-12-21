@@ -819,7 +819,8 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
         server_log = root/'var/log/pawtalk/server.log'
         recent = server_log.read_text(encoding='utf-8', errors='replace')[-32768:] if server_log.is_file() else ''
         status_lines = [line.strip()[-180:] for line in recent.splitlines()
-                        if 'DM Relay installed status' in line][-8:]
+                        if 'DM Relay installed status' in line or
+                           'DM Relay protected authority transition stopped' in line][-8:]
         raise AssertionError('Installed Relay operator assignment unconfirmed: '
                              f'afterRead={reread.returncode}, observed={observed!r}, '
                              f'nativeStage={cutover_state.get("nativeStatusStage")}, '
@@ -851,7 +852,8 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
         server_log = root/'var/log/pawtalk/server.log'
         recent = server_log.read_text(encoding='utf-8', errors='replace')[-32768:] if server_log.is_file() else ''
         status_lines = [line.strip()[-180:] for line in recent.splitlines()
-                        if 'DM Relay installed status' in line][-8:]
+                        if 'DM Relay installed status' in line or
+                           'DM Relay protected authority transition stopped' in line][-8:]
         raw_operator = None
         if raw_status.returncode == 0 and scope is not None:
             from pawtalk_manager.relay_status import control_windows_relay_operator
