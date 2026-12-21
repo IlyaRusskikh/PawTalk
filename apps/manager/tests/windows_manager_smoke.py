@@ -805,8 +805,13 @@ def native_capacity_cutover_qa(controller, archive_sha):
                                        'generation': generation}, separators=(',', ':')).encode('ascii')
         second_open = subprocess.run(command+['relay-capacity-begin-successor-open-native', str(root)],
                                      input=second_open_wire, capture_output=True, timeout=60)
-        assert second_open.returncode == 0 and json.loads(second_open.stdout)['phase'] == \
-            'OPEN_INTENT_RELAY_CLOSED', f'Installed second OPEN intent failed: {second_open.stderr[:512]!r}'
+        if second_open.returncode != 0:
+            observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                      capture_output=True, timeout=20)
+            status = json.loads(observed.stdout) if observed.returncode == 0 else {}
+            raise AssertionError('Installed second OPEN intent failed: '
+                                 f'host={status!r}; command={second_open.stderr[:512]!r}')
+        assert json.loads(second_open.stdout)['phase'] == 'OPEN_INTENT_RELAY_CLOSED'
         assert community_status('/api/config') == 200
         assert_relay_closed()
         deadline = time.monotonic()+90

@@ -468,25 +468,32 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 // independent Host proof and append closed S/C before Relay can run.
 func (owner *windowsRelayResidentOwner) beginSuccessorCapacityOpenNative(ctx context.Context,
 	raw string, authorized func() bool) ([]byte, error) {
+	if owner != nil {
+		owner.capacitySuccessorOpenStage.Store(1)
+	}
 	command, valid := parseWindowsRelayCapacitySuccessorCommand(raw, "begin-successor-open-native")
 	if !valid || owner == nil || ctx == nil || ctx.Err() != nil || owner.life.Err() != nil ||
 		authorized == nil || !authorized() {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorOpenStage.Store(2)
 	active := owner.communityCurrent.Load()
 	if active == nil || active.session == nil || !active.plan.native || !active.live() ||
 		active.plan.binding.Project != command.Project || active.plan.binding.RelayID != command.RelayID ||
 		active.plan.binding.Generation != command.Generation {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorOpenStage.Store(3)
 	current, err := owner.inspectInstalledPlan(ctx)
 	if err != nil || !windowsRelayCapacitySameNativePlan(active.plan, current) {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
-	proof, err := owner.awaitFreshPopulatedCapacityObservation(ctx, active.plan.binding)
+	owner.capacitySuccessorOpenStage.Store(4)
+	proof, err := owner.awaitFreshSuccessorPredecessorObservation(ctx, active.plan.binding)
 	if err != nil || proof.active != active || proof.snapshot == nil {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorOpenStage.Store(5)
 	active.session.mu.Lock()
 	secret, runtime := active.session.secret, active.session.runtimeID
 	issued := active.session.issued && active.session.genesis == "" && active.session.capacityNonce == ""
@@ -497,6 +504,7 @@ func (owner *windowsRelayResidentOwner) beginSuccessorCapacityOpenNative(ctx con
 	if !issued || secret == [32]byte{} || sequence != proof.snapshot.sequence {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorOpenStage.Store(6)
 	mac := hmac.New(sha256.New, secret[:])
 	_, _ = mac.Write([]byte(windowsRelayCapacityPlanSessionDomain))
 	_, _ = mac.Write([]byte(runtime))
@@ -537,6 +545,7 @@ func (owner *windowsRelayResidentOwner) beginSuccessorCapacityOpenNative(ctx con
 	if err != nil || len(records) == 0 {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorOpenStage.Store(7)
 	selected, err := readWindowsRelayCapacitySelectedPlan(control, user.User.Sid, command.RelayID, command.Generation)
 	if err != nil {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
@@ -559,6 +568,7 @@ func (owner *windowsRelayResidentOwner) beginSuccessorCapacityOpenNative(ctx con
 			proof, selected, sessionNonce) {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorOpenStage.Store(8)
 	last := records[len(records)-1]
 	phase := windowsRelayCapacityRecordString(last, "phase")
 	if phase != "POLICY_COMMITTED" && phase != "OPEN_INTENT" {
@@ -592,11 +602,13 @@ func (owner *windowsRelayResidentOwner) beginSuccessorCapacityOpenNative(ctx con
 	if !stillCurrent() {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorOpenStage.Store(9)
 	if phase == "OPEN_INTENT" {
 		if windowsRelayCapacityRecordString(prior, "commandRevision") != "4" ||
 			windowsRelayCapacityRecordString(prior, "desiredState") != "OPEN" {
 			return nil, errWindowsRelayCapacitySuccessorPolicy
 		}
+		owner.capacitySuccessorOpenStage.Store(13)
 		return json.Marshal(map[string]string{"phase": "OPEN_INTENT_RELAY_CLOSED",
 			"operationID": windowsRelayCapacityRecordString(prior, "operationID")})
 	}
@@ -604,6 +616,7 @@ func (owner *windowsRelayResidentOwner) beginSuccessorCapacityOpenNative(ctx con
 		windowsRelayCapacityRecordString(prior, "desiredState") != "DRAIN" {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorOpenStage.Store(10)
 	var operation [32]byte
 	if _, err := rand.Read(operation[:]); err != nil || operation == [32]byte{} {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
@@ -618,6 +631,7 @@ func (owner *windowsRelayResidentOwner) beginSuccessorCapacityOpenNative(ctx con
 	if !journal.policyMatches(next) || !stillCurrent() {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorOpenStage.Store(11)
 	if _, err = journal.appendLocked(lease, "OPEN_INTENT", next,
 		proof.snapshot.cRevision, proof.snapshot.cDigest, nil,
 		func(nextPhase string, candidate map[string]any) bool {
@@ -625,6 +639,7 @@ func (owner *windowsRelayResidentOwner) beginSuccessorCapacityOpenNative(ctx con
 		}); err != nil {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
+	owner.capacitySuccessorOpenStage.Store(13)
 	return json.Marshal(map[string]string{"phase": "OPEN_INTENT_RELAY_CLOSED",
 		"operationID": hex.EncodeToString(operation[:])})
 }
