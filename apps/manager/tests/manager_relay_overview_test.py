@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -185,6 +186,19 @@ class RelayOverviewTest(unittest.TestCase):
         (self.directory / 'transaction.json').unlink()
         with lock(self.directory / 'operation.lock', timeout=0):
             self.assertIsNone(read_windows_relay_control_scope(self.directory))
+        entered = threading.Event()
+        def hold_briefly():
+            with lock(self.directory / 'operation.lock', timeout=1):
+                entered.set()
+                time.sleep(0.15)
+        holder = threading.Thread(target=hold_briefly)
+        holder.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            self.assertEqual(read_windows_relay_control_scope(self.directory, timeout=1), scope)
+        finally:
+            holder.join(timeout=2)
+        self.assertFalse(holder.is_alive())
 
     def test_desktop_relay_warning_preferences_share_tui_state_and_refuse_changed_values(self):
         controller = SimpleNamespace(directory=self.directory, state_file=self.directory / 'installed.json')

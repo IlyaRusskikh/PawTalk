@@ -602,7 +602,7 @@ def _read_relay_reset_progress_locked(directory, *, authority=None):
     return _relay_progress(True, current, last_confirmed)
 
 
-def _read_relay_view(directory, reader, missing, unavailable):
+def _read_relay_view(directory, reader, missing, unavailable, *, timeout=0):
     directory = Path(directory)
     try:
         try:
@@ -620,7 +620,7 @@ def _read_relay_view(directory, reader, missing, unavailable):
             if (not stat.S_ISREG(status.st_mode) or status.st_nlink != 1
                     or getattr(status, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
                 return unavailable
-        with lock(lock_path, timeout=0):
+        with lock(lock_path, timeout=timeout):
             return reader(directory)
     except (OSError, ValueError, RecursionError):
         return unavailable
@@ -646,14 +646,14 @@ def _read_windows_relay_attestation_scope(directory, authority):
             'head': _relay_authority_head(authority['committed']), 'stateBinding': hashlib.sha256(installed).hexdigest()}
 
 
-def read_windows_relay_control_scope(directory):
+def read_windows_relay_control_scope(directory, *, timeout=0):
     """Capture the exact durable scope while releasing operation.lock before IPC."""
     def read(directory):
         state, authority = _read_relay_overview_locked(directory, windows=True,
                                                        native_control=has_relay_native_host_evidence(directory))
         return _read_windows_relay_attestation_scope(directory, authority) if state == 'checkpoint' else None
 
-    return _read_relay_view(directory, read, None, None)
+    return _read_relay_view(directory, read, None, None, timeout=timeout)
 
 
 def read_windows_relay_overview(directory, observe=None, *, operations=False, require_live=None, inventory_cursor=None,

@@ -436,19 +436,39 @@ def project_relay_operator_result(result, runtime_id):
 
 
 def control_windows_relay_operator(controller, intent, call):
-    before = read_windows_relay_control_scope(controller.directory)
-    if before is None:
-        raise ValueError('The local Relay supervisor is unavailable')
-    status, runtime = _require_windows_relay_control_envelope(call('relay-runtime-status'), before)
+    deadline = time.monotonic() + 3
+    while True:
+        remaining = deadline - time.monotonic()
+        before = read_windows_relay_control_scope(controller.directory, timeout=max(0, min(0.25, remaining)))
+        if before is not None:
+            try:
+                raw_status = call('relay-runtime-status')
+            except (OSError, ValueError):
+                raw_status = None
+            if raw_status is not None:
+                status, runtime = _require_windows_relay_control_envelope(raw_status, before)
+                if _relay_authority_head(status['head']) == before['head']:
+                    break
+        if time.monotonic() >= deadline:
+            raise ValueError('The local Relay supervisor is unavailable')
+        time.sleep(max(0, min(0.05, deadline - time.monotonic())))
     if intent['action'] == 'show' and intent['runtimeId'] is None:
         intent = intent | {'runtimeId': runtime}
     require_relay_operator_intent(intent)
-    if _relay_authority_head(status['head']) != before['head'] or runtime != intent['runtimeId']:
+    if runtime != intent['runtimeId']:
         raise ValueError('Relay operator assignment requires the exact current runtime')
     command = json.dumps(intent | {'head': before['head']}, sort_keys=True, separators=(',', ':')).encode('ascii')
     reply, current_runtime = _require_windows_relay_control_envelope(call('relay-operator-native', input=command), before)
     result, successor = _decode_relay_operator_result(json.dumps(reply['sample']).encode(), intent, before['head'])
+    expected = before | {'head': successor}
+    post_deadline = time.monotonic() + 3
+    while True:
+        current = read_windows_relay_control_scope(controller.directory,
+                                                  timeout=max(0, min(0.25, post_deadline - time.monotonic())))
+        if current is not None or time.monotonic() >= post_deadline:
+            break
+        time.sleep(max(0, min(0.05, post_deadline - time.monotonic())))
     if (_relay_authority_head(reply['head']) != successor or current_runtime != runtime
-            or read_windows_relay_control_scope(controller.directory) != (before | {'head': successor})):
+            or current != expected):
         raise ValueError('Relay operator authority changed during the operation')
     return project_relay_operator_result(result, runtime)

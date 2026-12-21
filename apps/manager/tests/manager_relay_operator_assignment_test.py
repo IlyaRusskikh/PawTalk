@@ -80,6 +80,21 @@ class RelayOperatorAssignmentTests(unittest.TestCase):
             self.assertEqual(status.control_windows_relay_operator(controller, self.intent, native)['assignmentRevision'], 3)
         self.assertEqual(calls, ['relay-runtime-status', 'relay-operator-native'])
         calls.clear()
+        with patch.object(status, 'read_windows_relay_control_scope', side_effect=(None, before, after)):
+            self.assertEqual(status.control_windows_relay_operator(controller, self.intent, native)['assignmentRevision'], 3)
+        self.assertEqual(calls, ['relay-runtime-status', 'relay-operator-native'])
+        calls.clear()
+        attempts = []
+        def transient_status(verb, *, input=None):
+            attempts.append(verb)
+            if attempts == ['relay-runtime-status']:
+                raise ValueError('Host status temporarily unavailable')
+            return native(verb, input=input)
+        with patch.object(status, 'read_windows_relay_control_scope', side_effect=(before, before, after)):
+            self.assertEqual(status.control_windows_relay_operator(controller, self.intent, transient_status)['assignmentRevision'], 3)
+        self.assertEqual(attempts, ['relay-runtime-status', 'relay-runtime-status', 'relay-operator-native'])
+        self.assertEqual(calls, ['relay-runtime-status', 'relay-operator-native'])
+        calls.clear()
         with patch.object(status, 'read_windows_relay_control_scope', return_value=before), self.assertRaises(ValueError):
             status.control_windows_relay_operator(controller, self.intent | {'runtimeId': 'd' * 32}, native)
         self.assertEqual(calls, ['relay-runtime-status'])
