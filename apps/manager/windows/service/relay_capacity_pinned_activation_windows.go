@@ -16,6 +16,7 @@ var errWindowsRelayCapacityPinnedActivation = errors.New("Windows Relay capacity
 
 type windowsRelayPinnedCommunitySession struct {
 	mu                   sync.RWMutex
+	observationMu        sync.Mutex
 	resourceMu           sync.Mutex
 	resourceOffer        *windowsRelayScopedResourceOffer
 	session              *windowsRelayCommunityAuthoritySession

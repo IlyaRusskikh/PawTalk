@@ -660,7 +660,8 @@ def read_windows_relay_overview(directory, observe=None, *, operations=False, re
                                 include_intake=False):
     """Project the Windows host evidence and reset journal under the same lock."""
     def read(directory):
-        state, authority = _read_relay_overview_locked(directory, windows=True)
+        state, authority = _read_relay_overview_locked(directory, windows=True,
+                                                       native_control=has_relay_native_host_evidence(directory))
         recovery = _relay_progress(state in ('not-installed', 'not-configured'))
         if authority is not None:
             try:

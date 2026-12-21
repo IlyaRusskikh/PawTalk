@@ -92,12 +92,50 @@ func (owner *windowsRelayResidentOwner) observeRuntimePage(ctx context.Context, 
 	owned := !owner.closing && run != nil && run.state() == windowsRelayResidentOwned
 	owner.mu.Unlock()
 	if !owned {
-		return nil
+		return owner.observeNativeCommunityRuntime(ctx, observation, cursor)
 	}
 	result := run.launch.readRuntimeObservation(ctx, observation, cursor, true)
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
 	if owner.closing || owner.run != run || run.state() != windowsRelayResidentOwned || ctx.Err() != nil {
+		return nil
+	}
+	return result
+}
+
+// After native F cutover, the ordinary Server belongs to the pinned Community
+// session rather than the legacy resident run. Reuse its authenticated status
+// pipe; serialize offers so independent Manager views cannot collide on the
+// one exact per-process endpoint.
+func (owner *windowsRelayResidentOwner) observeNativeCommunityRuntime(ctx context.Context,
+	observation windowsRelayObservation, cursor string) []byte {
+	active := owner.communityCurrent.Load()
+	if active == nil || !active.plan.native || active.session == nil || active.host == nil ||
+		owner.life.Err() != nil || ctx.Err() != nil {
+		return nil
+	}
+	active.observationMu.Lock()
+	defer active.observationMu.Unlock()
+	if owner.communityCurrent.Load() != active || !active.live() || !active.host.matchesPinnedProcess() {
+		return nil
+	}
+	active.session.mu.Lock()
+	binding, secret := active.session.binding, active.session.secret
+	runtime := active.session.runtimeID
+	issued := active.session.issued && active.session.genesis == "" && active.session.native
+	active.session.mu.Unlock()
+	defer clear(secret[:])
+	if !issued || secret == ([32]byte{}) || binding != active.plan.binding {
+		return nil
+	}
+	result := observeWindowsRelayChildRuntime(ctx, active.host, binding, active.plan.stateBinding,
+		secret, observation, cursor)
+	active.session.mu.Lock()
+	same := active.session.issued && active.session.native && active.session.runtimeID == runtime &&
+		active.session.binding == binding && active.session.secret == secret
+	active.session.mu.Unlock()
+	if !same || owner.communityCurrent.Load() != active || !active.live() ||
+		!active.host.matchesPinnedProcess() || owner.life.Err() != nil || ctx.Err() != nil {
 		return nil
 	}
 	return result
