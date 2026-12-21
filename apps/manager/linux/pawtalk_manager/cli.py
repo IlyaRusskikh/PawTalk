@@ -2691,7 +2691,8 @@ def relay_operator_command(controller, args):
                   runtimeId=args.runtime, scopes=mask, operation=secrets.token_hex(32))
     if WINDOWS:
         def call(verb, *, input=None):
-            response = host(verb, controller.root, input=input, timeout=4)
+            response = host(verb, controller.root, input=input,
+                            timeout=12 if verb == 'relay-operator-native' and args.action != 'show' else 4)
             if response.returncode != 0 or not 0 < len(response.stdout) <= 4097:
                 raise ValueError('Relay operator assignment was not confirmed. Read its current state before retrying.')
             return response.stdout

@@ -802,7 +802,28 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
                             '--scope', 'relay.view', '--scope', 'relay.users.view',
                             '--scope', 'relay.users.manage', '--scope', 'relay.invites.manage'],
                             capture_output=True, timeout=30)
-    assert assigned.returncode == 0, f'Installed Relay operator assignment failed: {assigned.stderr[:512]!r}'
+    if assigned.returncode != 0:
+        # The mutation may have committed even when its final IPC reply was
+        # lost. Observe its current state, but never send the mutation again.
+        reread = subprocess.run(operator_entry+['show', operator_device_id], capture_output=True, timeout=30)
+        observed = {}
+        if reread.returncode == 0:
+            try:
+                current = json.loads(reread.stdout)
+                observed = {'assignmentRevision': current['assignmentRevision'], 'scopes': current['scopes']}
+            except (ValueError, KeyError, TypeError):
+                observed = {'parse': 'invalid'}
+        cutover = subprocess.run([str(stage/'pawtalkctl.exe'), 'relay-capacity-cutover-status', str(root)],
+                                 capture_output=True, timeout=15)
+        cutover_state = json.loads(cutover.stdout) if cutover.returncode == 0 else {}
+        server_log = root/'var/log/pawtalk/server.log'
+        recent = server_log.read_text(encoding='utf-8', errors='replace')[-32768:] if server_log.is_file() else ''
+        status_lines = [line.strip()[-180:] for line in recent.splitlines()
+                        if 'DM Relay installed status' in line][-8:]
+        raise AssertionError('Installed Relay operator assignment unconfirmed: '
+                             f'afterRead={reread.returncode}, observed={observed!r}, '
+                             f'nativeStage={cutover_state.get("nativeStatusStage")}, '
+                             f'serverStatus={status_lines!r}')
     assigned_result = json.loads(assigned.stdout)
     assert assigned_result['deviceId'] == operator_device_id
     assert set(assigned_result['scopes']) == {'relay.view', 'relay.users.view',

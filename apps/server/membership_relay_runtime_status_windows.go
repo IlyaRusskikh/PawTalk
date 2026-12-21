@@ -85,7 +85,26 @@ func answerInstalledWindowsRelayRuntimeStatus(ctx context.Context, transport rel
 	if err != nil || call.Err() != nil {
 		return
 	}
-	head, payload, err := collectRelayPrivateStatusReply(call, mailbox, broker, challenge[:length], func() bool {
+	request := call
+	// An operator mutation can include a durable Host PREPARE and FINALIZE.
+	// Extend its deadline only after the request arrives; all read-only
+	// observations retain the original short deadline.
+	if length == relayOperatorCommandBytes && challenge[0] == relayOperatorControlOffer && challenge[33] == 1 {
+		if !stop() || call.Err() != nil {
+			return
+		}
+		cancel()
+		var finish context.CancelFunc
+		request, finish = context.WithTimeout(ctx, 8*time.Second)
+		defer finish()
+		requestDeadline, _ := request.Deadline()
+		if stream.SetDeadline(requestDeadline) != nil {
+			return
+		}
+		stopRequest := context.AfterFunc(request, func() { _ = stream.SetDeadline(time.Now()) })
+		defer stopRequest()
+	}
+	head, payload, err := collectRelayPrivateStatusReply(request, mailbox, broker, challenge[:length], func() bool {
 		return transport.matchesPeer(pipe)
 	})
 	if err != nil {
@@ -102,7 +121,7 @@ func answerInstalledWindowsRelayRuntimeStatus(ctx context.Context, transport rel
 		}
 		log.Printf("DM Relay installed status request declined: %s.", reason)
 	}
-	if err == nil && 72+len(payload) <= relayRuntimeStatusLimit && call.Err() == nil && transport.matchesPeer(pipe) {
+	if err == nil && 72+len(payload) <= relayRuntimeStatusLimit && request.Err() == nil && transport.matchesPeer(pipe) {
 		operation, _ := hex.DecodeString(head.Operation) // The attested head already passed canonical validation.
 		digest, _ := hex.DecodeString(head.Digest)
 		response := binary.BigEndian.AppendUint64(make([]byte, 0, 72+len(payload)), uint64(head.Revision))

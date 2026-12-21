@@ -250,6 +250,14 @@ func exchangeWindowsRelayRecoveryActions(ctx context.Context, transport *windows
 		timeout := windowsRelayRuntimeStatusTimeout
 		if action == windowsRelayReadResetProposal {
 			timeout = windowsRelayResetProposalTimeout
+		} else if action == windowsRelayAssignOperator {
+			command, valid := parseWindowsRelayOperatorCommand(string(request[windowsRelayResidentFrame:requestSize]))
+			if !valid {
+				return
+			}
+			if command.Action != "show" {
+				timeout = 10 * time.Second
+			}
 		} else if action == windowsRelayPrepareCapacity || action == windowsRelayContinueCapacity ||
 			action == windowsRelaySelectCapacityPlan || action == windowsRelayCommitFirstCapacityPolicy ||
 			action == windowsRelayBeginFirstCapacityOpen || action == windowsRelayCommitSuccessorCapacityPolicy ||
@@ -422,6 +430,15 @@ func requestWindowsRelayRecoveryAction(root string, action windowsRelayRecoveryA
 		timeout = windowsRelayResetProposalTimeout + time.Second
 	} else if action.returnsPayload() {
 		timeout = windowsRelayRuntimeStatusTimeout + time.Second
+		if action == windowsRelayAssignOperator {
+			command, valid := parseWindowsRelayOperatorCommand(operation)
+			if !valid {
+				return "", errWindowsRelayRecoveryOperator
+			}
+			if command.Action != "show" {
+				timeout = 11 * time.Second
+			}
+		}
 		if action == windowsRelayPrepareCapacity || action == windowsRelayContinueCapacity ||
 			action == windowsRelaySelectCapacityPlan || action == windowsRelayCommitFirstCapacityPolicy ||
 			action == windowsRelayBeginFirstCapacityOpen || action == windowsRelayCommitSuccessorCapacityPolicy ||
