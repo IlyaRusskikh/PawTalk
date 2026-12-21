@@ -445,10 +445,20 @@ def record_relay_reset_result(directory, project, relay_id, generation, operatio
     outcome = {'schema': 1, 'project': project, 'relayId': relay_id,
                'generation': generation, 'operationId': operation_id}
     previous = read_relay_reset_result(directory)
+    archived = Path(directory) / ('relay-reset-result-' + operation_id + '.json')
+    existing_exact = _read_relay_record(archived, 1024, 'historical Relay reset result')
+    if existing_exact is not None:
+        _validate_result(existing_exact)
+        if any(existing_exact[key] != value for key, value in outcome.items()):
+            raise ValueError('Conflicting historical Relay reset result')
     if previous is not None and previous['operationId'] == operation_id:
         if any(previous[key] != value for key, value in outcome.items()):
             raise ValueError('Conflicting confirmed Relay reset result')
+        if existing_exact is not None and previous != existing_exact:
+            raise ValueError('Conflicting historical Relay reset result')
         result = previous
+    elif existing_exact is not None:
+        result = existing_exact
     else:
         result = {**outcome, 'recordedAtMs': time.time_ns() // 1_000_000}
     _validate_result(result)

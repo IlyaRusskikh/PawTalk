@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 
-from pawtalk_manager import release
+from pawtalk_manager import controller, release
 from pawtalk_manager.config import lock
 from pawtalk_manager.controller import read_relay_reset_progress, read_relay_reset_result_by_id, record_relay_reset_result
 
@@ -59,6 +59,29 @@ class RelayResetProgressTest(unittest.TestCase):
                 record_relay_reset_result(self.directory, self.project, '5' * 64, '6' * 64, second)
         self.assertIsNone(read_relay_reset_result_by_id(self.directory, second))
         self.assertEqual(read_relay_reset_result_by_id(self.directory, first)['operationId'], first)
+
+    def test_retry_after_archive_write_reuses_original_confirmed_timestamp(self):
+        self.directory.mkdir()
+        first, second = 'a' * 64, 'b' * 64
+        record_relay_reset_result(self.directory, self.project, '3' * 64, '4' * 64, first)
+        real_save = controller.save
+
+        def fail_latest(path, value):
+            if Path(path).name == 'relay-reset-result.json':
+                raise OSError('crash before latest result')
+            return real_save(path, value)
+
+        with patch('pawtalk_manager.controller.save', side_effect=fail_latest):
+            with self.assertRaises(OSError):
+                record_relay_reset_result(self.directory, self.project, '5' * 64, '6' * 64, second)
+        retained = read_relay_reset_result_by_id(self.directory, second)
+        self.assertEqual(read_relay_reset_result_by_id(self.directory, first)['operationId'], first)
+        with self.assertRaises(ValueError):
+            record_relay_reset_result(self.directory, self.project, '5' * 64, '7' * 64, second)
+        with patch('pawtalk_manager.controller.time.time_ns', return_value=retained['recordedAtMs'] * 1_000_000 + 900_000_000):
+            record_relay_reset_result(self.directory, self.project, '5' * 64, '6' * 64, second)
+        self.assertEqual(read_relay_reset_result_by_id(self.directory, second), retained)
+        self.assertEqual(controller.read_relay_reset_result(self.directory), retained)
 
     def check(self, available, current=None, last_confirmed=None):
         self.assertEqual(read_relay_reset_progress(self.directory), {
