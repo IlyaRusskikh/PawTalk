@@ -109,6 +109,7 @@ func (owner *windowsRelayResidentOwner) observeRuntimePage(ctx context.Context, 
 // one exact per-process endpoint.
 func (owner *windowsRelayResidentOwner) observeNativeCommunityRuntime(ctx context.Context,
 	observation windowsRelayObservation, cursor string) []byte {
+	owner.nativeStatusStage.Store(1)
 	active := owner.communityCurrent.Load()
 	if active == nil || !active.plan.native || active.session == nil || active.host == nil ||
 		owner.life.Err() != nil || ctx.Err() != nil {
@@ -119,6 +120,7 @@ func (owner *windowsRelayResidentOwner) observeNativeCommunityRuntime(ctx contex
 	if owner.communityCurrent.Load() != active || !active.live() || !active.host.matchesPinnedProcess() {
 		return nil
 	}
+	owner.nativeStatusStage.Store(2)
 	active.session.mu.Lock()
 	binding, secret := active.session.binding, active.session.secret
 	runtime := active.session.runtimeID
@@ -128,8 +130,13 @@ func (owner *windowsRelayResidentOwner) observeNativeCommunityRuntime(ctx contex
 	if !issued || secret == ([32]byte{}) || binding != active.plan.binding {
 		return nil
 	}
+	owner.nativeStatusStage.Store(3)
 	result := observeWindowsRelayChildRuntime(ctx, active.host, binding, active.plan.stateBinding,
 		secret, observation, cursor)
+	if len(result) == 0 {
+		return nil
+	}
+	owner.nativeStatusStage.Store(4)
 	active.session.mu.Lock()
 	same := active.session.issued && active.session.native && active.session.runtimeID == runtime &&
 		active.session.binding == binding && active.session.secret == secret
@@ -138,6 +145,7 @@ func (owner *windowsRelayResidentOwner) observeNativeCommunityRuntime(ctx contex
 		!active.host.matchesPinnedProcess() || owner.life.Err() != nil || ctx.Err() != nil {
 		return nil
 	}
+	owner.nativeStatusStage.Store(5)
 	return result
 }
 

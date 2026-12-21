@@ -46,6 +46,7 @@ type windowsRelayResidentOwner struct {
 	communityCurrent              atomic.Pointer[windowsRelayPinnedCommunitySession]
 	communityPinStage             atomic.Uint32
 	communityPinLastFailed        atomic.Uint32
+	nativeStatusStage             atomic.Uint32
 	capacityPrepareStage          atomic.Uint32
 	capacityPrepareFailed         atomic.Uint32
 	capacityContinueStage         atomic.Uint32

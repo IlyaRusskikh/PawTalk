@@ -821,6 +821,9 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
         overview = read_windows_relay_overview(controller.directory)
         raw_status = subprocess.run([str(stage/'pawtalkctl.exe'), 'relay-runtime-status', str(root)],
                                     capture_output=True, timeout=15)
+        cutover = subprocess.run([str(stage/'pawtalkctl.exe'), 'relay-capacity-cutover-status', str(root)],
+                                 capture_output=True, timeout=15)
+        cutover_state = json.loads(cutover.stdout) if cutover.returncode == 0 else {}
         raw_operator = None
         if raw_status.returncode == 0 and scope is not None:
             from pawtalk_manager.relay_status import control_windows_relay_operator
@@ -840,7 +843,10 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
         raise AssertionError('Installed Relay operator reread failed: '
                              f'afterSet={after_set.returncode}, afterStale={verified.returncode}, '
                              f'hostState={overview["hostState"]}, scope={scope is not None}, '
-                             f'hostStatus={raw_status.returncode}, operator={raw_operator}')
+                             f'hostStatus={raw_status.returncode}, operator={raw_operator}, '
+                             f'nativeStage={cutover_state.get("nativeStatusStage")}, '
+                             f'nativePinned={cutover_state.get("nativePinned")}, servicePid={service_pid()}, '
+                             f'initialPid={new_pid}')
     verified_assignment = json.loads(verified.stdout)
     assert verified_assignment['assignmentRevision'] == assigned_result['assignmentRevision']
     assert verified_assignment['scopes'] == assigned_result['scopes']

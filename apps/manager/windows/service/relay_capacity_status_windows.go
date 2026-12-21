@@ -271,6 +271,7 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		NativeProcessPinned   bool   `json:"nativeProcessPinned"`
 		NativeBootstrapIssued bool   `json:"nativeBootstrapIssued"`
 		NativePinned          bool   `json:"nativePinned"`
+		NativeStatusStage     uint32 `json:"nativeStatusStage,omitempty"`
 		SchemaPhase           string `json:"schemaPhase,omitempty"`
 		PinStage              uint32 `json:"pinStage"`
 		ReadyRecoveryStage    uint32 `json:"readyRecoveryStage,omitempty"`
@@ -290,7 +291,7 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		planRouteStage,
 		resourceRouteStage,
 		denyTransitionStage,
-		nativeProcessPinned, nativeBootstrapIssued, nativePinned, schemaPhase, pinStage,
+		nativeProcessPinned, nativeBootstrapIssued, nativePinned, owner.nativeStatusStage.Load(), schemaPhase, pinStage,
 		owner.readyRecoveryStage.Load()})
 	return body
 }
