@@ -100,3 +100,30 @@ class RelayOperatorAssignmentTests(unittest.TestCase):
         self.assertEqual(calls, ['relay-runtime-status'])
         with patch.object(status, 'read_windows_relay_control_scope', return_value=before), self.assertRaises(ValueError):
             status.control_windows_relay_operator(controller, self.intent, native)
+
+    def test_windows_retries_only_read_only_operator_show_after_transport_failure(self):
+        before = {key: value for key, value in self.binding.items() if key != 'runtimeId'} | {
+            'head': self.head, 'stateBinding': 'b' * 64,
+        }
+        intent = dict(action='show', binding='', deviceId=self.intent['deviceId'], expectedRevision=0,
+                      runtimeId=None, scopes=0, operation=self.intent['operation'])
+        attempts = []
+
+        def native(verb, *, input=None):
+            attempts.append(verb)
+            envelope = {'binding': self.binding, 'stateBinding': before['stateBinding'], 'head': self.head, 'sample': {}}
+            if verb == 'relay-operator-native':
+                self.assertEqual(json.loads(input), intent | {'runtimeId': self.binding['runtimeId'], 'head': self.head})
+                if attempts.count(verb) == 1:
+                    raise ValueError('Native read temporarily unavailable')
+                envelope['sample'] = dict(deviceId=intent['deviceId'], binding=self.intent['binding'],
+                    scopes=0, assignmentRevision=2, changed=False, operation=intent['operation'],
+                    revision=self.head['revision'], headOperation=self.head['operation'], digest=self.head['digest'])
+            return json.dumps(envelope).encode()
+
+        controller = SimpleNamespace(directory=Path('fixture'))
+        with patch.object(status, 'read_windows_relay_control_scope', return_value=before):
+            result = status.control_windows_relay_operator(controller, intent, native)
+        self.assertEqual(result['assignmentRevision'], 2)
+        self.assertEqual(attempts, ['relay-runtime-status', 'relay-operator-native',
+                                    'relay-runtime-status', 'relay-operator-native'])

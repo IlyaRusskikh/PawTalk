@@ -448,18 +448,24 @@ def control_windows_relay_operator(controller, intent, call):
             if raw_status is not None:
                 status, runtime = _require_windows_relay_control_envelope(raw_status, before)
                 if _relay_authority_head(status['head']) == before['head']:
-                    break
+                    if intent['action'] == 'show' and intent['runtimeId'] is None:
+                        intent = intent | {'runtimeId': runtime}
+                    require_relay_operator_intent(intent)
+                    if runtime != intent['runtimeId']:
+                        raise ValueError('Relay operator assignment requires the exact current runtime')
+                    command = json.dumps(intent | {'head': before['head']}, sort_keys=True, separators=(',', ':')).encode('ascii')
+                    try:
+                        raw_reply = call('relay-operator-native', input=command)
+                    except (OSError, ValueError):
+                        if intent['action'] != 'show':
+                            raise
+                    else:
+                        reply, current_runtime = _require_windows_relay_control_envelope(raw_reply, before)
+                        result, successor = _decode_relay_operator_result(json.dumps(reply['sample']).encode(), intent, before['head'])
+                        break
         if time.monotonic() >= deadline:
             raise ValueError('The local Relay supervisor is unavailable')
         time.sleep(max(0, min(0.05, deadline - time.monotonic())))
-    if intent['action'] == 'show' and intent['runtimeId'] is None:
-        intent = intent | {'runtimeId': runtime}
-    require_relay_operator_intent(intent)
-    if runtime != intent['runtimeId']:
-        raise ValueError('Relay operator assignment requires the exact current runtime')
-    command = json.dumps(intent | {'head': before['head']}, sort_keys=True, separators=(',', ':')).encode('ascii')
-    reply, current_runtime = _require_windows_relay_control_envelope(call('relay-operator-native', input=command), before)
-    result, successor = _decode_relay_operator_result(json.dumps(reply['sample']).encode(), intent, before['head'])
     expected = before | {'head': successor}
     post_deadline = time.monotonic() + 3
     while True:
