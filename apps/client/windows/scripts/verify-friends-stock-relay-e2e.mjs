@@ -571,9 +571,29 @@ try {
   assert.equal(reopened.status, 'ready');
   assert.ok(reopened.items?.some(item => item.messageId === sent.messageId && item.text === message),
     'SQLCipher reopen lost the authenticated outgoing message');
+  // The protected inbox assertion above proves receipt, but the installed
+  // renderer must also expose that same text through the ordinary Paw route.
+  await receiver.focus('rendered received text');
+  await receiver.evaluate('document.querySelector(".member-home")?.click(); true');
+  await eventually(() => receiver.evaluate('Boolean(document.querySelector(".friends-nav-friends"))'),
+    Boolean, 'installed Friends navigation after reopen', 30_000);
+  await receiver.evaluate('document.querySelector(".friends-nav-friends").click(); true');
+  const peerId = sender.identity.profileId;
+  const peerRow = `Array.from(document.querySelectorAll('.friends-directory-conversation')).find(row => {
+    const label = row.getAttribute('aria-label');
+    return label === ${JSON.stringify(peerId)} || label?.endsWith(${JSON.stringify(', ' + peerId)});
+  })`;
+  await eventually(() => receiver.evaluate(`Boolean(${peerRow})`), Boolean,
+    'installed received conversation row', 30_000);
+  await receiver.evaluate(`(${peerRow}).click(); true`);
+  await eventually(() => receiver.evaluate(`Array.from(document.querySelectorAll(
+    '.friends-conversations-messages .member-message-text')).some(row =>
+      row.textContent?.trim() === ${JSON.stringify(message)})`), Boolean,
+  'authenticated text rendered in installed Friends conversation', 30_000);
   console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_RELAY_E2E_PASS',
     profiles: clients.map(client => client.identity.profileId), relayId: input.relayId, syntheticPublicAlias: true,
-    internetReachabilityQualified: false, messageId: sent.messageId, receiptQualified: true }));
+    internetReachabilityQualified: false, messageId: sent.messageId, receiptQualified: true,
+    renderedConversationUIQualified: true }));
 } finally {
   for (const client of clients) await client.close();
 }

@@ -177,6 +177,7 @@ const aliasCommand = (verb, extra = '') => spawnSync('powershell.exe', ['-NoProf
 const added = aliasCommand('New-NetIPAddress', '-PrefixLength 32 -SkipAsSource $true');
 if (added.error) throw added.error;
 assert.equal(added.status, 0, `Could not establish disposable stock Relay route: ${added.stderr}`);
+let renderedConversationUIQualified = false;
 try {
   const hostsFile = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'drivers', 'etc', 'hosts');
   const originalHosts = await readFile(hostsFile);
@@ -204,6 +205,13 @@ try {
       `Installed stock Relay qualification did not produce its exact success marker:\n${relayCheck.stdout}`);
     assert.match(relayCheck.stdout, /--- PASS: TestStockInstalledFriendsRelayWindows/u,
       'Installed stock Relay Go test did not pass');
+    const reportLine = relayCheck.stdout.split(/\r?\n/u)
+      .find(line => line.includes('{"result":"FRIENDS_STOCK_INSTALLED_RELAY_E2E_PASS"'));
+    assert.ok(reportLine, 'Installed stock Relay did not report rendered conversation evidence');
+    const report = JSON.parse(reportLine.slice(reportLine.indexOf('{')));
+    assert.equal(report.renderedConversationUIQualified, true,
+      'Installed stock Relay did not render the authenticated text in Friends');
+    renderedConversationUIQualified = true;
   } finally {
     await writeFile(hostsFile, originalHosts);
   }
@@ -216,4 +224,5 @@ const installerSha256 = createHash('sha256').update(await readFile(installer)).d
 console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_NATIVE_PASS',
   installerSha256, installed, updateDowngradeQualified: false, stockFriendsUIQualified: false,
   stockFriendsMainQualified: true, installedProfilesQualified: 2, renderedProfileUIQualified: true,
+  renderedConversationUIQualified,
   relayE2EQualified: true, relaySyntheticPublicAliasOnly: true, relayInternetReachabilityQualified: false }));
