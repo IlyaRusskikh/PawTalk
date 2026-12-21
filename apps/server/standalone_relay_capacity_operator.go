@@ -50,6 +50,18 @@ func relayCapacityOperatorPolicy(scope relaypolicy.FriendCodeScope, launch *rela
 	admission := relaypolicy.AdmissionPolicy{Capacity: relaypolicy.Capacity{TotalProfiles: int(ln("maxProfiles")), ReservedMembers: int(n("admission", "reservedMembers"))},
 		Grants: relaypolicy.GrantLimits{ActivePerProfile: int(n("admission", "activePerProfile")), ActivePerIssuer: int(n("admission", "activePerIssuer")),
 			StoredRecords: int(n("admission", "storedRecords")), MaxLifetime: time.Duration(n("admission", "grantMaxLifetimeMs")) * time.Millisecond}}
+	// Invitations are bounded by the signed v2 plan instead of acquiring an
+	// independent, unversioned policy. The same verified capacity choices bound
+	// retained invitations, issuers, roster freshness and per-minute ingress.
+	invitation := &relayInvitationPolicy{maxStored: admission.Grants.StoredRecords,
+		maxOutstandingPerIssuer: min(admission.Grants.ActivePerIssuer, admission.Grants.StoredRecords),
+		maxLifetime: min(time.Duration(n("friendRequest", "codeMaxLifetimeMs"))*time.Millisecond,
+			admission.Grants.MaxLifetime),
+		maxRosterWindow: time.Duration(n("rosterPublication", "maxWindowMs")) * time.Millisecond,
+		rates: relayRequestRateLimits{authTotal: int(ln("maxProfiles")), authIP: int(ln("maxProfiles")),
+			contactTotal: int(n("friendRequest", "maxReservations")),
+			contactIP:    min(int(ln("maxProfiles")), int(n("friendRequest", "maxReservations"))),
+			newProfile:   admission.Grants.ActivePerIssuer, newDevice: admission.Grants.ActivePerProfile}}
 	friend := &relayFriendRequestPolicy{limits: relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: n("friendRequest", "maxEnvelopeBytes"),
 		MaxReservedBytes: n("friendRequest", "maxReservedBytes"), MaxReservations: n("friendRequest", "maxReservations"),
 		MaxRetainedReservations: n("friendRequest", "maxRetainedReservations")}, maxTTL: time.Duration(n("friendRequest", "maxTTLms")) * time.Millisecond,
@@ -79,7 +91,8 @@ func relayCapacityOperatorPolicy(scope relaypolicy.FriendCodeScope, launch *rela
 		enrollment: &relayEnrollmentHTTPPolicy{intentTTL: time.Duration(n("enrollment", "intentTTLms")) * time.Millisecond,
 			grantTTL: time.Duration(n("enrollment", "grantTTLms")) * time.Millisecond, maxPending: int(n("enrollment", "maxPending")),
 			maxPerSession: int(n("enrollment", "maxPerSession")), admission: admission},
-		operatorAccess: &admission, intakeControl: &relayIngressPausePolicy{maxResponseBytes: n("intakeControl", "maxResponseBytes")},
+		operatorAccess: &admission, invitePolicy: invitation,
+		intakeControl:      &relayIngressPausePolicy{maxResponseBytes: n("intakeControl", "maxResponseBytes")},
 		trackGrantActivity: true, grantInactivity: &relayGrantInactivityPolicy{idle: time.Duration(n("grantInactivity", "idleMs")) * time.Millisecond,
 			drain: time.Duration(n("grantInactivity", "drainMs")) * time.Millisecond},
 		attachments: &standaloneRelayAttachmentPolicy{limits: relaypolicy.AttachmentLimits{MaxAttachmentBytes: n("attachments", "maxFileBytes"),
@@ -100,8 +113,9 @@ func relayCapacityOperatorPolicy(scope relaypolicy.FriendCodeScope, launch *rela
 			diskLow: uint64(n("pressure", "diskLowBytes")), diskHigh: uint64(n("pressure", "diskHighBytes")),
 			interval: time.Duration(n("pressure", "intervalMs")) * time.Millisecond},
 	}
-	if !policy.validRetention() || policy.grantInactivity.retirementAge() == 0 ||
-		!policy.resourcePressure.valid() || !policy.enrollment.valid(relayStartupMaxAuthorityRows) ||
+	if !policy.validRetention() || !invitation.valid(relayStartupMaxAuthorityRows) ||
+		!policy.resourcePressure.valid() || policy.grantInactivity.retirementAge() == 0 ||
+		!policy.enrollment.valid(relayStartupMaxAuthorityRows) ||
 		!policy.rosterPublication.valid(relayStartupMaxAuthorityRows) ||
 		policy.sessions.MaxPending > policy.sessions.MaxActive ||
 		policy.intakeControl.maxResponseBytes > relayMailboxCiphertextLimit {

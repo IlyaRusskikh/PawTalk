@@ -3,9 +3,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"pawtalk/server/internal/relaypolicy"
 )
@@ -53,6 +55,10 @@ func TestLinuxCapacityOperatorPolicyUsesExactPlan(t *testing.T) {
 	}
 	if policy.queue.MaxReservedBytes != 10000-2048 || policy.queue.MaxReservations != 10 ||
 		policy.operatorAccess.Capacity.TotalProfiles != 50 || policy.checkpoint.maxBrokerBytes != 2000000 ||
+		policy.invitePolicy == nil || !policy.invitePolicy.valid(relayStartupMaxAuthorityRows) ||
+		policy.invitePolicy.maxStored != 20 || policy.invitePolicy.maxOutstandingPerIssuer != 1 ||
+		policy.invitePolicy.rates.authTotal != 50 || policy.invitePolicy.rates.contactTotal != 1 ||
+		policy.invitePolicy.rates.contactIP != 1 ||
 		policy.attachments.limits.MaxAttachmentBytes != 1 ||
 		policy.attachments.limits.MaxSenderReservedBytes != 10000 || policy.resourcePressure.cpuHigh != 80 ||
 		policy.resourcePressure.sample != nil || policy.attachments.openFiles != nil {
@@ -62,11 +68,50 @@ func TestLinuxCapacityOperatorPolicyUsesExactPlan(t *testing.T) {
 	if policy.operatorAccess.Grants.StoredRecords != 20 {
 		t.Fatal("source mutation changed copied owner")
 	}
+	if policy.invitePolicy.maxStored != 20 {
+		t.Fatal("source mutation changed retained invitation capacity")
+	}
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	fixture.gate.invitePolicy = policy.invitePolicy
+	fixture.gate.operatorAccess = policy.operatorAccess
+	if newRelayInvitationRedeemer(fixture.gate) == nil {
+		t.Fatal("managed owner did not enable invitation redemption")
+	}
+	rate := newRelayRequestRate(policy.invitePolicy.rates, time.Now)
+	if _, err := rate.admitIngress(context.Background(), "submitFriend", "127.0.0.1:1234"); err != nil {
+		t.Fatalf("first signed-budget contact denied: %v", err)
+	}
+	if _, err := rate.admitIngress(context.Background(), "submitFriend", "127.0.0.1:1234"); err != errRelayRequestRate {
+		t.Fatalf("second contact bypassed signed one-reservation rate: %v", err)
+	}
 	launch.plan["friendRequest"].(map[string]any)["maxReservedBytes"] = "10000"
 	if _, err := relayCapacityOperatorPolicy(scope, launch, cap); err == nil {
 		t.Fatal("aggregate queue overcommit accepted")
 	}
 	if starter, err := installedRelayCapacityPlanStarter(launch, cap.checkpointBinding); err == nil || starter != nil {
 		t.Fatal("invalid plan constructed a managed starter")
+	}
+}
+
+func TestLinuxCapacityInvitationHonorsTightSignedBounds(t *testing.T) {
+	scope, launch := testLinuxCapacityOperatorLaunch(t)
+	plan := launch.plan
+	plan["admission"].(map[string]any)["storedRecords"] = "2"
+	plan["friendRequest"].(map[string]any)["codeMaxLifetimeMs"] = "1"
+	plan["rosterPublication"].(map[string]any)["maxWindowMs"] = "1"
+	cap := relayCapacityOperatorCapabilities{checkpointBinding: strings.Repeat("c", 64),
+		requirePaused: func(relayHostBinding) error { return nil }}
+	policy, err := relayCapacityOperatorPolicy(scope, launch, cap)
+	if err != nil || policy.invitePolicy == nil || policy.invitePolicy.maxStored != 2 ||
+		policy.invitePolicy.maxOutstandingPerIssuer != 1 || policy.invitePolicy.maxLifetime != 1*time.Millisecond ||
+		policy.invitePolicy.maxRosterWindow != 1*time.Millisecond ||
+		policy.invitePolicy.rates.contactTotal != 1 || policy.invitePolicy.rates.contactIP != 1 ||
+		policy.invitePolicy.rates.newProfile != 1 || policy.invitePolicy.rates.newDevice != 1 {
+		t.Fatalf("tight signed invitation bounds were widened: %v", err)
+	}
+	plan["admission"].(map[string]any)["activePerIssuer"] = "3"
+	if later, err := relayCapacityOperatorPolicy(scope, launch, cap); err != nil ||
+		later.invitePolicy.maxOutstandingPerIssuer != 2 {
+		t.Fatalf("issuer invitation bound exceeded retained signed capacity: %v", err)
 	}
 }
