@@ -83,6 +83,11 @@ func TestRelayHostOperatorConfirmsCurrentDeviceAndAssignmentRevision(t *testing.
 	if result := apply(set); result.AssignmentRevision != 1 || result.Scopes != mask || !result.Changed || fixture.transitions != 2 {
 		t.Fatalf("did not issue all six exact scopes once: %+v", result)
 	}
+	readAfterSet := testRelayHostOperatorCommand(t, binding, host.confirmed, gate.secret, false, 0, 0,
+		strings.Repeat("5", 64), device, "")
+	if result := apply(readAfterSet); result.AssignmentRevision != 1 || result.Scopes != mask || result.Changed {
+		t.Fatalf("fresh read did not see the committed assignment: %+v", result)
+	}
 	assertDeviceAuthority(fixture.openCommunitySession().Token, true)
 	if _, _, err := collectRelayHostOperatorReply(ctx, gate, set, samePeer); !errors.Is(err, errRelayHostObservationDenied) || fixture.transitions != 2 {
 		t.Fatalf("wrong predecessor reapplied a terminal operation: %v", err)
@@ -90,6 +95,11 @@ func TestRelayHostOperatorConfirmsCurrentDeviceAndAssignmentRevision(t *testing.
 	stale := testRelayHostOperatorCommand(t, binding, host.confirmed, gate.secret, true, 0, 0, strings.Repeat("3", 64), device, initial.Binding)
 	if _, _, err := collectRelayHostOperatorReply(ctx, gate, stale, samePeer); !errors.Is(err, errRelayHostObservationDenied) || fixture.transitions != 2 {
 		t.Fatalf("stale assignment revision revoked a live operator: %v", err)
+	}
+	readAfterStale := testRelayHostOperatorCommand(t, binding, host.confirmed, gate.secret, false, 0, 0,
+		strings.Repeat("6", 64), device, "")
+	if result := apply(readAfterStale); result.AssignmentRevision != 1 || result.Scopes != mask || result.Changed {
+		t.Fatalf("stale write disrupted the committed assignment: %+v", result)
 	}
 	same := testRelayHostOperatorCommand(t, binding, host.confirmed, gate.secret, true, mask, 1, strings.Repeat("3", 64), device, initial.Binding)
 	if result := apply(same); result.AssignmentRevision != 1 || result.Changed || fixture.transitions != 2 {

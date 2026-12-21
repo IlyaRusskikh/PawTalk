@@ -807,6 +807,7 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     assert assigned_result['deviceId'] == operator_device_id
     assert set(assigned_result['scopes']) == {'relay.view', 'relay.users.view',
                                                'relay.users.manage', 'relay.invites.manage'}
+    after_set = subprocess.run(operator_entry+['show', operator_device_id], capture_output=True, timeout=30)
     stale = subprocess.run(operator_entry+['set', operator_device_id,
                            '--runtime', current_assignment['runtimeId'],
                            '--binding', current_assignment['binding'],
@@ -814,7 +815,32 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
                            '--scope', 'relay.view'], capture_output=True, timeout=30)
     assert stale.returncode != 0, 'Stale Relay operator revision changed an installed assignment'
     verified = subprocess.run(operator_entry+['show', operator_device_id], capture_output=True, timeout=30)
-    assert verified.returncode == 0, f'Installed Relay operator reread failed: {verified.stderr[:512]!r}'
+    if after_set.returncode != 0 or verified.returncode != 0:
+        from pawtalk_manager.controller import read_windows_relay_control_scope, read_windows_relay_overview
+        scope = read_windows_relay_control_scope(controller.directory)
+        overview = read_windows_relay_overview(controller.directory)
+        raw_status = subprocess.run([str(stage/'pawtalkctl.exe'), 'relay-runtime-status', str(root)],
+                                    capture_output=True, timeout=15)
+        raw_operator = None
+        if raw_status.returncode == 0 and scope is not None:
+            from pawtalk_manager.relay_status import control_windows_relay_operator
+            def observed_host_call(verb, *, input=None):
+                response = subprocess.run([str(stage/'pawtalkctl.exe'), verb, str(root)], input=input,
+                                          capture_output=True, timeout=15)
+                if response.returncode != 0:
+                    raise ValueError(f'{verb} exit {response.returncode}')
+                return response.stdout
+            try:
+                control_windows_relay_operator(controller, {'action': 'show', 'deviceId': operator_device_id,
+                    'binding': '', 'expectedRevision': 0, 'runtimeId': None, 'scopes': 0,
+                    'operation': secrets.token_hex(32)}, observed_host_call)
+                raw_operator = 'success'
+            except Exception as error:
+                raw_operator = type(error).__name__
+        raise AssertionError('Installed Relay operator reread failed: '
+                             f'afterSet={after_set.returncode}, afterStale={verified.returncode}, '
+                             f'hostState={overview["hostState"]}, scope={scope is not None}, '
+                             f'hostStatus={raw_status.returncode}, operator={raw_operator}')
     verified_assignment = json.loads(verified.stdout)
     assert verified_assignment['assignmentRevision'] == assigned_result['assignmentRevision']
     assert verified_assignment['scopes'] == assigned_result['scopes']
