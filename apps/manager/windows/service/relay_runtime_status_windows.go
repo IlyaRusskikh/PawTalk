@@ -131,7 +131,9 @@ func (owner *windowsRelayResidentOwner) observeNativeCommunityRuntime(ctx contex
 		return nil
 	}
 	owner.nativeStatusStage.Store(3)
-	result := observeWindowsRelayChildRuntime(ctx, active.host, binding, active.plan.stateBinding,
+	statusHost := *active.host
+	statusHost.statusStage = &owner.nativeOfferStage
+	result := observeWindowsRelayChildRuntime(ctx, &statusHost, binding, active.plan.stateBinding,
 		secret, observation, cursor)
 	if len(result) == 0 {
 		return nil
@@ -198,6 +200,9 @@ func observeWindowsRelayChildRuntime(ctx context.Context, host *windowsRelayHost
 
 func observeWindowsRelayChildRuntimeOffer(ctx context.Context, host *windowsRelayHostPipe, binding windowsRelayWorkerBinding,
 	stateBinding string, secret [32]byte, nonce []byte, domain string) ([]byte, bool) {
+	if host.statusStage != nil {
+		host.statusStage.Store(1)
+	}
 	if ctx.Err() != nil || !windowsRelayProcessAlive(host.process) || !windowsRelayLaunchHex(stateBinding, 64) {
 		return nil, false
 	}
@@ -206,9 +211,15 @@ func observeWindowsRelayChildRuntimeOffer(ctx context.Context, host *windowsRela
 	if err != nil {
 		return nil, false
 	}
+	if host.statusStage != nil {
+		host.statusStage.Store(2)
+	}
 	pipe, err := createWindowsRelayRecoveryPipe(host.name+".status", descriptor)
 	if err != nil {
 		return nil, false
+	}
+	if host.statusStage != nil {
+		host.statusStage.Store(3)
 	}
 	defer windows.CloseHandle(pipe)
 	transport := windowsRelayHostPipe{pipe: pipe, process: host.process, pid: host.pid}
@@ -221,8 +232,14 @@ func observeWindowsRelayChildRuntimeOffer(ctx context.Context, host *windowsRela
 	}); err != nil || !transport.matchesPeer() {
 		return nil, false
 	}
+	if host.statusStage != nil {
+		host.statusStage.Store(4)
+	}
 	if count, err := transport.write(ctx, nonce); err != nil || count != uint32(len(nonce)) {
 		return nil, false
+	}
+	if host.statusStage != nil {
+		host.statusStage.Store(5)
 	}
 	var response [windowsRelayRuntimeStatusLimit + 1]byte
 	count, err := transport.read(ctx, response[:])
@@ -231,6 +248,9 @@ func observeWindowsRelayChildRuntimeOffer(ctx context.Context, host *windowsRela
 	}
 	if err != nil || count <= 104 || count > windowsRelayRuntimeStatusLimit || ctx.Err() != nil || !transport.matchesPeer() {
 		return nil, false
+	}
+	if host.statusStage != nil {
+		host.statusStage.Store(6)
 	}
 	revision := binary.BigEndian.Uint64(response[:8])
 	if revision == 0 || revision > 1<<53-1 {
@@ -243,6 +263,9 @@ func observeWindowsRelayChildRuntimeOffer(ctx context.Context, host *windowsRela
 		hex.EncodeToString(nonce), hex.EncodeToString(digestPayload[:]))
 	if !hmac.Equal(mac, response[72:104]) {
 		return nil, false
+	}
+	if host.statusStage != nil {
+		host.statusStage.Store(7)
 	}
 	// This private envelope goes to the installed Manager decoder for exact
 	// comparison with its fresh durable room and Host Authority state.

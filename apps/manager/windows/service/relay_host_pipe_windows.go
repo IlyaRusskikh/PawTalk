@@ -8,6 +8,7 @@ import (
 	"errors"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -26,11 +27,12 @@ var errWindowsRelayProcessIsolation = errors.New("Windows Relay Server process r
 // windowsRelayHostPipe handles transport only. Its caller owns the local
 // recovery record and must authenticate and authorize each authority message.
 type windowsRelayHostPipe struct {
-	name    string
-	pipe    windows.Handle
-	process windows.Handle
-	pid     uint32
-	root    string
+	name        string
+	pipe        windows.Handle
+	process     windows.Handle
+	pid         uint32
+	root        string
+	statusStage *atomic.Uint32
 }
 
 // The privileged service must supply the handle to the exact verified Server
