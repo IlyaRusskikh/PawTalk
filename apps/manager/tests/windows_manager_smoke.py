@@ -749,7 +749,44 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     # assignment into a test database and cannot qualify the Host boundary.
     operator_entry = [str(stage/'pawtalkctl.exe'), '--root', str(root), 'relay-operator']
     shown = subprocess.run(operator_entry+['show', operator_device_id], capture_output=True, timeout=30)
-    assert shown.returncode == 0, f'Installed Relay operator show failed: {shown.stderr[:512]!r}'
+    if shown.returncode != 0:
+        # A separate read-only show with a bounded host-call observer tells us
+        # whether the failure precedes the runtime status response or occurs
+        # during the exact operator exchange. Never print either payload.
+        from pawtalk_manager.relay_status import control_windows_relay_operator
+        evidence = {'operatorCLI': shown.returncode, 'hostCalls': []}
+        def observed_host_call(verb, *, input=None):
+            if verb not in ('relay-runtime-status', 'relay-operator-native'):
+                raise AssertionError('Unexpected Relay operator diagnostic request')
+            response = subprocess.run([str(stage/'pawtalkctl.exe'), verb, str(root)], input=input,
+                                      capture_output=True, timeout=15)
+            evidence['hostCalls'].append({'verb': verb, 'exit': response.returncode,
+                                          'bytes': len(response.stdout)})
+            if response.returncode != 0 or not 0 < len(response.stdout) <= 4097:
+                raise ValueError('Protected Relay diagnostic request failed')
+            return response.stdout
+        try:
+            control_windows_relay_operator(controller, {'action': 'show', 'deviceId': operator_device_id,
+                'binding': '', 'expectedRevision': 0, 'runtimeId': None, 'scopes': 0,
+                'operation': secrets.token_hex(32)}, observed_host_call)
+            evidence['directShow'] = 'success'
+        except Exception as error:
+            evidence['directShow'] = type(error).__name__
+        cutover = subprocess.run([str(stage/'pawtalkctl.exe'), 'relay-capacity-cutover-status', str(root)],
+                                 capture_output=True, timeout=15)
+        evidence['cutoverStatusExit'] = cutover.returncode
+        if cutover.returncode == 0 and len(cutover.stdout) <= 4096:
+            try:
+                status = json.loads(cutover.stdout)
+                for field in ('reason', 'lastFailure', 'selectFailure', 'planRouteFailure',
+                              'prepareStage', 'prepareFailed', 'firstPolicyStage', 'firstPolicyFailed',
+                              'nativeProcessPinned'):
+                    value = status.get(field)
+                    if isinstance(value, (bool, int)) or (isinstance(value, str) and len(value) <= 64):
+                        evidence[field] = value
+            except (ValueError, TypeError):
+                evidence['cutoverStatusParse'] = 'invalid'
+        raise AssertionError(f'Installed Relay operator show failed: {evidence!r}')
     current_assignment = json.loads(shown.stdout)
     assert current_assignment['deviceId'] == operator_device_id
     assert current_assignment['scopes'] == []
