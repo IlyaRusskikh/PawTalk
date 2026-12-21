@@ -106,6 +106,33 @@ func TestWindowsRelayCapacityPolicyCommitRequiresLiveEvidence(t *testing.T) {
 		"1", fOperation, fHead, operation, 1, limits, plan, verifiedF, verifiedDrain); err == nil {
 		t.Fatal("foreign Relay used confirmed schema")
 	}
+	policies, err := j.read("policy")
+	if err != nil || len(policies) != 2 {
+		t.Fatalf("read P2: %v", err)
+	}
+	p2, err := windowsRelayCapacityDecodeRecord(policies[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	thirdOperation := strings.Repeat("9", 64)
+	thirdDigest, err := windowsRelayCapacityNextPolicyDigest(identity.record, j, p2, 2, fHead, thirdOperation)
+	if err != nil {
+		t.Fatalf("propose P3: %v", err)
+	}
+	committedThird, err := j.commitAfterDrainedLocked(lease, identity, schema, relayID, generation,
+		"1", fOperation, fHead, thirdOperation, 2, limits, plan, verifiedF, verifiedDrain)
+	if err != nil || committedThird != thirdDigest {
+		t.Fatalf("P3 differs from its proposed digest: %s %v", committedThird, err)
+	}
+	foreign := make(map[string]any, len(p2))
+	for key, value := range p2 {
+		foreign[key] = value
+	}
+	foreign["policyDigest"] = strings.Repeat("a", 64)
+	if _, err := windowsRelayCapacityNextPolicyDigest(identity.record, j, foreign, 2, fHead,
+		strings.Repeat("b", 64)); err == nil {
+		t.Fatal("foreign predecessor proposed a new policy")
+	}
 }
 
 func TestWindowsRelayCapacityPolicyCommitResumesExactPMAfterCrash(t *testing.T) {

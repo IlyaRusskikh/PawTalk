@@ -138,6 +138,9 @@ func TestWindowsRelayCapacityCommandJournalFirstWitnessAndRecovery(t *testing.T)
 	if records, err := j.readLocked(); err != nil || len(records) != 1 {
 		t.Fatalf("retry duplicated record: %v", err)
 	}
+	if windowsRelayCapacityAllowsFTransitionLocked(lease, identity.record.Project, owner) {
+		t.Fatal("F mutation was allowed while capacity DRAIN is pending")
+	}
 	if err := windowsRelayCapacityCreateProtected(marker, owner, virgin); err != nil {
 		t.Fatal(err)
 	}
@@ -215,6 +218,9 @@ func TestWindowsRelayCapacityCommandJournalFirstWitnessAndRecovery(t *testing.T)
 	} else if last := records[len(records)-1]; windowsRelayCapacityRecordString(last, "schemaVersion") != "2" ||
 		windowsRelayCapacityRecordString(last, "serverCreatedFiletime") != epoch["serverCreatedFiletime"] {
 		t.Fatal("OPEN confirmation lost exact process epoch")
+	}
+	if !windowsRelayCapacityAllowsFTransitionLocked(lease, identity.record.Project, owner) {
+		t.Fatal("F mutation was rejected after verified OPEN")
 	}
 	if _, err := j.appendRetirementLocked(lease, "RETIRE_INTENT", epoch, func() bool { return false }); err == nil {
 		t.Fatal("retirement intent accepted without exact process fence")

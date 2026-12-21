@@ -744,9 +744,115 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     assert service_pid() == new_pid, 'First Relay OPEN replaced the ordinary Server process'
     assert community_status('/api/config') == 200
     assert community_status('/rtc/') == 200
+    if native_restart_qa:
+        # This path is intentionally gated on a real first OPEN. The Host must
+        # retire the exact exited READY process and start a different SCM PID.
+        # Resource intents are SYSTEM-only Host records. The test runner must
+        # not change their ACLs or infer authority by reading them directly.
+        stopped = subprocess.run(['sc.exe', 'stop', server_name], capture_output=True, timeout=30)
+        assert stopped.returncode == 0, f'Installed READY Server stop failed: {stopped.stderr[:512]!r}'
+        deadline = time.monotonic()+120
+        successor_pid = 0
+        while time.monotonic() < deadline:
+            try:
+                candidate = service_pid()
+                if candidate > 0 and candidate != new_pid:
+                    successor_pid = candidate
+                    break
+            except AssertionError:
+                pass
+            time.sleep(1)
+        if successor_pid <= 0:
+            observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                      capture_output=True, timeout=20)
+            state = json.loads(observed.stdout) if observed.returncode == 0 else {}
+            scm_state = subprocess.run(['sc.exe', 'queryex', server_name],
+                                       capture_output=True, timeout=20)
+            raise AssertionError('Host did not retire the old READY process and start a successor: '
+                                 f'host={state!r}; scm={scm_state.stdout[-800:]!r}; '
+                                 f'host_error={observed.stderr[:256]!r}')
+        controller.runtime.healthy(installed, controller.config(), installed['identity'])
+        assert community_status('/api/config') == 200
+        assert community_status('/rtc/') == 200
+        assert_relay_closed()
+        # The old OPEN command and old resource intent cannot reopen this
+        # process. Successor P2 is the only supported route to a second OPEN.
+        stale = subprocess.run(command+['relay-capacity-begin-first-open-native', str(root)],
+                               input=open_wire, capture_output=True, timeout=30)
+        assert stale.returncode != 0, 'Old first-generation OPEN was accepted by successor'
+        assert_relay_closed()
+        successor_wire = json.dumps({'action': 'commit-successor-policy-native',
+                                     'project': installed['project'], 'relayId': relay_id,
+                                     'generation': generation}, separators=(',', ':')).encode('ascii')
+        deadline = time.monotonic()+120
+        while True:
+            successor = subprocess.run(command+['relay-capacity-commit-successor-policy-native', str(root)],
+                                       input=successor_wire, capture_output=True, timeout=60)
+            assert community_status('/api/config') == 200
+            assert community_status('/rtc/') == 200
+            assert_relay_closed()
+            if successor.returncode != 0:
+                if time.monotonic() >= deadline:
+                    observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                              capture_output=True, timeout=20)
+                    status = json.loads(observed.stdout) if observed.returncode == 0 else {}
+                    manager = control('status-manager', root)
+                    server_log = root/'var/log/pawtalk/server.log'
+                    events = deque(maxlen=16)
+                    transitions = deque(maxlen=8)
+                    if server_log.is_file():
+                        with server_log.open(encoding='utf-8', errors='replace') as lines:
+                            for line in lines:
+                                if 'DM Relay' in line:
+                                    events.append(line.strip()[-360:])
+                                if 'DM Relay Host schema transition stopped' in line:
+                                    transitions.append(line.strip()[-512:])
+                    raise AssertionError('Installed successor P2 rejected: '
+                                         f'host={status!r}; manager_status={manager.returncode}; '
+                                         f'server_transitions={list(transitions)!r}; '
+                                         f'server_events={list(events)!r}; command={successor.stderr[:512]!r}')
+                time.sleep(1)
+                continue
+            phase = json.loads(successor.stdout)['phase']
+            if phase == 'POLICY_COMMITTED_RELAY_CLOSED':
+                break
+            assert phase == 'WAIT_DRAINED' and time.monotonic() < deadline, \
+                f'Successor P2 did not finish DRAIN: {phase!r}'
+            time.sleep(1)
+        # The Host validates the new protected intent and durable claim before
+        # returning POLICY_COMMITTED_RELAY_CLOSED. Native Host tests check the
+        # exact first/successor intent names and one-use rejection separately.
+        second_open_wire = json.dumps({'action': 'begin-successor-open-native',
+                                       'project': installed['project'], 'relayId': relay_id,
+                                       'generation': generation}, separators=(',', ':')).encode('ascii')
+        second_open = subprocess.run(command+['relay-capacity-begin-successor-open-native', str(root)],
+                                     input=second_open_wire, capture_output=True, timeout=60)
+        if second_open.returncode != 0:
+            observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                      capture_output=True, timeout=20)
+            status = json.loads(observed.stdout) if observed.returncode == 0 else {}
+            raise AssertionError('Installed second OPEN intent failed: '
+                                 f'host={status!r}; command={second_open.stderr[:512]!r}')
+        assert json.loads(second_open.stdout)['phase'] == 'OPEN_INTENT_RELAY_CLOSED'
+        assert community_status('/api/config') == 200
+        assert_relay_closed()
+        deadline = time.monotonic()+90
+        while time.monotonic() < deadline:
+            if community_status('/api/dm/v1/capabilities') == 200:
+                break
+            time.sleep(1)
+        else:
+            raise AssertionError('Successor never reached verified second OPEN')
+        assert service_pid() == successor_pid, 'Second OPEN replaced the pinned successor process'
+        assert community_status('/api/config') == 200
+        assert community_status('/rtc/') == 200
+        print('PASS installed READY restart: retired old process, RESTART_CLOSED, fresh resources, '
+              'successor P2 DRAIN and verified second OPEN')
+
     # Assign the actual Community administrator device through the installed
     # Manager command path. The earlier Client-only Go fixture injects this
     # assignment into a test database and cannot qualify the Host boundary.
+    active_pid = service_pid()
     operator_entry = [str(stage/'pawtalkctl.exe'), '--root', str(root), 'relay-operator']
     shown = subprocess.run(operator_entry+['show', operator_device_id], capture_output=True, timeout=30)
     if shown.returncode != 0:
@@ -883,6 +989,51 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     verified_assignment = json.loads(verified.stdout)
     assert verified_assignment['assignmentRevision'] == assigned_result['assignmentRevision']
     assert verified_assignment['scopes'] == assigned_result['scopes']
+    # F advanced while the Community Server stayed on the same SCM PID. A
+    # fresh P2/C3/C4 must replace the stale confirmed OPEN before admission.
+    live_policy_wire = json.dumps({'action': 'commit-successor-policy-native',
+                                   'project': installed['project'], 'relayId': relay_id,
+                                   'generation': generation, 'mode': 'live-authority'},
+                                  separators=(',', ':')).encode('ascii')
+    deadline = time.monotonic()+120
+    while True:
+        refreshed = subprocess.run(command+['relay-capacity-commit-successor-policy-native', str(root)],
+                                   input=live_policy_wire, capture_output=True, timeout=60)
+        assert service_pid() == active_pid, 'Live F refresh restarted Community Server'
+        assert community_status('/api/config') == 200
+        assert community_status('/rtc/') == 200
+        if refreshed.returncode != 0:
+            if time.monotonic() >= deadline:
+                cutover = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                         capture_output=True, timeout=20)
+                state = json.loads(cutover.stdout) if cutover.returncode == 0 else {}
+                raise AssertionError('Installed live F policy refresh failed: '
+                                     f'host={state!r}; command={refreshed.stderr[:512]!r}')
+            time.sleep(1)
+            continue
+        phase = json.loads(refreshed.stdout)['phase']
+        if phase == 'POLICY_COMMITTED_RELAY_CLOSED':
+            break
+        assert phase == 'WAIT_DRAINED' and time.monotonic() < deadline, \
+            f'Live F policy did not finish DRAIN: {phase!r}'
+        time.sleep(1)
+    assert_relay_closed()
+    live_open_wire = json.dumps({'action': 'begin-successor-open-native',
+                                 'project': installed['project'], 'relayId': relay_id,
+                                 'generation': generation, 'mode': 'live-authority'},
+                                separators=(',', ':')).encode('ascii')
+    live_open = subprocess.run(command+['relay-capacity-begin-successor-open-native', str(root)],
+                               input=live_open_wire, capture_output=True, timeout=60)
+    assert live_open.returncode == 0, f'Live F OPEN intent failed: {live_open.stderr[:512]!r}'
+    assert json.loads(live_open.stdout)['phase'] == 'OPEN_INTENT_RELAY_CLOSED'
+    deadline = time.monotonic()+90
+    while time.monotonic() < deadline:
+        if community_status('/api/dm/v1/capabilities') == 200:
+            break
+        time.sleep(1)
+    else:
+        raise AssertionError('Live F refresh never reached verified OPEN')
+    assert service_pid() == active_pid, 'Live F OPEN replaced the pinned Community Server'
     # A real protected Community administrator, through ordinary pinned TLS,
     # must issue the invitation. Managed policy must explicitly authorize the
     # invitation lane; the Go stock fixture's test-only policy is insufficient.
@@ -897,114 +1048,12 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     assert re.fullmatch(r'[a-f0-9]{64}', carrier['tlsFingerprint'])
     print('PASS installed Manager Relay operator assignment: exact Community device, '
           'current runtime, explicit scopes and stale-revision refusal')
+    print('PASS installed Manager Relay live F refresh: same Community PID, new policy, '
+          'DRAIN and verified OPEN')
     print('PASS installed Manager Relay invitation: ordinary Server, public route, '
           'actual Community administrator and exact profile')
     print('PASS isolated SCM native cutover: operator, quiesce, Community-only restart, '
           'rebound, EMPTY S/C, Host resources, broker budgets, first policy and verified OPEN')
-    if native_restart_qa:
-        # This path is intentionally gated on a real first OPEN. The Host must
-        # retire the exact exited READY process and start a different SCM PID.
-        # Resource intents are SYSTEM-only Host records. The test runner must
-        # not change their ACLs or infer authority by reading them directly.
-        stopped = subprocess.run(['sc.exe', 'stop', server_name], capture_output=True, timeout=30)
-        assert stopped.returncode == 0, f'Installed READY Server stop failed: {stopped.stderr[:512]!r}'
-        deadline = time.monotonic()+120
-        successor_pid = 0
-        while time.monotonic() < deadline:
-            try:
-                candidate = service_pid()
-                if candidate > 0 and candidate != new_pid:
-                    successor_pid = candidate
-                    break
-            except AssertionError:
-                pass
-            time.sleep(1)
-        if successor_pid <= 0:
-            observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
-                                      capture_output=True, timeout=20)
-            state = json.loads(observed.stdout) if observed.returncode == 0 else {}
-            scm_state = subprocess.run(['sc.exe', 'queryex', server_name],
-                                       capture_output=True, timeout=20)
-            raise AssertionError('Host did not retire the old READY process and start a successor: '
-                                 f'host={state!r}; scm={scm_state.stdout[-800:]!r}; '
-                                 f'host_error={observed.stderr[:256]!r}')
-        controller.runtime.healthy(installed, controller.config(), installed['identity'])
-        assert community_status('/api/config') == 200
-        assert community_status('/rtc/') == 200
-        assert_relay_closed()
-        # The old operator command and old resource intent cannot reopen this
-        # process. Successor P2 is the only supported route to a second OPEN.
-        stale = subprocess.run(command+['relay-capacity-begin-first-open-native', str(root)],
-                               input=open_wire, capture_output=True, timeout=30)
-        assert stale.returncode != 0, 'Old first-generation OPEN was accepted by successor'
-        assert_relay_closed()
-        successor_wire = json.dumps({'action': 'commit-successor-policy-native',
-                                     'project': installed['project'], 'relayId': relay_id,
-                                     'generation': generation}, separators=(',', ':')).encode('ascii')
-        deadline = time.monotonic()+120
-        while True:
-            successor = subprocess.run(command+['relay-capacity-commit-successor-policy-native', str(root)],
-                                       input=successor_wire, capture_output=True, timeout=60)
-            assert community_status('/api/config') == 200
-            assert community_status('/rtc/') == 200
-            assert_relay_closed()
-            if successor.returncode != 0:
-                if time.monotonic() >= deadline:
-                    observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
-                                              capture_output=True, timeout=20)
-                    status = json.loads(observed.stdout) if observed.returncode == 0 else {}
-                    manager = control('status-manager', root)
-                    server_log = root/'var/log/pawtalk/server.log'
-                    events = deque(maxlen=16)
-                    transitions = deque(maxlen=8)
-                    if server_log.is_file():
-                        with server_log.open(encoding='utf-8', errors='replace') as lines:
-                            for line in lines:
-                                if 'DM Relay' in line:
-                                    events.append(line.strip()[-360:])
-                                if 'DM Relay Host schema transition stopped' in line:
-                                    transitions.append(line.strip()[-512:])
-                    raise AssertionError('Installed successor P2 rejected: '
-                                         f'host={status!r}; manager_status={manager.returncode}; '
-                                         f'server_transitions={list(transitions)!r}; '
-                                         f'server_events={list(events)!r}; command={successor.stderr[:512]!r}')
-                time.sleep(1)
-                continue
-            phase = json.loads(successor.stdout)['phase']
-            if phase == 'POLICY_COMMITTED_RELAY_CLOSED':
-                break
-            assert phase == 'WAIT_DRAINED' and time.monotonic() < deadline, \
-                f'Successor P2 did not finish DRAIN: {phase!r}'
-            time.sleep(1)
-        # The Host validates the new protected intent and durable claim before
-        # returning POLICY_COMMITTED_RELAY_CLOSED. Native Host tests check the
-        # exact first/successor intent names and one-use rejection separately.
-        second_open_wire = json.dumps({'action': 'begin-successor-open-native',
-                                       'project': installed['project'], 'relayId': relay_id,
-                                       'generation': generation}, separators=(',', ':')).encode('ascii')
-        second_open = subprocess.run(command+['relay-capacity-begin-successor-open-native', str(root)],
-                                     input=second_open_wire, capture_output=True, timeout=60)
-        if second_open.returncode != 0:
-            observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
-                                      capture_output=True, timeout=20)
-            status = json.loads(observed.stdout) if observed.returncode == 0 else {}
-            raise AssertionError('Installed second OPEN intent failed: '
-                                 f'host={status!r}; command={second_open.stderr[:512]!r}')
-        assert json.loads(second_open.stdout)['phase'] == 'OPEN_INTENT_RELAY_CLOSED'
-        assert community_status('/api/config') == 200
-        assert_relay_closed()
-        deadline = time.monotonic()+90
-        while time.monotonic() < deadline:
-            if community_status('/api/dm/v1/capabilities') == 200:
-                break
-            time.sleep(1)
-        else:
-            raise AssertionError('Successor never reached verified second OPEN')
-        assert service_pid() == successor_pid, 'Second OPEN replaced the pinned successor process'
-        assert community_status('/api/config') == 200
-        assert community_status('/rtc/') == 200
-        print('PASS installed READY restart: retired old process, RESTART_CLOSED, fresh resources, '
-              'successor P2 DRAIN and verified second OPEN')
 
 try:
     with patch.object(native,'host',side_effect=control),patch.object(bundles,'host',side_effect=control),patch.object(native,'fetch',side_effect=fetch):

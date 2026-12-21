@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"strconv"
 )
 
 const relayWindowsCapacityOpenConfirmRequestDomain = "pawtalk/relay-capacity/windows-open-confirm-request/v1"
@@ -64,11 +65,12 @@ func (response relayWindowsCapacityOpenConfirmResponse) fields() []string {
 }
 
 func relayWindowsCapacityConfirmableOpen(command *relayCapacityCommand) bool {
-	if command == nil || relayCapacityString(command.record, "desiredState") != "OPEN" {
+	if command == nil || relayCapacityString(command.record, "desiredState") != "OPEN" ||
+		command.revision < 2 || command.revision%2 != 0 {
 		return false
 	}
-	return command.revision == 2 && relayCapacityString(command.record, "capacityRevision") == "1" ||
-		command.revision == 4 && relayCapacityString(command.record, "capacityRevision") == "2"
+	return relayCapacityString(command.record, "capacityRevision") ==
+		strconv.FormatUint(command.revision/2, 10)
 }
 
 // Confirmation is a distinct durable Host transition after each S/C OPEN

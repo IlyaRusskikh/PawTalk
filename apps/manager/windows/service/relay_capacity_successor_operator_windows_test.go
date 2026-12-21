@@ -32,10 +32,17 @@ func TestWindowsRelayCapacitySuccessorOperatorCommands(t *testing.T) {
 			if _, ok := parseWindowsRelayCapacitySuccessorCommand(string(raw), testcase.action); !ok {
 				t.Fatal("canonical successor command rejected")
 			}
+			command.Mode = "live-authority"
+			live, _ := json.Marshal(command)
+			if _, ok := parseWindowsRelayCapacitySuccessorCommand(string(live), testcase.action); !ok {
+				t.Fatal("canonical live authority continuation rejected")
+			}
+			command.Mode = ""
 			for _, invalid := range []string{
 				strings.Replace(string(raw), `"action":`, `"action": `, 1),
 				strings.Replace(string(raw), `"project":`, `"project":"pawtalk-123456789abc","project":`, 1),
 				strings.Replace(string(raw), testcase.action, "begin-first-open-native", 1),
+				strings.Replace(string(live), "live-authority", "unverified", 1),
 			} {
 				if _, ok := parseWindowsRelayCapacitySuccessorCommand(invalid, testcase.action); ok {
 					t.Fatal("malformed successor command accepted")

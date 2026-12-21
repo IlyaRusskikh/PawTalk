@@ -45,8 +45,8 @@ func TestWindowsOpenConfirmationRequiresExactCommittedPolicyRevision(t *testing.
 		command, capacity uint64
 		allowed           bool
 	}{
-		{2, 1, true}, {4, 2, true}, {1, 1, false}, {3, 2, false},
-		{4, 1, false}, {4, 3, false},
+		{2, 1, true}, {4, 2, true}, {6, 3, true}, {1, 1, false}, {3, 2, false},
+		{5, 3, false}, {4, 1, false}, {4, 3, false}, {6, 2, false},
 	} {
 		command := &relayCapacityCommand{revision: candidate.command,
 			record: map[string]any{"desiredState": "OPEN",

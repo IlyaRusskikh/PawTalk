@@ -178,7 +178,8 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 				if json.Unmarshal(request, &confirm) != nil {
 					return nil, errWindowsRelayCapacityOpenConfirm
 				}
-				if confirm.CommandRevision == "4" {
+				revision, valid := windowsRelayCapacityRecordDecimal(confirm.CommandRevision, true)
+				if valid && revision >= 4 && revision%2 == 0 {
 					return owner.handleWindowsRelayNativeSuccessorOpenConfirm(call, active, request, live,
 						user.User.Sid, windowsRelayInstalledArtifactDigest(plan.imageSHA256))
 				}
