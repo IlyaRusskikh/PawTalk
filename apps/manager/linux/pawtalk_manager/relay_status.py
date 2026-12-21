@@ -436,7 +436,10 @@ def project_relay_operator_result(result, runtime_id):
 
 
 def control_windows_relay_operator(controller, intent, call):
-    deadline = time.monotonic() + 3
+    # A preceding durable operator transition can occupy the single native
+    # status lane for up to eight seconds. Re-read the current Host scope on
+    # each attempt; only the read-only request may be repeated.
+    deadline = time.monotonic() + 12
     while True:
         remaining = deadline - time.monotonic()
         before = read_windows_relay_control_scope(controller.directory, timeout=max(0, min(0.25, remaining)))
