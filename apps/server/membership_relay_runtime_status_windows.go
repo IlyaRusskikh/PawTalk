@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
+	"log"
 	"os"
 	"time"
 
@@ -46,7 +48,14 @@ func startInstalledWindowsRelayRuntimeStatus(ctx context.Context, mailbox relayD
 				return
 			case <-ticker.C:
 				if !transport.alive() {
-					return
+					if len(borrowed) == 0 {
+						log.Print("DM Relay installed status responder stopped: pinned Host service unavailable.")
+						return
+					}
+					// A failed SCM query is not proof that the pinned process was
+					// replaced. Each later connection checks the exact service PID
+					// and pipe owner before any request is handled.
+					continue
 				}
 				answerInstalledWindowsRelayRuntimeStatus(ctx, transport, mailbox, broker)
 			}
@@ -79,6 +88,20 @@ func answerInstalledWindowsRelayRuntimeStatus(ctx context.Context, transport rel
 	head, payload, err := collectRelayPrivateStatusReply(call, mailbox, broker, challenge[:length], func() bool {
 		return transport.matchesPeer(pipe)
 	})
+	if err != nil {
+		reason := "internal"
+		switch {
+		case errors.Is(err, errRelayHostObservationDenied):
+			reason = "host-observation"
+		case errors.Is(err, errRelayDenyPolicyWire):
+			reason = "deny-policy"
+		case errors.Is(err, errRelayServerAuthorityMismatch):
+			reason = "server-authority"
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+			reason = "deadline"
+		}
+		log.Printf("DM Relay installed status request declined: %s.", reason)
+	}
 	if err == nil && 72+len(payload) <= relayRuntimeStatusLimit && call.Err() == nil && transport.matchesPeer(pipe) {
 		operation, _ := hex.DecodeString(head.Operation) // The attested head already passed canonical validation.
 		digest, _ := hex.DecodeString(head.Digest)

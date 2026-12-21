@@ -824,6 +824,10 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
         cutover = subprocess.run([str(stage/'pawtalkctl.exe'), 'relay-capacity-cutover-status', str(root)],
                                  capture_output=True, timeout=15)
         cutover_state = json.loads(cutover.stdout) if cutover.returncode == 0 else {}
+        server_log = root/'var/log/pawtalk/server.log'
+        recent = server_log.read_text(encoding='utf-8', errors='replace')[-32768:] if server_log.is_file() else ''
+        status_lines = [line.strip()[-180:] for line in recent.splitlines()
+                        if 'DM Relay installed status' in line][-8:]
         raw_operator = None
         if raw_status.returncode == 0 and scope is not None:
             from pawtalk_manager.relay_status import control_windows_relay_operator
@@ -846,7 +850,7 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
                              f'hostStatus={raw_status.returncode}, operator={raw_operator}, '
                              f'nativeStage={cutover_state.get("nativeStatusStage")}, '
                              f'nativePinned={cutover_state.get("nativePinned")}, servicePid={service_pid()}, '
-                             f'initialPid={new_pid}')
+                             f'initialPid={new_pid}, serverStatus={status_lines!r}')
     verified_assignment = json.loads(verified.stdout)
     assert verified_assignment['assignmentRevision'] == assigned_result['assignmentRevision']
     assert verified_assignment['scopes'] == assigned_result['scopes']
