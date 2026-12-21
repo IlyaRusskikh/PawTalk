@@ -478,7 +478,7 @@ def record_relay_reset_result(directory, project, relay_id, generation, operatio
     save(Path(directory) / _RELAY_RESET_RESULT_FILE, result)
 
 
-def _read_relay_overview_locked(directory, *, windows=False):
+def _read_relay_overview_locked(directory, *, windows=False, native_control=False):
     installed = read_relay_installation(directory)
     floor = read_relay_recovery_floor(directory)
     if floor is None:
@@ -502,7 +502,15 @@ def _read_relay_overview_locked(directory, *, windows=False):
         return 'not-configured', None
     if floor['schema'] != 2:
         return 'unavailable', None
-    require_relay_recovery_artifact(floor, installed, windows=windows)
+    if native_control:
+        # A native F installation is qualified by the live SYSTEM Host and
+        # its authenticated worker exchange. The legacy release allowlist is
+        # intentionally empty for unreleased builds; it cannot authorize this
+        # control path or substitute for the native Host checks.
+        if not windows or not has_relay_native_host_evidence(directory):
+            return 'unavailable', None
+    else:
+        require_relay_recovery_artifact(floor, installed, windows=windows)
 
     authority = floor['authority']
     if not windows and sys.platform == 'linux' and 'wipe' in authority:
@@ -641,7 +649,8 @@ def _read_windows_relay_attestation_scope(directory, authority):
 def read_windows_relay_control_scope(directory):
     """Capture the exact durable scope while releasing operation.lock before IPC."""
     def read(directory):
-        state, authority = _read_relay_overview_locked(directory, windows=True)
+        state, authority = _read_relay_overview_locked(directory, windows=True,
+                                                       native_control=has_relay_native_host_evidence(directory))
         return _read_windows_relay_attestation_scope(directory, authority) if state == 'checkpoint' else None
 
     return _read_relay_view(directory, read, None, None)

@@ -754,7 +754,12 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
         # whether the failure precedes the runtime status response or occurs
         # during the exact operator exchange. Never print either payload.
         from pawtalk_manager.relay_status import control_windows_relay_operator
-        evidence = {'operatorCLI': shown.returncode, 'hostCalls': []}
+        from pawtalk_manager.controller import read_relay_overview, read_windows_relay_control_scope
+        evidence = {'operatorCLI': shown.returncode, 'hostCalls': [],
+                    'legacyHostState': read_relay_overview(controller.directory)['hostState'],
+                    'nativeHostEvidence': release.has_relay_native_host_evidence(controller.directory),
+                    'pendingManagerTransaction': (controller.directory/'transaction.json').exists(),
+                    'localControlScope': read_windows_relay_control_scope(controller.directory) is not None}
         def observed_host_call(verb, *, input=None):
             if verb not in ('relay-runtime-status', 'relay-operator-native'):
                 raise AssertionError('Unexpected Relay operator diagnostic request')

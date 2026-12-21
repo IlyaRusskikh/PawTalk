@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux
 
 from pawtalk_manager import cli, release
 from pawtalk_manager.config import lock
-from pawtalk_manager.controller import read_relay_overview, read_windows_relay_overview
+from pawtalk_manager.controller import read_relay_overview, read_windows_relay_overview, read_windows_relay_control_scope
 from pawtalk_manager.relay_operations import read_relay_operations
 
 
@@ -159,6 +159,29 @@ class RelayOverviewTest(unittest.TestCase):
                              {'hostState': 'quarantined', 'recovery': empty | {'available': False}})
             self.write('installed.json', windows_installed | {'localPackage': checksum})
             self.assertEqual(read_windows_relay_overview(self.directory), unavailable)
+
+    def test_native_windows_control_scope_requires_clean_floor_and_native_evidence(self):
+        checksum = 'b' * 64
+        self.write('installed.json', self.installed | {'windows': {'sha256': checksum}})
+        self.floor()
+        self.assertIsNone(read_windows_relay_control_scope(self.directory))
+        (self.directory / 'relay-host-authority').mkdir()
+        scope = read_windows_relay_control_scope(self.directory)
+        self.assertEqual(scope['project'], self.project)
+        self.assertEqual(scope['relayId'], self.authority['relayId'])
+        self.assertEqual(scope['generation'], self.authority['generation'])
+        self.assertEqual(scope['head'], self.head)
+        self.assertEqual(scope['stateBinding'], hashlib.sha256((self.directory / 'installed.json').read_bytes()).hexdigest())
+        self.floor(pending=self.successor)
+        self.assertIsNone(read_windows_relay_control_scope(self.directory))
+        self.floor(quarantined=True)
+        self.assertIsNone(read_windows_relay_control_scope(self.directory))
+        self.floor()
+        self.write('transaction.json', {'schema': 1})
+        self.assertIsNone(read_windows_relay_control_scope(self.directory))
+        (self.directory / 'transaction.json').unlink()
+        with lock(self.directory / 'operation.lock', timeout=0):
+            self.assertIsNone(read_windows_relay_control_scope(self.directory))
 
     def test_desktop_relay_warning_preferences_share_tui_state_and_refuse_changed_values(self):
         controller = SimpleNamespace(directory=self.directory, state_file=self.directory / 'installed.json')
