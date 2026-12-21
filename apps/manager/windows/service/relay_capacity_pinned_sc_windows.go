@@ -165,7 +165,7 @@ func (owner *windowsRelayResidentOwner) awaitFreshPopulatedCapacityObservationMo
 			commandRuntime = windowsRelayCapacityRecordString(snapshot.cCommand, "runtimeInstanceID")
 		}
 		if snapshot == nil || snapshot.sequence != sequence || snapshot.seenAt != seenAt ||
-			!windowsRelayLaunchHex(commandRuntime, 32) ||
+			!windowsRelayLaunchHex(commandRuntime, 64) ||
 			(!predecessor && commandRuntime != session.runtimeID) ||
 			!stillCurrent || !active.live() || time.Since(seenAt) > 5*time.Second || ctx.Err() != nil {
 			return denied, errWindowsRelayCapacityPinnedActivation
