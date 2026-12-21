@@ -1,6 +1,6 @@
 # Friends and DM Relay: implementation status
 
-Updated: 22 December 2026. Working branch `rename-me-before-pr`; the current candidate keeps the native Server status responder alive after a transient SCM query failure. This is a short handoff pointer. Requirements come from `plans/friends-dm/PAWTALK-DM-SPEC.md`, owner decisions, and the current branch source. The detailed local ledger is `plans/friends-dm/execution-now.ru.md` (`plans/` is excluded from Git). The [requirements table](friends-dm-requirements.tsv) has stale status fields and is not yet a completion counter.
+Updated: 22 December 2026. Working branch `rename-me-before-pr`; the current candidate verifies invitation issuance from an installed Client through protected API 3. This is a short handoff pointer. Requirements come from `plans/friends-dm/PAWTALK-DM-SPEC.md`, owner decisions, and the current branch source. The detailed local ledger is `plans/friends-dm/execution-now.ru.md` (`plans/` is excluded from Git). The [requirements table](friends-dm-requirements.tsv) has stale status fields and is not yet a completion counter.
 
 ## Verified
 
@@ -8,7 +8,7 @@ Updated: 22 December 2026. Working branch `rename-me-before-pr`; the current can
 2. The installed Windows Client passed the transition from legacy `safeStorage` to direct DPAPI for new Friends secrets and the compatibility check: [CI 50768720164](https://github.com/IlyaRusskikh/PawTalk/actions/runs/50768720164).
 3. Two installed Friends profiles exchanged an E2EE message through a real Go Relay. The receiver rendered the text in the ordinary conversation after reopening SQLCipher: [CI 50855231940](https://github.com/IlyaRusskikh/PawTalk/actions/runs/50855231940), `renderedConversationUIQualified=true`. The run used a disposable local route. It does not prove external network reachability or full UI acceptance.
 
-The installed Windows Manager opened Relay. [CI 50885162075](https://github.com/IlyaRusskikh/PawTalk/actions/runs/50885162075) passed the first assignment read, change, and stale-revision refusal. Later [CI 50893926314](https://github.com/IlyaRusskikh/PawTalk/actions/runs/50893926314) and [CI 50895924035](https://github.com/IlyaRusskikh/PawTalk/actions/runs/50895924035) exposed an intermittent installed-channel reply after the change and an ambiguous mutation outcome. [CI 50901156608](https://github.com/IlyaRusskikh/PawTalk/actions/runs/50901156608) localized the failure before Server connects to a channel created by Manager. The current candidate keeps the responder alive after a transient SCM query failure; every connection still verifies the exact PID and pipe owner. Mutations remain single-shot. No installed end-to-end pass is claimed yet.
+The installed Windows Manager opened Relay. [CI 50906921671](https://github.com/IlyaRusskikh/PawTalk/actions/runs/50906921671) passed operator assignment and stale-revision refusal, then exposed the test Client opening protected API 3 through the retired API 2 path. The current candidate uses stored API 3 trust to issue the invitation. Earlier runs exposed a short mutation confirmation deadline and transient native-channel unavailability; mutations remain single-shot, and every connection verifies the exact PID and pipe owner. No installed end-to-end pass is claimed yet.
 
 ## Next large blocks
 

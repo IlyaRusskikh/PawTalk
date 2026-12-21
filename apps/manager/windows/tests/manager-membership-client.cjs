@@ -13,6 +13,34 @@ app.whenReady().then(async()=>{
   await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,JSON.stringify(result),{mode:0o600});
   app.exit(0);return;
  }
+ if(input.mode==='relay-invite'){
+  assert.match(input.cutoverDigest,/^[a-f0-9]{64}$/);
+  assert.match(input.targetProfileId,/^[a-f0-9]{64}$/);
+  const record=(await client.registry())[0];assert.ok(record,'native client lost its protected membership');
+  const connection=await client.openStoredProtectedRuntime(record.serverId);
+  assert.equal(connection.cutoverDigest,input.cutoverDigest);
+  const state=await client.readProtectedRuntimeState(connection);
+  assert.equal(state.apiProtocolVersion,3);
+  assert.equal(state.canManageChannels,true);
+  const channel=state.channels.find(entry=>entry.kind==='text');assert.ok(channel);
+  const history=await client.readProtectedChatPage(connection,channel.id,0);
+  assert.ok(history.messages.some(message=>message.text===fixtureText),'protected history lost after host lifecycle');
+  let invitation;
+  const actions=createProtectedRelayOperatorActions({client,getConnection:()=>connection,
+   authorize(){},copyInvite(value){invitation=value;}});
+  const call=(action,fields={})=>actions['relay.operator.'+action]({serverId:record.serverId,...fields},{});
+  const list=await call('invites.list');
+  const preview=await call('invites.preview',{pageId:list.pageId,kind:'create',profileId:input.targetProfileId,
+   expiresAtMs:Date.now()+5*60_000,grantExpiresAtMs:Date.now()+30*60_000});
+  assert.equal((await call('invites.commit',{previewId:preview.previewId})).kind,'create');
+  const carrier=decodeRelayInvitation(invitation);
+  assert.equal(carrier?.profileId,input.targetProfileId);
+  const result={serverId:record.serverId,profile,address:record.address,deviceId:(await client.identity()).deviceId,
+   relayInvitation:{origin:carrier.origin,relayId:carrier.relayId,generationId:carrier.generationId,
+    tlsFingerprint:carrier.tlsFingerprint}};
+  await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,JSON.stringify(result),{mode:0o600});
+  console.log('PASS native OS-protected API 3 Client: relay-invite');app.exit(0);return;
+ }
  let state;
  if(input.mode==='join'||input.mode==='audio-new'){
   state=await client.join(input.address,'same-name','Synthetic native PC');
@@ -30,23 +58,6 @@ app.whenReady().then(async()=>{
  }
  const result={serverId:state.serverId,profile,address:client.connections.get(state.serverId).address,
   deviceId:(await client.identity()).deviceId};
- if(input.mode==='relay-invite'){
-  assert.match(input.cutoverDigest,/^[a-f0-9]{64}$/);
-  assert.match(input.targetProfileId,/^[a-f0-9]{64}$/);
-  const connection=await client.openProtectedRuntimeSession(state.serverId,input.cutoverDigest);
-  let invitation;
-  const actions=createProtectedRelayOperatorActions({client,getConnection:()=>connection,
-   authorize(){},copyInvite(value){invitation=value;}});
-  const call=(action,fields={})=>actions['relay.operator.'+action]({serverId:state.serverId,...fields},{});
-  const list=await call('invites.list');
-  const preview=await call('invites.preview',{pageId:list.pageId,kind:'create',profileId:input.targetProfileId,
-   expiresAtMs:Date.now()+5*60_000,grantExpiresAtMs:Date.now()+30*60_000});
-  assert.equal((await call('invites.commit',{previewId:preview.previewId})).kind,'create');
-  const carrier=decodeRelayInvitation(invitation);
-  assert.equal(carrier?.profileId,input.targetProfileId);
-  result.relayInvitation={origin:carrier.origin,relayId:carrier.relayId,generationId:carrier.generationId,
-   tlsFingerprint:carrier.tlsFingerprint};
- }
  await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,JSON.stringify(result),{mode:0o600});
  console.log('PASS native OS-protected API 2 client: '+input.mode);app.exit(0);
 }).catch(error=>{console.error(error.stack);app.exit(1);});
