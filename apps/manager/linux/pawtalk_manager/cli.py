@@ -2971,7 +2971,10 @@ def relay_authority_command(controller, args):
                           'relayGeneration': selected['relayGeneration']}))
         return 0
     if args.action == 'stop':
-        run(['systemctl', 'stop', _RELAY_SUPERVISOR_SERVICE])
+        # Serialize with an explicit start/restart. The static unit has
+        # Restart=no; a later start must be a separate operator action.
+        with lock(controller.directory/'relay-registration.lock', timeout=5):
+            run(['systemctl', 'stop', _RELAY_SUPERVISOR_SERVICE])
         return 0
     if args.action != 'supervise':
         raise ValueError('Unknown Relay authority operation')
