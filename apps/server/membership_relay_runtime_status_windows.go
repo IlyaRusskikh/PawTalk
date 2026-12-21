@@ -10,21 +10,34 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func startInstalledWindowsRelayRuntimeStatus(ctx context.Context, mailbox relayDeviceMailbox, bootstrap *relayWindowsBootstrap, owner *windows.SID) func() {
+func startInstalledWindowsRelayRuntimeStatus(ctx context.Context, mailbox relayDeviceMailbox, bootstrap *relayWindowsBootstrap,
+	owner *windows.SID, borrowed ...relayWindowsHostTransport) func() {
 	broker, embedded := mailbox.broker.(*embeddedRelayBroker)
-	if !embedded || mailbox.gate == nil {
+	if !embedded || mailbox.gate == nil || bootstrap == nil || len(borrowed) > 1 {
 		return func() {}
 	}
-	transport, err := relayWindowsTransportForProcess(bootstrap.pipe, bootstrap.manager, owner)
-	if err != nil {
-		return func() {}
+	var transport relayWindowsHostTransport
+	if len(borrowed) == 1 {
+		transport = borrowed[0]
+		if transport.name != bootstrap.pipe || transport.host != 0 || transport.service == 0 ||
+			transport.owner == nil || owner == nil || !transport.owner.Equals(owner) || !transport.alive() {
+			return func() {}
+		}
+	} else {
+		var err error
+		transport, err = relayWindowsTransportForProcess(bootstrap.pipe, bootstrap.manager, owner)
+		if err != nil {
+			return func() {}
+		}
 	}
 	transport.name += ".status"
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		defer windows.CloseHandle(transport.host)
+		if len(borrowed) == 0 {
+			defer windows.CloseHandle(transport.host)
+		}
 		ticker := time.NewTicker(75 * time.Millisecond)
 		defer ticker.Stop()
 		for {
