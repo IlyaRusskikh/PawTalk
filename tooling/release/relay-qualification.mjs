@@ -20,6 +20,15 @@ function exactKeys(value, keys) {
     JSON.stringify(Object.keys(value).sort()) === JSON.stringify([...keys].sort());
 }
 
+function positiveRunNumber(value) {
+  if (typeof value === 'string') {
+    if (!/^[1-9][0-9]*$/.test(value)) throw Error('Invalid prepared run identity');
+    value = Number(value);
+  }
+  if (!Number.isSafeInteger(value) || value < 1) throw Error('Invalid prepared run identity');
+  return value;
+}
+
 function checkObservation(value, digest) {
   if (!exactKeys(value, ['id', 'result', 'imageDigest', 'sourceSha', 'sourceRun', 'sourceAttempt', 'evidenceSha256']) ||
       !requiredRelayChecks.includes(value.id) || !resultValues.has(value.result) ||
@@ -70,4 +79,29 @@ export function validatePendingRelayQualification(receipt) {
   const expected = pendingRelayQualification({imageDigest: receipt.imageDigest, protocol: receipt.protocol, observations});
   if (receipt.status !== expected.status) throw Error('Inconsistent Relay qualification status');
   return expected;
+}
+
+// Bind diagnostic observations to one prepared source candidate. This does not
+// authorize Relay: the receipt remains pending/denied until independent checks
+// can authenticate every required result against the finished artifacts.
+export function validatePendingRelayCandidate(receipt, candidate, imageDigest) {
+  const pending = validatePendingRelayQualification(receipt);
+  if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate) ||
+      candidate.repository !== 'IlyaRusskikh/PawTalk' || candidate.component !== 'server' ||
+      !shaPattern.test(candidate.sha) ||
+      !digestPattern.test(imageDigest) || pending.imageDigest !== imageDigest ||
+      !candidate.files || typeof candidate.files !== 'object' ||
+      !/^[a-f0-9]{64}$/.test(candidate.files['server-image.tar']?.sha256 ?? '')) {
+    throw Error('Relay observation does not match prepared Server candidate');
+  }
+  const run = positiveRunNumber(candidate.run);
+  const attempt = positiveRunNumber(candidate.attempt);
+  for (const check of pending.checks) {
+    if (check.result === 'missing') continue;
+    if (check.sourceSha !== candidate.sha || check.sourceRun !== run ||
+        check.sourceAttempt !== attempt) {
+      throw Error('Relay observation has another source candidate');
+    }
+  }
+  return pending;
 }

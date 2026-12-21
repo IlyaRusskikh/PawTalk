@@ -216,9 +216,21 @@ async function main() {
   if (command === 'seal') {
     if (plans.length !== 1) throw Error('Seal one component');
     const p = plans[0], directory = path.join(root,'release',p.component);
-    await signatures(p,directory);
+    const signed = await signatures(p,directory);
     const files = {};
     for (const name of assetNames(p.component,p.version).sort()) files[name] = await fileDigest(path.join(directory,name));
+    if (p.component === 'server') {
+      // The diagnostic Relay receipt is optional, but if a probe produced one it
+      // must describe this exact prepared candidate. It never admits the image.
+      let pendingRaw;
+      try { pendingRaw = await readFile(path.join(root,'release/relay-qualification/pending.json')); }
+      catch (error) { if (error?.code !== 'ENOENT') throw error; }
+      if (pendingRaw) {
+        if (pendingRaw.length > 65536) throw Error('Relay qualification diagnostic is too large');
+        const { validatePendingRelayCandidate } = await import('./relay-qualification.mjs');
+        validatePendingRelayCandidate(JSON.parse(pendingRaw), {...p,files},signed.digest);
+      }
+    }
     const bytes = JSON.stringify({...p,files})+'\n';
     await writeFile(path.join(directory,'receipt.json'),bytes);
     await appendFile(process.env.GITHUB_OUTPUT,`digest=${hash(bytes)}\n`);
