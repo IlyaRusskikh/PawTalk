@@ -258,7 +258,7 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
 	owner.capacitySuccessorPolicyStage.Store(4)
-	proof, err := owner.awaitFreshPopulatedCapacityObservation(ctx, active.plan.binding)
+	proof, err := owner.awaitFreshSuccessorPredecessorObservation(ctx, active.plan.binding)
 	if err != nil || proof.active != active || proof.snapshot == nil {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}

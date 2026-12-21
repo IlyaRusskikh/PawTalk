@@ -112,6 +112,19 @@ type windowsRelayFreshPopulatedObservation struct {
 // live native Community process after this call starts.
 func (owner *windowsRelayResidentOwner) awaitFreshPopulatedCapacityObservation(ctx context.Context,
 	expected windowsRelayWorkerBinding) (windowsRelayFreshPopulatedObservation, error) {
+	return owner.awaitFreshPopulatedCapacityObservationMode(ctx, expected, false)
+}
+
+// Before P2, the signed C still names the retired process. Its exact old
+// command is checked against the protected RESTART_CLOSED chain after this
+// fresh process-bound observation has been captured.
+func (owner *windowsRelayResidentOwner) awaitFreshSuccessorPredecessorObservation(ctx context.Context,
+	expected windowsRelayWorkerBinding) (windowsRelayFreshPopulatedObservation, error) {
+	return owner.awaitFreshPopulatedCapacityObservationMode(ctx, expected, true)
+}
+
+func (owner *windowsRelayResidentOwner) awaitFreshPopulatedCapacityObservationMode(ctx context.Context,
+	expected windowsRelayWorkerBinding, predecessor bool) (windowsRelayFreshPopulatedObservation, error) {
 	denied := windowsRelayFreshPopulatedObservation{}
 	if owner == nil || ctx == nil || ctx.Err() != nil {
 		return denied, errWindowsRelayCapacityPinnedActivation
@@ -147,8 +160,13 @@ func (owner *windowsRelayResidentOwner) awaitFreshPopulatedCapacityObservation(c
 		owner.mu.Lock()
 		stillCurrent := !owner.closing && owner.community == active
 		owner.mu.Unlock()
+		commandRuntime := ""
+		if snapshot != nil {
+			commandRuntime = windowsRelayCapacityRecordString(snapshot.cCommand, "runtimeInstanceID")
+		}
 		if snapshot == nil || snapshot.sequence != sequence || snapshot.seenAt != seenAt ||
-			windowsRelayCapacityRecordString(snapshot.cCommand, "runtimeInstanceID") != session.runtimeID ||
+			!windowsRelayLaunchHex(commandRuntime, 32) ||
+			(!predecessor && commandRuntime != session.runtimeID) ||
 			!stillCurrent || !active.live() || time.Since(seenAt) > 5*time.Second || ctx.Err() != nil {
 			return denied, errWindowsRelayCapacityPinnedActivation
 		}
