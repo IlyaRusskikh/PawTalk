@@ -147,6 +147,9 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 	}
 	owner.communityPinLastFailed.Store(0)
 	defer owner.clearPinnedCommunitySession(active)
+	if plan.native {
+		go owner.runLiveAuthorityCapacityReconciler(active)
+	}
 	if !plan.native {
 		owner.communityPinStage.Store(9)
 		if err := active.pinCutoverWrapper(); err != nil {

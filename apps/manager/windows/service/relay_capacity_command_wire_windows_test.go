@@ -46,6 +46,10 @@ func TestWindowsRelayCapacityPollSelectsOnlyCurrentCommand(t *testing.T) {
 		t.Fatal("stale F received a command")
 	}
 	command["desiredState"] = "OPEN"
+	digest, err = windowsRelayCapacityCommandDigest(command)
+	if err != nil {
+		t.Fatal(err)
+	}
 	phase, selected, selectedDigest, err = windowsRelayCapacityPollCommand(record("OPEN_CONFIRMED"), runtime,
 		func(map[string]any) bool { return false }, policy)
 	if err != nil || phase != "IDLE" || selected != nil || selectedDigest != windowsRelayCapacityZeroDigest {

@@ -527,3 +527,52 @@ func (owner *windowsRelayResidentOwner) beginLiveAuthorityCapacityOpenNative(ctx
 	return json.Marshal(map[string]string{"phase": "OPEN_INTENT_RELAY_CLOSED",
 		"operationID": hex.EncodeToString(operation[:])})
 }
+
+// Reconcile only an exact signed same-process F advance. This derives the
+// next command and policy from an already authorized Host F transition and
+// the unchanged selected plan; it grants no operator permission or new limit.
+// Every durable step rechecks fresh Server/Host evidence. Failure leaves Relay
+// closed and retries the same journaled operation on a later observation.
+func (owner *windowsRelayResidentOwner) runLiveAuthorityCapacityReconciler(
+	active *windowsRelayPinnedCommunitySession) {
+	if owner == nil || active == nil || active.session == nil || !active.plan.native {
+		return
+	}
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-owner.life.Done():
+			return
+		case <-active.sessionEnded:
+			return
+		case <-ticker.C:
+		}
+		if owner.communityCurrent.Load() != active || !active.live() {
+			return
+		}
+		snapshot := active.session.populatedSnapshot.Load()
+		if snapshot == nil || snapshot.cCommand == nil ||
+			windowsRelayCapacityRecordString(snapshot.cCommand, "runtimeInstanceID") != active.session.runtimeID ||
+			windowsRelayCapacityRecordString(snapshot.cCommand, "hostAuthorityHead") == snapshot.f.digest {
+			continue
+		}
+		base := windowsRelayCapacitySuccessorCommand{Project: active.plan.binding.Project,
+			RelayID: active.plan.binding.RelayID, Generation: active.plan.binding.Generation,
+			Mode: "live-authority"}
+		eligible := func() bool {
+			return owner.life.Err() == nil && owner.communityCurrent.Load() == active && active.live()
+		}
+		call, cancel := context.WithTimeout(owner.life, 20*time.Second)
+		base.Action = "commit-successor-policy-native"
+		_, _ = owner.commitLiveAuthorityCapacityPolicyNative(call, base, eligible)
+		cancel()
+		if !eligible() {
+			return
+		}
+		call, cancel = context.WithTimeout(owner.life, 20*time.Second)
+		base.Action = "begin-successor-open-native"
+		_, _ = owner.beginLiveAuthorityCapacityOpenNative(call, base, eligible)
+		cancel()
+	}
+}

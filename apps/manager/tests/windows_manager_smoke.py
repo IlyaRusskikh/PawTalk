@@ -853,6 +853,13 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     # Manager command path. The earlier Client-only Go fixture injects this
     # assignment into a test database and cannot qualify the Host boundary.
     active_pid = service_pid()
+    with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
+        capacity_row = connection.execute(
+            'SELECT command_revision, command, projection FROM relay_capacity_projection WHERE id=1').fetchone()
+    assert capacity_row is not None, 'Installed Server lost its prior capacity high-water'
+    previous_capacity_revision = capacity_row[0]
+    previous_f_head = json.loads(capacity_row[1])['hostAuthorityHead']
+    previous_policy_revision = int(json.loads(capacity_row[2])['capacityRevision'])
     operator_entry = [str(stage/'pawtalkctl.exe'), '--root', str(root), 'relay-operator']
     shown = subprocess.run(operator_entry+['show', operator_device_id], capture_output=True, timeout=30)
     if shown.returncode != 0:
@@ -989,51 +996,35 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     verified_assignment = json.loads(verified.stdout)
     assert verified_assignment['assignmentRevision'] == assigned_result['assignmentRevision']
     assert verified_assignment['scopes'] == assigned_result['scopes']
-    # F advanced while the Community Server stayed on the same SCM PID. A
-    # fresh P2/C3/C4 must replace the stale confirmed OPEN before admission.
-    live_policy_wire = json.dumps({'action': 'commit-successor-policy-native',
-                                   'project': installed['project'], 'relayId': relay_id,
-                                   'generation': generation, 'mode': 'live-authority'},
-                                  separators=(',', ':')).encode('ascii')
+    # The Manager must reconcile the advanced F without another operator
+    # action. Check the Server's durable S/C high-water as well as HTTPS OPEN;
+    # an unchanged old route returning 200 is not sufficient evidence.
     deadline = time.monotonic()+120
-    while True:
-        refreshed = subprocess.run(command+['relay-capacity-commit-successor-policy-native', str(root)],
-                                   input=live_policy_wire, capture_output=True, timeout=60)
-        assert service_pid() == active_pid, 'Live F refresh restarted Community Server'
+    observed_head = None
+    while time.monotonic() < deadline:
+        with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
+            row = connection.execute('SELECT command_revision, command, projection FROM relay_capacity_projection WHERE id=1').fetchone()
+        if row is not None:
+            latest_command = json.loads(row[1])
+            latest_projection = json.loads(row[2])
+            observed_head = (row[0], latest_projection.get('capacityRevision'),
+                             latest_command.get('hostAuthorityHead') != previous_f_head)
+            if (row[0] == previous_capacity_revision+2 and
+                    int(latest_projection['capacityRevision']) == previous_policy_revision+1 and
+                    latest_command['hostAuthorityHead'] != previous_f_head and
+                    community_status('/api/dm/v1/capabilities') == 200):
+                break
+        assert service_pid() == active_pid, 'Automatic F refresh restarted Community Server'
         assert community_status('/api/config') == 200
         assert community_status('/rtc/') == 200
-        if refreshed.returncode != 0:
-            if time.monotonic() >= deadline:
-                cutover = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
-                                         capture_output=True, timeout=20)
-                state = json.loads(cutover.stdout) if cutover.returncode == 0 else {}
-                raise AssertionError('Installed live F policy refresh failed: '
-                                     f'host={state!r}; command={refreshed.stderr[:512]!r}')
-            time.sleep(1)
-            continue
-        phase = json.loads(refreshed.stdout)['phase']
-        if phase == 'POLICY_COMMITTED_RELAY_CLOSED':
-            break
-        assert phase == 'WAIT_DRAINED' and time.monotonic() < deadline, \
-            f'Live F policy did not finish DRAIN: {phase!r}'
-        time.sleep(1)
-    assert_relay_closed()
-    live_open_wire = json.dumps({'action': 'begin-successor-open-native',
-                                 'project': installed['project'], 'relayId': relay_id,
-                                 'generation': generation, 'mode': 'live-authority'},
-                                separators=(',', ':')).encode('ascii')
-    live_open = subprocess.run(command+['relay-capacity-begin-successor-open-native', str(root)],
-                               input=live_open_wire, capture_output=True, timeout=60)
-    assert live_open.returncode == 0, f'Live F OPEN intent failed: {live_open.stderr[:512]!r}'
-    assert json.loads(live_open.stdout)['phase'] == 'OPEN_INTENT_RELAY_CLOSED'
-    deadline = time.monotonic()+90
-    while time.monotonic() < deadline:
-        if community_status('/api/dm/v1/capabilities') == 200:
-            break
         time.sleep(1)
     else:
-        raise AssertionError('Live F refresh never reached verified OPEN')
-    assert service_pid() == active_pid, 'Live F OPEN replaced the pinned Community Server'
+        cutover = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                 capture_output=True, timeout=20)
+        state = json.loads(cutover.stdout) if cutover.returncode == 0 else {}
+        raise AssertionError('Installed automatic live F refresh did not confirm a new P/C: '
+                             f'previousC={previous_capacity_revision}, head={observed_head!r}, host={state!r}')
+    assert service_pid() == active_pid, 'Automatic F OPEN replaced the pinned Community Server'
     # A real protected Community administrator, through ordinary pinned TLS,
     # must issue the invitation. Managed policy must explicitly authorize the
     # invitation lane; the Go stock fixture's test-only policy is insufficient.
@@ -1048,8 +1039,8 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     assert re.fullmatch(r'[a-f0-9]{64}', carrier['tlsFingerprint'])
     print('PASS installed Manager Relay operator assignment: exact Community device, '
           'current runtime, explicit scopes and stale-revision refusal')
-    print('PASS installed Manager Relay live F refresh: same Community PID, new policy, '
-          'DRAIN and verified OPEN')
+    print('PASS installed Manager Relay automatic live F refresh: same Community PID, '
+          'new policy, new command high-water and verified OPEN')
     print('PASS installed Manager Relay invitation: ordinary Server, public route, '
           'actual Community administrator and exact profile')
     print('PASS isolated SCM native cutover: operator, quiesce, Community-only restart, '
