@@ -229,7 +229,16 @@ func observeWindowsRelayChildRuntimeOffer(ctx context.Context, host *windowsRela
 			return nil
 		}
 		return err
-	}); err != nil || !transport.matchesPeer() {
+	}); err != nil {
+		if host.statusStage != nil {
+			host.statusStage.Store(31)
+		}
+		return nil, false
+	}
+	if !transport.matchesPeer() {
+		if host.statusStage != nil {
+			host.statusStage.Store(32)
+		}
 		return nil, false
 	}
 	if host.statusStage != nil {

@@ -48,13 +48,10 @@ func startInstalledWindowsRelayRuntimeStatus(ctx context.Context, mailbox relayD
 				return
 			case <-ticker.C:
 				if !transport.alive() {
-					if len(borrowed) == 0 {
-						log.Print("DM Relay installed status responder stopped: pinned Host service unavailable.")
-						return
-					}
 					// A failed SCM query is not proof that the pinned process was
-					// replaced. Each later connection checks the exact service PID
-					// and pipe owner before any request is handled.
+					// replaced, including when this Server opened its own Host
+					// handle. Every connection still checks the exact pinned PID
+					// and pipe owner before handling a request.
 					continue
 				}
 				answerInstalledWindowsRelayRuntimeStatus(ctx, transport, mailbox, broker)
