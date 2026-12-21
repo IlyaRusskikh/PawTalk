@@ -1,5 +1,6 @@
 """Disposable native lifecycle; --scm uses real Windows SCM, otherwise console SCM protocol."""
 import ctypes
+import atexit
 from collections import deque
 from contextlib import closing
 import hashlib
@@ -141,7 +142,30 @@ for port in range(23000,60000,4):
     finally:
         for s in sockets:s.close()
 else: raise RuntimeError('No free port range')
-config=dict(PAWTALK_PUBLIC_IP='127.0.0.1',PAWTALK_PORT=str(port))
+relay_alias = None
+def remove_relay_alias():
+    if relay_alias is None:
+        return
+    result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                             f'Remove-NetIPAddress -InterfaceIndex {relay_alias} -IPAddress 11.254.255.253 '
+                             '-Confirm:$false -ErrorAction Stop | Out-Null'], capture_output=True, timeout=20)
+    if result.returncode:
+        raise RuntimeError(f'Disposable Relay address cleanup failed: {result.stderr[:256]!r}')
+
+if native_cutover_qa:
+    found = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                            "(Get-NetIPInterface -AddressFamily IPv4 | Where-Object { "
+                            "$_.InterfaceAlias -eq 'Loopback Pseudo-Interface 1' } | "
+                            'Select-Object -First 1).InterfaceIndex'], capture_output=True, timeout=15)
+    assert found.returncode == 0 and found.stdout.strip().isdigit(), 'Disposable Relay loopback interface unavailable'
+    relay_alias = int(found.stdout.strip())
+    added = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                            f'New-NetIPAddress -InterfaceIndex {relay_alias} -IPAddress 11.254.255.253 '
+                            '-PrefixLength 32 -SkipAsSource $true -PolicyStore ActiveStore '
+                            '-ErrorAction Stop | Out-Null'], capture_output=True, timeout=20)
+    assert added.returncode == 0, f'Disposable Relay address unavailable: {added.stderr[:256]!r}'
+    atexit.register(remove_relay_alias)
+config=dict(PAWTALK_PUBLIC_IP='11.254.255.253' if native_cutover_qa else '127.0.0.1',PAWTALK_PORT=str(port))
 client_directory=fixtures/'native-client'
 client_result=fixtures/'membership-result.json'
 def run_client(mode,address=None,**fields):
@@ -752,8 +776,22 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     verified_assignment = json.loads(verified.stdout)
     assert verified_assignment['assignmentRevision'] == assigned_result['assignmentRevision']
     assert verified_assignment['scopes'] == assigned_result['scopes']
+    # A real protected Community administrator, through ordinary pinned TLS,
+    # must issue the invitation. Managed policy must explicitly authorize the
+    # invitation lane; the Go stock fixture's test-only policy is insufficient.
+    target_profile = secrets.token_hex(32)
+    cutover_digest = controller.state()['protectedRuntime']['cutoverDigest']
+    invitation = run_client('relay-invite', targetProfileId=target_profile, cutoverDigest=cutover_digest)
+    assert '11.254.255.253' in invitation['address']
+    assert invitation['deviceId'] == operator_device_id
+    carrier = invitation['relayInvitation']
+    assert carrier['relayId'] == relay_id and carrier['generationId'] == generation
+    assert carrier['origin'].startswith('https://11.254.255.253:')
+    assert re.fullmatch(r'[a-f0-9]{64}', carrier['tlsFingerprint'])
     print('PASS installed Manager Relay operator assignment: exact Community device, '
           'current runtime, explicit scopes and stale-revision refusal')
+    print('PASS installed Manager Relay invitation: ordinary Server, public route, '
+          'actual Community administrator and exact profile')
     print('PASS isolated SCM native cutover: operator, quiesce, Community-only restart, '
           'rebound, EMPTY S/C, Host resources, broker budgets, first policy and verified OPEN')
     if native_restart_qa:
@@ -1471,6 +1509,12 @@ finally:
                 cleanup_errors.append(f'{type(error).__name__}: {bootstrap.name}; native bootstrap cleanup')
     if not clean:
         cleanup_errors.append('service cleanup failed; test root retained')
+    if relay_alias is not None:
+        try:
+            remove_relay_alias()
+            atexit.unregister(remove_relay_alias)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            cleanup_errors.append(f'{type(error).__name__}: disposable Relay address cleanup')
     if cleanup_errors:
         message='Windows test cleanup: '+', '.join(cleanup_errors)
         if primary_error is not None:print(message,file=sys.stderr)

@@ -2,6 +2,8 @@ const {app}=require('electron');
 const fs=require('node:fs/promises'),path=require('node:path'),assert=require('node:assert/strict');
 const {createClient}=require('../../../client/windows/tests/membership-electron-client.cjs');
 const {runMigrationPhase}=require('../../tests/protected_migration_client.cjs');
+const {createProtectedRelayOperatorActions}=require('../../../client/windows/electron/protected-relay-operator-ipc.cjs');
+const {decodeRelayInvitation}=require('../../../client/windows/electron/relay-admission-invitation-wire.cjs');
 const fixtureText='Manager API 2 encrypted restore fixture';
 app.setPath('userData',path.join(process.env.PAWTALK_APP_TEST_DIR,'profile'));app.disableHardwareAcceleration();
 app.whenReady().then(async()=>{
@@ -28,6 +30,23 @@ app.whenReady().then(async()=>{
  }
  const result={serverId:state.serverId,profile,address:client.connections.get(state.serverId).address,
   deviceId:(await client.identity()).deviceId};
+ if(input.mode==='relay-invite'){
+  assert.match(input.cutoverDigest,/^[a-f0-9]{64}$/);
+  assert.match(input.targetProfileId,/^[a-f0-9]{64}$/);
+  const connection=await client.openProtectedRuntimeSession(state.serverId,input.cutoverDigest);
+  let invitation;
+  const actions=createProtectedRelayOperatorActions({client,getConnection:()=>connection,
+   authorize(){},copyInvite(value){invitation=value;}});
+  const call=(action,fields={})=>actions['relay.operator.'+action]({serverId:state.serverId,...fields},{});
+  const list=await call('invites.list');
+  const preview=await call('invites.preview',{pageId:list.pageId,kind:'create',profileId:input.targetProfileId,
+   expiresAtMs:Date.now()+5*60_000,grantExpiresAtMs:Date.now()+30*60_000});
+  assert.equal((await call('invites.commit',{previewId:preview.previewId})).kind,'create');
+  const carrier=decodeRelayInvitation(invitation);
+  assert.equal(carrier?.profileId,input.targetProfileId);
+  result.relayInvitation={origin:carrier.origin,relayId:carrier.relayId,generationId:carrier.generationId,
+   tlsFingerprint:carrier.tlsFingerprint};
+ }
  await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,JSON.stringify(result),{mode:0o600});
  console.log('PASS native OS-protected API 2 client: '+input.mode);app.exit(0);
 }).catch(error=>{console.error(error.stack);app.exit(1);});
