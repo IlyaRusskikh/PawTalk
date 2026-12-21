@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -440,6 +441,78 @@ func TestRelayCapacityManagedDriverIdleClosesRelayOnly(t *testing.T) {
 		if response.Code != expected {
 			t.Fatalf("%s after IDLE = %d, want %d", path, response.Code, expected)
 		}
+	}
+}
+
+func TestRelayCapacityLaterConfirmedOpenAfterHostProofDelay(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	store := fixture.runtime.store
+	if err := store.createRelayCapacityProjectionTable(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var prior []byte
+	var latest *relayCapacityCommand
+	for revision := 1; revision <= 3; revision++ {
+		policyRevision := strconv.Itoa(revision)
+		commandRevision := strconv.Itoa(revision * 2)
+		commandRaw, _ := json.Marshal(map[string]any{
+			"wireVersion": "1", "commandRevision": commandRevision,
+			"operationID":  strings.Repeat(strconv.FormatInt(int64(revision), 16), 64),
+			"desiredState": "OPEN", "hostAuthorityID": strings.Repeat("4", 64),
+			"authorityEpoch": strings.Repeat("5", 64), "hostAuthorityHead": fixture.initial.Digest,
+			"relayID": fixture.scope.RelayID, "relayGeneration": fixture.scope.GenerationID,
+			"capacityRevision": policyRevision, "policyDigest": strings.Repeat(strconv.FormatInt(int64(revision+6), 16), 64),
+			"runtimeInstanceID": strings.Repeat("7", 64), "sessionNonce": strings.Repeat("8", 64),
+		})
+		command, err := decodeRelayCapacityCommand(commandRaw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		projectionRaw, _ := json.Marshal(map[string]any{
+			"schemaVersion": "1", "hostAuthorityID": command.record["hostAuthorityID"],
+			"authorityEpoch": command.record["authorityEpoch"], "relayID": fixture.scope.RelayID,
+			"relayGeneration": fixture.scope.GenerationID, "capacityRevision": policyRevision,
+			"policyDigest": command.record["policyDigest"], "capacityHeadDigest": strings.Repeat(strconv.FormatInt(int64(revision+9), 16), 64),
+		})
+		if err := store.commitRelayCapacityProjection(t.Context(), projectionRaw, commandRaw, prior); err != nil {
+			t.Fatalf("seed policy %s: %v", policyRevision, err)
+		}
+		prior, latest = projectionRaw, command
+	}
+	lifecycle := newManagedRelayLifecycleHTTP(http.NotFoundHandler())
+	if err := lifecycle.drainManaged(t.Context(), 5, strings.Repeat("d", 64), strings.Repeat("e", 64)); err != nil {
+		t.Fatal(err)
+	}
+	host := &relayCapacityLifecycleTestHost{commands: []*relayCapacityCommand{latest, latest}, denyGet: true,
+		proof: map[string]any{
+			"hostAuthorityID": latest.record["hostAuthorityID"], "authorityEpoch": latest.record["authorityEpoch"],
+			"relayID": fixture.scope.RelayID, "relayGeneration": fixture.scope.GenerationID,
+			"capacityRevision": "3", "policyDigest": latest.record["policyDigest"],
+			"capacityHeadDigest": strings.Repeat("c", 64),
+			"limits": map[string]any{"maxProfiles": "50", "maxConnections": "25",
+				"maxAttachmentBytes": "2000000000", "maxQueuedBytes": "128000000", "messageTTLMs": "1209600000"},
+		}}
+	driver := &relayCapacityManagedDriver{host: host, lifecycle: lifecycle, runtime: fixture.runtime,
+		store: store, scope: fixture.scope, clock: time.Now, allowSuccessorConfirmation: true,
+		readF: func(context.Context) (relayHostAuthorityHead, error) { return fixture.initial, nil },
+		qualify: func(context.Context, *relayCapacityCommand, *relayCapacityProofContent, relayHostAuthorityHead) error {
+			return nil
+		},
+		ownerForSnapshot: func(relayCapacitySnapshot) (standaloneRelayOwner, error) {
+			return func(_ context.Context, writer *membershipStore, _ string) (*relayMailboxHTTPHandler, func(), error) {
+				if writer != store {
+					return nil, nil, errRelayCapacityLifecycle
+				}
+				return newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: fixture.gate}, 1).(*relayMailboxHTTPHandler), func() {}, nil
+			}, nil
+		},
+	}
+	if err := driver.step(t.Context()); !errors.Is(err, errRelayCapacityFirstConfirmationPending) || lifecycle.active != nil {
+		t.Fatalf("C6 opened before Host confirmation: %v", err)
+	}
+	host.denyGet = false
+	if err := driver.step(t.Context()); err != nil || lifecycle.active == nil || lifecycle.managedClosed {
+		t.Fatalf("C6 did not open after exact Host confirmation: %v", err)
 	}
 }
 

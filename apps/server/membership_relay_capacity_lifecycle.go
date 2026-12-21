@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strconv"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -40,7 +41,7 @@ type relayCapacityManagedDriver struct {
 	qualify                    func(context.Context, *relayCapacityCommand, *relayCapacityProofContent, relayHostAuthorityHead) error
 	ownerForSnapshot           func(relayCapacitySnapshot) (standaloneRelayOwner, error)
 	allowFirstBootstrap        bool // only the exact installed Host composition may select this path
-	allowSuccessorConfirmation bool // Windows successor C4 needs a separate durable Host confirmation
+	allowSuccessorConfirmation bool // Windows later OPEN commands need separate durable Host confirmation
 }
 
 func newRelayCapacityManagedDriver(host relayCapacityManagedHost, lifecycle *relayLifecycleHTTP,
@@ -264,11 +265,12 @@ func (driver *relayCapacityManagedDriver) step(ctx context.Context) error {
 func (driver *relayCapacityManagedDriver) retainOpen(ctx context.Context, command *relayCapacityCommand,
 	localF relayHostAuthorityHead, prior relayCapacityStoredProjection) error {
 	proof, err := driver.host.getCapacity(ctx, command, localF, prior.projection, driver.clock)
+	policyRevision, policyErr := strconv.ParseUint(relayCapacityString(command.record, "capacityRevision"), 10, 64)
 	confirmedTransition := prior.revision == command.revision &&
 		(driver.allowFirstBootstrap && command.revision == 2 &&
 			relayCapacityString(command.record, "capacityRevision") == "1" ||
-			driver.allowSuccessorConfirmation && command.revision == 4 &&
-				relayCapacityString(command.record, "capacityRevision") == "2")
+			driver.allowSuccessorConfirmation && policyErr == nil && policyRevision >= 2 &&
+				policyRevision <= relayHostSafeInteger/2 && command.revision == policyRevision*2)
 	if err != nil && confirmedTransition {
 		driver.lifecycle.mu.Lock()
 		closed := driver.lifecycle.active == nil && driver.lifecycle.managedClosed &&
