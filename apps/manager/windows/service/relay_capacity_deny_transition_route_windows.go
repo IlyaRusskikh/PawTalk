@@ -88,9 +88,11 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyTransition
 	}
 	session.denyTransitionStage.Store(stage + 2)
 	defer lease.close()
-	if !windowsRelayCapacityAllowsFTransitionLocked(lease, request.Project, owner) &&
-		!windowsRelayCapacityAllowsRestartFTransitionLocked(lease, request, owner) {
-		return nil, errWindowsRelayCapacityDenyPolicy
+	if !windowsRelayCapacityAllowsFTransitionLocked(lease, request.Project, owner) {
+		if denial := windowsRelayCapacityRestartFTransitionDenialLocked(lease, request, owner); denial != 0 {
+			session.denyTransitionStage.Store(stage + 20 + denial)
+			return nil, errWindowsRelayCapacityDenyPolicy
+		}
 	}
 	dir, err := openWindowsRelayFloorDirectoryExistingProtected(lease.control, windowsRelayFloorControlSecurity)
 	if err != nil {

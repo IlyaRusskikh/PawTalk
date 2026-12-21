@@ -159,31 +159,51 @@ func windowsRelayCapacityAllowsFTransitionLocked(lease *windowsRelayHostOperatio
 // unrelated F mutations must wait for a newly confirmed OPEN.
 func windowsRelayCapacityAllowsRestartFTransitionLocked(lease *windowsRelayHostOperationLease,
 	request windowsRelayDenyTransitionRequest, hostOwner *windows.SID) bool {
+	return windowsRelayCapacityRestartFTransitionDenialLocked(lease, request, hostOwner) == 0
+}
+
+// Diagnostic codes identify the rejected invariant without logging any Host
+// head, device identity, command, credential or key material.
+func windowsRelayCapacityRestartFTransitionDenialLocked(lease *windowsRelayHostOperationLease,
+	request windowsRelayDenyTransitionRequest, hostOwner *windows.SID) uint32 {
 	if lease == nil || hostOwner == nil || request.Change != nil ||
 		request.Successor.Revision != request.Predecessor.Revision+1 {
-		return false
+		return 1
 	}
 	identity, err := openWindowsRelayCapacityHostIdentity(lease.control, request.Project, hostOwner)
 	if err != nil {
-		return false
+		return 2
 	}
 	journal, err := openWindowsRelayCapacityCommandJournal(lease.control, identity, hostOwner)
 	if err != nil {
-		return false
+		return 3
 	}
 	defer clear(journal.key[:])
 	records, err := journal.readLocked()
 	if err != nil || len(records) == 0 {
-		return false
+		return 4
 	}
 	last := records[len(records)-1]
-	return windowsRelayCapacityRecordString(last, "phase") == "RESTART_F_INTENT" &&
-		windowsRelayCapacityRecordString(last, "restartRuntimeInstanceID") == request.RuntimeID &&
-		windowsRelayCapacityRecordString(last, "restartSourceFRevision") ==
-			strconv.FormatUint(request.Predecessor.Revision, 10) &&
-		windowsRelayCapacityRecordString(last, "restartSourceFOperation") == request.Predecessor.Operation &&
-		windowsRelayCapacityRecordString(last, "restartSourceFHead") == request.Predecessor.Digest &&
-		windowsRelayCapacityRecordString(last, "renewOperationID") == request.Successor.Operation
+	if windowsRelayCapacityRecordString(last, "phase") != "RESTART_F_INTENT" {
+		return 5
+	}
+	if windowsRelayCapacityRecordString(last, "restartRuntimeInstanceID") != request.RuntimeID {
+		return 6
+	}
+	if windowsRelayCapacityRecordString(last, "restartSourceFRevision") !=
+		strconv.FormatUint(request.Predecessor.Revision, 10) {
+		return 7
+	}
+	if windowsRelayCapacityRecordString(last, "restartSourceFOperation") != request.Predecessor.Operation {
+		return 8
+	}
+	if windowsRelayCapacityRecordString(last, "restartSourceFHead") != request.Predecessor.Digest {
+		return 9
+	}
+	if windowsRelayCapacityRecordString(last, "renewOperationID") != request.Successor.Operation {
+		return 10
+	}
+	return 0
 }
 
 func (owner *windowsRelayResidentOwner) commitLiveAuthorityCapacityPolicyNative(ctx context.Context,
