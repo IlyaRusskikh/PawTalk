@@ -333,6 +333,9 @@ func TestRelayCapacityManagedDriverCommunityContinuityAndHostLoss(t *testing.T) 
 	}
 	host := &relayCapacityLifecycleTestHost{commands: []*relayCapacityCommand{
 		makeCommand("2", "2", "OPEN"), makeCommand("2", "2", "OPEN"),
+		// A signed IDLE after Host F changes closes the old Relay but keeps
+		// the worker able to receive a separately authorized DRAIN/OPEN.
+		nil,
 		makeCommand("3", "3", "DRAIN"), makeCommand("3", "3", "DRAIN"), makeCommand("4", "4", "OPEN"),
 		makeCommand("4", "4", "OPEN"),
 	}, proof: map[string]any{
@@ -346,7 +349,7 @@ func TestRelayCapacityManagedDriverCommunityContinuityAndHostLoss(t *testing.T) 
 		if request("/healthz") != http.StatusNoContent {
 			t.Error("Community stopped during Relay lifecycle")
 		}
-		if index == 1 || index == 2 || index == 5 || index == 6 {
+		if index == 1 || index == 2 || index == 6 || index == 7 {
 			lifecycle.mu.Lock()
 			opened := lifecycle.active != nil && !lifecycle.managedClosed
 			lifecycle.mu.Unlock()
@@ -354,8 +357,9 @@ func TestRelayCapacityManagedDriverCommunityContinuityAndHostLoss(t *testing.T) 
 				t.Error("exact repeated OPEN did not retain the qualified Relay")
 			}
 		}
-		if (index == 3 || index == 4) && (request(relayMailboxHTTPPath) != http.StatusServiceUnavailable || host.acks != index-2) {
-			t.Error("DRAIN did not close Relay before Host acknowledgment")
+		if (index == 3 || index == 4 || index == 5) &&
+			(request(relayMailboxHTTPPath) != http.StatusServiceUnavailable || host.acks != index-3) {
+			t.Error("IDLE and DRAIN did not keep Relay closed before Host acknowledgment")
 		}
 	}
 	preparations := 0

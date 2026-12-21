@@ -62,8 +62,18 @@ func windowsRelayCapacityPollCommand(records []map[string]any, runtime string,
 	command, ok := last["command"].(map[string]any)
 	digest, digestErr := windowsRelayCapacityCommandDigest(command)
 	if !ok || windowsRelayCapacityRecordString(command, "runtimeInstanceID") != runtime ||
-		digestErr != nil || digest != windowsRelayCapacityRecordString(last, "commandDigest") ||
-		currentF == nil || !currentF(command) {
+		digestErr != nil || digest != windowsRelayCapacityRecordString(last, "commandDigest") || currentF == nil {
+		return "", nil, "", errWindowsRelayCapacityCommandWire
+	}
+	freshF := currentF(command)
+	if phase == "OPEN_CONFIRMED" && windowsRelayCapacityRecordString(command, "desiredState") == "OPEN" &&
+		!freshF {
+		// The exact former OPEN is no longer authorized by Host F. Send an
+		// authenticated IDLE so Server drains Relay but keeps its capacity
+		// worker alive to receive a separately verified successor command.
+		return "IDLE", nil, windowsRelayCapacityZeroDigest, nil
+	}
+	if !freshF {
 		return "", nil, "", errWindowsRelayCapacityCommandWire
 	}
 	switch phase {

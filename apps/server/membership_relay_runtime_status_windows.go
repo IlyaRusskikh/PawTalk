@@ -37,35 +37,24 @@ func startInstalledWindowsRelayRuntimeStatus(ctx context.Context, mailbox relayD
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		defer log.Print("DM Relay installed status responder stopped.")
 		if len(borrowed) == 0 {
 			defer windows.CloseHandle(transport.host)
 		}
 		ticker := time.NewTicker(75 * time.Millisecond)
 		defer ticker.Stop()
-		managerUnavailable := false
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
 				if !transport.alive() {
-					if !managerUnavailable {
-						log.Print("DM Relay installed status responder lost its pinned Manager.")
-						managerUnavailable = true
-					}
 					// A failed SCM query is not proof that the pinned process was
 					// replaced, including when this Server opened its own Host
 					// handle. Every connection still checks the exact pinned PID
 					// and pipe owner before handling a request.
 					continue
 				}
-				managerUnavailable = false
-				watch := time.AfterFunc(4*time.Second, func() {
-					log.Print("DM Relay installed status responder remains inside a request.")
-				})
 				answerInstalledWindowsRelayRuntimeStatus(ctx, transport, mailbox, broker)
-				watch.Stop()
 			}
 		}
 	}()
@@ -98,8 +87,6 @@ func answerInstalledWindowsRelayRuntimeStatus(ctx context.Context, transport rel
 	// Extend its deadline only after the request arrives; all read-only
 	// observations retain the original short deadline.
 	if length == relayOperatorCommandBytes && challenge[0] == relayOperatorControlOffer && challenge[33] == 1 {
-		log.Print("DM Relay installed status responder received an operator mutation.")
-		defer log.Print("DM Relay installed status responder completed an operator mutation request.")
 		if !stop() || call.Err() != nil {
 			return
 		}

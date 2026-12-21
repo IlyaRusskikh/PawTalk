@@ -46,6 +46,15 @@ func TestWindowsRelayCapacityPollSelectsOnlyCurrentCommand(t *testing.T) {
 		t.Fatal("stale F received a command")
 	}
 	command["desiredState"] = "OPEN"
+	phase, selected, selectedDigest, err = windowsRelayCapacityPollCommand(record("OPEN_CONFIRMED"), runtime,
+		func(map[string]any) bool { return false }, policy)
+	if err != nil || phase != "IDLE" || selected != nil || selectedDigest != windowsRelayCapacityZeroDigest {
+		t.Fatalf("stale confirmed OPEN was not closed for a later verified command: %s %v", phase, err)
+	}
+	if _, _, _, err := windowsRelayCapacityPollCommand(record("OPEN_INTENT"), runtime,
+		func(map[string]any) bool { return false }, policy); err == nil {
+		t.Fatal("unconfirmed OPEN ignored changed F")
+	}
 	for _, candidate := range []string{"OPEN_INTENT", "OPEN_CONFIRMED"} {
 		if _, _, _, err := windowsRelayCapacityPollCommand(record(candidate), runtime, currentF,
 			func(map[string]any) bool { return false }); err == nil {
