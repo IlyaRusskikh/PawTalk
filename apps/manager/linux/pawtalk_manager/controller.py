@@ -420,6 +420,26 @@ def read_relay_reset_result(directory):
     return record
 
 
+def read_relay_reset_result_by_id(directory, operation_id):
+    """Return only a locally retained, validated outcome for the exact ID."""
+    if not isinstance(operation_id, str) or not _RELAY_RESULT_IDENTIFIER.fullmatch(operation_id):
+        raise ValueError('Invalid Relay reset operation ID')
+    record = _read_relay_record(Path(directory) / ('relay-reset-result-' + operation_id + '.json'),
+                                1024, 'historical Relay reset result')
+    if record is None:
+        record = read_relay_reset_result(directory)
+    if record is not None:
+        _validate_result(record)
+        if record['operationId'] == operation_id:
+            installed = read_relay_installation(directory)
+            if installed is not None and installed.get('project') != record['project']:
+                raise ValueError('Historical Relay reset result belongs to another installation')
+            return record
+        if (Path(directory) / ('relay-reset-result-' + operation_id + '.json')).exists():
+            raise ValueError('Historical Relay reset result has a conflicting ID')
+    return None
+
+
 def record_relay_reset_result(directory, project, relay_id, generation, operation_id):
     """Record a verified worker result while the caller holds operation.lock."""
     outcome = {'schema': 1, 'project': project, 'relayId': relay_id,
@@ -428,9 +448,23 @@ def record_relay_reset_result(directory, project, relay_id, generation, operatio
     if previous is not None and previous['operationId'] == operation_id:
         if any(previous[key] != value for key, value in outcome.items()):
             raise ValueError('Conflicting confirmed Relay reset result')
-        return
-    result = {**outcome, 'recordedAtMs': time.time_ns() // 1_000_000}
+        result = previous
+    else:
+        result = {**outcome, 'recordedAtMs': time.time_ns() // 1_000_000}
     _validate_result(result)
+    for retained in (previous, result):
+        if retained is None:
+            continue
+        archived = Path(directory) / ('relay-reset-result-' + retained['operationId'] + '.json')
+        existing = _read_relay_record(archived, 1024, 'historical Relay reset result')
+        if existing is not None:
+            _validate_result(existing)
+            if existing != retained:
+                raise ValueError('Conflicting historical Relay reset result')
+        else:
+            save(archived, retained)
+    if previous is not None and previous['operationId'] == operation_id:
+        return
     save(Path(directory) / _RELAY_RESET_RESULT_FILE, result)
 
 

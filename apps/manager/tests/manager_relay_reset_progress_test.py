@@ -3,12 +3,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 
 from pawtalk_manager import release
 from pawtalk_manager.config import lock
-from pawtalk_manager.controller import read_relay_reset_progress
+from pawtalk_manager.controller import read_relay_reset_progress, read_relay_reset_result_by_id, record_relay_reset_result
 
 
 class RelayResetProgressTest(unittest.TestCase):
@@ -28,6 +29,36 @@ class RelayResetProgressTest(unittest.TestCase):
     def write(self, name, value):
         self.directory.mkdir(exist_ok=True)
         (self.directory / name).write_text(json.dumps(value), encoding='utf-8')
+
+    def test_confirmed_result_history_is_exact_and_survives_newer_result(self):
+        self.directory.mkdir()
+        first, second = 'a' * 64, 'b' * 64
+        record_relay_reset_result(self.directory, self.project, '3' * 64, '4' * 64, first)
+        original = read_relay_reset_result_by_id(self.directory, first)
+        self.assertEqual(original['operationId'], first)
+        record_relay_reset_result(self.directory, self.project, '5' * 64, '6' * 64, second)
+        self.assertEqual(read_relay_reset_result_by_id(self.directory, first), original)
+        self.assertEqual(read_relay_reset_result_by_id(self.directory, second)['operationId'], second)
+        self.assertIsNone(read_relay_reset_result_by_id(self.directory, 'c' * 64))
+        with self.assertRaises(ValueError):
+            read_relay_reset_result_by_id(self.directory, '../wrong')
+        self.write('relay-reset-result-' + second + '.json',
+                   read_relay_reset_result_by_id(self.directory, second) | {'generation': '0' * 64})
+        with self.assertRaises(ValueError):
+            record_relay_reset_result(self.directory, self.project, '5' * 64, '6' * 64, second)
+        self.write('relay-reset-result-' + first + '.json', original | {'operationId': 'c' * 64})
+        with self.assertRaises(ValueError):
+            read_relay_reset_result_by_id(self.directory, first)
+
+    def test_archive_write_failure_does_not_replace_last_confirmed_result(self):
+        self.directory.mkdir()
+        first, second = 'a' * 64, 'b' * 64
+        record_relay_reset_result(self.directory, self.project, '3' * 64, '4' * 64, first)
+        with patch('pawtalk_manager.controller.save', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                record_relay_reset_result(self.directory, self.project, '5' * 64, '6' * 64, second)
+        self.assertIsNone(read_relay_reset_result_by_id(self.directory, second))
+        self.assertEqual(read_relay_reset_result_by_id(self.directory, first)['operationId'], first)
 
     def check(self, available, current=None, last_confirmed=None):
         self.assertEqual(read_relay_reset_progress(self.directory), {

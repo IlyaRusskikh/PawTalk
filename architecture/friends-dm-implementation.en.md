@@ -798,7 +798,7 @@ An outgoing text row remains keyboard focusable when its only available actions 
 
 ## Relay recovery operation view
 
-The Manager TUI keeps the verified recovery operation ID selected when the operator opens its progress view. Manual or timed checks continue to inspect the same ID; a later current operation does not silently replace it. A matching durable result is shown as confirmed history, while an ID no longer present in the retained journal has an unknown outcome. The screen does not authorize reset, prove that Relay is running, or infer message delivery. The host journal currently exposes only the current operation and last confirmed result; a full per-operation outcome feed and durable stop latch require separate backend contracts.
+The Manager TUI keeps the verified recovery operation ID selected when the operator opens its progress view. Manual or timed checks continue to inspect the same ID; a later current operation does not silently replace it. A confirmed result is also written under its exact ID in the protected Manager directory and remains available after later operations. Each record is capped at 1024 bytes; lookup reads one file. An absent ID remains unknown, while a corrupt record is shown as unavailable. This archive is observational and never grants authority to open Relay. If durable recording fails, the outcome is not claimed as confirmed; disk exhaustion over many operations remains an operational limit. The screen does not authorize reset, prove that Relay is running, or infer message delivery. A durable stop latch still requires a separate backend contract.
 
 ## EAR-05 source-event preparation for own-device synchronization
 

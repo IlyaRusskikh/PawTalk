@@ -22,7 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from . import bundles, preflight, release
 from .config import DEFAULTS, atomic, lock, read_config, write_config, save, remove, validate, source_file, valid_checkpoint_id
-from .controller import Controller, RelayResetProposalChanged, read_relay_overview, read_relay_reset_progress, read_windows_relay_overview
+from .controller import Controller, RelayResetProposalChanged, read_relay_overview, read_relay_reset_progress, read_relay_reset_result_by_id, read_windows_relay_overview
 from .native import WindowsBackupCheckpointError
 from .runtime import run
 from .platforms import WINDOWS, TerminalMaintenance, WindowsConsole, admin, default_root, host, protect
@@ -1641,7 +1641,7 @@ def _tui_relay_progress_snapshot(execute):
     return current, last
 
 
-def _tui_relay_progress_body(lang, snapshot, operation_id=None):
+def _tui_relay_progress_body(lang, snapshot, operation_id=None, retained=None, lookup_unavailable=False):
     live = text('tui_relay_live',lang)
     if snapshot is None:
         rows = ([text('tui_relay_progress_selected',lang), operation_id, ''] if operation_id else [])
@@ -1663,9 +1663,14 @@ def _tui_relay_progress_body(lang, snapshot, operation_id=None):
                 rows.extend([text('tui_relay_progress_matching',lang), recorded(last)])
             else:
                 rows.append(text('tui_relay_progress_unknown',lang))
+        elif retained is not None and retained['id'] == operation_id:
+            rows.extend([text('tui_relay_progress_generation',lang), retained['generation'],
+                         recorded(retained), text('tui_relay_progress_historical',lang)])
         elif last is not None and last['id'] == operation_id:
             rows.extend([text('tui_relay_progress_generation',lang), last['generation'],
                          recorded(last), text('tui_relay_progress_historical',lang)])
+        elif lookup_unavailable:
+            rows.append(text('tui_relay_progress_unavailable',lang))
         else:
             rows.append(text('tui_relay_progress_not_retained',lang))
         if current is not None and current['id'] != operation_id:
@@ -1701,7 +1706,26 @@ def tui_relay_progress_screen(execute,ui):
             current,last = snapshot
             record = current or last
             selected_id = record['id'] if record is not None else None
-        body = _tui_relay_progress_body(ui.lang,snapshot,selected_id)
+        retained = None
+        lookup_unavailable = False
+        if (selected_id is not None and snapshot is not None
+                and all(record is None or record['id'] != selected_id for record in snapshot)):
+            code, output = execute('tui-relay-reset-result', selected_id)
+            if code == 0:
+                try:
+                    result = json.loads(output)
+                    if (isinstance(result, dict) and result.keys() == {'id', 'generation', 'recordedAtMs'}
+                            and result['id'] == selected_id
+                            and re.fullmatch(r'[a-f0-9]{64}', result['generation'])
+                            and type(result['recordedAtMs']) is int and 1 <= result['recordedAtMs'] <= 2**53 - 1):
+                        retained = result
+                    elif result is not None:
+                        lookup_unavailable = True
+                except (ValueError, TypeError, RecursionError):
+                    lookup_unavailable = True
+            else:
+                lookup_unavailable = True
+        body = _tui_relay_progress_body(ui.lang,snapshot,selected_id,retained,lookup_unavailable)
         choose_timed = getattr(ui,'choose_timed',None)
         if choose_timed is None:
             action = ui.choose(title,[refresh],status=body.splitlines())
@@ -2288,6 +2312,13 @@ def tui_main(args,lang,controller):
                 return 0,json.dumps(read_windows_relay_overview(controller.directory)['recovery'])
             if sys.platform == 'linux':
                 return 0,json.dumps(read_relay_reset_progress(controller.directory))
+        if len(command) == 2 and command[0] == 'tui-relay-reset-result':
+            try:
+                record = read_relay_reset_result_by_id(controller.directory, command[1])
+                return 0,json.dumps(None if record is None else {'id': record['operationId'],
+                    'generation': record['generation'], 'recordedAtMs': record['recordedAtMs']})
+            except (ValueError, OSError):
+                return 1,''
         if command[0] == 'tui-language':
             options[3] = command[1]
             return 0,''

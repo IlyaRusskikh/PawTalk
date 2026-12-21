@@ -1445,6 +1445,19 @@ raise SystemExit(fullscreen_tui('en',execute))
                 self.assertEqual(list(drawn.values()).count(current['generation']),2)
                 self.assertEqual(drawn[23],cli.text('tui_back',lang))
 
+    def test_relay_progress_distinguishes_retained_result_from_unavailable_lookup(self):
+        selected = {'id': 'a' * 64, 'generation': 'c' * 64, 'recordedAtMs': 1700000000000}
+        newer = {'available': True, 'current': {'id': 'b' * 64, 'generation': 'd' * 64},
+                 'lastConfirmed': None}
+        for lang in ('ru', 'en'):
+            with self.subTest(lang=lang):
+                confirmed = cli._tui_relay_progress_body(lang, (newer['current'], None), selected['id'], selected)
+                unavailable = cli._tui_relay_progress_body(lang, (newer['current'], None), selected['id'],
+                                                            lookup_unavailable=True)
+                self.assertIn(cli.text('tui_relay_progress_historical', lang), confirmed)
+                self.assertIn(cli.text('tui_relay_progress_unavailable', lang), unavailable)
+                self.assertNotIn(cli.text('tui_relay_progress_not_retained', lang), unavailable)
+
     def test_relay_progress_keeps_selected_id_across_new_operations_and_missing_evidence(self):
         selected = {'id':'a'*64,'generation':'c'*64}
         later = {'id':'b'*64,'generation':'d'*64}
@@ -1459,6 +1472,8 @@ raise SystemExit(fullscreen_tui('en',execute))
                 ))
                 bodies = []
                 def execute(*command):
+                    if command == ('tui-relay-reset-result', selected['id']):
+                        return 0, 'null'
                     self.assertEqual(command,('tui-relay-reset-progress',))
                     return 0,json.dumps(next(sequence))
                 def choose(_heading,_items,**kwargs):
