@@ -571,7 +571,7 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
         'payloadOverheadBytes': '512', 'markerBytes': '512'}, 'firstContact': {
         'maxEnvelopeBytes': '4096', 'maxReservedBytes': '4000000', 'maxReservations': '100',
         'maxRetainedReservations': '100', 'resolutions': '1'}}
-    operator_plan = {'admission': {'reservedMembers': '50', 'activePerProfile': '2',
+    operator_plan = {'admission': {'reservedMembers': '40', 'activePerProfile': '2',
         'activePerIssuer': '10', 'storedRecords': '100', 'grantMaxLifetimeMs': '1209600000'},
         'sessions': {'maxPending': '25', 'maxInFlight': '25'},
         'attachments': {'maxFileBytes': '2000000000', 'maxSenderReservedBytes': '200000000',

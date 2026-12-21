@@ -281,8 +281,7 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 	}
 	if policy.invitePolicy != nil {
 		invitePolicy := *policy.invitePolicy
-		if policy.operatorAccess == nil || policy.operatorAccess.Capacity.TotalProfiles <= policy.operatorAccess.Capacity.ReservedMembers ||
-			!invitePolicy.valid(relayStartupMaxAuthorityRows) {
+		if policy.operatorAccess == nil || !invitePolicy.valid(relayStartupMaxAuthorityRows) {
 			return nil, nil, errRelayHostObservationDenied
 		}
 		policy.invitePolicy = &invitePolicy

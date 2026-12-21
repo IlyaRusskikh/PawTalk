@@ -195,6 +195,13 @@ func TestStandaloneRelayEmbeddedBrokerPinsBudgetBeforeOpeningMailbox(t *testing.
 	policy.directRoute = authorizeStoredRelayDirectRoute
 	policy.embeddedBroker = true
 	policy.queue.DeviceBrokerBudget = &budget
+	// A full member reservation leaves zero external seats. It may deny an
+	// external redemption, but must not prevent the managed Relay from opening.
+	policy.operatorAccess = &relaypolicy.AdmissionPolicy{Capacity: relaypolicy.Capacity{TotalProfiles: 50, ReservedMembers: 50},
+		Grants: relaypolicy.GrantLimits{ActivePerProfile: 2, ActivePerIssuer: 2, StoredRecords: 20, MaxLifetime: time.Hour}}
+	policy.invitePolicy = &relayInvitationPolicy{maxStored: 20, maxOutstandingPerIssuer: 2,
+		maxLifetime: time.Hour, maxRosterWindow: time.Hour,
+		rates: relayRequestRateLimits{authTotal: 50, authIP: 50, contactTotal: 10, newProfile: 2, newDevice: 2}}
 	directory := t.TempDir()
 	openCount, closeCount := 0, 0
 	var broker *embeddedRelayBroker
