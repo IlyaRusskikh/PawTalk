@@ -147,7 +147,10 @@ func collectRelayHostOperatorReply(ctx context.Context, gate *relayAuthorityGate
 		return nil
 	}
 	if request.mutate {
-		head, err = gate.changeObserved(held, observation, request.operation, work)
+		// The initial proof governs PREPARE and SQLite commit. Finalizing that
+		// exact committed head may require a new Host proof after it expires.
+		// Keep the fence and the bounded request alive through settlement.
+		head, err = gate.changeObservedWithSettlement(held, ctx, observation, request.operation, work, nil)
 		if errors.Is(err, errRelayOperatorAssignmentUnchanged) && !gate.runtime.authorityUncertain {
 			head, err = observation.head, nil
 		}
@@ -159,7 +162,7 @@ func collectRelayHostOperatorReply(ctx context.Context, gate *relayAuthorityGate
 			return work(ctx, tx)
 		})
 	}
-	if err != nil || !samePeer() || held.Err() != nil {
+	if err != nil || !samePeer() || ctx.Err() != nil || ((!request.mutate || !result.Changed) && held.Err() != nil) {
 		return denied, nil, errRelayHostObservationDenied
 	}
 	result.Revision, result.HeadOperation, result.Digest = head.Revision, head.Operation, head.Digest

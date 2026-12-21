@@ -49,6 +49,7 @@ func TestRelayDenyPolicyGateBindsBanToProtectedHead(t *testing.T) {
 	}
 	secret := [32]byte{4, 5}
 	var actions []string
+	delayFinalize := false
 	exchange := func(_ context.Context, wire []byte) ([]byte, error) {
 		var envelope struct {
 			Operation string          `json:"operation"`
@@ -89,6 +90,9 @@ func TestRelayDenyPolicyGateBindsBanToProtectedHead(t *testing.T) {
 			fields = append(fields, changeFields...)
 			status := "prepared"
 			if request.Action == relayHostFinalize {
+				if delayFinalize {
+					time.Sleep(700 * time.Millisecond)
+				}
 				status = "finalized"
 				head, policyDigest = request.Successor, request.PolicyDigest
 			}
@@ -149,8 +153,31 @@ func TestRelayDenyPolicyGateBindsBanToProtectedHead(t *testing.T) {
 	if err != nil || unchanged != ban || len(actions) != 2 {
 		t.Fatalf("repeated moderation changed authority: %+v %v actions=%v", unchanged, err, actions)
 	}
+	// An installed mutation can finish SQLite commit close to the first
+	// observation's deadline. Settlement must use a fresh successor proof,
+	// while the exact PREPARE and commit remain governed by the old proof.
+	held, observation, release, err = gate.holdCurrent(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	observation.deadline = time.Now().Add(500 * time.Millisecond)
+	commitContext, cancel := context.WithDeadline(held, observation.deadline)
+	delayFinalize = true
+	change = &relayDenyPolicyChange{ProfileID: profile, ExpectedRevision: 1,
+		Banned: false, ChangedAtMS: fixture.now.UnixMilli()}
+	_, err = gate.changeObservedWithSettlement(commitContext, held, observation, strings.Repeat("a", 64),
+		func(ctx context.Context, tx *sql.Tx) error {
+			_, _, err := relaypolicy.SetProfileBan(ctx, tx, fixture.now, profile, 1, false)
+			return err
+		}, change)
+	cancel()
+	release()
+	if err != nil || !errors.Is(commitContext.Err(), context.DeadlineExceeded) || gate.runtime.authorityUncertain ||
+		len(actions) != 4 || actions[2] != relayHostPrepare || actions[3] != relayHostFinalize {
+		t.Fatalf("fresh successor proof did not settle committed mutation: err=%v commit=%v actions=%v", err, commitContext.Err(), actions)
+	}
 	if _, err := fixture.store.db.ExecContext(t.Context(),
-		`UPDATE relay_admission_profile_bans SET banned=0 WHERE profile_id=?`, profile); err != nil {
+		`UPDATE relay_admission_profile_bans SET banned=1 WHERE profile_id=?`, profile); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := gate.observeCurrent(t.Context()); err == nil {

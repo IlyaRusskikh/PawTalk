@@ -258,6 +258,16 @@ func (gate *relayAuthorityGate) changeObserved(ctx context.Context, observation 
 
 func (gate *relayAuthorityGate) changeObservedWithDeny(ctx context.Context, observation verifiedRelayHostObservation,
 	operation string, mutate relayAuthorityMutation, change *relayDenyPolicyChange) (result relayHostAuthorityHead, resultErr error) {
+	return gate.changeObservedWithSettlement(ctx, ctx, observation, operation, mutate, change)
+}
+
+// settlement may outlive the initial observation only after SQLite has
+// committed the exact Host PREPARED transition. The caller must keep the
+// effect fence and a bounded request context until fresh successor proof is
+// verified. Planning, PREPARE and SQLite commit still use the original proof.
+func (gate *relayAuthorityGate) changeObservedWithSettlement(ctx, settlement context.Context,
+	observation verifiedRelayHostObservation, operation string, mutate relayAuthorityMutation,
+	change *relayDenyPolicyChange) (result relayHostAuthorityHead, resultErr error) {
 	stage := 0
 	defer func() {
 		if gate.denyPolicy == nil || stage < 2 || resultErr == nil {
@@ -342,16 +352,27 @@ func (gate *relayAuthorityGate) changeObservedWithDeny(ctx context.Context, obse
 		return relayHostAuthorityHead{}, err
 	}
 	stage = 4
-	finalizeErr := transition(relayHostFinalize)
+	if settlement == nil || settlement.Err() != nil {
+		return relayHostAuthorityHead{}, errRelayHostObservationDenied
+	}
+	settleTransition := func(action string) error {
+		if gate.denyPolicy != nil {
+			return queryRelayDenyPolicyTransition(settlement, binding, action, predecessor, successor,
+				nextPolicyDigest, change, gate.secret, gate.clock, gate.denyPolicy)
+		}
+		return queryRelayHostTransition(settlement, binding, action, predecessor, successor,
+			gate.secret, gate.clock, gate.transition)
+	}
+	finalizeErr := settleTransition(relayHostFinalize)
 	stage = 5
 	if finalizeErr != nil && gate.denyPolicy == nil {
 		return relayHostAuthorityHead{}, finalizeErr
 	}
 	var finalized verifiedRelayHostObservation
 	if gate.denyPolicy == nil {
-		finalized, err = queryRelayHostObservation(ctx, binding, successor, gate.secret, gate.clock, gate.observe)
+		finalized, err = queryRelayHostObservation(settlement, binding, successor, gate.secret, gate.clock, gate.observe)
 	} else {
-		capability, queryErr := queryRelayDenyPolicyCapability(ctx, binding, successor,
+		capability, queryErr := queryRelayDenyPolicyCapability(settlement, binding, successor,
 			gate.secret, gate.clock, gate.denyPolicy)
 		if queryErr != nil || !capability.Available || capability.PolicyDigest != nextPolicyDigest {
 			if finalizeErr != nil {
@@ -365,7 +386,7 @@ func (gate *relayAuthorityGate) changeObservedWithDeny(ctx context.Context, obse
 		return relayHostAuthorityHead{}, err
 	}
 	stage = 6
-	err = gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err = gate.authorityTransaction(settlement, func(ctx context.Context, tx *sql.Tx) error {
 		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, finalized)
 	})
 	if err != nil {
