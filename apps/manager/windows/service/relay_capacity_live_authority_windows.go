@@ -154,6 +154,38 @@ func windowsRelayCapacityAllowsFTransitionLocked(lease *windowsRelayHostOperatio
 		windowsRelayCapacityRecordString(records[len(records)-1], "phase") == "OPEN_CONFIRMED"
 }
 
+// The restart successor has its own one-use F permit while the command
+// journal is RESTART_F_INTENT. Permit only that exact renewal operation;
+// unrelated F mutations must wait for a newly confirmed OPEN.
+func windowsRelayCapacityAllowsRestartFTransitionLocked(lease *windowsRelayHostOperationLease,
+	request windowsRelayDenyTransitionRequest, hostOwner *windows.SID) bool {
+	if lease == nil || hostOwner == nil || request.Change != nil ||
+		request.Successor.Revision != request.Predecessor.Revision+1 {
+		return false
+	}
+	identity, err := openWindowsRelayCapacityHostIdentity(lease.control, request.Project, hostOwner)
+	if err != nil {
+		return false
+	}
+	journal, err := openWindowsRelayCapacityCommandJournal(lease.control, identity, hostOwner)
+	if err != nil {
+		return false
+	}
+	defer clear(journal.key[:])
+	records, err := journal.readLocked()
+	if err != nil || len(records) == 0 {
+		return false
+	}
+	last := records[len(records)-1]
+	return windowsRelayCapacityRecordString(last, "phase") == "RESTART_F_INTENT" &&
+		windowsRelayCapacityRecordString(last, "restartRuntimeInstanceID") == request.RuntimeID &&
+		windowsRelayCapacityRecordString(last, "restartSourceFRevision") ==
+			strconv.FormatUint(request.Predecessor.Revision, 10) &&
+		windowsRelayCapacityRecordString(last, "restartSourceFOperation") == request.Predecessor.Operation &&
+		windowsRelayCapacityRecordString(last, "restartSourceFHead") == request.Predecessor.Digest &&
+		windowsRelayCapacityRecordString(last, "renewOperationID") == request.Successor.Operation
+}
+
 func (owner *windowsRelayResidentOwner) commitLiveAuthorityCapacityPolicyNative(ctx context.Context,
 	command windowsRelayCapacitySuccessorCommand, authorized func() bool) ([]byte, error) {
 	denied := errWindowsRelayCapacitySuccessorPolicy

@@ -88,7 +88,8 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyTransition
 	}
 	session.denyTransitionStage.Store(stage + 2)
 	defer lease.close()
-	if !windowsRelayCapacityAllowsFTransitionLocked(lease, request.Project, owner) {
+	if !windowsRelayCapacityAllowsFTransitionLocked(lease, request.Project, owner) &&
+		!windowsRelayCapacityAllowsRestartFTransitionLocked(lease, request, owner) {
 		return nil, errWindowsRelayCapacityDenyPolicy
 	}
 	dir, err := openWindowsRelayFloorDirectoryExistingProtected(lease.control, windowsRelayFloorControlSecurity)

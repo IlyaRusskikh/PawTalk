@@ -262,6 +262,27 @@ func TestWindowsRelayCapacityCommandJournalFirstWitnessAndRecovery(t *testing.T)
 		func() bool { return true }); err != nil || repeated["recordDigest"] != intent["recordDigest"] {
 		t.Fatalf("restart retry changed renewal operation: %v", err)
 	}
+	restartRequest := windowsRelayDenyTransitionRequest{
+		windowsRelayWorkerBinding: windowsRelayWorkerBinding{Project: identity.record.Project,
+			RuntimeID: strings.Repeat("c", 64)},
+		Predecessor: windowsRelayDenyTransitionHead{Revision: 1,
+			Operation: sourceF.operation, Digest: sourceF.digest},
+		Successor: windowsRelayDenyTransitionHead{Revision: 2,
+			Operation: windowsRelayCapacityRecordString(intent, "renewOperationID"),
+			Digest: strings.Repeat("4", 64)},
+	}
+	if !windowsRelayCapacityAllowsRestartFTransitionLocked(lease, restartRequest, owner) {
+		t.Fatal("exact restart F renewal was rejected")
+	}
+	restartRequest.Successor.Operation = strings.Repeat("a", 64)
+	if windowsRelayCapacityAllowsRestartFTransitionLocked(lease, restartRequest, owner) {
+		t.Fatal("unapproved restart F operation was accepted")
+	}
+	restartRequest.Successor.Operation = windowsRelayCapacityRecordString(intent, "renewOperationID")
+	restartRequest.Change = &windowsRelayDenyTransitionChange{}
+	if windowsRelayCapacityAllowsRestartFTransitionLocked(lease, restartRequest, owner) {
+		t.Fatal("restart F permit authorized a policy mutation")
+	}
 	newF := windowsRelaySchemaObservation{state: "POPULATED", revision: "2",
 		operation: windowsRelayCapacityRecordString(intent, "renewOperationID"), digest: strings.Repeat("4", 64)}
 	if _, err := j.appendRestartClosedLocked(lease, windowsRelayCapacityRecordString(intent, "recordDigest"),
@@ -276,6 +297,10 @@ func TestWindowsRelayCapacityCommandJournalFirstWitnessAndRecovery(t *testing.T)
 	if records, err := j.readLocked(); err != nil || len(records) != 9 ||
 		closed["restartIntentDigest"] != intent["recordDigest"] {
 		t.Fatalf("closed restart chain: %v", err)
+	}
+	restartRequest.Change = nil
+	if windowsRelayCapacityAllowsRestartFTransitionLocked(lease, restartRequest, owner) {
+		t.Fatal("retired restart F permit remained usable after closure")
 	}
 	successorDrain := maps.Clone(open)
 	successorDrain["commandRevision"] = "3"
