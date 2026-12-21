@@ -42,6 +42,7 @@ type windowsRelayCommunityAuthoritySession struct {
 	planRouteStage        atomic.Uint32
 	resourceRouteStage    atomic.Uint32
 	denyTransitionStage   atomic.Uint32
+	denyCapabilityStage   atomic.Uint32
 	schemaNonce           string
 	schemaDigest          string
 	schemaIssued          time.Time

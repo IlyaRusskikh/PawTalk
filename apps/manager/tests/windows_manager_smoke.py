@@ -824,6 +824,8 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
                              f'afterRead={reread.returncode}, observed={observed!r}, '
                              f'nativeStage={cutover_state.get("nativeStatusStage")}, '
                              f'offerStage={cutover_state.get("nativeOfferStage")}, '
+                             f'denyTransition={cutover_state.get("denyTransitionStage")}, '
+                             f'denyCapability={cutover_state.get("denyCapabilityStage")}, '
                              f'serverStatus={status_lines!r}')
     assigned_result = json.loads(assigned.stdout)
     assert assigned_result['deviceId'] == operator_device_id
@@ -872,6 +874,8 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
                              f'hostStatus={raw_status.returncode}, operator={raw_operator}, '
                              f'nativeStage={cutover_state.get("nativeStatusStage")}, '
                              f'offerStage={cutover_state.get("nativeOfferStage")}, '
+                             f'denyTransition={cutover_state.get("denyTransitionStage")}, '
+                             f'denyCapability={cutover_state.get("denyCapabilityStage")}, '
                              f'nativePinned={cutover_state.get("nativePinned")}, servicePid={service_pid()}, '
                              f'initialPid={new_pid}, serverStatus={status_lines!r}')
     verified_assignment = json.loads(verified.stdout)

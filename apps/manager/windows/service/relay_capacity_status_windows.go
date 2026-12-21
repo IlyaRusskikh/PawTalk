@@ -218,6 +218,7 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 	var planRouteStage uint32
 	var resourceRouteStage uint32
 	var denyTransitionStage uint32
+	var denyCapabilityStage uint32
 	var nativeActive *windowsRelayPinnedCommunitySession
 	if active := owner.communityCurrent.Load(); active != nil && active.plan.native &&
 		active.session != nil && active.live() {
@@ -227,6 +228,7 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		planRouteFailure = windowsRelayCapacityPlanRouteReason(planRouteStage)
 		resourceRouteStage = active.session.resourceRouteStage.Load()
 		denyTransitionStage = active.session.denyTransitionStage.Load()
+		denyCapabilityStage = active.session.denyCapabilityStage.Load()
 		active.session.mu.Lock()
 		nativeBootstrapIssued = active.session.issued
 		active.session.mu.Unlock()
@@ -268,6 +270,7 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		PlanRouteStage        uint32 `json:"planRouteStage,omitempty"`
 		ResourceRouteStage    uint32 `json:"resourceRouteStage,omitempty"`
 		DenyTransitionStage   uint32 `json:"denyTransitionStage,omitempty"`
+		DenyCapabilityStage   uint32 `json:"denyCapabilityStage,omitempty"`
 		NativeProcessPinned   bool   `json:"nativeProcessPinned"`
 		NativeBootstrapIssued bool   `json:"nativeBootstrapIssued"`
 		NativePinned          bool   `json:"nativePinned"`
@@ -292,6 +295,7 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		planRouteStage,
 		resourceRouteStage,
 		denyTransitionStage,
+		denyCapabilityStage,
 		nativeProcessPinned, nativeBootstrapIssued, nativePinned, owner.nativeStatusStage.Load(), owner.nativeOfferStage.Load(), schemaPhase, pinStage,
 		owner.readyRecoveryStage.Load()})
 	return body

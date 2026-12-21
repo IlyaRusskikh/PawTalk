@@ -129,6 +129,9 @@ func verifyWindowsRelayDenyCapabilityRequest(wire []byte, binding windowsRelayWo
 // matches the existing ordinary path: session.mu -> Host operation.lock.
 func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyCapability(ctx context.Context,
 	wire []byte, live func() bool, root string) ([]byte, error) {
+	if session != nil {
+		session.denyCapabilityStage.Store(1)
+	}
 	if session == nil || ctx == nil || ctx.Err() != nil || live == nil || !live() {
 		return nil, errWindowsRelayCapacityDenyPolicy
 	}
@@ -141,15 +144,18 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyCapability
 	if !session.issued || session.secret == [32]byte{} || !live() {
 		return nil, errWindowsRelayCapacityDenyPolicy
 	}
+	session.denyCapabilityStage.Store(2)
 	now := time.Now().UnixMilli()
 	request, fields, err := verifyWindowsRelayDenyCapabilityRequest(wire, session.binding, session.secret, now)
 	if err != nil {
 		return nil, err
 	}
+	session.denyCapabilityStage.Store(3)
 	lease, err := acquireWindowsRelayHostOperationLock(ctx, root)
 	if err != nil {
 		return nil, errWindowsRelayCapacityDenyPolicy
 	}
+	session.denyCapabilityStage.Store(4)
 	defer lease.close()
 	dir, err := openWindowsRelayFloorDirectoryReadOnly(lease.control, windowsRelayFloorControlSecurity)
 	if err != nil {
@@ -171,6 +177,7 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyCapability
 		view.floor.Authority.Committed.Digest != request.Head.Digest {
 		return nil, errWindowsRelayCapacityDenyPolicy
 	}
+	session.denyCapabilityStage.Store(5)
 	head := windowsRelaySchemaObservation{revision: strconv.FormatUint(request.Head.Revision, 10),
 		operation: request.Head.Operation, digest: request.Head.Digest}
 	policyDigest, err := readWindowsRelayCapacityDenyPolicyDigestHeld(lease,
@@ -178,6 +185,7 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyCapability
 	if err != nil || ctx.Err() != nil || !live() || time.Now().UnixMilli() >= request.ExpiresAtMS {
 		return nil, errWindowsRelayCapacityDenyPolicy
 	}
+	session.denyCapabilityStage.Store(6)
 	fields = append(fields, "available", policyDigest)
 	mac, err := windowsRelayHostFrameMAC(session.secret, windowsRelayDenyCapabilityResponseDomain, fields)
 	if err != nil || ctx.Err() != nil || !live() || time.Now().UnixMilli() >= request.ExpiresAtMS {
@@ -185,6 +193,7 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyCapability
 	}
 	session.policySnapshot.Store(&windowsRelayCapacityPolicySnapshot{seenAt: time.Now(),
 		f: head, policyDigest: policyDigest})
+	session.denyCapabilityStage.Store(7)
 	return json.Marshal(struct {
 		Version      int    `json:"version"`
 		Status       string `json:"status"`
