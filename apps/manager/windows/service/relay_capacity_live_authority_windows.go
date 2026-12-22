@@ -55,11 +55,27 @@ func windowsRelayCapacityLivePredecessor(records []map[string]any,
 	}
 	mark(4)
 	old, ok := confirmed["command"].(map[string]any)
-	if !ok || windowsRelayCapacityRecordString(old, "desiredState") != "OPEN" ||
-		windowsRelayCapacityRecordString(old, "runtimeInstanceID") != runtime ||
-		windowsRelayCapacityRecordString(old, "sessionNonce") != sessionNonce ||
-		windowsRelayCapacityRecordString(old, "hostAuthorityHead") == proof.snapshot.f.digest ||
-		!proof.snapshot.matchesStoredCommand(old, proof.snapshot.cRevision, proof.snapshot.cDigest) {
+	if !ok {
+		return nil, nil, 0, false
+	}
+	mark(41)
+	if windowsRelayCapacityRecordString(old, "desiredState") != "OPEN" {
+		return nil, nil, 0, false
+	}
+	mark(42)
+	if windowsRelayCapacityRecordString(old, "runtimeInstanceID") != runtime {
+		return nil, nil, 0, false
+	}
+	mark(43)
+	if windowsRelayCapacityRecordString(old, "sessionNonce") != sessionNonce {
+		return nil, nil, 0, false
+	}
+	mark(44)
+	if windowsRelayCapacityRecordString(old, "hostAuthorityHead") == proof.snapshot.f.digest {
+		return nil, nil, 0, false
+	}
+	mark(45)
+	if !proof.snapshot.matchesStoredCommand(old, proof.snapshot.cRevision, proof.snapshot.cDigest) {
 		return nil, nil, 0, false
 	}
 	mark(5)

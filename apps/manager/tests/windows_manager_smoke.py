@@ -187,6 +187,7 @@ def run_client(mode,address=None,**fields):
             state = json.loads(observed.stdout) if observed.returncode == 0 else {}
             details = {key: state.get(key) for key in ('nativePinned', 'nativeOpenConfirmed',
                 'nativeStatusStage', 'nativeCommandPhase', 'liveAuthorityStage', 'liveAuthorityDetail',
+                'liveSnapshotHeadDiffers', 'liveSnapshotAgeMS', 'liveSnapshotCommandRevision',
                 'denyTransitionStage', 'denyCapabilityStage')}
             server_log = root/'var/log/pawtalk/server.log'
             recent = server_log.read_text(encoding='utf-8', errors='replace')[-32768:] if server_log.is_file() else ''
@@ -207,7 +208,8 @@ def await_managed_relay_open(phase, expected_revision, community_status, command
         state = json.loads(observed.stdout) if observed.returncode == 0 else {}
         last = {key: state.get(key) for key in ('nativePinned', 'nativeOpenConfirmed',
             'nativeStatusStage', 'nativeCommandPhase', 'liveAuthorityStage',
-            'liveAuthorityDetail', 'liveSnapshotHeadDiffers', 'denyCapabilityStage')}
+            'liveAuthorityDetail', 'liveSnapshotHeadDiffers', 'liveSnapshotAgeMS',
+            'liveSnapshotCommandRevision', 'denyCapabilityStage')}
         try:
             with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
                 row = connection.execute(
