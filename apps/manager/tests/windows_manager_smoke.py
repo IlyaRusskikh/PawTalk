@@ -284,12 +284,38 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                'invitations': invitations, 'relayId': relay_id, 'generationId': generation,
                'origin': admissions[0]['relayInvitation']['origin'],
                'fingerprint': admissions[0]['relayInvitation']['tlsFingerprint']}
-    result = subprocess.run(['node', str(delivery)], input=json.dumps(payload).encode(),
-                            capture_output=True, timeout=600)
-    output = (result.stdout + result.stderr).decode(errors='replace')
+    barrier = fixtures/'friends-managed-admission-barrier'
+    barrier.mkdir()
+    payload['barrierDir'] = str(barrier)
+    process = subprocess.Popen(['node', str(delivery)], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    failure = None
+    try:
+        process.stdin.write(json.dumps(payload).encode())
+        process.stdin.close()
+        process.stdin = None
+        for index in (1, 2):
+            marker = barrier/f'admitted-{index}'
+            deadline = time.monotonic() + 120
+            while not marker.is_file() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.2)
+            assert marker.is_file(), f'Installed Client did not confirm admission {index}'
+            expected_revision += 2
+            await_managed_relay_open(f'installed Client admission {index}', expected_revision,
+                                     community_status, command, database)
+            assert community_status('/api/dm/v1/capabilities', '11.254.255.253') == 200
+            readiness = run_client('relay-health', cutoverDigest=cutover_digest)
+            assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
+            (barrier/f'continue-{index}').write_text('ready')
+        stdout, stderr = process.communicate(timeout=600)
+    except Exception as error:
+        failure = error
+        process.kill()
+        stdout, stderr = process.communicate(timeout=30)
+    output = (stdout + stderr).decode(errors='replace')
     for invitation in invitations:
         output = output.replace(invitation, '[QA invitation redacted]')
-    if result.returncode:
+    if failure is not None or process.returncode:
         try:
             with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
                 states = connection.execute(
@@ -297,8 +323,8 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
             output += f'\nRelay invitation state counts: {states!r}'
         except sqlite3.Error:
             output += '\nRelay invitation state counts: unavailable'
-    assert result.returncode == 0 and 'FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS' in output, \
-        'Installed Manager → Relay → two Friends clients failed: ' + output[-3500:]
+    assert failure is None and process.returncode == 0 and 'FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS' in output, \
+        f'Installed Manager → Relay → two Friends clients failed: {failure!s}; ' + output[-3500:]
     report = next(json.loads(line) for line in output.splitlines()
                   if line.startswith('{"result":"FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS"'))
     assert report['receiptQualified'] and report['renderedConversationUIQualified']

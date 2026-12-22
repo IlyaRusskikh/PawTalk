@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { friendsStockProbeEnv } from './friends-stock-probe-env.mjs';
@@ -24,6 +24,7 @@ const managed = input.managed === true;
 const publicationProbe = managed ? null : new URL(input.publicationProbe);
 if (managed) {
   assert.equal(input.invitations?.length, 2);
+  assert.ok(path.isAbsolute(input.barrierDir ?? ''), 'Managed QA requires a local admission barrier');
   assert.match(input.relayId ?? '', /^[a-f0-9]{64}$/u);
   assert.match(input.generationId ?? '', /^[a-f0-9]{64}$/u);
 } else {
@@ -486,7 +487,7 @@ try {
   await clients[0].start();
   await clients[1].start();
   assert.notEqual(clients[0].identity.profileId, clients[1].identity.profileId);
-  for (const client of clients) {
+  for (const [index, client] of clients.entries()) {
     const invitation = await issueAdmission(client.identity.profileId);
     const preview = await client.call('friendsRelayInvitationPreview', invitation);
     assert.equal(preview.status, 'ready', `installed invitation preview: ${JSON.stringify(preview)}`);
@@ -495,6 +496,13 @@ try {
       .filter(line => line.includes('FRIENDS_STOCK_QA_ADMISSION')).slice(-8).map(line => line.slice(-160));
     assert.equal(applied.status, 'admitted',
       `installed invitation apply: ${JSON.stringify(applied)}; stages=${JSON.stringify(admissionTrace)}`);
+    if (managed) {
+      // Redemption advances Host authority. The installed Manager must prove
+      // the next exact C and normal intake before another Client uses Relay.
+      writeFileSync(path.join(input.barrierDir, `admitted-${index + 1}`), 'admitted', { flag: 'wx' });
+      await eventually(() => existsSync(path.join(input.barrierDir, `continue-${index + 1}`)), Boolean,
+        `managed Relay reopen after admission ${index + 1}`, 120_000);
+    }
   }
   const receiver = clients[1], sender = clients[0];
   const routes = await receiver.call('listFriendsOwnInviteRoutes', receiver.identity.profileId, null);
