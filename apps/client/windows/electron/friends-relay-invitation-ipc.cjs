@@ -14,7 +14,12 @@ const previewLifetimeMs = 45_000;
 
 function registerFriendsRelayInvitationIPC({ ipcMain, authorized, captureForeground, captureDocument, withSelectionAccess,
   identity, devices, rosters, confirmInvitation, onChanged, clock = Date.now, redeem = redeemRelayInvitation,
-  publish = publishCurrentFriendsRoster, refresh = refreshCurrentFriendsOwnRoster }) {
+  publish = publishCurrentFriendsRoster, refresh = refreshCurrentFriendsOwnRoster, diagnose }) {
+  const note = (stage, error) => {
+    const code = typeof error?.code === 'string' && /^DM_RELAY_[A-Z_]{1,48}$/u.test(error.code)
+      ? error.code : 'STATE';
+    try { diagnose?.(stage, code); } catch { /* Diagnostics cannot affect admission. */ }
+  };
   let pending;
   let revision = 0;
   let applying = false;
@@ -91,7 +96,9 @@ function registerFriendsRelayInvitationIPC({ ipcMain, authorized, captureForegro
     try {
       review.foreground();
       review.document();
-      if (!review.policy.current() || clock() >= review.validUntilMs) return unavailable();
+      if (!review.policy.current() || clock() >= review.validUntilMs) {
+        note('policy'); return unavailable();
+      }
       const approved = await confirmInvitation({ route: review.route, expiresAtMs: review.carrier.expiresAtMs, profileId: review.owner.profileId });
       review.document();
       if (approved !== true) return { status: 'cancelled' };
@@ -100,32 +107,38 @@ function registerFriendsRelayInvitationIPC({ ipcMain, authorized, captureForegro
         return review.policy.current();
       };
       const result = await withSelectionAccess(async scope => {
-        if (clock() >= review.validUntilMs) return unavailable();
+        if (clock() >= review.validUntilMs) { note('expired'); return unavailable(); }
         const current = await inspect(scope, review.carrier, currentDocument);
-        if (!sameOwner(current, review.owner) || !current.live()) return unavailable();
+        if (!sameOwner(current, review.owner) || !current.live()) { note('inspect'); return unavailable(); }
         const { profileId, deviceId, proof, proofScope, signed, live } = current;
         const { storage } = scope;
         const { route, carrier } = review;
         const signal = AbortSignal.any([current.policy.signal, review.policy.signal, ...(scope.signal ? [scope.signal] : [])]);
         const admissions = new FriendsRelayAdmissions({ storage, profileId, clock });
         const previous = await admissions.read({ relayId: route.relayId, deviceId });
-        if (!live()) return unavailable();
+        if (!live()) { note('not-live'); return unavailable(); }
         if (previous.result && !previous.retired && previous.result.expiresAtMs > clock()) {
           return previous.result.origin === route.origin && previous.result.generationId === route.generationId &&
             previous.result.fingerprint === route.tlsFingerprint ? { status: 'already-admitted' } : unavailable();
         }
-        if (previous.result?.grantId === carrier.inviteId && previous.retired) return unavailable();
+        if (previous.result?.grantId === carrier.inviteId && previous.retired) { note('retired'); return unavailable(); }
         const withSend = work => rosters.useCurrentDevice({ ...proofScope, proof, nowMs: clock() }, device => {
           if (live() && device.rosterHead === signed.rosterHead && device.deviceKey === signed.deviceKey) return work();
         });
-        const receipt = await redeem({ carrier, roster: proof, expected: { deviceId, rosterHead: signed.rosterHead },
-          signRequest: request => devices.signRelayInvitation({ ...request, rosters, requireCurrent: live, clock }),
-          withSend, signal, requireCurrent: live, clock });
-        if (!receipt || !live() || !await withSend(() => true)) return unavailable();
+        let receipt;
+        try {
+          receipt = await redeem({ carrier, roster: proof, expected: { deviceId, rosterHead: signed.rosterHead },
+            signRequest: request => devices.signRelayInvitation({ ...request, rosters, requireCurrent: live, clock }),
+            withSend, signal, requireCurrent: live, clock });
+        } catch (error) {
+          note('redeem', error);
+          throw error;
+        }
+        if (!receipt || !live() || !await withSend(() => true)) { note('receipt'); return unavailable(); }
         const localGrant = { origin: route.origin, relayId: route.relayId, generationId: route.generationId,
           fingerprint: route.tlsFingerprint, grantId: receipt.grantId, profileId, deviceId, expiresAtMs: receipt.grantExpiresAtMs };
         const saved = await admissions.save({ result: localGrant, expectedRevision: previous.revision, requireCurrent: live, signal });
-        if (!['saved', 'unchanged'].includes(saved.status) || !live()) return unavailable();
+        if (!['saved', 'unchanged'].includes(saved.status) || !live()) { note('save'); return unavailable(); }
         // The admission is already protected and durable. A separate verified
         // roster operation may still be necessary before opening the mailbox.
         const common = { identity, devices, rosters, admissions, profileId, route, requireCurrent: live, signal, clock };
@@ -147,7 +160,8 @@ function registerFriendsRelayInvitationIPC({ ipcMain, authorized, captureForegro
       const outcome = result ?? unavailable();
       try { onChanged?.(outcome.status); } catch { /* Notification cannot change a confirmed admission. */ }
       return outcome;
-    } catch {
+    } catch (error) {
+      note('apply', error);
       authorized(event);
       return unavailable();
     } finally {

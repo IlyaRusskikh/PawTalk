@@ -1050,6 +1050,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   clearRelayInvitationPreview = registerFriendsRelayInvitationIPC({
     ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument, withSelectionAccess: withRelaySelection,
     identity, devices: relayDevice, rosters: rosterReader,
+    ...(stockQADiagnostics && { diagnose: (stage, code) => console.error('FRIENDS_STOCK_QA_ADMISSION', stage, code) }),
     async confirmInvitation({ route, profileId }) {
       relayInvitationForeground = foregroundRevision;
       const action = t('Принять приглашение Relay');

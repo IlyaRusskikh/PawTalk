@@ -289,6 +289,14 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
     output = (result.stdout + result.stderr).decode(errors='replace')
     for invitation in invitations:
         output = output.replace(invitation, '[QA invitation redacted]')
+    if result.returncode:
+        try:
+            with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
+                states = connection.execute(
+                    'SELECT state,count(*) FROM relay_admission_invitations GROUP BY state ORDER BY state').fetchall()
+            output += f'\nRelay invitation state counts: {states!r}'
+        except sqlite3.Error:
+            output += '\nRelay invitation state counts: unavailable'
     assert result.returncode == 0 and 'FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS' in output, \
         'Installed Manager → Relay → two Friends clients failed: ' + output[-3500:]
     report = next(json.loads(line) for line in output.splitlines()

@@ -491,7 +491,10 @@ try {
     const preview = await client.call('friendsRelayInvitationPreview', invitation);
     assert.equal(preview.status, 'ready', `installed invitation preview: ${JSON.stringify(preview)}`);
     const applied = await client.callWithConfirmation('friendsRelayInvitationApply', preview.token);
-    assert.equal(applied.status, 'admitted', `installed invitation apply: ${JSON.stringify(applied)}`);
+    const admissionTrace = client.stderr.split(/\r?\n/u)
+      .filter(line => line.includes('FRIENDS_STOCK_QA_ADMISSION')).slice(-8).map(line => line.slice(-160));
+    assert.equal(applied.status, 'admitted',
+      `installed invitation apply: ${JSON.stringify(applied)}; stages=${JSON.stringify(admissionTrace)}`);
   }
   const receiver = clients[1], sender = clients[0];
   const routes = await receiver.call('listFriendsOwnInviteRoutes', receiver.identity.profileId, null);
