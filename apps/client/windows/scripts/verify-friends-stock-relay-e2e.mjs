@@ -247,7 +247,11 @@ throw 'Installed success notice remained open after native OK click'
 }
 
 const outcomeNotices = {
-  friendsRelayInvitationApply: { admitted: { ru: 'Допуск к Relay получен.', en: 'Relay access granted.' } },
+  friendsRelayInvitationApply: {
+    admitted: { ru: 'Допуск к Relay получен.', en: 'Relay access granted.' },
+    'roster-pending': { ru: 'Допуск к Relay получен. Актуальность реестра устройств пока не подтверждена.',
+      en: 'Relay access granted. The current device roster still needs confirmation.' },
+  },
   applyFriendsRelayChoice: { selected: { ru: 'Выбор Relay сохранён.', en: 'Relay choice saved.' } },
   queueFriendsFirstContact: { queued: { ru: 'Запрос в друзья добавлен в очередь.', en: 'Friend request queued.' } },
 };
@@ -494,14 +498,23 @@ try {
     const applied = await client.callWithConfirmation('friendsRelayInvitationApply', preview.token);
     const admissionTrace = client.stderr.split(/\r?\n/u)
       .filter(line => line.includes('FRIENDS_STOCK_QA_ADMISSION')).slice(-8).map(line => line.slice(-160));
-    assert.equal(applied.status, 'admitted',
+    assert.ok(applied.status === 'admitted' || managed && applied.status === 'roster-pending',
       `installed invitation apply: ${JSON.stringify(applied)}; stages=${JSON.stringify(admissionTrace)}`);
     if (managed) {
-      // Redemption advances Host authority. The installed Manager must prove
-      // the next exact C and normal intake before another Client uses Relay.
-      writeFileSync(path.join(input.barrierDir, `admitted-${index + 1}`), 'admitted', { flag: 'wx' });
+      // The grant is durable even when roster publication cannot cross the
+      // immediate Host transition. Confirm the next C before retrying only
+      // the exact signed roster, never the invitation redemption.
+      writeFileSync(path.join(input.barrierDir, `grant-committed-${index + 1}`), applied.status, { flag: 'wx' });
       await eventually(() => existsSync(path.join(input.barrierDir, `continue-${index + 1}`)), Boolean,
         `managed Relay reopen after admission ${index + 1}`, 120_000);
+      if (applied.status === 'roster-pending') {
+        const roster = await client.call('listFriendsOwnDevices', client.identity.profileId);
+        assert.equal(roster.status, 'ready', `installed roster after durable admission: ${JSON.stringify(roster)}`);
+        const publication = await client.call('publishFriendsOwnRoster', client.identity.profileId, roster.rosterHead);
+        assert.ok(publication.status === 'checked' && publication.accepted > 0 && publication.pending === 0 &&
+          publication.quarantined === 0,
+        `installed roster publication after managed reopen: ${JSON.stringify(publication)}`);
+      }
     }
   }
   const receiver = clients[1], sender = clients[0];

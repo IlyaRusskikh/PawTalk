@@ -300,7 +300,7 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         process.stdin.close()
         process.stdin = None
         for index in (1, 2):
-            marker = barrier/f'admitted-{index}'
+            marker = barrier/f'grant-committed-{index}'
             deadline = time.monotonic() + 120
             while not marker.is_file() and process.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.2)
