@@ -177,6 +177,73 @@ func windowsRelayCapacitySuccessorScopeLocked(lease *windowsRelayHostOperationLe
 		session.populatedSnapshot.Load() == snapshot && time.Since(seenAt) <= 5*time.Second
 }
 
+// After a confirmed successor OPEN, a later F mutation makes its command
+// stale. The ordinary successor scope correctly rejects that old F, but the
+// same pinned Server still needs an authenticated IDLE to drain and keep
+// polling for the next command. This scope authorizes only that IDLE reply.
+func windowsRelayCapacityStaleConfirmedPollScopeLocked(lease *windowsRelayHostOperationLease,
+	root string, hostOwner *windows.SID, binding windowsRelayWorkerBinding,
+	runtime, artifactSHA string, active *windowsRelayPinnedCommunitySession,
+	session *windowsRelayCommunityAuthoritySession) bool {
+	if lease == nil || hostOwner == nil || active == nil || session == nil ||
+		active.session != session || !active.plan.native || !active.live() ||
+		active.plan.binding != binding || active.process == nil ||
+		windowsRelayInstalledArtifactDigest(active.plan.imageSHA256) != artifactSHA ||
+		lease.control != filepath.Join(root, "var", "lib", "pawtalk-manager") {
+		return false
+	}
+	session.mu.Lock()
+	issued := session.issued && session.genesis == "" && session.capacityNonce == "" &&
+		session.binding == binding && session.runtimeID == runtime && session.secret != [32]byte{}
+	raw := bytes.Clone(session.capacityObserved)
+	sequence, seenAt := session.capacitySequence, session.capacitySeenAt
+	session.mu.Unlock()
+	if !issued || time.Since(seenAt) < 0 || time.Since(seenAt) > 5*time.Second ||
+		!windowsRelaySameSignedCapacityObservation(session, sequence, raw) {
+		return false
+	}
+	snapshot := session.populatedSnapshot.Load()
+	if snapshot == nil || snapshot.sequence != sequence || snapshot.seenAt != seenAt ||
+		snapshot.f.state != "POPULATED" || session.populatedSnapshot.Load() != snapshot ||
+		!windowsRelayCapacitySuccessorCurrentF(root, lease.control, binding.Project,
+			binding.RelayID, binding.Generation, snapshot.f) {
+		return false
+	}
+	identity, err := openWindowsRelayCapacityHostIdentity(lease.control, binding.Project, hostOwner)
+	if err != nil {
+		return false
+	}
+	journal, err := openWindowsRelayCapacityCommandJournal(lease.control, identity, hostOwner)
+	if err != nil {
+		return false
+	}
+	defer clear(journal.key[:])
+	records, err := journal.readLocked()
+	if err != nil || len(records) == 0 {
+		return false
+	}
+	last := records[len(records)-1]
+	command, ok := last["command"].(map[string]any)
+	epoch, epochErr := windowsRelayCapacityPinnedProcessEpoch(active)
+	if !ok || epochErr != nil || windowsRelayCapacityRecordString(last, "phase") != "OPEN_CONFIRMED" ||
+		windowsRelayCapacityRecordString(last, "schemaVersion") != "2" ||
+		windowsRelayCapacityRecordString(command, "runtimeInstanceID") != runtime ||
+		windowsRelayCapacityRecordString(command, "desiredState") != "OPEN" ||
+		windowsRelayCapacityRecordString(command, "hostAuthorityHead") == snapshot.f.digest ||
+		windowsRelayCapacityRecordString(command, "commandRevision") != snapshot.cRevision ||
+		windowsRelayCapacityRecordString(last, "commandDigest") != snapshot.cDigest {
+		return false
+	}
+	for _, field := range []string{"serverPID", "serverCreatedFiletime", "serverServiceSID", "serverImageSHA256"} {
+		if windowsRelayCapacityRecordString(last, field) != epoch[field] {
+			return false
+		}
+	}
+	return active.live() && session.populatedSnapshot.Load() == snapshot &&
+		time.Since(seenAt) <= 5*time.Second &&
+		windowsRelaySameSignedCapacityObservation(session, sequence, raw)
+}
+
 func findWindowsRelayCapacityRecord(records []map[string]any, digest string) int {
 	for i := len(records) - 1; i >= 0; i-- {
 		if windowsRelayCapacityRecordString(records[i], "recordDigest") == digest {

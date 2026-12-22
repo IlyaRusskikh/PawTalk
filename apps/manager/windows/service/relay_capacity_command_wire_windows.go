@@ -142,10 +142,15 @@ func handleWindowsRelayNativeCommandPoll(ctx context.Context, session *windowsRe
 	}
 	defer lease.close()
 	_, _, phase, ok := readWindowsRelayCapacitySchemaScope(root, owner, binding, runtime, artifactSHA)
+	staleConfirmedOnly := false
 	if !ok || phase != "SCHEMA_CONFIRMED" {
 		if len(active) != 1 || !windowsRelayCapacitySuccessorScopeLocked(lease, root, owner,
 			binding, runtime, artifactSHA, active[0], session) {
-			return nil, errWindowsRelayCapacityCommandWire
+			if len(active) != 1 || !windowsRelayCapacityStaleConfirmedPollScopeLocked(lease, root,
+				owner, binding, runtime, artifactSHA, active[0], session) {
+				return nil, errWindowsRelayCapacityCommandWire
+			}
+			staleConfirmedOnly = true
 		}
 	}
 	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
@@ -190,6 +195,9 @@ func handleWindowsRelayNativeCommandPoll(ctx context.Context, session *windowsRe
 		},
 		func(command map[string]any) bool { return journal != nil && journal.policyMatches(command) })
 	if err != nil {
+		return nil, errWindowsRelayCapacityCommandWire
+	}
+	if staleConfirmedOnly && (selected != "IDLE" || command != nil) {
 		return nil, errWindowsRelayCapacityCommandWire
 	}
 	response := windowsRelayCapacityPollResponse{Operation: "capacity-command", Nonce: request.Nonce,
