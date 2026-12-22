@@ -31,6 +31,10 @@ on:
         description: Run isolated installed Windows Relay cutover and READY restart on exact current-source artifact
         type: boolean
         default: false
+      friends_managed_e2e:
+        description: Run two installed Friends clients through the native managed Windows Relay
+        type: boolean
+        default: false
       ear23_compose_qa:
         description: Run isolated EAR-23 Community-only recovery on Linux Compose
         type: boolean
@@ -298,6 +302,28 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node apps/client/windows/scripts/friends-dpapi-msvc-smoke.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Prepare unpublished installed Friends Client for managed Relay integration
+        if: inputs.component == 'manager' && inputs.friends_managed_e2e && inputs.ear23_native_cutover_scm_qa && matrix.runner == 'windows-2025'
+        shell: cmd
+        timeout-minutes: 90
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAWTALK_FRIENDS_STOCK_QA: qualified-native-candidate
+          ELECTRON_BUILDER_CACHE: ${{ runner.temp }}\electron-builder-cache
+          ELECTRON_BUILDER_BINARIES_MIRROR: https://npmmirror.com/mirrors/electron-builder-binaries/
+        run: |
+          call npm run native:build
+          if errorlevel 1 exit /b 1
+          call npm run server:prepare
+          if errorlevel 1 exit /b 1
+          for /f "delims=" %%i in ('"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath') do set "PAWTALK_VS=%%i"
+          if not defined PAWTALK_VS exit /b 1
+          call "%PAWTALK_VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64
+          if errorlevel 1 exit /b 1
+          pwsh -NoProfile -File apps/client/windows/native/dm-storage/tests/qualify-msvc.ps1 -WorkRoot "%RUNNER_TEMP%\pawtalk-friends-native"
+          if errorlevel 1 exit /b 1
+          node node_modules/electron-builder/cli.js --config apps/client/windows/electron-builder.friends-qa.cjs --win nsis --x64 --publish never
+          if errorlevel 1 exit /b 1
       - name: Build Windows Manager installer
         if: steps.scope.outputs.manager == 'true' && !(inputs.component == 'manager' && inputs.ear23_native_cutover_scm_qa)
         run: node apps/manager/windows/scripts/build-manager-windows.mjs
@@ -308,9 +334,15 @@ jobs:
         if: steps.scope.outputs.host == 'true' && (steps.scope.outputs.manager != 'true' || (inputs.component == 'manager' && inputs.ear23_native_cutover_scm_qa))
         run: node apps/manager/windows/scripts/build-manager-windows.mjs --runtime-only
       - name: Verify native Relay capacity cutover with isolated Windows SCM
-        if: inputs.ear23_native_cutover_scm_qa && steps.scope.outputs.host == 'true' && matrix.runner == 'windows-2025'
+        if: inputs.ear23_native_cutover_scm_qa && !inputs.friends_managed_e2e && steps.scope.outputs.host == 'true' && matrix.runner == 'windows-2025'
         run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-native-cutover-scm --ear23-native-restart-scm
         timeout-minutes: 25
+      - name: Verify two installed Friends clients on native managed Relay
+        if: inputs.component == 'manager' && inputs.friends_managed_e2e && inputs.ear23_native_cutover_scm_qa && matrix.runner == 'windows-2025'
+        env:
+          PAWTALK_FRIENDS_STOCK_QA: qualified-native-candidate
+        run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-native-cutover-scm --ear23-native-restart-scm --friends-managed-e2e
+        timeout-minutes: 35
       - name: Verify standalone Manager TUI bootstrap
         if: steps.scope.outputs.manager == 'true' && !(inputs.component == 'manager' && inputs.ear23_native_cutover_scm_qa)
         run: |

@@ -1,5 +1,5 @@
 // Actual Windows binaries, Python runtime, Ed25519, SQLite and process-job lifecycle.
-import {mkdtemp,readFile,writeFile,cp,mkdir,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,writeFile,cp,mkdir,rm,stat} from 'node:fs/promises';
 import {generateKeyPairSync,sign,createHash} from 'node:crypto';
 import {execFileSync,spawn,spawnSync} from 'node:child_process';
 import {createRequire} from 'node:module';
@@ -43,6 +43,22 @@ try{
  vite=await createServer({server:{host:'127.0.0.1',port:0,strictPort:false}});await vite.listen();
  const uiAddress=`http://127.0.0.1:${vite.httpServer.address().port}`;
  const env={...process.env,PAWTALK_MANAGER_HOST:path.join(stage,'pawtalkctl.exe'),PAWTALK_UI_TEST_URL:uiAddress,PAWTALK_ELECTRON:createRequire(import.meta.url)('electron')};delete env.ELECTRON_RUN_AS_NODE;
+ if(process.argv.includes('--friends-managed-e2e')){
+  if(!process.argv.includes('--ear23-native-cutover-scm')||process.env.GITHUB_ACTIONS!=='true'||process.env.CI!=='true')
+   throw Error('Installed Friends integration requires the hosted managed Relay cutover');
+  const clientVersion=JSON.parse(await readFile(path.join(root,'apps/client/windows/package.json'))).version;
+  const installer=path.join(root,'release/friends-stock-qa',`PawTalk Setup ${clientVersion}.exe`);
+  if((await stat(installer)).size<=0)throw Error('Unpublished Friends QA installer missing');
+  const installed=path.join(directory,'friends-installed');
+  const install=spawnSync(installer,['/S',`/D=${installed}`],{cwd:directory,windowsHide:true,encoding:'utf8',timeout:120000,maxBuffer:1024*1024});
+  if(install.error)throw install.error;
+  if(install.status!==0)throw Error(`Unpublished Friends QA installer failed: ${install.stderr}`);
+  if((await stat(path.join(installed,'PawTalk.exe'))).size<=0)throw Error('Installed Friends Client missing');
+  env.PAWTALK_FRIENDS_STOCK_INSTALLED=installed;
+  env.PAWTALK_FRIENDS_STOCK_QA='qualified-native-candidate';
+  env.PAWTALK_FRIENDS_STOCK_RELAY_E2E='1';
+  env.PAWTALK_FRIENDS_MANAGED_RELAY_E2E='1';
+ }
  const go=process.env.PAWTALK_GO||'go';
  if(spawnSync(go,['version'],{windowsHide:true}).status===0){
   execFileSync(go,['test','-c','-o',path.join(directory,'clipboard-test.exe')],{cwd:path.join(root,'apps/manager/windows/service'),stdio:'inherit',windowsHide:true});

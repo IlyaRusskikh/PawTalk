@@ -67,6 +67,27 @@ test('manual native cutover mode skips installer work while retaining exact runt
   assert.ok(full.some(step => step.name === 'Upload Windows Manager installer'));
 });
 
+test('managed two-client QA builds an unpublished installer and uses one native cutover run', () => {
+  assert.equal(check.on.workflow_dispatch.inputs.friends_managed_e2e.type, 'boolean');
+  assert.equal(check.on.workflow_dispatch.inputs.friends_managed_e2e.default, false);
+  assert.equal(check.on.workflow_call.inputs.friends_managed_e2e, undefined);
+  const selected = managerWindows.steps.filter(step => enabled(step, 'manager', 'windows-2025', {
+    ear23_native_cutover_scm_qa: true, friends_managed_e2e: true,
+  })).map(step => step.name);
+  assert.ok(selected.includes('Prepare unpublished installed Friends Client for managed Relay integration'));
+  assert.ok(selected.includes('Verify two installed Friends clients on native managed Relay'));
+  assert.ok(!selected.includes('Verify native Relay capacity cutover with isolated Windows SCM'));
+  assert.ok(!selected.includes('Build Windows Manager installer'));
+  for (const [component, runner, inputs] of [
+    ['manager', 'windows-2022', { ear23_native_cutover_scm_qa: true, friends_managed_e2e: true }],
+    ['manager', 'windows-2025', { friends_managed_e2e: true }],
+    ['all', 'windows-2025', { ear23_native_cutover_scm_qa: true, friends_managed_e2e: true }],
+  ]) {
+    const steps = managerWindows.steps.filter(step => enabled(step, component, runner, inputs));
+    assert.ok(!steps.some(step => step.name === 'Verify two installed Friends clients on native managed Relay'));
+  }
+});
+
 test('component scope fails closed and PR default retains all components', () => {
   assert.deepEqual(ciScope(), { component: 'all', client: true, server: true, manager: true, host: true, publishedServer: false });
   for (const input of ['', 'other', 'Client', 'all\n']) assert.throws(() => ciScope(input));
@@ -91,7 +112,7 @@ test('EAR-17 installed quick-reply QA is an explicit noninteractive manual Clien
   assert.equal(step.env.PAWTALK_EAR17_INTERACTIVE, '0');
 });
 
-test('Friends stock native installer is built only by an unpublished manual Client QA job', () => {
+test('standalone Friends stock native installer is built only by an unpublished manual Client QA job', () => {
   assert.equal(check.on.workflow_dispatch.inputs.friends_stock_qa.type, 'boolean');
   assert.equal(check.on.workflow_dispatch.inputs.friends_stock_qa.default, false);
   assert.equal(check.on.workflow_call.inputs.friends_stock_qa, undefined);

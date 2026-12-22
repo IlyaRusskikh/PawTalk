@@ -6,8 +6,9 @@ import { createRequire } from 'node:module';
 import { friendsStockProbeEnv } from './friends-stock-probe-env.mjs';
 import { requireInstalledMainForeground } from './friends-stock-main-foreground.mjs';
 
-// Go owns the authenticated Relay and its operator. Only invitation strings
-// cross into the installed Client; neither Friends private root nor storage
+// Go owns the authenticated Relay. The stock fixture issues invitations here;
+// managed QA supplies invitations issued by the installed Manager and Server.
+// Only invitation strings cross into the installed Client; neither Friends private root nor storage
 // key is exported from, or injected into, either installed profile.
 assert.equal(process.platform, 'win32');
 assert.equal(process.arch, 'x64');
@@ -19,23 +20,30 @@ const input = JSON.parse(readFileSync(0, 'utf8'));
 assert.equal(input.profiles.length, 2);
 assert.notEqual(input.profiles[0], input.profiles[1]);
 assert.ok(input.installed && input.profiles.every(path.isAbsolute));
-const publicationProbe = new URL(input.publicationProbe);
-assert.equal(publicationProbe.protocol, 'http:');
-assert.equal(publicationProbe.hostname, '127.0.0.1');
+const managed = input.managed === true;
+const publicationProbe = managed ? null : new URL(input.publicationProbe);
+if (managed) {
+  assert.equal(input.invitations?.length, 2);
+  assert.match(input.relayId ?? '', /^[a-f0-9]{64}$/u);
+  assert.match(input.generationId ?? '', /^[a-f0-9]{64}$/u);
+} else {
+  assert.equal(publicationProbe.protocol, 'http:');
+  assert.equal(publicationProbe.hostname, '127.0.0.1');
+}
 const require = createRequire(import.meta.url);
 const { MembershipClient } = require('../electron/membership-client.cjs');
 const { createProtectedRelayOperatorActions } = require('../electron/protected-relay-operator-ipc.cjs');
 const { createPinnedFixtureFetch } = require('./protected-fixture-fetch.cjs');
 const { decodeRelayInvitation } = require('../electron/relay-admission-invitation-wire.cjs');
 
-const operator = new MembershipClient({
+const operator = managed ? null : new MembershipClient({
   credentials: { async load(key) { return key === 'pawtalk:identity:v2' ? JSON.stringify(input.credentials) : null; } },
   fetcher: createPinnedFixtureFetch(input.origin, input.certPem),
 });
-operator.pinnedMembershipTransport = async () => ({ base: input.origin, fingerprint: input.fingerprint });
-const operatorConnection = await operator.openProtectedRuntimeSession(input.serverId, input.cutoverDigest);
+if (operator) operator.pinnedMembershipTransport = async () => ({ base: input.origin, fingerprint: input.fingerprint });
+const operatorConnection = managed ? null : await operator.openProtectedRuntimeSession(input.serverId, input.cutoverDigest);
 let copiedInvite;
-const operatorActions = createProtectedRelayOperatorActions({ client: operator, getConnection: () => operatorConnection,
+const operatorActions = managed ? null : createProtectedRelayOperatorActions({ client: operator, getConnection: () => operatorConnection,
   authorize() {}, copyInvite(code) { copiedInvite = code; } });
 const operatorCall = (action, fields = {}) => operatorActions['relay.operator.' + action]({ serverId: input.serverId, ...fields }, {});
 
@@ -50,6 +58,7 @@ async function eventually(work, ready, description, timeout = 60_000) {
 }
 
 async function waitForRelayPublication(kind) {
+  if (managed) return;
   await eventually(async () => {
     const response = await fetch(new URL(`/${kind}`, publicationProbe), { signal: AbortSignal.timeout(1500) });
     if (!response.ok) throw new Error(`Relay publication probe returned ${response.status}`);
@@ -58,6 +67,7 @@ async function waitForRelayPublication(kind) {
 }
 
 async function readRelayAckCount(senderProfileId) {
+  if (managed) return null;
   const url = new URL('/ack-count', publicationProbe);
   url.searchParams.set('sender', senderProfileId);
   const response = await fetch(url, { signal: AbortSignal.timeout(1500) });
@@ -449,6 +459,16 @@ public static class PawInstalledForeground {
 }
 
 async function issueAdmission(profileId) {
+  if (managed) {
+    const matches = input.invitations.filter(text => decodeRelayInvitation(text)?.profileId === profileId);
+    assert.equal(matches.length, 1, 'Managed Relay must issue one exact-profile invitation');
+    const carrier = decodeRelayInvitation(matches[0]);
+    assert.equal(carrier.relayId, input.relayId);
+    assert.equal(carrier.generationId, input.generationId);
+    assert.equal(carrier.origin, input.origin);
+    assert.equal(carrier.tlsFingerprint, input.fingerprint);
+    return matches[0];
+  }
   copiedInvite = undefined;
   const current = await operatorCall('invites.list');
   const review = await operatorCall('invites.preview', { pageId: current.pageId, kind: 'create', profileId,
@@ -511,7 +531,7 @@ try {
   const open = await eventually(() => sender.call('openFriendsConversation', receiver.identity.profileId),
     page => page?.status === 'ready' && Boolean(page.sendToken) && Boolean(page.deliveryToken),
   'sendable installed conversation', 60_000);
-  const acknowledgedBeforeText = await readRelayAckCount(sender.identity.profileId);
+  const acknowledgedBeforeText = managed ? null : await readRelayAckCount(sender.identity.profileId);
   const message = 'Stock installed Relay E2E ' + Date.now().toString(36);
   const sent = await sender.call('sendFriendsConversation', receiver.identity.profileId, message, open.sendToken);
   assert.ok(['queued', 'recovered'].includes(sent.status), `installed send: ${JSON.stringify(sent)}`);
@@ -559,8 +579,10 @@ try {
   }
   await eventually(() => receiver.call('openFriendsConversation', sender.identity.profileId), page =>
     page?.status === 'ready' && page.items?.some(item => item.text === message), 'received authenticated text', 90_000);
-  await eventually(() => readRelayAckCount(sender.identity.profileId), count => count > acknowledgedBeforeText,
-    'installed text transport acknowledgement', 60_000);
+  if (!managed) {
+    await eventually(() => readRelayAckCount(sender.identity.profileId), count => count > acknowledgedBeforeText,
+      'installed text transport acknowledgement', 60_000);
+  }
   await eventually(readCurrentDeliveryStatus,
     reply => reply?.status === 'ready' && reply.items?.some(item => item.messageId === sent.messageId &&
       ['device-delivered', 'read'].includes(item.deliveryStatus)),
@@ -590,10 +612,10 @@ try {
     '.friends-conversations-messages .member-message-text')).some(row =>
       row.textContent?.trim() === ${JSON.stringify(message)})`), Boolean,
   'authenticated text rendered in installed Friends conversation', 30_000);
-  console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_RELAY_E2E_PASS',
+  console.log(JSON.stringify({ result: managed ? 'FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS' : 'FRIENDS_STOCK_INSTALLED_RELAY_E2E_PASS',
     profiles: clients.map(client => client.identity.profileId), relayId: input.relayId, syntheticPublicAlias: true,
     internetReachabilityQualified: false, messageId: sent.messageId, receiptQualified: true,
-    renderedConversationUIQualified: true }));
+    renderedConversationUIQualified: true, managedRelayQualified: managed }));
 } finally {
   for (const client of clients) await client.close();
 }

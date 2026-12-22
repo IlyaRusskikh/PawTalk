@@ -42,6 +42,9 @@ if '--ear23-community-scm' in sys.argv and not scm:
 native_cutover_qa = '--ear23-native-cutover-scm' in sys.argv
 native_restart_qa = '--ear23-native-restart-scm' in sys.argv
 native_cutover_qa = native_cutover_qa or native_restart_qa
+friends_managed_e2e = '--friends-managed-e2e' in sys.argv
+if friends_managed_e2e and not native_cutover_qa:
+    raise RuntimeError('Installed Friends integration requires the managed Relay cutover scenario')
 if native_cutover_qa and not scm:
     raise RuntimeError('Native Relay cutover QA requires isolated real SCM')
 if not scm:
@@ -179,7 +182,52 @@ def run_client(mode,address=None,**fields):
         report=(result.stdout+result.stderr).decode(errors='replace')
         if address:report=report.replace(address,'[invitation redacted]')
         raise RuntimeError(f'Native Client failed at {fields.get("phase",mode)}: '+report)
-    return json.loads(client_result.read_text())
+    output = json.loads(client_result.read_text())
+    if fields.get('includeInvitationForInstalledQA'):
+        client_result.unlink(missing_ok=True)
+    return output
+
+def verify_managed_friends_clients(relay_id, generation, cutover_digest):
+    installed = Path(os.environ['PAWTALK_FRIENDS_STOCK_INSTALLED'])
+    assert installed.is_absolute() and (installed/'PawTalk.exe').is_file(), 'Installed Friends Client unavailable'
+    profiles = [fixtures/'friends-managed-profile-one', fixtures/'friends-managed-profile-two']
+    profile_ids = []
+    initialize = repository/'apps/client/windows/scripts/verify-friends-stock-main.mjs'
+    for profile in profiles:
+        result = subprocess.run(['node', str(initialize), str(installed), str(profile), 'initialize'],
+                                capture_output=True, timeout=120)
+        assert result.returncode == 0, ('Installed Friends profile setup failed: '
+                                        + result.stderr.decode(errors='replace')[-1500:])
+        observed = json.loads(result.stdout.decode().strip())
+        assert observed['result'] == 'FRIENDS_STOCK_INSTALLED_MAIN_APPLY_PASS'
+        assert re.fullmatch(r'[a-f0-9]{64}', observed['profileId'])
+        profile_ids.append(observed['profileId'])
+    assert profile_ids[0] != profile_ids[1], 'Installed Friends profiles share an identity'
+    admissions = [run_client('relay-invite', targetProfileId=profile_id,
+                             cutoverDigest=cutover_digest, includeInvitationForInstalledQA=True)
+                  for profile_id in profile_ids]
+    assert all(item['relayInvitation']['relayId'] == relay_id and
+               item['relayInvitation']['generationId'] == generation for item in admissions)
+    assert admissions[0]['relayInvitation']['origin'] == admissions[1]['relayInvitation']['origin']
+    assert admissions[0]['relayInvitation']['tlsFingerprint'] == admissions[1]['relayInvitation']['tlsFingerprint']
+    invitations = [item['invitation'] for item in admissions]
+    delivery = repository/'apps/client/windows/scripts/verify-friends-stock-relay-e2e.mjs'
+    payload = {'managed': True, 'installed': str(installed), 'profiles': list(map(str, profiles)),
+               'invitations': invitations, 'relayId': relay_id, 'generationId': generation,
+               'origin': admissions[0]['relayInvitation']['origin'],
+               'fingerprint': admissions[0]['relayInvitation']['tlsFingerprint']}
+    result = subprocess.run(['node', str(delivery)], input=json.dumps(payload).encode(),
+                            capture_output=True, timeout=600)
+    output = (result.stdout + result.stderr).decode(errors='replace')
+    for invitation in invitations:
+        output = output.replace(invitation, '[QA invitation redacted]')
+    assert result.returncode == 0 and 'FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS' in output, \
+        'Installed Manager → Relay → two Friends clients failed: ' + output[-3500:]
+    report = next(json.loads(line) for line in output.splitlines()
+                  if line.startswith('{"result":"FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS"'))
+    assert report['receiptQualified'] and report['renderedConversationUIQualified']
+    assert report['managedRelayQualified'] and not report['internetReachabilityQualified']
+    print('PASS installed Manager → Go Relay → two Friends clients: friendship, text, receipt and rendered history')
 
 def protected_migration(controller, expected_server, certificate, *, cutover):
     original = controller.state()
@@ -1067,6 +1115,8 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     assert carrier['relayId'] == relay_id and carrier['generationId'] == generation
     assert carrier['origin'].startswith('https://11.254.255.253:')
     assert re.fullmatch(r'[a-f0-9]{64}', carrier['tlsFingerprint'])
+    if friends_managed_e2e:
+        verify_managed_friends_clients(relay_id, generation, cutover_digest)
     print('PASS installed Manager Relay operator assignment: exact Community device, '
           'current runtime, explicit scopes and stale-revision refusal')
     print('PASS installed Manager Relay automatic live F refresh: same Community PID, '

@@ -38,6 +38,12 @@ app.whenReady().then(async()=>{
   const result={serverId:record.serverId,profile,address:record.address,deviceId:(await client.identity()).deviceId,
    relayInvitation:{origin:carrier.origin,relayId:carrier.relayId,generationId:carrier.generationId,
     tlsFingerprint:carrier.tlsFingerprint}};
+  if(input.includeInvitationForInstalledQA){
+   assert.equal(process.env.GITHUB_ACTIONS,'true');
+   assert.equal(process.env.CI,'true');
+   assert.equal(process.env.PAWTALK_FRIENDS_MANAGED_RELAY_E2E,'1');
+   result.invitation=invitation;
+  }
   await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,JSON.stringify(result),{mode:0o600});
   console.log('PASS native OS-protected API 3 Client: relay-invite');app.exit(0);return;
  }
