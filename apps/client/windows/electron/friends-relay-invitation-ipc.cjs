@@ -129,7 +129,8 @@ function registerFriendsRelayInvitationIPC({ ipcMain, authorized, captureForegro
         try {
           receipt = await redeem({ carrier, roster: proof, expected: { deviceId, rosterHead: signed.rosterHead },
             signRequest: request => devices.signRelayInvitation({ ...request, rosters, requireCurrent: live, clock }),
-            withSend, signal, requireCurrent: live, clock });
+            withSend, signal, requireCurrent: live, clock,
+            ...(diagnose && { diagnoseHttp: status => note(`http-${Number.isInteger(status) ? status : 'unknown'}`) }) });
         } catch (error) {
           note('redeem', error);
           throw error;

@@ -11,7 +11,7 @@ const { MailboxAgent, mailboxTarget, openPinnedMailboxSocket, guardedSend, readM
 const path = '/api/dm/v1/admission/invitation/redeem';
 
 async function redeemRelayInvitation({ carrier, roster, expected, signRequest, withSend, signal, requireCurrent,
-  clock = Date.now, openTLS = openAutomaticRelayTLS }) {
+  clock = Date.now, openTLS = openAutomaticRelayTLS, diagnoseHttp }) {
   const { origin, token, inviteId, profileId, relayId, generationId, tlsFingerprint, expiresAtMs } = carrier;
   const secret = decodeToken(token);
   if (!secret) throw mailboxError('INVALID');
@@ -41,7 +41,10 @@ async function redeemRelayInvitation({ carrier, roster, expected, signRequest, w
     const reply = await guardedSend(() => new Promise((resolve, reject) => {
       const request = https.request(new URL(path, target), {
         method: 'POST', agent, headers, maxHeaderSize: 8192, signal: operation,
-      }, response => readMailboxResponse(response, socket, 1024, resolve, reject));
+      }, response => {
+        try { diagnoseHttp?.(response.statusCode); } catch { /* Diagnostics cannot affect admission. */ }
+        readMailboxResponse(response, socket, 1024, resolve, reject);
+      });
       request.once('socket', actual => { if (actual !== socket) request.destroy(mailboxError('CLOSED')); });
       request.once('upgrade', () => reject(mailboxError('PROTOCOL')));
       request.once('error', error => reject(mailboxError(error.code?.startsWith('HPE_') ? 'PROTOCOL' : 'CLOSED')));
