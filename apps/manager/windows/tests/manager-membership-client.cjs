@@ -29,10 +29,29 @@ app.whenReady().then(async()=>{
   const actions=createProtectedRelayOperatorActions({client,getConnection:()=>connection,
    authorize(){},copyInvite(value){invitation=value;}});
   const call=(action,fields={})=>actions['relay.operator.'+action]({serverId:record.serverId,...fields},{});
+  // A freshly reopened Relay starts its pressure monitor constrained until
+  // several low-pressure samples have completed. Readiness for new intake is
+  // narrower than an OPEN command or a successful capabilities response.
+  let intakeReady=false,lastPressure='unavailable';
+  const deadline=Date.now()+30_000;
+  while(Date.now()<deadline){
+   try{
+    const health=await call('health');
+    lastPressure=health.pressure;
+    if(health.desiredMode==='running'&&health.pressure==='normal'){intakeReady=true;break;}
+   }catch(error){if(error.code!=='RELAY_UNAVAILABLE')throw error;}
+   await new Promise(resolve=>setTimeout(resolve,500));
+  }
+  assert.ok(intakeReady,`Managed Relay invitation intake did not become ready: ${lastPressure}`);
   const list=await call('invites.list');
   const preview=await call('invites.preview',{pageId:list.pageId,kind:'create',profileId:input.targetProfileId,
    expiresAtMs:Date.now()+5*60_000,grantExpiresAtMs:Date.now()+30*60_000});
-  assert.equal((await call('invites.commit',{previewId:preview.previewId})).kind,'create');
+  try{
+   assert.equal((await call('invites.commit',{previewId:preview.previewId})).kind,'create');
+  }catch(error){
+   if(process.env.PAWTALK_FRIENDS_MANAGED_RELAY_E2E==='1')console.error('MANAGED_RELAY_INVITE_PRESSURE',lastPressure);
+   throw error;
+  }
   const carrier=decodeRelayInvitation(invitation);
   assert.equal(carrier?.profileId,input.targetProfileId);
   const result={serverId:record.serverId,profile,address:record.address,deviceId:(await client.identity()).deviceId,

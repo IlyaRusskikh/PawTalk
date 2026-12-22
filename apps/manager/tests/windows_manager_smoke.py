@@ -219,6 +219,9 @@ def await_managed_relay_open(phase, expected_revision, community_status, command
             revision = None
         last['commandRevision'] = revision
         if (revision == expected_revision and state.get('nativeOpenConfirmed') is True and
+                state.get('liveSnapshotCommandRevision') == str(expected_revision) and
+                state.get('liveSnapshotHeadDiffers') is False and
+                state.get('liveSnapshotAgeMS', 100000) < 5000 and
                 community_status('/api/dm/v1/capabilities') == 200):
             return
         time.sleep(1)
