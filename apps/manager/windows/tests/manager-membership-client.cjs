@@ -33,18 +33,24 @@ app.whenReady().then(async()=>{
   // several low-pressure samples have completed. Readiness for new intake is
   // narrower than an OPEN command or a successful capabilities response.
   let intakeReady=false,lastPressure='unavailable';
-  const deadline=Date.now()+30_000;
+  // A health read uses two operator requests. Keep this disposable probe well
+  // below the shared 60/minute address budget, and honor a real 429 cooldown.
+  const deadline=Date.now()+120_000;
   while(Date.now()<deadline){
+   let waitMs=4_000;
    try{
     const health=await call('health');
     lastPressure=health.pressure;
     if(health.desiredMode==='running'&&health.pressure==='normal'){intakeReady=true;break;}
    }catch(error){
-    if(error.code!=='RELAY_UNAVAILABLE'&&error.code!=='RELAY_OPERATOR_DENIED'&&
+    const limited=error.code==='RATE_LIMIT'&&error.status===429&&
+     Number.isInteger(error.retryAfter)&&error.retryAfter>=1&&error.retryAfter<=60;
+    if(!limited&&error.code!=='RELAY_UNAVAILABLE'&&error.code!=='RELAY_OPERATOR_DENIED'&&
        !(error.code==='INVALID_API_RESPONSE'&&error.status===503))throw error;
     lastPressure=error.code;
+    if(limited)waitMs=Math.max(waitMs,error.retryAfter*1000);
    }
-   await new Promise(resolve=>setTimeout(resolve,500));
+   await new Promise(resolve=>setTimeout(resolve,Math.min(waitMs,Math.max(0,deadline-Date.now()))));
   }
   if(!intakeReady&&process.env.PAWTALK_FRIENDS_MANAGED_RELAY_E2E==='1'){
    let diagnostic;

@@ -504,7 +504,7 @@ try {
       // ledger before permitting one fresh preview and explicit confirmation.
       writeFileSync(path.join(input.barrierDir, `admission-rejected-${index + 1}`), 'http-503', { flag: 'wx' });
       await eventually(() => existsSync(path.join(input.barrierDir, `continue-rejected-${index + 1}`)), Boolean,
-        `managed Relay reopen after definite admission rejection ${index + 1}`, 120_000);
+        `managed Relay reopen after definite admission rejection ${index + 1}`, 270_000);
       const retry = await client.call('friendsRelayInvitationPreview', invitation);
       assert.equal(retry.status, 'ready', `installed invitation retry preview: ${JSON.stringify(retry)}`);
       applied = await client.callWithConfirmation('friendsRelayInvitationApply', retry.token);
@@ -519,7 +519,7 @@ try {
       // the exact signed roster, never the invitation redemption.
       writeFileSync(path.join(input.barrierDir, `grant-committed-${index + 1}`), applied.status, { flag: 'wx' });
       await eventually(() => existsSync(path.join(input.barrierDir, `continue-${index + 1}`)), Boolean,
-        `managed Relay reopen after admission ${index + 1}`, 120_000);
+        `managed Relay reopen after admission ${index + 1}`, 270_000);
       if (applied.status === 'roster-pending') {
         const roster = await client.call('listFriendsOwnDevices', client.identity.profileId);
         assert.equal(roster.status, 'ready', `installed roster after durable admission: ${JSON.stringify(roster)}`);
@@ -550,7 +550,7 @@ try {
         'FRIENDS_STOCK_QA_OWN_INVITE mailbox-open DM_RELAY_MAILBOX_PROTOCOL') {
     writeFileSync(path.join(input.barrierDir, 'friend-code-prehandoff-rejected'), 'mailbox-open', { flag: 'wx' });
     await eventually(() => existsSync(path.join(input.barrierDir, 'continue-friend-code-prehandoff')), Boolean,
-      'managed Relay reopen before friend code retry', 120_000);
+      'managed Relay reopen before friend code retry', 270_000);
     const refreshed = await receiver.call('listFriendsOwnInvites', selected.token, null);
     assert.equal(refreshed.status, 'ready', 'own invite list after pre-handoff rejection');
     ownInvite = await receiver.call('issueFriendsOwnInvite', selected.token);
@@ -574,7 +574,7 @@ try {
   if (managed) {
     writeFileSync(path.join(input.barrierDir, 'request-previewed'), 'ready', { flag: 'wx' });
     await eventually(() => existsSync(path.join(input.barrierDir, 'continue-request-preview')), Boolean,
-      'managed Relay open before first-contact submission', 120_000);
+      'managed Relay open before first-contact submission', 270_000);
   }
   const queued = await sender.callWithConfirmation('queueFriendsFirstContact', request.token);
   if (queued.status !== 'queued') {

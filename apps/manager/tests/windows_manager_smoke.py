@@ -177,7 +177,8 @@ def run_client(mode,address=None,**fields):
     client_result.unlink(missing_ok=True)
     env={**os.environ,'PAWTALK_APP_TEST_DIR':str(client_directory),'PAWTALK_APP_TEST_INPUT':str(input_file),'PAWTALK_APP_TEST_OUTPUT':str(client_result)}
     env.pop('ELECTRON_RUN_AS_NODE',None)
-    result=subprocess.run([os.environ['PAWTALK_ELECTRON'],str(repository/'apps/manager/windows/tests/manager-membership-client.cjs')],env=env,capture_output=True,timeout=45,creationflags=subprocess.CREATE_NO_WINDOW)
+    timeout = 150 if native_cutover_qa and mode in ('relay-invite', 'relay-health') else 45
+    result=subprocess.run([os.environ['PAWTALK_ELECTRON'],str(repository/'apps/manager/windows/tests/manager-membership-client.cjs')],env=env,capture_output=True,timeout=timeout,creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode:
         report=(result.stdout+result.stderr).decode(errors='replace')
         if address:report=report.replace(address,'[invitation redacted]')
