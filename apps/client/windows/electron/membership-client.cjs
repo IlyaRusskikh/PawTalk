@@ -484,7 +484,8 @@ class MembershipClient {
     if ((enrollment || relayOperator) && response.ok && response.status !== 200) throw failure('INVALID_API_RESPONSE');
     let result;
     try { result = JSON.parse(data.toString('utf8')); }
-    catch { throw Object.assign(failure('INVALID_API_RESPONSE'), { status: response.status }); }
+    catch { throw Object.assign(failure('INVALID_API_RESPONSE'), { status: response.status,
+      responseBytes: data.length, responseContentType: response.headers?.get?.('content-type') ?? null }); }
     if (!response.ok) {
       const code = result?.error?.code;
       const error=failure(typeof code === 'string' && /^[A-Z_]{1,64}$/.test(code) ? code : 'SERVER_ERROR');

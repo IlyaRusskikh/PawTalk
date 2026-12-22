@@ -66,4 +66,9 @@ app.whenReady().then(async()=>{
   deviceId:(await client.identity()).deviceId};
  await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,JSON.stringify(result),{mode:0o600});
  console.log('PASS native OS-protected API 2 client: '+input.mode);app.exit(0);
-}).catch(error=>{console.error(error.stack);app.exit(1);});
+}).catch(error=>{
+ if(process.env.PAWTALK_FRIENDS_MANAGED_RELAY_E2E==='1')
+  console.error('MANAGED_RELAY_CLIENT_RESPONSE',JSON.stringify({code:error.code??null,status:error.status??null,
+   responseBytes:error.responseBytes??null,responseContentType:error.responseContentType??null}));
+ console.error(error.stack);app.exit(1);
+});

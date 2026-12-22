@@ -203,9 +203,9 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest):
         assert re.fullmatch(r'[a-f0-9]{64}', observed['profileId'])
         profile_ids.append(observed['profileId'])
     assert profile_ids[0] != profile_ids[1], 'Installed Friends profiles share an identity'
-    admissions = [run_client('relay-invite', targetProfileId=profile_id,
+    admissions = [run_client('relay-invite', targetProfileId=profile_id, phase=f'installed-invite-{index}',
                              cutoverDigest=cutover_digest, includeInvitationForInstalledQA=True)
-                  for profile_id in profile_ids]
+                  for index, profile_id in enumerate(profile_ids, start=1)]
     assert all(item['relayInvitation']['relayId'] == relay_id and
                item['relayInvitation']['generationId'] == generation for item in admissions)
     assert admissions[0]['relayInvitation']['origin'] == admissions[1]['relayInvitation']['origin']
