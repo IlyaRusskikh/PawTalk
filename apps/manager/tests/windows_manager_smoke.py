@@ -228,7 +228,10 @@ def await_managed_relay_open(phase, expected_revision, community_status, command
     server_log = root/'var/log/pawtalk/server.log'
     recent = server_log.read_text(encoding='utf-8', errors='replace')[-32768:] if server_log.is_file() else ''
     events = [line.strip()[-260:] for line in recent.splitlines() if 'DM Relay' in line][-10:]
-    raise AssertionError(f'Installed Relay did not reopen after {phase}: host={last!r}; server={events!r}')
+    driver_events = [line.strip()[-260:] for line in recent.splitlines()
+                     if 'DM Relay capacity driver' in line][-10:]
+    raise AssertionError(f'Installed Relay did not reopen after {phase}: host={last!r}; '
+                         f'driver={driver_events!r}; server={events!r}')
 
 def verify_managed_friends_clients(relay_id, generation, cutover_digest, community_status, command,
                                    database, base_command_revision):

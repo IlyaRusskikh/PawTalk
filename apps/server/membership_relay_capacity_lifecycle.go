@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"reflect"
 	"strconv"
+	"strings"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -301,15 +303,15 @@ func (driver *relayCapacityManagedDriver) retainOpen(ctx context.Context, comman
 		}
 	}
 	if err != nil || driver.qualify(ctx, command, proof, localF) != nil {
-		return errRelayCapacityLifecycle
+		return fmt.Errorf("CAPACITY_RETAIN_PROOF: %w", errRelayCapacityLifecycle)
 	}
 	currentF, err := driver.readF(ctx)
 	if err != nil || currentF != localF {
-		return errRelayCapacityLifecycle
+		return fmt.Errorf("CAPACITY_RETAIN_F: %w", errRelayCapacityLifecycle)
 	}
 	currentS, err := driver.store.readRelayCapacityProjection(ctx)
 	if err != nil || !bytes.Equal(currentS.projection, prior.projection) || currentS.digest != command.digest {
-		return errRelayCapacityLifecycle
+		return fmt.Errorf("CAPACITY_RETAIN_S: %w", errRelayCapacityLifecycle)
 	}
 	driver.lifecycle.mu.Lock()
 	opened := driver.lifecycle.active != nil && !driver.lifecycle.managedClosed &&
@@ -334,9 +336,12 @@ func (driver *relayCapacityManagedDriver) retainOpen(ctx context.Context, comman
 					driver.lifecycle.managedCommandDigest == command.digest)
 		driver.lifecycle.mu.Unlock()
 		if !retryable {
-			return errRelayCapacityLifecycle
+			return fmt.Errorf("CAPACITY_RETAIN_RETRY: %w", errRelayCapacityLifecycle)
 		}
-		return driver.openConfirmedProjection(ctx, command, localF, prior, proof)
+		if err := driver.openConfirmedProjection(ctx, command, localF, prior, proof); err != nil {
+			return fmt.Errorf("CAPACITY_RETAIN_REOPEN: %w", err)
+		}
+		return nil
 	}
 	return nil
 }
@@ -441,9 +446,21 @@ func (driver *relayCapacityManagedDriver) run(ctx context.Context, interval time
 	}()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	lastState := ""
 	for {
-		if err := driver.step(ctx); err != nil && !errors.Is(err, errRelayCapacityFirstConfirmationPending) {
+		err := driver.step(ctx)
+		state := relayCapacityDriverStateCode(err)
+		driver.lifecycle.mu.Lock()
+		revision, action, closed := driver.lifecycle.managedRevision, driver.lifecycle.managedAction, driver.lifecycle.managedClosed
+		driver.lifecycle.mu.Unlock()
+		stateKey := fmt.Sprintf("%s/%d/%s/%t", state, revision, action, closed)
+		if stateKey != lastState {
+			log.Printf("DM Relay capacity driver state=%s revision=%d action=%s closed=%t", state, revision, action, closed)
+			lastState = stateKey
+		}
+		if err != nil && !errors.Is(err, errRelayCapacityFirstConfirmationPending) {
 			if !driver.waitForLiveAuthoritySuccessor(ctx, err) {
+				log.Printf("DM Relay capacity driver stopped state=%s", state)
 				return err
 			}
 		}
@@ -453,6 +470,27 @@ func (driver *relayCapacityManagedDriver) run(ctx context.Context, interval time
 		case <-ticker.C:
 		}
 	}
+}
+
+func relayCapacityDriverStateCode(err error) string {
+	if err == nil {
+		return "READY"
+	}
+	if errors.Is(err, errRelayCapacityFirstConfirmationPending) {
+		return "CONFIRM_PENDING"
+	}
+	code := "OTHER"
+	for _, part := range strings.Split(err.Error(), ":") {
+		value := strings.TrimSpace(part)
+		if strings.HasPrefix(value, "CAPACITY_RETAIN_") || strings.HasPrefix(value, "HOST_") {
+			code = value
+			continue
+		}
+		if strings.HasPrefix(value, "CAPACITY_") && code == "OTHER" {
+			code = value
+		}
+	}
+	return code
 }
 
 // A protected F mutation can race with the preceding OPEN proof. Keep the
