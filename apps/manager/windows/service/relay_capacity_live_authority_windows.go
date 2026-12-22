@@ -212,20 +212,25 @@ func windowsRelayCapacityRestartFTransitionDenialLocked(lease *windowsRelayHostO
 func (owner *windowsRelayResidentOwner) commitLiveAuthorityCapacityPolicyNative(ctx context.Context,
 	command windowsRelayCapacitySuccessorCommand, authorized func() bool) ([]byte, error) {
 	denied := errWindowsRelayCapacitySuccessorPolicy
+	detail := uint32(0)
+	defer func() { owner.capacityLiveAuthorityDetail.Store(detail) }()
 	active := owner.communityCurrent.Load()
 	if active == nil || active.session == nil || !active.plan.native || !active.live() ||
 		active.plan.binding.Project != command.Project || active.plan.binding.RelayID != command.RelayID ||
 		active.plan.binding.Generation != command.Generation {
 		return nil, denied
 	}
+	detail = 1
 	current, err := owner.inspectInstalledPlan(ctx)
 	if err != nil || !windowsRelayCapacitySameNativePlan(active.plan, current) {
 		return nil, denied
 	}
+	detail = 2
 	proof, err := owner.awaitFreshPopulatedCapacityObservation(ctx, active.plan.binding)
 	if err != nil || proof.active != active || proof.snapshot == nil {
 		return nil, denied
 	}
+	detail = 3
 	active.session.mu.Lock()
 	secret, runtime := active.session.secret, active.session.runtimeID
 	issued := active.session.issued && active.session.genesis == "" && active.session.capacityNonce == ""
@@ -236,6 +241,7 @@ func (owner *windowsRelayResidentOwner) commitLiveAuthorityCapacityPolicyNative(
 	if !issued || secret == [32]byte{} || sequence != proof.snapshot.sequence {
 		return nil, denied
 	}
+	detail = 4
 	mac := hmac.New(sha256.New, secret[:])
 	_, _ = mac.Write([]byte(windowsRelayCapacityPlanSessionDomain))
 	_, _ = mac.Write([]byte(runtime))
@@ -253,6 +259,7 @@ func (owner *windowsRelayResidentOwner) commitLiveAuthorityCapacityPolicyNative(
 		return nil, denied
 	}
 	defer lease.close()
+	detail = 5
 	control := filepath.Join(owner.root, "var", "lib", "pawtalk-manager")
 	identity, err := openWindowsRelayCapacityHostIdentity(control, command.Project, user.User.Sid)
 	if err != nil {
@@ -283,6 +290,7 @@ func (owner *windowsRelayResidentOwner) commitLiveAuthorityCapacityPolicyNative(
 	if err != nil {
 		return nil, denied
 	}
+	detail = 6
 	var observation struct {
 		WireVersion   string          `json:"wireVersion"`
 		BrokerBudgets json.RawMessage `json:"brokerBudgets"`
@@ -293,17 +301,20 @@ func (owner *windowsRelayResidentOwner) commitLiveAuthorityCapacityPolicyNative(
 		!validWindowsRelayCapacityBrokerBudgets(observation.BrokerBudgets) {
 		return nil, denied
 	}
+	detail = 7
 	confirmed, previous, previousRevision, ok := windowsRelayCapacityLivePredecessor(records,
 		proof, epoch, policy, selected, runtime, sessionNonce)
 	if !ok {
 		return nil, denied
 	}
+	detail = 8
 	old := confirmed["command"].(map[string]any)
 	if !windowsRelayCapacityLiveFDescendsPolicy(owner.root, control, command.Project,
 		command.RelayID, command.Generation, policy, previous, previousRevision,
 		windowsRelayCapacityRecordString(old, "hostAuthorityHead"), proof.snapshot.f.digest) {
 		return nil, denied
 	}
+	detail = 9
 	last := records[len(records)-1]
 	phase := windowsRelayCapacityRecordString(last, "phase")
 	if phase != "OPEN_CONFIRMED" && phase != "DRAIN_INTENT" && phase != "DRAINED" && phase != "POLICY_COMMITTED" {
@@ -313,6 +324,7 @@ func (owner *windowsRelayResidentOwner) commitLiveAuthorityCapacityPolicyNative(
 		windowsRelayCapacityRecordString(last, "recordDigest") != windowsRelayCapacityRecordString(confirmed, "recordDigest") {
 		return nil, denied
 	}
+	detail = 10
 	stillCurrent := func() bool {
 		actual, epochErr := windowsRelayCapacityPinnedProcessEpoch(active)
 		return epochErr == nil && actual["serverPID"] == epoch["serverPID"] &&
@@ -330,12 +342,14 @@ func (owner *windowsRelayResidentOwner) commitLiveAuthorityCapacityPolicyNative(
 	if !stillCurrent() {
 		return nil, denied
 	}
+	detail = 11
 	var planned map[string]any
 	if phase == "OPEN_CONFIRMED" {
 		state, revision, stateErr := policy.storageState()
 		if stateErr != nil || state != "READY" || revision != previousRevision {
 			return nil, denied
 		}
+		detail = 12
 		var operation [32]byte
 		if _, err := rand.Read(operation[:]); err != nil || operation == [32]byte{} {
 			return nil, denied
@@ -346,6 +360,7 @@ func (owner *windowsRelayResidentOwner) commitLiveAuthorityCapacityPolicyNative(
 		if err != nil {
 			return nil, denied
 		}
+		detail = 13
 		planned = make(map[string]any, len(old))
 		for key, value := range old {
 			planned[key] = value
@@ -367,6 +382,7 @@ func (owner *windowsRelayResidentOwner) commitLiveAuthorityCapacityPolicyNative(
 		if err != nil {
 			return nil, denied
 		}
+		detail = 14
 		return json.Marshal(map[string]string{"phase": "WAIT_DRAINED", "operationID": operationID})
 	}
 	planned, ok = last["command"].(map[string]any)

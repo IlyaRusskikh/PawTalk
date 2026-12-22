@@ -197,7 +197,8 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                                       capture_output=True, timeout=20)
             state = json.loads(observed.stdout) if observed.returncode == 0 else {}
             last = {key: state.get(key) for key in ('nativePinned', 'nativeOpenConfirmed',
-                'nativeStatusStage', 'nativeCommandPhase', 'liveAuthorityStage', 'denyCapabilityStage')}
+                'nativeStatusStage', 'nativeCommandPhase', 'liveAuthorityStage',
+                'liveAuthorityDetail', 'denyCapabilityStage')}
             try:
                 with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
                     row = connection.execute(
