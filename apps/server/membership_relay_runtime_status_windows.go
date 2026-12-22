@@ -92,7 +92,12 @@ func answerInstalledWindowsRelayRuntimeStatus(ctx context.Context, transport rel
 		}
 		cancel()
 		var finish context.CancelFunc
-		request, finish = context.WithTimeout(ctx, 8*time.Second)
+		// A successful operator mutation advances Host F and intentionally
+		// closes this Relay runtime. Its status-loop context can be canceled
+		// after SQLite commit but before Host FINALIZE. Keep the already
+		// accepted exact request alive for a bounded settlement interval;
+		// the pinned process and authenticated peer are checked below.
+		request, finish = context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 		defer finish()
 		requestDeadline, _ := request.Deadline()
 		if stream.SetDeadline(requestDeadline) != nil {
