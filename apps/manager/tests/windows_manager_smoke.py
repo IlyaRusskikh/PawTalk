@@ -1151,7 +1151,7 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
         # during the exact operator exchange. Never print either payload.
         from pawtalk_manager.relay_status import control_windows_relay_operator
         from pawtalk_manager.controller import read_relay_overview, read_windows_relay_control_scope
-        evidence = {'operatorCLI': shown.returncode, 'hostCalls': [],
+        evidence = {'operatorCLI': shown.returncode, 'hostCalls': deque(maxlen=3), 'hostCallAttempts': 0,
                     'legacyHostState': read_relay_overview(controller.directory)['hostState'],
                     'nativeHostEvidence': release.has_relay_native_host_evidence(controller.directory),
                     'pendingManagerTransaction': (controller.directory/'transaction.json').exists(),
@@ -1161,6 +1161,7 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
                 raise AssertionError('Unexpected Relay operator diagnostic request')
             response = subprocess.run([str(stage/'pawtalkctl.exe'), verb, str(root)], input=input,
                                       capture_output=True, timeout=15)
+            evidence['hostCallAttempts'] += 1
             evidence['hostCalls'].append({'verb': verb, 'exit': response.returncode,
                                           'bytes': len(response.stdout)})
             if response.returncode != 0 or not 0 < len(response.stdout) <= 4097:
@@ -1187,6 +1188,16 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
                         evidence[field] = value
             except (ValueError, TypeError):
                 evidence['cutoverStatusParse'] = 'invalid'
+        evidence['hostCalls'] = list(evidence['hostCalls'])
+        try:
+            evidence['serverPid'] = service_pid()
+        except Exception as error:
+            evidence['serverPidError'] = type(error).__name__
+        server_log = root/'var/log/pawtalk/server.log'
+        if server_log.is_file():
+            with server_log.open(encoding='utf-8', errors='replace') as source:
+                evidence['serverEvents'] = list(deque((line.strip()[-260:] for line in source
+                    if 'DM Relay' in line or 'panic:' in line or 'fatal error:' in line), maxlen=12))
         raise AssertionError(f'Installed Relay operator show failed: {evidence!r}')
     current_assignment = json.loads(shown.stdout)
     assert current_assignment['deviceId'] == operator_device_id

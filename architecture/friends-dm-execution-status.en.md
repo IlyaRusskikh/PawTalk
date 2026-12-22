@@ -26,6 +26,8 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51142531076](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51142531076) passed the selected Linux, infrastructure, Windows Server, and Windows 2022 Manager checks. The installed Windows 2025 scenario stopped before the new publication barrier: after issuing the friend code and selecting the route, the first-contact queue returned `unavailable`. The next candidate checks current OPEN and read-only health immediately before submission, records a bounded QA-only stage and checks the sender's outgoing list on failure to distinguish a rejected admission from a saved intent. It does not retry an uncertain request.
 
+[CI 51149025033](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51149025033) passed the selected non-Windows-2025 jobs. The installed Windows 2025 scenario passed the managed restart and second OPEN but stopped before Client admission: Host no longer reported a pinned native process, and 90 read-only operator-status attempts received no response. This run therefore did not exercise the new first-contact barrier. The next candidate captures bounded Server events and the service PID at this failure, while retaining the refusal to assign an operator without live Host evidence.
+
 ## Next large blocks
 
 Installed verification confirmed the F→P3/C6 transition. The next milestone is one end-to-end scenario with two installed Friends clients on this managed Relay, including failure and recovery.
