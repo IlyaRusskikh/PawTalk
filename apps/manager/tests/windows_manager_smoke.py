@@ -198,34 +198,35 @@ def run_client(mode,address=None,**fields):
         client_result.unlink(missing_ok=True)
     return output
 
+def await_managed_relay_open(phase, expected_revision, community_status, command, database):
+    deadline = time.monotonic() + 90
+    last = {}
+    while time.monotonic() < deadline:
+        observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                  capture_output=True, timeout=20)
+        state = json.loads(observed.stdout) if observed.returncode == 0 else {}
+        last = {key: state.get(key) for key in ('nativePinned', 'nativeOpenConfirmed',
+            'nativeStatusStage', 'nativeCommandPhase', 'liveAuthorityStage',
+            'liveAuthorityDetail', 'liveSnapshotHeadDiffers', 'denyCapabilityStage')}
+        try:
+            with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
+                row = connection.execute(
+                    'SELECT command_revision FROM relay_capacity_projection WHERE id=1').fetchone()
+            revision = row[0] if row else None
+        except sqlite3.OperationalError:
+            revision = None
+        last['commandRevision'] = revision
+        if (revision == expected_revision and state.get('nativeOpenConfirmed') is True and
+                community_status('/api/dm/v1/capabilities') == 200):
+            return
+        time.sleep(1)
+    server_log = root/'var/log/pawtalk/server.log'
+    recent = server_log.read_text(encoding='utf-8', errors='replace')[-32768:] if server_log.is_file() else ''
+    events = [line.strip()[-260:] for line in recent.splitlines() if 'DM Relay' in line][-10:]
+    raise AssertionError(f'Installed Relay did not reopen after {phase}: host={last!r}; server={events!r}')
+
 def verify_managed_friends_clients(relay_id, generation, cutover_digest, community_status, command,
                                    database, base_command_revision):
-    def await_relay_open(phase, expected_revision):
-        deadline = time.monotonic() + 90
-        last = {}
-        while time.monotonic() < deadline:
-            observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
-                                      capture_output=True, timeout=20)
-            state = json.loads(observed.stdout) if observed.returncode == 0 else {}
-            last = {key: state.get(key) for key in ('nativePinned', 'nativeOpenConfirmed',
-                'nativeStatusStage', 'nativeCommandPhase', 'liveAuthorityStage',
-                'liveAuthorityDetail', 'denyCapabilityStage')}
-            try:
-                with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
-                    row = connection.execute(
-                        'SELECT command_revision FROM relay_capacity_projection WHERE id=1').fetchone()
-                revision = row[0] if row else None
-            except sqlite3.OperationalError:
-                revision = None
-            last['commandRevision'] = revision
-            if (revision == expected_revision and state.get('nativeOpenConfirmed') is True and
-                    community_status('/api/dm/v1/capabilities') == 200):
-                return
-            time.sleep(1)
-        server_log = root/'var/log/pawtalk/server.log'
-        recent = server_log.read_text(encoding='utf-8', errors='replace')[-32768:] if server_log.is_file() else ''
-        events = [line.strip()[-260:] for line in recent.splitlines() if 'DM Relay' in line][-10:]
-        raise AssertionError(f'Installed Relay did not reopen after {phase}: host={last!r}; server={events!r}')
 
     installed = Path(os.environ['PAWTALK_FRIENDS_STOCK_INSTALLED'])
     assert installed.is_absolute() and (installed/'PawTalk.exe').is_file(), 'Installed Friends Client unavailable'
@@ -244,13 +245,13 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
     assert profile_ids[0] != profile_ids[1], 'Installed Friends profiles share an identity'
     admissions = []
     expected_revision = base_command_revision + 2
-    await_relay_open('initial Manager invitation', expected_revision)
     for index, profile_id in enumerate(profile_ids, start=1):
         admissions.append(run_client('relay-invite', targetProfileId=profile_id,
                                      phase=f'installed-invite-{index}', cutoverDigest=cutover_digest,
                                      includeInvitationForInstalledQA=True))
         expected_revision += 2
-        await_relay_open(f'installed invitation {index}', expected_revision)
+        await_managed_relay_open(f'installed invitation {index}', expected_revision,
+                                 community_status, command, database)
     assert all(item['relayInvitation']['relayId'] == relay_id and
                item['relayInvitation']['generationId'] == generation for item in admissions)
     assert admissions[0]['relayInvitation']['origin'] == admissions[1]['relayInvitation']['origin']
@@ -1160,9 +1161,18 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     assert carrier['relayId'] == relay_id and carrier['generationId'] == generation
     assert carrier['origin'].startswith('https://11.254.255.253:')
     assert re.fullmatch(r'[a-f0-9]{64}', carrier['tlsFingerprint'])
+    await_managed_relay_open('initial Manager invitation', previous_capacity_revision+4,
+                             community_status, command, database)
     if friends_managed_e2e:
         verify_managed_friends_clients(relay_id, generation, cutover_digest, community_status, command,
-                                       database, previous_capacity_revision+2)
+                                       database, previous_capacity_revision+4)
+    else:
+        next_target = secrets.token_hex(32)
+        second = run_client('relay-invite', targetProfileId=next_target, cutoverDigest=cutover_digest)
+        assert second['relayInvitation']['relayId'] == relay_id
+        assert second['relayInvitation']['generationId'] == generation
+        await_managed_relay_open('second Manager invitation', previous_capacity_revision+6,
+                                 community_status, command, database)
     print('PASS installed Manager Relay operator assignment: exact Community device, '
           'current runtime, explicit scopes and stale-revision refusal')
     print('PASS installed Manager Relay automatic live F refresh: same Community PID, '
