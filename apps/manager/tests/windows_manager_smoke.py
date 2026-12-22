@@ -181,7 +181,7 @@ def run_client(mode,address=None,**fields):
     if result.returncode:
         report=(result.stdout+result.stderr).decode(errors='replace')
         if address:report=report.replace(address,'[invitation redacted]')
-        if native_cutover_qa and mode == 'relay-invite':
+        if native_cutover_qa and mode in ('relay-invite', 'relay-health'):
             observed = subprocess.run([str(stage/'pawtalkctl.exe'), 'relay-capacity-cutover-status', str(root)],
                                       capture_output=True, timeout=15)
             state = json.loads(observed.stdout) if observed.returncode == 0 else {}

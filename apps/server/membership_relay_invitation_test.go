@@ -223,6 +223,10 @@ func TestQualifiedRelayInvitationTLSAndGeneration(t *testing.T) {
 	}
 	requireOperator(relayInvitationMakePath, signed(true, "e", "d", target.profileID, [32]byte{54}), http.StatusForbidden, nil)
 	first := redeem(pinned, "a", token, target, targetKey.device, binding, http.StatusOK)
+	// Admission must not revoke the issuer's operator authority while the
+	// managed Host advances to the next confirmed head.
+	requireOperator(relayOperatorAccessPath, nil, http.StatusOK, &access)
+	requireOperator(relayOperatorHealthPath, nil, http.StatusOK, nil)
 	secondPeer := openPinned(ctx)
 	secondPeer.endpoint = strings.TrimSuffix(secondPeer.endpoint, relayMailboxHTTPPath) + relayInvitationUsePath
 	secondBinding, err := relayTLSStateBinding(secondPeer.connection.ConnectionState())

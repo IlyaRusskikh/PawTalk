@@ -45,6 +45,15 @@ app.whenReady().then(async()=>{
    }
    await new Promise(resolve=>setTimeout(resolve,500));
   }
+  if(!intakeReady&&process.env.PAWTALK_FRIENDS_MANAGED_RELAY_E2E==='1'){
+   let diagnostic;
+   try{
+    const access=await client.readProtectedRelayOperator(connection,()=>true);
+    diagnostic={access:access?'present':'denied',healthAdvertised:access?.observations.includes('health')??false,
+     scopes:access?.scopes??null,headRevision:access?.head.revision??null};
+   }catch(error){diagnostic={access:'error',code:error.code??null,status:error.status??null};}
+   console.error('MANAGED_RELAY_OPERATOR_ACCESS',JSON.stringify(diagnostic));
+  }
   assert.ok(intakeReady,`Managed Relay invitation intake did not become ready: ${lastPressure}`);
   if(input.mode==='relay-health'){
    await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,JSON.stringify({status:'ready',pressure:lastPressure}),{mode:0o600});
