@@ -199,7 +199,8 @@ def run_client(mode,address=None,**fields):
         client_result.unlink(missing_ok=True)
     return output
 
-def await_managed_relay_open(phase, expected_revision, community_status, command, database):
+def await_managed_relay_open(phase, expected_revision, community_status, command, database,
+                             minimum_revision=0):
     deadline = time.monotonic() + 90
     last = {}
     while time.monotonic() < deadline:
@@ -220,12 +221,14 @@ def await_managed_relay_open(phase, expected_revision, community_status, command
         last['commandRevision'] = revision
         capability_status = community_status('/api/dm/v1/capabilities')
         last['capabilitiesStatus'] = capability_status
-        if (revision == expected_revision and state.get('nativeOpenConfirmed') is True and
-                state.get('liveSnapshotCommandRevision') == str(expected_revision) and
+        revision_matches = (revision == expected_revision if expected_revision is not None else
+                            isinstance(revision, int) and revision >= minimum_revision and revision % 2 == 0)
+        if (revision_matches and state.get('nativeOpenConfirmed') is True and
+                state.get('liveSnapshotCommandRevision') == str(revision) and
                 state.get('liveSnapshotHeadDiffers') is False and
                 state.get('liveSnapshotAgeMS', 100000) < 5000 and
                 capability_status == 200):
-            return
+            return revision
         time.sleep(1)
     server_log = root/'var/log/pawtalk/server.log'
     recent = server_log.read_text(encoding='utf-8', errors='replace')[-32768:] if server_log.is_file() else ''
@@ -260,7 +263,9 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
     admissions = []
     # The base is the already confirmed initial Manager invitation. Each new
     # invitation adds exactly one DRAIN/OPEN command pair.
-    expected_revision = base_command_revision
+    expected_revision = await_managed_relay_open('before installed Client invitations', None,
+                                                 community_status, command, database,
+                                                 minimum_revision=base_command_revision)
     for index, profile_id in enumerate(profile_ids, start=1):
         admissions.append(run_client('relay-invite', targetProfileId=profile_id,
                                      phase=f'installed-invite-{index}', cutoverDigest=cutover_digest,

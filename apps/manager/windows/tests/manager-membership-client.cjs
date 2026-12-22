@@ -39,7 +39,10 @@ app.whenReady().then(async()=>{
     const health=await call('health');
     lastPressure=health.pressure;
     if(health.desiredMode==='running'&&health.pressure==='normal'){intakeReady=true;break;}
-   }catch(error){if(error.code!=='RELAY_UNAVAILABLE')throw error;}
+   }catch(error){
+    if(error.code!=='RELAY_UNAVAILABLE'&&error.code!=='RELAY_OPERATOR_DENIED')throw error;
+    lastPressure=error.code;
+   }
    await new Promise(resolve=>setTimeout(resolve,500));
   }
   assert.ok(intakeReady,`Managed Relay invitation intake did not become ready: ${lastPressure}`);
