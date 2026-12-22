@@ -945,6 +945,35 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     assert assigned_result['deviceId'] == operator_device_id
     assert set(assigned_result['scopes']) == {'relay.view', 'relay.users.view',
                                                'relay.users.manage', 'relay.invites.manage'}
+    # Advancing F deliberately closes the old Relay runtime status lane. Wait
+    # for the Manager's new durable P/C and Server OPEN before asking that lane
+    # to read the assignment or prove the old revision is stale.
+    deadline = time.monotonic()+120
+    observed_head = None
+    while time.monotonic() < deadline:
+        with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
+            row = connection.execute('SELECT command_revision, command, projection FROM relay_capacity_projection WHERE id=1').fetchone()
+        if row is not None:
+            latest_command = json.loads(row[1])
+            latest_projection = json.loads(row[2])
+            observed_head = (row[0], latest_projection.get('capacityRevision'),
+                             latest_command.get('hostAuthorityHead') != previous_f_head)
+            if (row[0] == previous_capacity_revision+2 and
+                    int(latest_projection['capacityRevision']) == previous_policy_revision+1 and
+                    latest_command['hostAuthorityHead'] != previous_f_head and
+                    community_status('/api/dm/v1/capabilities') == 200):
+                break
+        assert service_pid() == active_pid, 'Automatic F refresh restarted Community Server'
+        assert community_status('/api/config') == 200
+        assert community_status('/rtc/') == 200
+        time.sleep(1)
+    else:
+        cutover = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                 capture_output=True, timeout=20)
+        state = json.loads(cutover.stdout) if cutover.returncode == 0 else {}
+        raise AssertionError('Installed automatic live F refresh did not confirm a new P/C: '
+                             f'previousC={previous_capacity_revision}, head={observed_head!r}, host={state!r}')
+    assert service_pid() == active_pid, 'Automatic F OPEN replaced the pinned Community Server'
     after_set = subprocess.run(operator_entry+['show', operator_device_id], capture_output=True, timeout=30)
     stale = subprocess.run(operator_entry+['set', operator_device_id,
                            '--runtime', current_assignment['runtimeId'],
@@ -996,35 +1025,6 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     verified_assignment = json.loads(verified.stdout)
     assert verified_assignment['assignmentRevision'] == assigned_result['assignmentRevision']
     assert verified_assignment['scopes'] == assigned_result['scopes']
-    # The Manager must reconcile the advanced F without another operator
-    # action. Check the Server's durable S/C high-water as well as HTTPS OPEN;
-    # an unchanged old route returning 200 is not sufficient evidence.
-    deadline = time.monotonic()+120
-    observed_head = None
-    while time.monotonic() < deadline:
-        with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
-            row = connection.execute('SELECT command_revision, command, projection FROM relay_capacity_projection WHERE id=1').fetchone()
-        if row is not None:
-            latest_command = json.loads(row[1])
-            latest_projection = json.loads(row[2])
-            observed_head = (row[0], latest_projection.get('capacityRevision'),
-                             latest_command.get('hostAuthorityHead') != previous_f_head)
-            if (row[0] == previous_capacity_revision+2 and
-                    int(latest_projection['capacityRevision']) == previous_policy_revision+1 and
-                    latest_command['hostAuthorityHead'] != previous_f_head and
-                    community_status('/api/dm/v1/capabilities') == 200):
-                break
-        assert service_pid() == active_pid, 'Automatic F refresh restarted Community Server'
-        assert community_status('/api/config') == 200
-        assert community_status('/rtc/') == 200
-        time.sleep(1)
-    else:
-        cutover = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
-                                 capture_output=True, timeout=20)
-        state = json.loads(cutover.stdout) if cutover.returncode == 0 else {}
-        raise AssertionError('Installed automatic live F refresh did not confirm a new P/C: '
-                             f'previousC={previous_capacity_revision}, head={observed_head!r}, host={state!r}')
-    assert service_pid() == active_pid, 'Automatic F OPEN replaced the pinned Community Server'
     # A real protected Community administrator, through ordinary pinned TLS,
     # must issue the invitation. Managed policy must explicitly authorize the
     # invitation lane; the Go stock fixture's test-only policy is insufficient.
