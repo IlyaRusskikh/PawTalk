@@ -299,16 +299,35 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         process.stdin.write(json.dumps(payload).encode())
         process.stdin.close()
         process.stdin = None
-        def wait_for_client_barrier(name):
-            marker = barrier/name
+        def wait_for_client_barrier(*names):
             deadline = time.monotonic() + 120
-            while not marker.is_file() and process.poll() is None and time.monotonic() < deadline:
+            while process.poll() is None and time.monotonic() < deadline:
+                found = next((barrier/name for name in names if (barrier/name).is_file()), None)
+                if found is not None:
+                    return found
                 time.sleep(0.2)
-            assert marker.is_file(), f'Installed Client did not confirm {name}'
-            return marker
+            found = next((barrier/name for name in names if (barrier/name).is_file()), None)
+            assert found is not None, f'Installed Client did not confirm {names!r}'
+            return found
 
         for index in (1, 2):
-            marker = wait_for_client_barrier(f'grant-committed-{index}')
+            marker = wait_for_client_barrier(f'grant-committed-{index}', f'admission-rejected-{index}')
+            if marker.name == f'admission-rejected-{index}':
+                assert marker.read_text() == 'http-503', 'Unexpected admission retry reason'
+                with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
+                    states = dict(connection.execute(
+                        'SELECT state,count(*) FROM relay_admission_invitations GROUP BY state').fetchall())
+                    revision = connection.execute(
+                        'SELECT command_revision FROM relay_capacity_projection WHERE id=1').fetchone()
+                expected_states = {0: 4-index, **({1: index-1} if index > 1 else {})}
+                assert states == expected_states and revision == (expected_revision,), \
+                    f'Definite 503 changed managed admission state: {states!r}, {revision!r}'
+                await_managed_relay_open(f'definite admission rejection {index}', expected_revision,
+                                         community_status, command, database)
+                readiness = run_client('relay-health', cutoverDigest=cutover_digest)
+                assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
+                (barrier/f'continue-rejected-{index}').write_text('ready')
+                marker = wait_for_client_barrier(f'grant-committed-{index}')
             expected_revision += 2
             await_managed_relay_open(f'installed Client admission {index}', expected_revision,
                                      community_status, command, database)
@@ -356,6 +375,12 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
             output += f'; Host state: {details!r}'
         except (OSError, ValueError, subprocess.TimeoutExpired):
             output += '; Host state: unavailable'
+        server_log = root/'var/log/pawtalk/server.log'
+        if server_log.is_file():
+            recent = server_log.read_text(encoding='utf-8', errors='replace')[-32768:]
+            events = [line.strip()[-220:] for line in recent.splitlines()
+                      if 'DM Relay' in line][-10:]
+            output += f'; recent Relay events: {events!r}'
     assert failure is None and process.returncode == 0 and 'FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS' in output, \
         f'Installed Manager → Relay → two Friends clients failed: {failure!s}; ' + output[-3500:]
     report = next(json.loads(line) for line in output.splitlines()

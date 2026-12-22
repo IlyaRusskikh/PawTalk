@@ -495,7 +495,20 @@ try {
     const invitation = await issueAdmission(client.identity.profileId);
     const preview = await client.call('friendsRelayInvitationPreview', invitation);
     assert.equal(preview.status, 'ready', `installed invitation preview: ${JSON.stringify(preview)}`);
-    const applied = await client.callWithConfirmation('friendsRelayInvitationApply', preview.token);
+    const traceStart = client.stderr.length;
+    let applied = await client.callWithConfirmation('friendsRelayInvitationApply', preview.token);
+    if (managed && applied.status === 'unavailable' &&
+        client.stderr.slice(traceStart).includes('FRIENDS_STOCK_QA_ADMISSION http-503 STATE')) {
+      // A complete 503 from this pinned invitation endpoint is a definite
+      // pre-commit rejection. The Manager verifies the disposable invitation
+      // ledger before permitting one fresh preview and explicit confirmation.
+      writeFileSync(path.join(input.barrierDir, `admission-rejected-${index + 1}`), 'http-503', { flag: 'wx' });
+      await eventually(() => existsSync(path.join(input.barrierDir, `continue-rejected-${index + 1}`)), Boolean,
+        `managed Relay reopen after definite admission rejection ${index + 1}`, 120_000);
+      const retry = await client.call('friendsRelayInvitationPreview', invitation);
+      assert.equal(retry.status, 'ready', `installed invitation retry preview: ${JSON.stringify(retry)}`);
+      applied = await client.callWithConfirmation('friendsRelayInvitationApply', retry.token);
+    }
     const admissionTrace = client.stderr.split(/\r?\n/u)
       .filter(line => line.includes('FRIENDS_STOCK_QA_ADMISSION')).slice(-8).map(line => line.slice(-160));
     assert.ok(applied.status === 'admitted' || managed && applied.status === 'roster-pending',
