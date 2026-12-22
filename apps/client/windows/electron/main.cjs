@@ -96,6 +96,7 @@ const { DMStorageKeyProvider, reauthorizedDMStorageId } = require('./dm-storage-
 const { createFriendsProtection, friendsContainerKind } = require('./friends-protection.cjs');
 const { selectFriendsMessaging } = require('./friends-stock-messaging.cjs');
 const { beginFriendsBesideCommunity } = require('./friends-startup-stage.cjs');
+const { isExpectedFriendsDocument } = require('./friends-document-url.cjs');
 const { runBoundedQuitCleanup } = require('./quit-cleanup.cjs');
 const { openDMTransactionalState } = require('./dm-transactional-state.cjs');
 const { Updater } = require('./updater.cjs');
@@ -584,7 +585,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     if (details.isMainFrame && !details.isSameDocument) revokeDocument();
   });
   stage.listen(contents, 'did-finish-load', () => {
-    documentReady = contents.getURL() === documentUrl;
+    documentReady = isExpectedFriendsDocument(contents.getURL(), documentUrl);
     access.refresh();
     if (stockQADiagnostics) console.error('FRIENDS_STOCK_QA_DOCUMENT', JSON.stringify({
       event: 'did-finish-load', documentReady, bound: isBound(), access: access.status(),
@@ -1168,7 +1169,8 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   });
   return Object.freeze({ ...history, initializePawLock: () => access.reload(), activateFriends() {
     // The Community document may have finished loading while OS storage was still pending.
-    documentReady = !contents.isDestroyed() && !contents.isLoadingMainFrame() && contents.getURL() === documentUrl;
+    documentReady = !contents.isDestroyed() && !contents.isLoadingMainFrame() &&
+      isExpectedFriendsDocument(contents.getURL(), documentUrl);
     access.refresh();
     if (stockQADiagnostics) console.error('FRIENDS_STOCK_QA_DOCUMENT', JSON.stringify({
       event: 'activate', documentReady, bound: isBound(), access: access.status(),
