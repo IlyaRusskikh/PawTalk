@@ -324,6 +324,8 @@ jobs:
           if errorlevel 1 exit /b 1
           node node_modules/electron-builder/cli.js --config apps/client/windows/electron-builder.friends-qa.cjs --win nsis --x64 --publish never
           if errorlevel 1 exit /b 1
+          node apps/client/windows/scripts/verify-friends-stock-candidate.mjs release/friends-stock-qa/win-unpacked
+          if errorlevel 1 exit /b 1
       - name: Build Windows Manager installer
         if: steps.scope.outputs.manager == 'true' && !(inputs.component == 'manager' && inputs.ear23_native_cutover_scm_qa)
         run: node apps/manager/windows/scripts/build-manager-windows.mjs

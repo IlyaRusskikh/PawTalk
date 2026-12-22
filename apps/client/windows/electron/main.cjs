@@ -587,7 +587,8 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     documentReady = contents.getURL() === documentUrl;
     access.refresh();
     if (stockQADiagnostics) console.error('FRIENDS_STOCK_QA_DOCUMENT', JSON.stringify({
-      event: 'did-finish-load', documentReady, bound: isBound(), access: access.status() }));
+      event: 'did-finish-load', documentReady, bound: isBound(), access: access.status(),
+      expectedUrl: documentUrl, actualUrl: contents.getURL() }));
   });
   stage.listen(contents, 'render-process-gone', revokeDocument);
   stage.listen(contents, 'destroyed', () => {
@@ -1170,7 +1171,8 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     documentReady = !contents.isDestroyed() && !contents.isLoadingMainFrame() && contents.getURL() === documentUrl;
     access.refresh();
     if (stockQADiagnostics) console.error('FRIENDS_STOCK_QA_DOCUMENT', JSON.stringify({
-      event: 'activate', documentReady, bound: isBound(), access: access.status() }));
+      event: 'activate', documentReady, bound: isBound(), access: access.status(),
+      expectedUrl: documentUrl, actualUrl: contents.getURL() }));
   } });
 }
 
