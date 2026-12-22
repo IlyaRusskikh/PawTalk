@@ -854,16 +854,25 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     # confirmation, so observe the actual guard rather than racing the poll.
     deadline = time.monotonic()+30
     open_confirmed = False
+    last_confirmation = {}
     while time.monotonic() < deadline:
         confirmation = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
                                       capture_output=True, timeout=15)
         if confirmation.returncode == 0:
             state = json.loads(confirmation.stdout)
+            last_confirmation = {key: state.get(key) for key in ('nativePinned',
+                'nativeCommandPhase', 'nativeOpenConfirmed', 'denyCapabilityStage')}
             if state.get('nativeOpenConfirmed') is True:
                 open_confirmed = True
                 break
         time.sleep(1)
-    assert open_confirmed, 'Installed Relay OPEN was not confirmed before F mutation'
+    if not open_confirmed:
+        server_log = root/'var/log/pawtalk/server.log'
+        recent = server_log.read_text(encoding='utf-8', errors='replace')[-32768:] if server_log.is_file() else ''
+        events = [line.strip()[-180:] for line in recent.splitlines()
+                  if 'DM Relay' in line][-8:]
+        raise AssertionError('Installed Relay OPEN was not confirmed before F mutation: '
+                             f'host={last_confirmation!r}, serverEvents={events!r}')
 
     # Assign the actual Community administrator device through the installed
     # Manager command path. The earlier Client-only Go fixture injects this
