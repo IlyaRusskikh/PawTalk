@@ -302,6 +302,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node apps/client/windows/scripts/friends-dpapi-msvc-smoke.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Cache electron-builder tools for managed Friends QA
+        if: inputs.component == 'manager' && inputs.friends_managed_e2e && inputs.ear23_native_cutover_scm_qa && matrix.runner == 'windows-2025'
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}\electron-builder-cache
+          key: electron-builder-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            electron-builder-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache LiveKit for managed Friends QA
+        if: inputs.component == 'manager' && inputs.friends_managed_e2e && inputs.ear23_native_cutover_scm_qa && matrix.runner == 'windows-2025'
+        uses: actions/cache@v5
+        with:
+          path: |
+            resources/server/livekit-server.exe
+            resources/server/LIVEKIT-LICENSE
+          key: livekit-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tooling/build/prepare-server.mjs') }}
       - name: Prepare unpublished installed Friends Client for managed Relay integration
         if: inputs.component == 'manager' && inputs.friends_managed_e2e && inputs.ear23_native_cutover_scm_qa && matrix.runner == 'windows-2025'
         shell: cmd

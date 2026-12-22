@@ -310,6 +310,31 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
             assert found is not None, f'Installed Client did not confirm {names!r}'
             return found
 
+        def wait_for_friend_publication(kind):
+            table = {'request': 'relay_friend_request_publications',
+                     'resolution': 'relay_friend_resolutions'}[kind]
+            deadline = time.monotonic() + 90
+            last = None
+            while time.monotonic() < deadline:
+                try:
+                    with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
+                        last = connection.execute(f'''
+                            SELECT COUNT(*), COALESCE(MAX(p.broker_sequence), 0)
+                            FROM relay_friend_request_reservations AS r
+                            LEFT JOIN {table} AS p
+                              USING (relay_id, generation_id, requester_id, request_id)
+                            WHERE r.relay_id=? AND r.generation_id=?
+                              AND r.requester_id=? AND r.recipient_id=?''',
+                            (relay_id, generation, profile_ids[0], profile_ids[1])).fetchone()
+                except sqlite3.OperationalError as error:
+                    last = str(error)
+                if isinstance(last, tuple) and last[0] > 1:
+                    raise AssertionError(f'Unexpected duplicate {kind} requests: {last!r}')
+                if isinstance(last, tuple) and last[0] == 1 and last[1] > 0:
+                    return
+                time.sleep(0.25)
+            raise AssertionError(f'Installed {kind} was not durably published on Relay: {last!r}')
+
         for index in (1, 2):
             marker = wait_for_client_barrier(f'grant-committed-{index}', f'admission-rejected-{index}')
             if marker.name == f'admission-rejected-{index}':
@@ -355,6 +380,12 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                                                      community_status, command, database,
                                                      minimum_revision=expected_revision+2)
         (barrier/'continue-friend-code').write_text('ready')
+        wait_for_client_barrier('request-queued')
+        wait_for_friend_publication('request')
+        (barrier/'continue-request-publication').write_text('ready')
+        wait_for_client_barrier('resolution-queued')
+        wait_for_friend_publication('resolution')
+        (barrier/'continue-resolution-publication').write_text('ready')
         stdout, stderr = process.communicate(timeout=600)
     except Exception as error:
         failure = error

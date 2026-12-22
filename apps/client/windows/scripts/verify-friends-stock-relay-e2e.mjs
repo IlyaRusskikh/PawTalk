@@ -574,16 +574,31 @@ try {
   const queued = await sender.callWithConfirmation('queueFriendsFirstContact', request.token);
   assert.equal(queued.status, 'queued', `first contact queue: ${JSON.stringify(queued)}`);
   assert.ok(!['locked', 'unavailable'].includes((await sender.call('resumeFriendsConversation')).status));
-  await waitForRelayPublication('request');
-  const incoming = await eventually(() => receiver.call('listFriendsRequests', null), page =>
-    page?.status === 'ready' && page.rows?.some(row => row.peerId === sender.identity.profileId && row.direction === 'incoming'),
-  'installed incoming friend request', 90_000);
+  if (managed) {
+    writeFileSync(path.join(input.barrierDir, 'request-queued'), 'queued', { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'continue-request-publication')), Boolean,
+      'managed Relay request publication', 120_000);
+  } else await waitForRelayPublication('request');
+  let incoming;
+  try {
+    incoming = await eventually(() => receiver.call('listFriendsRequests', null), page =>
+      page?.status === 'ready' && page.rows?.some(row => row.peerId === sender.identity.profileId && row.direction === 'incoming'),
+    'installed incoming friend request', 90_000);
+  } catch (error) {
+    const resumed = await receiver.call('resumeFriendsConversation').catch(failure => ({ error: failure.message }));
+    throw new Error(`${error.message}; ${JSON.stringify({ resumed, receiverPhase: receiver.phase,
+      receiverAlive: receiver.child?.exitCode === null && receiver.child?.signalCode === null })}`);
+  }
   const row = incoming.rows.find(item => item.peerId === sender.identity.profileId && item.direction === 'incoming');
   assert.match(row.actionToken ?? '', /^[a-f0-9]{32}$/u);
   const accepted = await receiver.call('resolveFriendsRequest', sender.identity.profileId, row.actionToken, 'accept');
   assert.equal(accepted.status, 'queued', `friendship acceptance: ${JSON.stringify(accepted)}`);
   assert.ok(!['locked', 'unavailable'].includes((await receiver.call('resumeFriendsConversation')).status));
-  await waitForRelayPublication('resolution');
+  if (managed) {
+    writeFileSync(path.join(input.barrierDir, 'resolution-queued'), 'queued', { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'continue-resolution-publication')), Boolean,
+      'managed Relay resolution publication', 120_000);
+  } else await waitForRelayPublication('resolution');
   await eventually(() => sender.call('getFriendsRelationship', receiver.identity.profileId),
     item => item?.status === 'ready' && item.relationship === 'friends',
     'sender accepted friendship', 90_000);
