@@ -576,7 +576,24 @@ try {
     await eventually(() => existsSync(path.join(input.barrierDir, 'continue-request-preview')), Boolean,
       'managed Relay open before first-contact submission', 270_000);
   }
-  const queued = await sender.callWithConfirmation('queueFriendsFirstContact', request.token);
+  let queued = await sender.callWithConfirmation('queueFriendsFirstContact', request.token);
+  // A managed Relay can drain between the read-only OPEN check and the first
+  // transport handoff. This exact local refusal has neither a remote attempt
+  // nor a saved outbox row. Model a fresh explicit user retry after Manager
+  // has proved the current OPEN; never retry an ambiguous handoff.
+  if (managed && queued.status === 'unavailable' &&
+      sender.stderr.match(/FRIENDS_STOCK_QA_FIRST_CONTACT[^\r\n]*/gu)?.at(-1) ===
+        'FRIENDS_STOCK_QA_FIRST_CONTACT target-admission/local unavailable') {
+    const beforeRetry = await sender.call('listFriendsRequests', null);
+    assert.equal(beforeRetry.status, 'ready');
+    assert.deepEqual(beforeRetry.rows, [], 'local first-contact refusal retained an outgoing request');
+    writeFileSync(path.join(input.barrierDir, 'request-local-unavailable'), 'pre-handoff', { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'continue-request-local-unavailable')), Boolean,
+      'managed Relay reopen before explicit first-contact retry', 270_000);
+    const renewed = await sender.call('previewFriendsFirstContact', ownInvite.cardText, ownInvite.friendCode);
+    assert.equal(renewed.status, 'ready', `first-contact retry preview: ${JSON.stringify(renewed)}`);
+    queued = await sender.callWithConfirmation('queueFriendsFirstContact', renewed.token);
+  }
   if (queued.status !== 'queued') {
     const outgoing = await sender.call('listFriendsRequests', null).catch(error => ({ error: error.message }));
     throw new Error(`first contact queue: ${JSON.stringify(queued)}; outgoing: ${JSON.stringify(outgoing)}; ` +

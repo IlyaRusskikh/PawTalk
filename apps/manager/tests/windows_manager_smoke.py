@@ -393,7 +393,22 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         readiness = run_client('relay-health', cutoverDigest=cutover_digest)
         assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
         (barrier/'continue-request-preview').write_text('ready')
-        wait_for_client_barrier('request-queued')
+        marker = wait_for_client_barrier('request-queued', 'request-local-unavailable')
+        if marker.name == 'request-local-unavailable':
+            assert marker.read_text() == 'pre-handoff', 'Unexpected first-contact retry reason'
+            with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
+                reservations = connection.execute('''
+                    SELECT COUNT(*) FROM relay_friend_request_reservations
+                    WHERE relay_id=? AND generation_id=? AND requester_id=? AND recipient_id=?''',
+                    (relay_id, generation, profile_ids[0], profile_ids[1])).fetchone()[0]
+            assert reservations == 0, 'Pre-handoff first-contact refusal wrote a Relay reservation'
+            expected_revision = await_managed_relay_open('pre-handoff first-contact refusal', None,
+                                                         community_status, command, database,
+                                                         minimum_revision=expected_revision)
+            readiness = run_client('relay-health', cutoverDigest=cutover_digest)
+            assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
+            (barrier/'continue-request-local-unavailable').write_text('ready')
+            wait_for_client_barrier('request-queued')
         wait_for_friend_publication('request')
         (barrier/'continue-request-publication').write_text('ready')
         wait_for_client_barrier('resolution-queued')
@@ -431,9 +446,15 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         server_log = root/'var/log/pawtalk/server.log'
         if server_log.is_file():
             recent = server_log.read_text(encoding='utf-8', errors='replace')[-32768:]
-            events = [line.strip()[-220:] for line in recent.splitlines()
-                      if 'DM Relay' in line][-10:]
+            events = [line.strip()[-180:] for line in recent.splitlines()
+                      if 'DM Relay' in line][-6:]
             output += f'; recent Relay events: {events!r}'
+            driver_events = deque(maxlen=8)
+            with server_log.open(encoding='utf-8', errors='replace') as source:
+                for line in source:
+                    if 'DM Relay capacity driver' in line or 'DM Relay managed inactivity' in line:
+                        driver_events.append(line.strip()[-180:])
+            output += f'; Relay driver events: {list(driver_events)!r}'
     assert failure is None and process.returncode == 0 and 'FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS' in output, \
         f'Installed Manager → Relay → two Friends clients failed: {failure!s}; ' + output[-3500:]
     report = next(json.loads(line) for line in output.splitlines()
