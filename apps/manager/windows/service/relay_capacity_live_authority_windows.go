@@ -76,6 +76,20 @@ func windowsRelayCapacityLivePredecessor(records []map[string]any,
 	}
 	mark(45)
 	if !proof.snapshot.matchesStoredCommand(old, proof.snapshot.cRevision, proof.snapshot.cDigest) {
+		// Keep the refusal exact. The numeric field position identifies which
+		// signed C/S component diverged without exposing its value in Host status.
+		for index, field := range windowsRelayCapacityCommandFields {
+			if proof.snapshot.cCommand[field] != old[field] {
+				mark(46 + uint32(index))
+				return nil, nil, 0, false
+			}
+		}
+		for index, field := range []string{"hostAuthorityID", "authorityEpoch", "relayID", "relayGeneration", "policyDigest", "capacityRevision"} {
+			if proof.snapshot.s[field] != windowsRelayCapacityRecordString(old, field) {
+				mark(60 + uint32(index))
+				return nil, nil, 0, false
+			}
+		}
 		return nil, nil, 0, false
 	}
 	mark(5)

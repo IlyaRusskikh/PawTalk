@@ -28,6 +28,8 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51149025033](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51149025033) passed the selected non-Windows-2025 jobs. The installed Windows 2025 scenario passed the managed restart and second OPEN but stopped before Client admission: Host no longer reported a pinned native process, and 90 read-only operator-status attempts received no response. This run therefore did not exercise the new first-contact barrier. The next candidate captures bounded Server events and the service PID at this failure, while retaining the refusal to assign an operator without live Host evidence.
 
+[CI 51153845518](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51153845518) passed the selected jobs outside Windows 2025. The installed scenario reached both Client admissions and C18 OPEN_CONFIRMED, then closed before first-contact submission. Host still pinned the live Server, but its signed C/S snapshot did not match the confirmed OPEN predecessor (`liveAuthorityDetail=115`); the Relay returned HTTP 503. The next candidate reports only the index of the divergent signed field, preserving the refusal and excluding field values. Managed friendship and message delivery remain unverified.
+
 ## Next large blocks
 
 Installed verification confirmed the F→P3/C6 transition. The next milestone is one end-to-end scenario with two installed Friends clients on this managed Relay, including failure and recovery.
