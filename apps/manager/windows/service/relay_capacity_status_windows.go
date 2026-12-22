@@ -237,21 +237,29 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		owner.communityCurrent.Load() == nativeActive && nativeActive.live()
 	nativeOpenConfirmed := false
 	nativeCommandPhase := ""
+	var nativeCommandReadStage uint32
 	if nativePinned {
+		nativeCommandReadStage = 1
 		user, userErr := windows.GetCurrentProcessToken().GetTokenUser()
 		if userErr == nil && user.User.Sid != nil && user.User.Sid.IsValid() {
+			nativeCommandReadStage = 2
 			readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			lease, lockErr := acquireWindowsRelayHostOperationLock(readCtx, owner.root)
 			if lockErr == nil {
+				nativeCommandReadStage = 3
 				if _, statErr := os.Lstat(filepath.Join(lease.control, windowsRelayCapacityCommandRoot)); statErr == nil {
+					nativeCommandReadStage = 4
 					identity, identityErr := openWindowsRelayCapacityHostIdentity(lease.control,
 						nativeActive.plan.binding.Project, user.User.Sid)
 					if identityErr == nil {
+						nativeCommandReadStage = 5
 						journal, journalErr := openWindowsRelayCapacityCommandJournal(lease.control,
 							identity, user.User.Sid)
 						if journalErr == nil {
+							nativeCommandReadStage = 6
 							records, readErr := journal.readLocked()
 							if readErr == nil && len(records) != 0 {
+								nativeCommandReadStage = 7
 								nativeCommandPhase = windowsRelayCapacityRecordString(records[len(records)-1], "phase")
 								nativeOpenConfirmed = nativeCommandPhase == "OPEN_CONFIRMED"
 							}
@@ -281,36 +289,38 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		pinStage = owner.communityPinStage.Load()
 	}
 	body, _ := json.Marshal(struct {
-		Reason                string `json:"reason"`
-		LastFailure           string `json:"lastFailure,omitempty"`
-		QuiesceFailure        string `json:"quiesceFailure,omitempty"`
-		QuiesceMarkerStage    uint32 `json:"quiesceMarkerStage,omitempty"`
-		ContinueProofStage    uint32 `json:"continueProofStage,omitempty"`
-		SelectFailure         string `json:"selectFailure,omitempty"`
-		PrepareStage          uint32 `json:"prepareStage,omitempty"`
-		PrepareFailed         uint32 `json:"prepareFailed,omitempty"`
-		FirstPolicyStage      uint32 `json:"firstPolicyStage,omitempty"`
-		FirstPolicyFailed     uint32 `json:"firstPolicyFailed,omitempty"`
-		SuccessorPolicyStage  uint32 `json:"successorPolicyStage,omitempty"`
-		SuccessorPolicyFailed uint32 `json:"successorPolicyFailed,omitempty"`
-		SuccessorOpenStage    uint32 `json:"successorOpenStage,omitempty"`
-		SuccessorOpenFailed   uint32 `json:"successorOpenFailed,omitempty"`
-		LiveAuthorityStage    uint32 `json:"liveAuthorityStage,omitempty"`
-		PlanRouteFailure      string `json:"planRouteFailure,omitempty"`
-		PlanRouteStage        uint32 `json:"planRouteStage,omitempty"`
-		ResourceRouteStage    uint32 `json:"resourceRouteStage,omitempty"`
-		DenyTransitionStage   uint32 `json:"denyTransitionStage,omitempty"`
-		DenyCapabilityStage   uint32 `json:"denyCapabilityStage,omitempty"`
-		NativeProcessPinned   bool   `json:"nativeProcessPinned"`
-		NativeBootstrapIssued bool   `json:"nativeBootstrapIssued"`
-		NativePinned          bool   `json:"nativePinned"`
-		NativeOpenConfirmed   bool   `json:"nativeOpenConfirmed"`
-		NativeCommandPhase    string `json:"nativeCommandPhase,omitempty"`
-		NativeStatusStage     uint32 `json:"nativeStatusStage,omitempty"`
-		NativeOfferStage      uint32 `json:"nativeOfferStage,omitempty"`
-		SchemaPhase           string `json:"schemaPhase,omitempty"`
-		PinStage              uint32 `json:"pinStage"`
-		ReadyRecoveryStage    uint32 `json:"readyRecoveryStage,omitempty"`
+		Reason                 string `json:"reason"`
+		LastFailure            string `json:"lastFailure,omitempty"`
+		QuiesceFailure         string `json:"quiesceFailure,omitempty"`
+		QuiesceMarkerStage     uint32 `json:"quiesceMarkerStage,omitempty"`
+		ContinueProofStage     uint32 `json:"continueProofStage,omitempty"`
+		SelectFailure          string `json:"selectFailure,omitempty"`
+		PrepareStage           uint32 `json:"prepareStage,omitempty"`
+		PrepareFailed          uint32 `json:"prepareFailed,omitempty"`
+		FirstPolicyStage       uint32 `json:"firstPolicyStage,omitempty"`
+		FirstPolicyFailed      uint32 `json:"firstPolicyFailed,omitempty"`
+		SuccessorPolicyStage   uint32 `json:"successorPolicyStage,omitempty"`
+		SuccessorPolicyFailed  uint32 `json:"successorPolicyFailed,omitempty"`
+		SuccessorOpenStage     uint32 `json:"successorOpenStage,omitempty"`
+		SuccessorOpenFailed    uint32 `json:"successorOpenFailed,omitempty"`
+		OpenConfirmStage       uint32 `json:"openConfirmStage,omitempty"`
+		LiveAuthorityStage     uint32 `json:"liveAuthorityStage,omitempty"`
+		PlanRouteFailure       string `json:"planRouteFailure,omitempty"`
+		PlanRouteStage         uint32 `json:"planRouteStage,omitempty"`
+		ResourceRouteStage     uint32 `json:"resourceRouteStage,omitempty"`
+		DenyTransitionStage    uint32 `json:"denyTransitionStage,omitempty"`
+		DenyCapabilityStage    uint32 `json:"denyCapabilityStage,omitempty"`
+		NativeProcessPinned    bool   `json:"nativeProcessPinned"`
+		NativeBootstrapIssued  bool   `json:"nativeBootstrapIssued"`
+		NativePinned           bool   `json:"nativePinned"`
+		NativeOpenConfirmed    bool   `json:"nativeOpenConfirmed"`
+		NativeCommandPhase     string `json:"nativeCommandPhase,omitempty"`
+		NativeCommandReadStage uint32 `json:"nativeCommandReadStage,omitempty"`
+		NativeStatusStage      uint32 `json:"nativeStatusStage,omitempty"`
+		NativeOfferStage       uint32 `json:"nativeOfferStage,omitempty"`
+		SchemaPhase            string `json:"schemaPhase,omitempty"`
+		PinStage               uint32 `json:"pinStage"`
+		ReadyRecoveryStage     uint32 `json:"readyRecoveryStage,omitempty"`
 	}{status, lastFailure, windowsRelayCapacityQuiesceReason(owner.capacityQuiesceFailed.Load()),
 		owner.capacityMarkerStage.Load(),
 		owner.capacityContinueProof.Load(),
@@ -323,13 +333,14 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		owner.capacitySuccessorPolicyFailed.Load(),
 		owner.capacitySuccessorOpenStage.Load(),
 		owner.capacitySuccessorOpenFailed.Load(),
+		owner.capacityOpenConfirmStage.Load(),
 		owner.capacityLiveAuthorityStage.Load(),
 		planRouteFailure,
 		planRouteStage,
 		resourceRouteStage,
 		denyTransitionStage,
 		denyCapabilityStage,
-		nativeProcessPinned, nativeBootstrapIssued, nativePinned, nativeOpenConfirmed, nativeCommandPhase, owner.nativeStatusStage.Load(), owner.nativeOfferStage.Load(), schemaPhase, pinStage,
+		nativeProcessPinned, nativeBootstrapIssued, nativePinned, nativeOpenConfirmed, nativeCommandPhase, nativeCommandReadStage, owner.nativeStatusStage.Load(), owner.nativeOfferStage.Load(), schemaPhase, pinStage,
 		owner.readyRecoveryStage.Load()})
 	return body
 }

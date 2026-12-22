@@ -861,7 +861,8 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
         if confirmation.returncode == 0:
             state = json.loads(confirmation.stdout)
             last_confirmation = {key: state.get(key) for key in ('nativePinned',
-                'nativeCommandPhase', 'nativeOpenConfirmed', 'denyCapabilityStage')}
+                'nativeCommandPhase', 'nativeCommandReadStage', 'nativeOpenConfirmed',
+                'openConfirmStage', 'denyCapabilityStage')}
             if state.get('nativeOpenConfirmed') is True:
                 open_confirmed = True
                 break

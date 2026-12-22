@@ -684,6 +684,9 @@ func (owner *windowsRelayResidentOwner) beginSuccessorCapacityOpenNative(ctx con
 func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeSuccessorOpenConfirm(ctx context.Context,
 	active *windowsRelayPinnedCommunitySession, raw []byte, live func() bool,
 	hostOwner *windows.SID, artifactSHA string) ([]byte, error) {
+	if owner != nil {
+		owner.capacityOpenConfirmStage.Store(1)
+	}
 	if owner == nil || active == nil || active.session == nil || ctx == nil || ctx.Err() != nil ||
 		live == nil || !live() || hostOwner == nil || !hostOwner.IsValid() ||
 		len(raw) > windowsRelayFrameLimit || rejectDuplicateJSON(raw) != nil {
@@ -707,6 +710,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeSuccessorOpenCon
 		return nil, errWindowsRelayCapacityOpenConfirm
 	}
 	capacityRevision := commandRevision / 2
+	owner.capacityOpenConfirmStage.Store(2)
 	session := active.session
 	session.mu.Lock()
 	runtime, binding, secret := session.runtimeID, session.binding, session.secret
@@ -734,6 +738,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeSuccessorOpenCon
 	if snapshot == nil || snapshot.cRevision != req.CommandRevision || snapshot.cDigest != req.CommandDigest {
 		return nil, errWindowsRelayCapacityOpenConfirm
 	}
+	owner.capacityOpenConfirmStage.Store(3)
 	epoch, err := windowsRelayCapacityPinnedProcessEpoch(active)
 	if err != nil {
 		return nil, errWindowsRelayCapacityOpenConfirm
@@ -742,6 +747,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeSuccessorOpenCon
 	if err != nil {
 		return nil, errWindowsRelayCapacityOpenConfirm
 	}
+	owner.capacityOpenConfirmStage.Store(4)
 	defer lease.close()
 	if artifactSHA != windowsRelayInstalledArtifactDigest(active.plan.imageSHA256) {
 		return nil, errWindowsRelayCapacityOpenConfirm
@@ -781,6 +787,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeSuccessorOpenCon
 	if err != nil || len(records) < 9 {
 		return nil, errWindowsRelayCapacityOpenConfirm
 	}
+	owner.capacityOpenConfirmStage.Store(5)
 	last := records[len(records)-1]
 	phase := windowsRelayCapacityRecordString(last, "phase")
 	command, ok := last["command"].(map[string]any)
@@ -841,6 +848,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeSuccessorOpenCon
 	default:
 		return nil, errWindowsRelayCapacityOpenConfirm
 	}
+	owner.capacityOpenConfirmStage.Store(6)
 	policies, err := policy.read("policy")
 	if err != nil || len(policies) != int(capacityRevision) {
 		return nil, errWindowsRelayCapacityOpenConfirm
@@ -896,6 +904,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeSuccessorOpenCon
 	if !stillCurrent() {
 		return nil, errWindowsRelayCapacityOpenConfirm
 	}
+	owner.capacityOpenConfirmStage.Store(7)
 	if phase == "OPEN_INTENT" {
 		if _, err = journal.appendLocked(lease, "OPEN_CONFIRMED", command,
 			req.CommandRevision, req.CommandDigest,
@@ -914,6 +923,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeSuccessorOpenCon
 		windowsRelayCapacityRecordString(last, "serverImageSHA256") != epoch["serverImageSHA256"] {
 		return nil, errWindowsRelayCapacityOpenConfirm
 	}
+	owner.capacityOpenConfirmStage.Store(8)
 	response := windowsRelayCapacityOpenConfirmResponse{Operation: "capacity-open-confirm-result",
 		Nonce: req.Nonce, ObservationNonce: req.ObservationNonce, RuntimeInstanceID: runtime,
 		CommandDigest: req.CommandDigest, Phase: "OPEN_CONFIRMED"}
