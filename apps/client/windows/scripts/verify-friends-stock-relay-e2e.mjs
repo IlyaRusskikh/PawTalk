@@ -540,7 +540,21 @@ try {
   assert.ok(selected, `new Relay route absent from installed own invites: ${JSON.stringify(routes)}`);
   const listed = await receiver.call('listFriendsOwnInvites', selected.token, null);
   assert.equal(listed.status, 'ready');
-  const ownInvite = await receiver.call('issueFriendsOwnInvite', selected.token);
+  let ownInvite = await receiver.call('issueFriendsOwnInvite', selected.token);
+  // A managed Host may close the prior OPEN after an independent authority
+  // advance. This observation is before the code-issue request is handed off:
+  // no remote outcome needs guessing, and the protected local reservation was
+  // removed by the ordinary Client. Let the Host prove a newer OPEN first.
+  if (managed && ownInvite.status === 'unavailable' &&
+      receiver.stderr.match(/FRIENDS_STOCK_QA_OWN_INVITE[^\r\n]*/gu)?.at(-1) ===
+        'FRIENDS_STOCK_QA_OWN_INVITE mailbox-open DM_RELAY_MAILBOX_PROTOCOL') {
+    writeFileSync(path.join(input.barrierDir, 'friend-code-prehandoff-rejected'), 'mailbox-open', { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'continue-friend-code-prehandoff')), Boolean,
+      'managed Relay reopen before friend code retry', 120_000);
+    const refreshed = await receiver.call('listFriendsOwnInvites', selected.token, null);
+    assert.equal(refreshed.status, 'ready', 'own invite list after pre-handoff rejection');
+    ownInvite = await receiver.call('issueFriendsOwnInvite', selected.token);
+  }
   assert.equal(ownInvite.status, 'issued', `own invite issue: ${JSON.stringify(ownInvite)}; ` +
     `QA phase: ${receiver.stderr.match(/FRIENDS_STOCK_QA_OWN_INVITE[^\r\n]*/gu)?.at(-1) ?? 'not recorded'}`);
   assert.ok(ownInvite.cardText && ownInvite.friendCode);

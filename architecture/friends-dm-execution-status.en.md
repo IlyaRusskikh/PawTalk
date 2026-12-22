@@ -20,6 +20,8 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51125959427](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51125959427) redeemed both installed Client invitations. After the second admission the Host performed an additional verified policy transition: the current command was C20 OPEN, with matching snapshot head and public capabilities, while the QA barrier demanded exactly C18 and timed out. The next candidate requires a current verified even OPEN at least two revisions after each Client mutation and carries its observed revision into subsequent checks. Route selection, friendship and message delivery were not reached in this run.
 
+[CI 51131852366](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51131852366) passed the selected Linux, infrastructure, Windows Server, and Windows 2022 Manager checks. The Windows 2025 installed scenario redeemed both Client invitations and reached own friend-code issuance. Its mailbox open failed before any issue request was handed off; at that instant the Host reported C16 OPEN_CONFIRMED but a differing live authority head, and the Relay had closed. The next candidate permits one QA-only retry after a newer verified OPEN, only for this exact pre-handoff failure. It also distinguishes an invalid, incomplete, or unexpected Host policy revision in local diagnostics. Friendship and delivery remain unverified.
+
 ## Next large blocks
 
 Installed verification confirmed the F→P3/C6 transition. The next milestone is one end-to-end scenario with two installed Friends clients on this managed Relay, including failure and recovery.

@@ -383,7 +383,16 @@ func (owner *windowsRelayResidentOwner) commitLiveAuthorityCapacityPolicyNative(
 	var planned map[string]any
 	if phase == "OPEN_CONFIRMED" {
 		state, revision, stateErr := policy.storageState()
-		if stateErr != nil || state != "READY" || revision != previousRevision {
+		if stateErr != nil {
+			detail = 110
+			return nil, denied
+		}
+		if state != "READY" {
+			detail = 111
+			return nil, denied
+		}
+		if revision != previousRevision {
+			detail = 112
 			return nil, denied
 		}
 		detail = 12

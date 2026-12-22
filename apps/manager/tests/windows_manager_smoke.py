@@ -341,7 +341,16 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                                                              community_status, command, database,
                                                              minimum_revision=expected_revision+2)
                 (barrier/f'continue-roster-{index}').write_text('ready')
-        wait_for_client_barrier('friend-code-committed')
+        marker = wait_for_client_barrier('friend-code-committed', 'friend-code-prehandoff-rejected')
+        if marker.name == 'friend-code-prehandoff-rejected':
+            assert marker.read_text() == 'mailbox-open', 'Unexpected friend code retry reason'
+            expected_revision = await_managed_relay_open('pre-handoff friend code rejection', None,
+                                                         community_status, command, database,
+                                                         minimum_revision=expected_revision+2)
+            readiness = run_client('relay-health', cutoverDigest=cutover_digest)
+            assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
+            (barrier/'continue-friend-code-prehandoff').write_text('ready')
+            wait_for_client_barrier('friend-code-committed')
         expected_revision = await_managed_relay_open('installed Friends code', None,
                                                      community_status, command, database,
                                                      minimum_revision=expected_revision+2)
