@@ -272,6 +272,12 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                item['relayInvitation']['generationId'] == generation for item in admissions)
     assert admissions[0]['relayInvitation']['origin'] == admissions[1]['relayInvitation']['origin']
     assert admissions[0]['relayInvitation']['tlsFingerprint'] == admissions[1]['relayInvitation']['tlsFingerprint']
+    # OPEN and capabilities are not intake readiness. The new owner starts
+    # constrained until its independent pressure monitor has qualified.
+    assert community_status('/api/dm/v1/capabilities', '11.254.255.253') == 200, \
+        'Published Relay address is not reachable on the disposable alias'
+    readiness = run_client('relay-health', cutoverDigest=cutover_digest)
+    assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
     invitations = [item['invitation'] for item in admissions]
     delivery = repository/'apps/client/windows/scripts/verify-friends-stock-relay-e2e.mjs'
     payload = {'managed': True, 'installed': str(installed), 'profiles': list(map(str, profiles)),
@@ -595,8 +601,8 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     assert new_pid > 0 and new_pid != old_pid, 'Old SCM Server process was not replaced'
     controller.runtime.healthy(installed, controller.config(), installed['identity'])
     context = ssl._create_unverified_context()
-    def community_status(path):
-        with closing(http.client.HTTPSConnection('127.0.0.1', int(controller.config()['PAWTALK_PORT']),
+    def community_status(path, host='127.0.0.1'):
+        with closing(http.client.HTTPSConnection(host, int(controller.config()['PAWTALK_PORT']),
                                                 context=context, timeout=10)) as connection:
             connection.request('GET', path)
             response = connection.getresponse(); response.read()

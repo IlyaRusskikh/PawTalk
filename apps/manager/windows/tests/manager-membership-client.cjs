@@ -13,9 +13,9 @@ app.whenReady().then(async()=>{
   await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,JSON.stringify(result),{mode:0o600});
   app.exit(0);return;
  }
- if(input.mode==='relay-invite'){
+ if(input.mode==='relay-invite'||input.mode==='relay-health'){
   assert.match(input.cutoverDigest,/^[a-f0-9]{64}$/);
-  assert.match(input.targetProfileId,/^[a-f0-9]{64}$/);
+  if(input.mode==='relay-invite')assert.match(input.targetProfileId,/^[a-f0-9]{64}$/);
   const record=(await client.registry())[0];assert.ok(record,'native client lost its protected membership');
   const connection=await client.openStoredProtectedRuntime(record.serverId);
   assert.equal(connection.cutoverDigest,input.cutoverDigest);
@@ -43,6 +43,10 @@ app.whenReady().then(async()=>{
    await new Promise(resolve=>setTimeout(resolve,500));
   }
   assert.ok(intakeReady,`Managed Relay invitation intake did not become ready: ${lastPressure}`);
+  if(input.mode==='relay-health'){
+   await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,JSON.stringify({status:'ready',pressure:lastPressure}),{mode:0o600});
+   console.log('PASS native OS-protected API 3 Client: relay-health');app.exit(0);return;
+  }
   const list=await call('invites.list');
   const preview=await call('invites.preview',{pageId:list.pageId,kind:'create',profileId:input.targetProfileId,
    expiresAtMs:Date.now()+5*60_000,grantExpiresAtMs:Date.now()+30*60_000});
