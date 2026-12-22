@@ -220,7 +220,9 @@ func (l *relayLifecycleHTTP) openManagedQualified(ctx context.Context, runtime *
 	}
 	l.mu.Lock()
 	if !l.managed || l.managedDraining || revision < l.managedRevision ||
-		revision == l.managedRevision && (l.managedAction != "OPEN" || l.managedOperation != operation || l.managedCommandDigest != commandDigest) ||
+		revision == l.managedRevision &&
+			((l.managedAction != "OPEN" && l.managedAction != "REFRESH") ||
+				l.managedOperation != operation || l.managedCommandDigest != commandDigest) ||
 		revision > l.managedRevision && !l.managedClosed {
 		l.mu.Unlock()
 		return errRelayHostObservationDenied
@@ -338,6 +340,31 @@ func (l *relayLifecycleHTTP) drain(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// A transient Host policy or observation refresh closes the Relay without
+// retiring the exact confirmed command. Reopening still requires a fresh Host
+// proof, matching local F/S/C and the same process-bound command.
+func (l *relayLifecycleHTTP) pauseManagedForHostRefresh(ctx context.Context) error {
+	l.mu.Lock()
+	action := l.managedAction
+	l.mu.Unlock()
+	if action != "OPEN" && action != "REFRESH" && action != "DRAIN" {
+		return errRelayHostObservationDenied
+	}
+	if err := l.drain(ctx); err != nil {
+		return err
+	}
+	if action == "DRAIN" {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.managed || l.active != nil || l.managedDraining || l.managedAction != "CLOSED" {
+		return errRelayHostObservationDenied
+	}
+	l.managedAction = "REFRESH"
+	return nil
 }
 
 func waitRelayPreparation(ctx context.Context, done <-chan struct{}) error {

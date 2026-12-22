@@ -293,7 +293,8 @@ func (driver *relayCapacityManagedDriver) retainOpen(ctx context.Context, comman
 		closed := driver.lifecycle.active == nil && driver.lifecycle.managedClosed &&
 			!driver.lifecycle.managedDraining &&
 			(driver.lifecycle.managedRevision == command.revision-1 && driver.lifecycle.managedAction == "DRAIN" ||
-				driver.lifecycle.managedRevision == command.revision && driver.lifecycle.managedAction == "OPEN")
+				driver.lifecycle.managedRevision == command.revision &&
+					(driver.lifecycle.managedAction == "OPEN" || driver.lifecycle.managedAction == "REFRESH"))
 		driver.lifecycle.mu.Unlock()
 		if closed {
 			return errRelayCapacityFirstConfirmationPending
@@ -328,7 +329,7 @@ func (driver *relayCapacityManagedDriver) retainOpen(ctx context.Context, comman
 				confirmedTransition && driver.lifecycle.managedRevision == command.revision-1 &&
 					driver.lifecycle.managedAction == "DRAIN" ||
 				driver.lifecycle.managedRevision == command.revision &&
-					driver.lifecycle.managedAction == "OPEN" &&
+					(driver.lifecycle.managedAction == "OPEN" || driver.lifecycle.managedAction == "REFRESH") &&
 					driver.lifecycle.managedOperation == relayCapacityString(command.record, "operationID") &&
 					driver.lifecycle.managedCommandDigest == command.digest)
 		driver.lifecycle.mu.Unlock()
@@ -479,5 +480,5 @@ func (driver *relayCapacityManagedDriver) waitForLiveAuthoritySuccessor(ctx cont
 			return false
 		}
 	}
-	return driver.lifecycle.drain(ctx) == nil
+	return driver.lifecycle.pauseManagedForHostRefresh(ctx) == nil
 }

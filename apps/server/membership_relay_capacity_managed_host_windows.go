@@ -47,15 +47,14 @@ func (host *windowsRelayCapacityManagedHost) poll(ctx context.Context) (*relayCa
 	// the signed S/C and broker-budget observation in the managed driver.
 	if err := host.session.verifyOrdinaryDenyPolicy(ctx, host.store); err != nil {
 		if errors.Is(err, errRelayWindowsCapacityBusy) {
-			return nil, nil
+			return nil, fmt.Errorf("HOST_POLICY_BUSY: %w", errRelayCapacityHostRefreshPending)
 		}
 		return nil, fmt.Errorf("HOST_POLICY: %w", errRelayCapacityHostRefreshPending)
 	}
 	if err := host.session.observeCapacity(ctx, host.store); err != nil {
 		if errors.Is(err, errRelayWindowsCapacityBusy) {
 			// A Host write in progress cannot be treated as an idle lease.
-			// Returning no command makes the driver drain and retry closed.
-			return nil, nil
+			return nil, fmt.Errorf("HOST_OBSERVE_BUSY: %w", errRelayCapacityHostRefreshPending)
 		}
 		return nil, fmt.Errorf("HOST_OBSERVE: %w", errRelayCapacityHostRefreshPending)
 	}
