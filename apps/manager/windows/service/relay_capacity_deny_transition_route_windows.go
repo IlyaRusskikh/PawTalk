@@ -89,7 +89,7 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyTransition
 	session.denyTransitionStage.Store(stage + 2)
 	defer lease.close()
 	if !windowsRelayCapacityAllowsFTransitionLocked(lease, request.Project, owner) {
-		if denial := windowsRelayCapacityRestartFTransitionDenialLocked(lease, request, owner); denial != 0 {
+		if denial := windowsRelayCapacityRestartFTransitionDenialLocked(lease, request, session.runtimeID, owner); denial != 0 {
 			session.denyTransitionStage.Store(stage + 20 + denial)
 			return nil, errWindowsRelayCapacityDenyPolicy
 		}

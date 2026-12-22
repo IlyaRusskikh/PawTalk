@@ -158,14 +158,14 @@ func windowsRelayCapacityAllowsFTransitionLocked(lease *windowsRelayHostOperatio
 // journal is RESTART_F_INTENT. Permit only that exact renewal operation;
 // unrelated F mutations must wait for a newly confirmed OPEN.
 func windowsRelayCapacityAllowsRestartFTransitionLocked(lease *windowsRelayHostOperationLease,
-	request windowsRelayDenyTransitionRequest, hostOwner *windows.SID) bool {
-	return windowsRelayCapacityRestartFTransitionDenialLocked(lease, request, hostOwner) == 0
+	request windowsRelayDenyTransitionRequest, runtimeInstanceID string, hostOwner *windows.SID) bool {
+	return windowsRelayCapacityRestartFTransitionDenialLocked(lease, request, runtimeInstanceID, hostOwner) == 0
 }
 
 // Diagnostic codes identify the rejected invariant without logging any Host
 // head, device identity, command, credential or key material.
 func windowsRelayCapacityRestartFTransitionDenialLocked(lease *windowsRelayHostOperationLease,
-	request windowsRelayDenyTransitionRequest, hostOwner *windows.SID) uint32 {
+	request windowsRelayDenyTransitionRequest, runtimeInstanceID string, hostOwner *windows.SID) uint32 {
 	if lease == nil || hostOwner == nil || request.Change != nil ||
 		request.Successor.Revision != request.Predecessor.Revision+1 {
 		return 1
@@ -187,7 +187,10 @@ func windowsRelayCapacityRestartFTransitionDenialLocked(lease *windowsRelayHostO
 	if windowsRelayCapacityRecordString(last, "phase") != "RESTART_F_INTENT" {
 		return 5
 	}
-	if windowsRelayCapacityRecordString(last, "restartRuntimeInstanceID") != request.RuntimeID {
+	// The 64-character runtime instance belongs to the Host command channel. The
+	// signed request's 32-character RuntimeID is the Server binding and was already
+	// checked against session.binding by the wire verifier.
+	if windowsRelayCapacityRecordString(last, "restartRuntimeInstanceID") != runtimeInstanceID {
 		return 6
 	}
 	if windowsRelayCapacityRecordString(last, "restartSourceFRevision") !=

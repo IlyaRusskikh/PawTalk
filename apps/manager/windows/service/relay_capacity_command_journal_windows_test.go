@@ -264,23 +264,26 @@ func TestWindowsRelayCapacityCommandJournalFirstWitnessAndRecovery(t *testing.T)
 	}
 	restartRequest := windowsRelayDenyTransitionRequest{
 		windowsRelayWorkerBinding: windowsRelayWorkerBinding{Project: identity.record.Project,
-			RuntimeID: strings.Repeat("c", 64)},
+			RuntimeID: strings.Repeat("9", 32)},
 		Predecessor: windowsRelayDenyTransitionHead{Revision: 1,
 			Operation: sourceF.operation, Digest: sourceF.digest},
 		Successor: windowsRelayDenyTransitionHead{Revision: 2,
 			Operation: windowsRelayCapacityRecordString(intent, "renewOperationID"),
 			Digest: strings.Repeat("4", 64)},
 	}
-	if !windowsRelayCapacityAllowsRestartFTransitionLocked(lease, restartRequest, owner) {
+	if !windowsRelayCapacityAllowsRestartFTransitionLocked(lease, restartRequest, strings.Repeat("c", 64), owner) {
 		t.Fatal("exact restart F renewal was rejected")
 	}
+	if windowsRelayCapacityAllowsRestartFTransitionLocked(lease, restartRequest, strings.Repeat("b", 64), owner) {
+		t.Fatal("foreign Host runtime instance was accepted")
+	}
 	restartRequest.Successor.Operation = strings.Repeat("a", 64)
-	if windowsRelayCapacityAllowsRestartFTransitionLocked(lease, restartRequest, owner) {
+	if windowsRelayCapacityAllowsRestartFTransitionLocked(lease, restartRequest, strings.Repeat("c", 64), owner) {
 		t.Fatal("unapproved restart F operation was accepted")
 	}
 	restartRequest.Successor.Operation = windowsRelayCapacityRecordString(intent, "renewOperationID")
 	restartRequest.Change = &windowsRelayDenyTransitionChange{}
-	if windowsRelayCapacityAllowsRestartFTransitionLocked(lease, restartRequest, owner) {
+	if windowsRelayCapacityAllowsRestartFTransitionLocked(lease, restartRequest, strings.Repeat("c", 64), owner) {
 		t.Fatal("restart F permit authorized a policy mutation")
 	}
 	newF := windowsRelaySchemaObservation{state: "POPULATED", revision: "2",
@@ -299,7 +302,7 @@ func TestWindowsRelayCapacityCommandJournalFirstWitnessAndRecovery(t *testing.T)
 		t.Fatalf("closed restart chain: %v", err)
 	}
 	restartRequest.Change = nil
-	if windowsRelayCapacityAllowsRestartFTransitionLocked(lease, restartRequest, owner) {
+	if windowsRelayCapacityAllowsRestartFTransitionLocked(lease, restartRequest, strings.Repeat("c", 64), owner) {
 		t.Fatal("retired restart F permit remained usable after closure")
 	}
 	successorDrain := maps.Clone(open)
