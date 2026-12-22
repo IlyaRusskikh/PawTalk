@@ -13,14 +13,46 @@ const (
 	relayMaintenanceInterval = 15 * time.Second
 	relayMaintenanceBatch    = 32
 	relayMaintenanceTimeout  = 4 * time.Second
+	// Every protected activity write advances F and temporarily closes a
+	// managed OPEN. Its durable open coverage marker makes a crash with a
+	// buffered observation conservative, so this batch need not run per tick.
+	relayManagedActivityFlushInterval = time.Hour
 )
 
 // Each configured store gets one bounded sweep per tick. Its cursor lives
 // with the runtime and advances even when a single record cannot be removed.
-func startStandaloneRelayMaintenance(ctx context.Context, mailbox relayDeviceMailbox, interval time.Duration) func() {
+func startStandaloneRelayMaintenance(ctx context.Context, mailbox relayDeviceMailbox, interval time.Duration,
+	managedActivityInterval ...time.Duration) func() {
 	var jobs []func(context.Context) error
 	if mailbox.gate != nil && mailbox.gate.grantActivity != nil {
-		jobs = append(jobs, mailbox.gate.flushGrantActivity)
+		if len(managedActivityInterval) == 1 && managedActivityInterval[0] > 0 {
+			var pendingSince time.Time
+			jobs = append(jobs, func(ctx context.Context) error {
+				buffer := mailbox.gate.grantActivity
+				buffer.mu.Lock()
+				pending := len(buffer.order) != 0
+				buffer.mu.Unlock()
+				if !pending {
+					pendingSince = time.Time{}
+					return nil
+				}
+				now := time.Now()
+				if pendingSince.IsZero() {
+					pendingSince = now
+					return nil
+				}
+				if now.Sub(pendingSince) < managedActivityInterval[0] {
+					return nil
+				}
+				if err := mailbox.gate.flushGrantActivity(ctx); err != nil {
+					return err
+				}
+				pendingSince = now
+				return nil
+			})
+		} else {
+			jobs = append(jobs, mailbox.gate.flushGrantActivity)
+		}
 	}
 	if mailbox.gate != nil && mailbox.gate.grantInactivity != nil {
 		jobs = append(jobs, mailbox.gate.retireInactiveGrants)

@@ -516,7 +516,11 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 	}
 	gate.recordOperation(relayOperationStarted, 1)
 	stopRuntimeStatus := startStandaloneRelayRuntimeStatus(runtimeCtx, mailbox, policy.checkpoint)
-	stopMaintenance := startStandaloneRelayMaintenance(runtimeCtx, mailbox, relayMaintenanceInterval)
+	activityInterval := time.Duration(0)
+	if policy.qualifiedCapacity != nil {
+		activityInterval = relayManagedActivityFlushInterval
+	}
+	stopMaintenance := startStandaloneRelayMaintenance(runtimeCtx, mailbox, relayMaintenanceInterval, activityInterval)
 	handler := newRelayMailboxHTTPHandler(mailbox, policy.maxInFlight).(*relayMailboxHTTPHandler)
 	handler.enrollment = policy.enrollment
 	ready = true

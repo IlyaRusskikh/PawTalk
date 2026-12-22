@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"os"
@@ -16,6 +17,67 @@ import (
 
 	"pawtalk/server/internal/relaypolicy"
 )
+
+func TestManagedRelayMaintenanceBatchesActivityWithoutPerTickAuthorityChurn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	gate := fixture.gate
+	fixture.advance = 0
+	if err := gate.ensureGrantActivitySchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	gate.grantActivity = &relayGrantActivityBuffer{limit: gate.authority.maxRows,
+		pending: make(map[relayGrantActivityKey]relaypolicy.GrantActivity)}
+	profile := strings.Repeat("a", 64)
+	if _, err := gate.change(ctx, strings.Repeat("1", 64), func(ctx context.Context, tx *sql.Tx) error {
+		return relaypolicy.IssueGrant(ctx, tx, fixture.clock,
+			testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4}),
+			relaypolicy.GrantRequest{ID: "managed-activity", ProfileID: profile,
+				Source: relaypolicy.OperatorGrant, ExpiresAt: fixture.clock.Add(24 * time.Hour)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gate.recordGrantActivity(profile, "managed-activity",
+		relaypolicy.GrantActivity{ConnectedMS: fixture.clock.UnixMilli()})
+	stop := startStandaloneRelayMaintenance(ctx, relayDeviceMailbox{gate: gate},
+		5*time.Millisecond, 250*time.Millisecond)
+	defer stop()
+	select {
+	case <-time.After(60 * time.Millisecond):
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	gate.grantActivity.mu.Lock()
+	stillPending := len(gate.grantActivity.pending)
+	gate.grantActivity.mu.Unlock()
+	if stillPending != 1 {
+		t.Fatal("managed Relay flushed accepted activity on the ordinary maintenance tick")
+	}
+	for {
+		gate.grantActivity.mu.Lock()
+		pending := len(gate.grantActivity.pending)
+		gate.grantActivity.mu.Unlock()
+		if pending == 0 {
+			break
+		}
+		select {
+		case <-time.After(10 * time.Millisecond):
+		case <-ctx.Done():
+			t.Fatal("managed Relay did not flush its bounded activity batch")
+		}
+	}
+	if err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		lineage, err := relaypolicy.ReadGrantLineageActivity(ctx, tx, fixture.scope,
+			fixture.clock.UnixMilli(), "managed-activity")
+		if err != nil || len(lineage) != 1 || lineage[0].LatestMS != fixture.clock.UnixMilli() {
+			t.Fatalf("managed activity did not become durable: %+v, %v", lineage, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestStandaloneRelayMaintenanceReleasesExpiredObjectsOnlyWithHostAuthority(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
