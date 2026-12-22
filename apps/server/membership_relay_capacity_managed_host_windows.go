@@ -49,7 +49,7 @@ func (host *windowsRelayCapacityManagedHost) poll(ctx context.Context) (*relayCa
 		if errors.Is(err, errRelayWindowsCapacityBusy) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("HOST_POLICY: %w", errRelayCapacityLifecycle)
+		return nil, fmt.Errorf("HOST_POLICY: %w", errRelayCapacityHostRefreshPending)
 	}
 	if err := host.session.observeCapacity(ctx, host.store); err != nil {
 		if errors.Is(err, errRelayWindowsCapacityBusy) {
@@ -57,7 +57,7 @@ func (host *windowsRelayCapacityManagedHost) poll(ctx context.Context) (*relayCa
 			// Returning no command makes the driver drain and retry closed.
 			return nil, nil
 		}
-		return nil, fmt.Errorf("HOST_OBSERVE: %w", errRelayCapacityLifecycle)
+		return nil, fmt.Errorf("HOST_OBSERVE: %w", errRelayCapacityHostRefreshPending)
 	}
 	command, phase, err := host.session.pollCapacityCommand(ctx)
 	if err != nil {

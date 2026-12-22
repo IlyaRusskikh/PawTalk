@@ -19,6 +19,7 @@ import (
 // qualifies P/H/M/F, aggregate quotas and S/C.
 var errRelayCapacityLifecycle = errors.New("managed Relay capacity lifecycle is not qualified")
 var errRelayCapacityFirstConfirmationPending = errors.New("first Relay capacity confirmation is pending")
+var errRelayCapacityHostRefreshPending = errors.New("managed Relay Host policy refresh is pending")
 
 type relayCapacityManagedHost interface {
 	poll(context.Context) (*relayCapacityCommand, error)
@@ -43,6 +44,7 @@ type relayCapacityManagedDriver struct {
 	ownerForSnapshot           func(relayCapacitySnapshot) (standaloneRelayOwner, error)
 	allowFirstBootstrap        bool // only the exact installed Host composition may select this path
 	allowSuccessorConfirmation bool // Windows later OPEN commands need separate durable Host confirmation
+	allowLiveAuthorityRefresh  bool // exact installed Host session stays closed through a later F advance
 }
 
 func newRelayCapacityManagedDriver(host relayCapacityManagedHost, lifecycle *relayLifecycleHTTP,
@@ -440,7 +442,9 @@ func (driver *relayCapacityManagedDriver) run(ctx context.Context, interval time
 	defer ticker.Stop()
 	for {
 		if err := driver.step(ctx); err != nil && !errors.Is(err, errRelayCapacityFirstConfirmationPending) {
-			return err
+			if !driver.waitForLiveAuthoritySuccessor(ctx, err) {
+				return err
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -448,4 +452,32 @@ func (driver *relayCapacityManagedDriver) run(ctx context.Context, interval time
 		case <-ticker.C:
 		}
 	}
+}
+
+// A protected F mutation can race with the preceding OPEN proof. Keep the
+// exact process-bound Host session alive while the Relay is closed so Manager
+// can observe the new F and publish a separately qualified DRAIN/OPEN pair.
+// Any other failure still tears down the session.
+func (driver *relayCapacityManagedDriver) waitForLiveAuthoritySuccessor(ctx context.Context, cause error) bool {
+	if !driver.allowLiveAuthorityRefresh || ctx.Err() != nil {
+		return false
+	}
+	if !errors.Is(cause, errRelayCapacityHostRefreshPending) {
+		if !errors.Is(cause, errRelayCapacityLifecycle) {
+			return false
+		}
+		currentF, err := driver.readF(ctx)
+		if err != nil || !currentF.valid() {
+			return false
+		}
+		prior, err := driver.store.readRelayCapacityProjection(ctx)
+		if err != nil {
+			return false
+		}
+		command, err := decodeRelayCapacityCommand(prior.command)
+		if err != nil || relayCapacityString(command.record, "hostAuthorityHead") == currentF.Digest {
+			return false
+		}
+	}
+	return driver.lifecycle.drain(ctx) == nil
 }

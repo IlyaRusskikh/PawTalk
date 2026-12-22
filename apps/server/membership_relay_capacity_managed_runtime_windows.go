@@ -86,5 +86,6 @@ func runWindowsRelayCapacityManaged(ctx context.Context, runtime *protectedRunti
 	}
 	driver.allowFirstBootstrap = true
 	driver.allowSuccessorConfirmation = true
+	driver.allowLiveAuthorityRefresh = true
 	return driver.run(ctx, 2*time.Second)
 }

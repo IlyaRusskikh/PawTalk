@@ -24,6 +24,8 @@ type relayCapacityLifecycleTestHost struct {
 	denyGet  bool
 	getCalls int
 	failGet  int
+	failPoll int
+	pollErr  error
 }
 
 func (host *relayCapacityLifecycleTestHost) poll(context.Context) (*relayCapacityCommand, error) {
@@ -32,6 +34,10 @@ func (host *relayCapacityLifecycleTestHost) poll(context.Context) (*relayCapacit
 	}
 	if host.index >= len(host.commands) {
 		return nil, errors.New("Host lost")
+	}
+	if host.pollErr != nil && host.index == host.failPoll {
+		host.index++
+		return nil, host.pollErr
 	}
 	command := host.commands[host.index]
 	host.index++
@@ -408,6 +414,78 @@ func TestRelayCapacityManagedDriverCommunityContinuityAndHostLoss(t *testing.T) 
 	unchanged, err := store.readRelayCapacityProjection(t.Context())
 	if err != nil || unchanged.revision != 4 {
 		t.Fatalf("failed full F check changed durable C: %d, %v", unchanged.revision, err)
+	}
+}
+
+func TestRelayCapacityManagedDriverWaitsClosedForLiveAuthoritySuccessor(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	store := fixture.runtime.store
+	if err := store.createRelayCapacityProjectionTable(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	commandRaw, _ := json.Marshal(map[string]any{
+		"wireVersion": "1", "commandRevision": "2", "operationID": strings.Repeat("3", 64),
+		"desiredState": "OPEN", "hostAuthorityID": strings.Repeat("4", 64),
+		"authorityEpoch": strings.Repeat("5", 64), "hostAuthorityHead": fixture.initial.Digest,
+		"relayID": fixture.scope.RelayID, "relayGeneration": fixture.scope.GenerationID,
+		"capacityRevision": "1", "policyDigest": strings.Repeat("6", 64),
+		"runtimeInstanceID": strings.Repeat("7", 64), "sessionNonce": strings.Repeat("8", 64),
+	})
+	command, err := decodeRelayCapacityCommand(commandRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectionRaw, _ := json.Marshal(map[string]any{
+		"schemaVersion": "1", "hostAuthorityID": command.record["hostAuthorityID"],
+		"authorityEpoch": command.record["authorityEpoch"], "relayID": fixture.scope.RelayID,
+		"relayGeneration": fixture.scope.GenerationID, "capacityRevision": "1",
+		"policyDigest": command.record["policyDigest"], "capacityHeadDigest": strings.Repeat("a", 64),
+	})
+	if err := store.commitRelayCapacityProjection(t.Context(), projectionRaw, commandRaw, nil); err != nil {
+		t.Fatal(err)
+	}
+	host := &relayCapacityLifecycleTestHost{commands: []*relayCapacityCommand{command, command, command, command},
+		failPoll: 1, pollErr: errRelayCapacityHostRefreshPending,
+		proof: map[string]any{
+			"hostAuthorityID": command.record["hostAuthorityID"],
+			"authorityEpoch":  command.record["authorityEpoch"], "relayID": fixture.scope.RelayID,
+			"relayGeneration": fixture.scope.GenerationID, "capacityRevision": "1",
+			"policyDigest": command.record["policyDigest"], "capacityHeadDigest": strings.Repeat("a", 64),
+			"limits": map[string]any{"maxProfiles": "50", "maxConnections": "25",
+				"maxAttachmentBytes": "2000000000", "maxQueuedBytes": "128000000", "messageTTLMs": "1209600000"},
+		}}
+	lifecycle := newManagedRelayLifecycleHTTP(http.NotFoundHandler())
+	currentF := fixture.initial
+	driver := &relayCapacityManagedDriver{host: host, lifecycle: lifecycle, runtime: fixture.runtime,
+		store: store, scope: fixture.scope, clock: time.Now, allowFirstBootstrap: true,
+		allowLiveAuthorityRefresh: true,
+		readF:                     func(context.Context) (relayHostAuthorityHead, error) { return currentF, nil },
+		qualify: func(context.Context, *relayCapacityCommand, *relayCapacityProofContent, relayHostAuthorityHead) error {
+			return nil
+		},
+		ownerForSnapshot: func(relayCapacitySnapshot) (standaloneRelayOwner, error) {
+			return func(_ context.Context, writer *membershipStore, _ string) (*relayMailboxHTTPHandler, func(), error) {
+				return newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: fixture.gate}, 1).(*relayMailboxHTTPHandler),
+					func() {}, nil
+			}, nil
+		},
+	}
+	if err := driver.step(t.Context()); err != nil || lifecycle.active == nil {
+		t.Fatalf("initial confirmed OPEN failed: %v", err)
+	}
+	host.before = func(index int) {
+		if index == 2 {
+			if lifecycle.active != nil || !lifecycle.managedClosed {
+				t.Error("Host policy refresh did not close the old Relay")
+			}
+			currentF.Digest = strings.Repeat("9", 64)
+		}
+		if index == 3 && (lifecycle.active != nil || !lifecycle.managedClosed) {
+			t.Error("old Relay remained open after F advance")
+		}
+	}
+	if err := driver.run(t.Context(), time.Millisecond); err == nil || err.Error() != "Host lost" || host.index != 4 {
+		t.Fatalf("driver abandoned pinned session before successor C: error %v, polls %d", err, host.index)
 	}
 }
 
