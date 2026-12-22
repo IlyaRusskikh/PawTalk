@@ -247,7 +247,9 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 			lease, lockErr := acquireWindowsRelayHostOperationLock(readCtx, owner.root)
 			if lockErr == nil {
 				nativeCommandReadStage = 3
-				if _, statErr := os.Lstat(filepath.Join(lease.control, windowsRelayCapacityCommandRoot)); statErr == nil {
+				commandRoot, valid := windowsRelayCapacityProtectedRoot(lease.control,
+					windowsRelayCapacityCommandRoot)
+				if valid && commandRoot != "" {
 					nativeCommandReadStage = 4
 					identity, identityErr := openWindowsRelayCapacityHostIdentity(lease.control,
 						nativeActive.plan.binding.Project, user.User.Sid)
