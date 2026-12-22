@@ -245,10 +245,20 @@ test('signed DNS routes are proposals until the exact selected candidate is expl
   assert.equal(f.changes(), 2);
 });
 
-test('identity-only cards, raw endpoints, literal IP routes and unauthorized frames cannot stage a route choice', async t => {
+test('signed public IP routes can be selected with an exact confirmation', async t => {
   const f = fixture(t);
-  for (const text of [card(f.issuer, [], 'identity-only'), card(f.issuer, [firstRoute], 'identity-only'),
-    card(f.issuer, [{ ...firstRoute, origin: 'https://8.8.8.8' }])]) {
+  const route = { ...firstRoute, origin: 'https://8.8.8.8' };
+  const preview = await f.preview(card(f.issuer, [route]));
+  assert.equal(preview.status, 'ready');
+  assert.deepEqual(preview.choices.map(choice => choice.route), [route]);
+  assert.equal((await f.choices.read(f.scope)).route, null);
+  assert.deepEqual(await f.apply(preview.choices[0].token), { status: 'selected' });
+  assert.deepEqual(f.show.mock.calls[0].arguments, [{ operation: 'select', peerProfileId: f.issuer.profileId, route }]);
+});
+
+test('identity-only cards, raw endpoints and unauthorized frames cannot stage a route choice', async t => {
+  const f = fixture(t);
+  for (const text of [card(f.issuer, [], 'identity-only'), card(f.issuer, [firstRoute], 'identity-only')]) {
     assert.deepEqual(await f.preview(text), { status: 'none' });
   }
   for (const text of [firstRoute.origin, '{"route":"https://relay.pawtalk.net"}', firstRoute]) {

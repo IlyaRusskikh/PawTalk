@@ -237,7 +237,11 @@ function registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForegrou
       if (card.status !== 'verified-card') return { status: card.status };
       const { profileId: peerProfileId, profileRoot: peerRoot, routes, purpose } = card.identity;
       if (purpose !== 'friend-request') return { status: 'none' };
-      const candidates = routes.filter(route => isId(route.generationId) && parseAutomaticRelayOrigin(route.origin).family === 0);
+      const candidates = routes.filter(route => {
+        if (!isId(route.generationId)) return false;
+        parseAutomaticRelayOrigin(route.origin);
+        return true;
+      });
       if (candidates.length === 0) return { status: 'none' };
       return withSelectionAccess(async scope => {
         if (scope.profileId === peerProfileId || !await canChoose(scope, peerProfileId, peerRoot)) return { status: 'unavailable' };
