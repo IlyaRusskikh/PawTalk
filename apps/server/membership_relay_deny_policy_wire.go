@@ -27,6 +27,7 @@ const (
 )
 
 var errRelayDenyPolicyWire = errors.New("unverified local Relay deny policy exchange")
+var errRelayDenyPolicyTransport = errors.New("local Relay deny policy transport unavailable")
 
 // The transport requires an authenticated local Manager peer and owns framing
 // and cancellation. The same payload fits both Host transports and the reset

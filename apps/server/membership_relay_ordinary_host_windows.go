@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -135,8 +136,11 @@ func (session *relayWindowsOrdinaryAuthoritySession) exchangeDenyPolicy(ctx cont
 		return nil, errRelayDenyPolicyWire
 	}
 	reply, err := session.client.exchangeFrame(ctx, request)
+	if errors.Is(err, errRelayWindowsCapacityWire) {
+		return nil, fmt.Errorf("%w: %w", errRelayDenyPolicyTransport, err)
+	}
 	if err == nil && bytes.Equal(reply, []byte(`{"operation":"capacity-busy"}`)) {
-		return nil, errRelayWindowsCapacityBusy
+		return nil, fmt.Errorf("%w: %w", errRelayDenyPolicyTransport, errRelayWindowsCapacityBusy)
 	}
 	return reply, err
 }

@@ -137,8 +137,14 @@ func (gate *relayAuthorityGate) observeCurrent(ctx context.Context) (relayHostAu
 	} else {
 		capability, queryErr := queryRelayDenyPolicyCapability(ctx, gate.runtime.hostBinding(gate.project), head,
 			gate.secret, gate.clock, gate.denyPolicy)
-		if queryErr != nil || !capability.Available || capability.PolicyDigest != localPolicyDigest {
-			return head, observation, errRelayDenyPolicyWire
+		if queryErr != nil {
+			return head, observation, fmt.Errorf("deny capability query: %w: %w", errRelayDenyPolicyWire, queryErr)
+		}
+		if !capability.Available {
+			return head, observation, fmt.Errorf("deny capability unavailable: %w", errRelayDenyPolicyWire)
+		}
+		if capability.PolicyDigest != localPolicyDigest {
+			return head, observation, fmt.Errorf("deny capability policy mismatch: %w", errRelayDenyPolicyWire)
 		}
 		observation = capability.observation
 		err = gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -148,7 +154,7 @@ func (gate *relayAuthorityGate) observeCurrent(ctx context.Context) (relayHostAu
 			}
 			_, digest, checkErr := readRelayDenyPolicyRows(ctx, tx, gate.authority.maxRows)
 			if checkErr != nil || digest != localPolicyDigest {
-				return errRelayDenyPolicyWire
+				return fmt.Errorf("deny capability local recheck: %w", errRelayDenyPolicyWire)
 			}
 			return nil
 		})

@@ -501,7 +501,7 @@ func (driver *relayCapacityManagedDriver) waitForLiveAuthoritySuccessor(ctx cont
 	if !driver.allowLiveAuthorityRefresh || ctx.Err() != nil {
 		return false
 	}
-	if !errors.Is(cause, errRelayCapacityHostRefreshPending) {
+	if !errors.Is(cause, errRelayCapacityHostRefreshPending) && !errors.Is(cause, errRelayDenyPolicyTransport) {
 		if !errors.Is(cause, errRelayCapacityLifecycle) {
 			return false
 		}

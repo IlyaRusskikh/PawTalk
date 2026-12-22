@@ -473,6 +473,13 @@ func TestRelayCapacityManagedDriverWaitsClosedForLiveAuthoritySuccessor(t *testi
 	if err := driver.step(t.Context()); err != nil || lifecycle.active == nil {
 		t.Fatalf("initial confirmed OPEN failed: %v", err)
 	}
+	if driver.waitForLiveAuthoritySuccessor(t.Context(), errRelayDenyPolicyWire) {
+		t.Fatal("unverified deny policy mismatch must not be retried as a transport loss")
+	}
+	if !driver.waitForLiveAuthoritySuccessor(t.Context(), errors.Join(errRelayDenyPolicyWire, errRelayDenyPolicyTransport)) ||
+		lifecycle.active != nil || lifecycle.managedAction != "REFRESH" {
+		t.Fatal("temporary deny policy transport loss did not close the Relay for fresh Host proof")
+	}
 	if !driver.waitForLiveAuthoritySuccessor(t.Context(), errRelayCapacityHostRefreshPending) ||
 		lifecycle.active != nil || lifecycle.managedAction != "REFRESH" {
 		t.Fatal("transient Host refresh did not close the Relay with a retryable exact command")

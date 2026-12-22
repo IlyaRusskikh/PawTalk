@@ -139,6 +139,15 @@ func TestRelayDenyPolicyGateBindsBanToProtectedHead(t *testing.T) {
 	if err != nil || verified != head || gate.runtime.authorityUncertain {
 		t.Fatalf("v3 current head unavailable after finalize: %+v %v", verified, err)
 	}
+	currentExchange := gate.denyPolicy
+	gate.denyPolicy = func(context.Context, []byte) ([]byte, error) {
+		return nil, errRelayDenyPolicyTransport
+	}
+	_, _, err = gate.observeCurrent(t.Context())
+	if !errors.Is(err, errRelayDenyPolicyWire) || !errors.Is(err, errRelayDenyPolicyTransport) {
+		t.Fatalf("a temporary transport loss lost its closed-only classification: %v", err)
+	}
+	gate.denyPolicy = currentExchange
 	check := fixture.tx(t)
 	defer check.Rollback()
 	ban, err := relaypolicy.ReadProfileBan(t.Context(), check, profile)
