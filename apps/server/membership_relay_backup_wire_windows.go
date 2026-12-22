@@ -53,6 +53,9 @@ type windowsRelayCheckpoint struct {
 	stream *os.File
 	pin    *os.File
 	stage  *os.Root
+	// Managed capacity can open multiple policy revisions in one Server
+	// process. Keep the qualified stream's Windows poll registration alive.
+	reusable bool
 }
 
 func openWindowsRelayCheckpoint(root, runtimeID string, pipe, inheritedStage windows.Handle, owner *windows.SID) (_ *windowsRelayCheckpoint, result error) {
@@ -92,7 +95,7 @@ func openWindowsRelayCheckpoint(root, runtimeID string, pipe, inheritedStage win
 		_ = windows.CloseHandle(stream)
 		return nil, errRelayCheckpointWireDenied
 	}
-	if checkpoint.stream.SetDeadline(time.Time{}) != nil {
+	if err := checkpoint.stream.SetDeadline(time.Time{}); err != nil {
 		return nil, errRelayCheckpointWireDenied
 	}
 	return checkpoint, nil
@@ -169,9 +172,19 @@ func (checkpoint *windowsRelayCheckpoint) start(ctx context.Context, mailbox rel
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		defer checkpoint.close()
-		stop := context.AfterFunc(ctx, func() { _ = checkpoint.stream.SetDeadline(time.Now()) })
-		defer stop()
+		if !checkpoint.reusable {
+			defer checkpoint.close()
+		}
+		deadlineDone := make(chan struct{})
+		stopDeadline := context.AfterFunc(ctx, func() {
+			_ = checkpoint.stream.SetDeadline(time.Now())
+			close(deadlineDone)
+		})
+		defer func() {
+			if !stopDeadline() {
+				<-deadlineDone
+			}
+		}()
 		var trigger [1]byte
 		if _, err := io.ReadFull(checkpoint.stream, trigger[:]); err != nil || trigger[0] != 1 || ctx.Err() != nil {
 			return

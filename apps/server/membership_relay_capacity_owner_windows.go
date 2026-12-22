@@ -15,9 +15,10 @@ import (
 func windowsRelayCapacityOwnerFactory(store *membershipStore,
 	session *relayWindowsOrdinaryAuthoritySession, launch *relayCapacityLaunchPlan,
 	resources relayWindowsTransferredResources, stateBinding, root, room string,
-	requirePaused func(relayHostBinding) error) (func(relayCapacitySnapshot) (standaloneRelayOwner, error), error) {
+	requirePaused func(relayHostBinding) error, checkpoint *windowsRelayCheckpoint) (func(relayCapacitySnapshot) (standaloneRelayOwner, error), error) {
 	if store == nil || store.db == nil || session == nil || session.client == nil ||
-		launch == nil || requirePaused == nil || session.secret == [32]byte{} ||
+		launch == nil || requirePaused == nil || checkpoint == nil || !checkpoint.reusable ||
+		checkpoint.stream == nil || checkpoint.stage == nil || session.secret == [32]byte{} ||
 		session.genesis != "" || !session.binding.valid() ||
 		!session.client.discovery.current() ||
 		validateRelayWindowsTransferredResources(session, resources, root, room, stateBinding) != nil {
@@ -65,7 +66,7 @@ func windowsRelayCapacityOwnerFactory(store *membershipStore,
 				brokerDirectory: resources.broker,
 			}
 			return prepareScopedWindowsInstalledRelay(ctx, writer, root, room, owner,
-				session.binding, "", policy, bootstrap, nil, session.client.transport)
+				session.binding, "", policy, bootstrap, checkpoint, session.client.transport)
 		}, nil
 	}, nil
 }

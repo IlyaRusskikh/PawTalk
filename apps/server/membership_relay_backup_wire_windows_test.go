@@ -20,6 +20,10 @@ func TestWindowsRelayCheckpointAdapterPinsStageAndWaitsForTrigger(t *testing.T) 
 	testWindowsRelayCheckpointAdapter(t, "challenge")
 }
 
+func TestWindowsRelayCheckpointAdapterReusesManagedStream(t *testing.T) {
+	testWindowsRelayCheckpointAdapter(t, "reuse")
+}
+
 func TestWindowsRelayCheckpointAdapterTransfersAuthenticatedSnapshot(t *testing.T) {
 	for _, mode := range []string{"cancelled", "retired", "broker failure", "unexpected command"} {
 		t.Run(mode, func(t *testing.T) { testWindowsRelayCheckpointAdapter(t, mode) })
@@ -28,7 +32,7 @@ func TestWindowsRelayCheckpointAdapterTransfersAuthenticatedSnapshot(t *testing.
 
 func testWindowsRelayCheckpointAdapter(t *testing.T, mode string) {
 	t.Helper()
-	transfer := mode != "challenge"
+	transfer := mode != "challenge" && mode != "reuse"
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		t.Fatal(err)
@@ -93,9 +97,10 @@ func testWindowsRelayCheckpointAdapter(t *testing.T, mode string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkpoint.reusable = mode == "reuse"
 	_ = windows.CloseHandle(child)
 	child = 0
-	stop := checkpoint.start(t.Context(), mailbox, relayCheckpointWirePolicy{
+	policy := relayCheckpointWirePolicy{
 		stateBinding: expected.StateBinding, maxBrokerBytes: 1024, maxAttachments: 2, retainUntilRelease: true,
 		requirePaused: func(binding relayHostBinding) error {
 			if binding != expected.Binding {
@@ -103,7 +108,8 @@ func testWindowsRelayCheckpointAdapter(t *testing.T, mode string) {
 			}
 			return nil
 		},
-	})
+	}
+	stop := checkpoint.start(t.Context(), mailbox, policy)
 	defer stop()
 	if err := stream.SetReadDeadline(time.Now().Add(30 * time.Millisecond)); err != nil {
 		t.Fatal(err)
@@ -188,6 +194,25 @@ func testWindowsRelayCheckpointAdapter(t *testing.T, mode string) {
 		}
 	}
 	stop()
+	if mode == "reuse" {
+		for attempt := 0; attempt < 3; attempt++ {
+			if err := checkpoint.stream.SetDeadline(time.Time{}); err != nil {
+				t.Fatalf("reset managed checkpoint deadline: %v", err)
+			}
+			stopAgain := checkpoint.start(t.Context(), mailbox, policy)
+			if err := stream.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := stream.Write([]byte{1}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readRelayCheckpointFrame(stream, relayCheckpointRequestLimit); err != nil {
+				t.Fatalf("reused managed checkpoint did not challenge: %v", err)
+			}
+			stopAgain()
+		}
+		checkpoint.close()
+	}
 	if _, err := readRelayCheckpointFrame(stream, relayCheckpointRequestLimit); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("checkpoint endpoint remained open after cancellation: %v", err)
 	}

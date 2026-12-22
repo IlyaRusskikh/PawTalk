@@ -6,6 +6,7 @@ import (
 	"context"
 	"time"
 
+	"golang.org/x/sys/windows"
 	"pawtalk/server/internal/relaypolicy"
 )
 
@@ -40,8 +41,19 @@ func runWindowsRelayCapacityManaged(ctx context.Context, runtime *protectedRunti
 		}
 		return session.requireCapacityPaused(store, command)
 	}
+	ownerSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		return errRelayCapacityLifecycle
+	}
+	checkpoint, err := openWindowsRelayCheckpoint(root, session.binding.RuntimeID,
+		resources.checkpointPipe, resources.checkpointStage, ownerSID)
+	if err != nil {
+		return errRelayCapacityLifecycle
+	}
+	checkpoint.reusable = true
+	defer checkpoint.close()
 	owner, err := windowsRelayCapacityOwnerFactory(store, session, launch, resources,
-		stateBinding, root, room, requirePaused)
+		stateBinding, root, room, requirePaused, checkpoint)
 	if err != nil {
 		return errRelayCapacityLifecycle
 	}

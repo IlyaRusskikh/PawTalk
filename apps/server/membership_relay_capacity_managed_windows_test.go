@@ -57,7 +57,7 @@ func TestWindowsManagedPauseRequiresCompleteSameSnapshotHeads(t *testing.T) {
 
 func TestWindowsManagedOwnerRejectsUnconfirmedResources(t *testing.T) {
 	if _, err := windowsRelayCapacityOwnerFactory(nil, nil, nil,
-		relayWindowsTransferredResources{}, "", "", "", nil); err == nil {
+		relayWindowsTransferredResources{}, "", "", "", nil, nil); err == nil {
 		t.Fatal("unconfirmed resource transfer created managed owner")
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -97,6 +98,9 @@ func prepareScopedWindowsInstalledRelay(ctx context.Context, store *membershipSt
 			return nil, nil, fmt.Errorf("open installed Windows Relay checkpoint channel: %w", err)
 		}
 	}
+	if checkpoint.reusable && checkpoint.stream.SetDeadline(time.Time{}) != nil {
+		return nil, nil, fmt.Errorf("reset installed Windows Relay checkpoint channel: %w", errRelayCheckpointWireDenied)
+	}
 	policy.checkpoint = nil
 	var openBroker func() (*windowsRelayBrokerLease, error)
 	if bootstrap.brokerDirectory != 0 {
@@ -107,11 +111,15 @@ func prepareScopedWindowsInstalledRelay(ctx context.Context, store *membershipSt
 	relay, stopRelay, err := prepareStandaloneWindowsRelayPayload(ctx, store, owner, binding, genesis, policy,
 		&bootstrap.relayWindowsBootstrap, openBroker, transport...)
 	if err != nil {
-		checkpoint.close()
+		if !checkpoint.reusable {
+			checkpoint.close()
+		}
 		return nil, nil, fmt.Errorf("prepare installed Windows Relay mailbox: %w", err)
 	}
 	if !windowsRelayCanCheckpointBroker(relay.mailbox.broker) {
-		checkpoint.close()
+		if !checkpoint.reusable {
+			checkpoint.close()
+		}
 		stopRelay()
 		return nil, nil, errRelayCheckpointWireDenied
 	}
