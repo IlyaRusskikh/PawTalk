@@ -187,7 +187,24 @@ def run_client(mode,address=None,**fields):
         client_result.unlink(missing_ok=True)
     return output
 
-def verify_managed_friends_clients(relay_id, generation, cutover_digest):
+def verify_managed_friends_clients(relay_id, generation, cutover_digest, community_status, command):
+    def await_relay_open(phase):
+        deadline = time.monotonic() + 90
+        last = {}
+        while time.monotonic() < deadline:
+            observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                      capture_output=True, timeout=20)
+            state = json.loads(observed.stdout) if observed.returncode == 0 else {}
+            last = {key: state.get(key) for key in ('nativePinned', 'nativeOpenConfirmed',
+                'nativeStatusStage', 'nativeCommandPhase', 'liveAuthorityStage', 'denyCapabilityStage')}
+            if state.get('nativeOpenConfirmed') is True and community_status('/api/dm/v1/capabilities') == 200:
+                return
+            time.sleep(1)
+        server_log = root/'var/log/pawtalk/server.log'
+        recent = server_log.read_text(encoding='utf-8', errors='replace')[-32768:] if server_log.is_file() else ''
+        events = [line.strip()[-260:] for line in recent.splitlines() if 'DM Relay' in line][-10:]
+        raise AssertionError(f'Installed Relay did not reopen after {phase}: host={last!r}; server={events!r}')
+
     installed = Path(os.environ['PAWTALK_FRIENDS_STOCK_INSTALLED'])
     assert installed.is_absolute() and (installed/'PawTalk.exe').is_file(), 'Installed Friends Client unavailable'
     profiles = [fixtures/'friends-managed-profile-one', fixtures/'friends-managed-profile-two']
@@ -203,9 +220,13 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest):
         assert re.fullmatch(r'[a-f0-9]{64}', observed['profileId'])
         profile_ids.append(observed['profileId'])
     assert profile_ids[0] != profile_ids[1], 'Installed Friends profiles share an identity'
-    admissions = [run_client('relay-invite', targetProfileId=profile_id, phase=f'installed-invite-{index}',
-                             cutoverDigest=cutover_digest, includeInvitationForInstalledQA=True)
-                  for index, profile_id in enumerate(profile_ids, start=1)]
+    admissions = []
+    await_relay_open('initial Manager invitation')
+    for index, profile_id in enumerate(profile_ids, start=1):
+        admissions.append(run_client('relay-invite', targetProfileId=profile_id,
+                                     phase=f'installed-invite-{index}', cutoverDigest=cutover_digest,
+                                     includeInvitationForInstalledQA=True))
+        await_relay_open(f'installed invitation {index}')
     assert all(item['relayInvitation']['relayId'] == relay_id and
                item['relayInvitation']['generationId'] == generation for item in admissions)
     assert admissions[0]['relayInvitation']['origin'] == admissions[1]['relayInvitation']['origin']
@@ -1116,7 +1137,7 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     assert carrier['origin'].startswith('https://11.254.255.253:')
     assert re.fullmatch(r'[a-f0-9]{64}', carrier['tlsFingerprint'])
     if friends_managed_e2e:
-        verify_managed_friends_clients(relay_id, generation, cutover_digest)
+        verify_managed_friends_clients(relay_id, generation, cutover_digest, community_status, command)
     print('PASS installed Manager Relay operator assignment: exact Community device, '
           'current runtime, explicit scopes and stale-revision refusal')
     print('PASS installed Manager Relay automatic live F refresh: same Community PID, '
