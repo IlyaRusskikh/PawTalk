@@ -849,6 +849,22 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
         print('PASS installed READY restart: retired old process, RESTART_CLOSED, fresh resources, '
               'successor P2 DRAIN and verified second OPEN')
 
+    # The HTTP endpoint may open before the next managed poll durably confirms
+    # the exact OPEN command. An F mutation is eligible only after that Host
+    # confirmation, so observe the actual guard rather than racing the poll.
+    deadline = time.monotonic()+30
+    open_confirmed = False
+    while time.monotonic() < deadline:
+        confirmation = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                      capture_output=True, timeout=15)
+        if confirmation.returncode == 0:
+            state = json.loads(confirmation.stdout)
+            if state.get('nativeOpenConfirmed') is True:
+                open_confirmed = True
+                break
+        time.sleep(1)
+    assert open_confirmed, 'Installed Relay OPEN was not confirmed before F mutation'
+
     # Assign the actual Community administrator device through the installed
     # Manager command path. The earlier Client-only Go fixture injects this
     # assignment into a test database and cannot qualify the Host boundary.

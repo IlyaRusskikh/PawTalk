@@ -235,6 +235,22 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 	}
 	nativePinned := nativeProcessPinned && nativeBootstrapIssued &&
 		owner.communityCurrent.Load() == nativeActive && nativeActive.live()
+	nativeOpenConfirmed := false
+	if nativePinned {
+		user, userErr := windows.GetCurrentProcessToken().GetTokenUser()
+		if userErr == nil && user.User.Sid != nil && user.User.Sid.IsValid() {
+			readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			lease, lockErr := acquireWindowsRelayHostOperationLock(readCtx, owner.root)
+			if lockErr == nil {
+				if _, statErr := os.Lstat(filepath.Join(lease.control, windowsRelayCapacityCommandRoot)); statErr == nil {
+					nativeOpenConfirmed = windowsRelayCapacityAllowsFTransitionLocked(lease,
+						nativeActive.plan.binding.Project, user.User.Sid)
+				}
+				lease.close()
+			}
+			cancel()
+		}
+	}
 	schemaPhase := ""
 	if nativePinned {
 		user, err := windows.GetCurrentProcessToken().GetTokenUser()
@@ -266,7 +282,7 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		SuccessorPolicyFailed uint32 `json:"successorPolicyFailed,omitempty"`
 		SuccessorOpenStage    uint32 `json:"successorOpenStage,omitempty"`
 		SuccessorOpenFailed   uint32 `json:"successorOpenFailed,omitempty"`
-		LiveAuthorityStage   uint32 `json:"liveAuthorityStage,omitempty"`
+		LiveAuthorityStage    uint32 `json:"liveAuthorityStage,omitempty"`
 		PlanRouteFailure      string `json:"planRouteFailure,omitempty"`
 		PlanRouteStage        uint32 `json:"planRouteStage,omitempty"`
 		ResourceRouteStage    uint32 `json:"resourceRouteStage,omitempty"`
@@ -275,6 +291,7 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		NativeProcessPinned   bool   `json:"nativeProcessPinned"`
 		NativeBootstrapIssued bool   `json:"nativeBootstrapIssued"`
 		NativePinned          bool   `json:"nativePinned"`
+		NativeOpenConfirmed   bool   `json:"nativeOpenConfirmed"`
 		NativeStatusStage     uint32 `json:"nativeStatusStage,omitempty"`
 		NativeOfferStage      uint32 `json:"nativeOfferStage,omitempty"`
 		SchemaPhase           string `json:"schemaPhase,omitempty"`
@@ -298,7 +315,7 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		resourceRouteStage,
 		denyTransitionStage,
 		denyCapabilityStage,
-		nativeProcessPinned, nativeBootstrapIssued, nativePinned, owner.nativeStatusStage.Load(), owner.nativeOfferStage.Load(), schemaPhase, pinStage,
+		nativeProcessPinned, nativeBootstrapIssued, nativePinned, nativeOpenConfirmed, owner.nativeStatusStage.Load(), owner.nativeOfferStage.Load(), schemaPhase, pinStage,
 		owner.readyRecoveryStage.Load()})
 	return body
 }
