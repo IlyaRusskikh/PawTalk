@@ -593,6 +593,7 @@ func (owner *windowsRelayResidentOwner) runLiveAuthorityCapacityReconciler(
 	if owner == nil || active == nil || active.session == nil || !active.plan.native {
 		return
 	}
+	owner.capacityLiveAuthorityStage.Store(1)
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -612,6 +613,7 @@ func (owner *windowsRelayResidentOwner) runLiveAuthorityCapacityReconciler(
 			windowsRelayCapacityRecordString(snapshot.cCommand, "hostAuthorityHead") == snapshot.f.digest {
 			continue
 		}
+		owner.capacityLiveAuthorityStage.Store(2)
 		base := windowsRelayCapacitySuccessorCommand{Project: active.plan.binding.Project,
 			RelayID: active.plan.binding.RelayID, Generation: active.plan.binding.Generation,
 			Mode: "live-authority"}
@@ -620,14 +622,25 @@ func (owner *windowsRelayResidentOwner) runLiveAuthorityCapacityReconciler(
 		}
 		call, cancel := context.WithTimeout(owner.life, 20*time.Second)
 		base.Action = "commit-successor-policy-native"
-		_, _ = owner.commitLiveAuthorityCapacityPolicyNative(call, base, eligible)
+		owner.capacityLiveAuthorityStage.Store(3)
+		_, commitErr := owner.commitLiveAuthorityCapacityPolicyNative(call, base, eligible)
 		cancel()
+		if commitErr != nil {
+			owner.capacityLiveAuthorityStage.Store(4)
+			continue
+		}
 		if !eligible() {
 			return
 		}
 		call, cancel = context.WithTimeout(owner.life, 20*time.Second)
 		base.Action = "begin-successor-open-native"
-		_, _ = owner.beginLiveAuthorityCapacityOpenNative(call, base, eligible)
+		owner.capacityLiveAuthorityStage.Store(5)
+		_, openErr := owner.beginLiveAuthorityCapacityOpenNative(call, base, eligible)
 		cancel()
+		if openErr != nil {
+			owner.capacityLiveAuthorityStage.Store(6)
+			continue
+		}
+		owner.capacityLiveAuthorityStage.Store(7)
 	}
 }

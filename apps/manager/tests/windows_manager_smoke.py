@@ -971,8 +971,12 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
         cutover = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
                                  capture_output=True, timeout=20)
         state = json.loads(cutover.stdout) if cutover.returncode == 0 else {}
+        server_log = root/'var/log/pawtalk/server.log'
+        recent = server_log.read_text(encoding='utf-8', errors='replace')[-32768:] if server_log.is_file() else ''
+        events = [line.strip()[-260:] for line in recent.splitlines() if 'DM Relay' in line][-12:]
         raise AssertionError('Installed automatic live F refresh did not confirm a new P/C: '
-                             f'previousC={previous_capacity_revision}, head={observed_head!r}, host={state!r}')
+                             f'previousC={previous_capacity_revision}, head={observed_head!r}, '
+                             f'host={state!r}, serverEvents={events!r}')
     assert service_pid() == active_pid, 'Automatic F OPEN replaced the pinned Community Server'
     after_set = subprocess.run(operator_entry+['show', operator_device_id], capture_output=True, timeout=30)
     stale = subprocess.run(operator_entry+['set', operator_device_id,
