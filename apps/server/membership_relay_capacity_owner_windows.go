@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"sync/atomic"
 
 	"golang.org/x/sys/windows"
 	"pawtalk/server/internal/relaypolicy"
@@ -34,8 +35,10 @@ func windowsRelayCapacityOwnerFactory(store *membershipStore,
 		return nil, errRelayCapacityLifecycle
 	}
 	base = copyRelayCapacityOwnerPolicy(base)
+	inactivityFailure := &atomic.Bool{}
 	return func(snapshot relayCapacitySnapshot) (standaloneRelayOwner, error) {
 		if snapshot.relayID != scope.RelayID || snapshot.generation != scope.GenerationID ||
+			inactivityFailure.Load() ||
 			!snapshot.allowsConnection(0, 0) ||
 			validateRelayWindowsTransferredResources(session, resources, root, room, stateBinding) != nil {
 			return nil, errRelayCapacityLifecycle
@@ -44,6 +47,7 @@ func windowsRelayCapacityOwnerFactory(store *membershipStore,
 		if err != nil {
 			return nil, errRelayCapacityLifecycle
 		}
+		policy.managedInactivityFailure = inactivityFailure
 		return func(ctx context.Context, writer *membershipStore, roomDir string) (*relayMailboxHTTPHandler, func(), error) {
 			if ctx == nil || ctx.Err() != nil || writer != store || roomDir != room ||
 				validateRelayWindowsTransferredResources(session, resources, root, room, stateBinding) != nil {

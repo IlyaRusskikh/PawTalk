@@ -268,6 +268,40 @@ func TestQualifiedRelayInactivityCoverageAcrossCleanStopAndCrash(t *testing.T) {
 	}
 }
 
+func TestManagedDrainFlushesActivityWithoutClaimingCleanShutdown(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	gate := fixture.gate
+	fixture.advance = 0
+	policy := relayGrantInactivityPolicy{idle: 2 * time.Hour, drain: time.Hour}
+	installTestRelayInactivity(t, gate, policy)
+	before := gate.grantInactivity.coverage
+	profile := strings.Repeat("a", 64)
+	admission := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4})
+	if _, err := gate.change(t.Context(), strings.Repeat("2", 64), func(ctx context.Context, tx *sql.Tx) error {
+		return relaypolicy.IssueGrant(ctx, tx, fixture.clock, admission, relaypolicy.GrantRequest{
+			ID: "managed-pause", ProfileID: profile, Source: relaypolicy.OperatorGrant,
+			ExpiresAt: fixture.clock.Add(24 * time.Hour)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gate.recordGrantActivity(profile, "managed-pause", relaypolicy.GrantActivity{ConnectedMS: fixture.clock.UnixMilli()})
+	if err := gate.pauseGrantInactivity(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	gate.grantInactivity = nil
+	reused, err := gate.reuseOpenGrantInactivity(t.Context(), &policy)
+	if err != nil || !reused || gate.grantInactivity == nil || gate.grantInactivity.coverage != before {
+		t.Fatalf("same-process reopen lost dirty coverage: reused=%v, coverage=%+v, err=%v",
+			reused, gate.grantInactivity, err)
+	}
+	gate.grantActivity.mu.Lock()
+	pending := len(gate.grantActivity.pending)
+	gate.grantActivity.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("managed drain discarded %d unflushed observations", pending)
+	}
+}
+
 func TestQualifiedRelayInactivitySoftFenceUsesExactPendingAndDurableLineage(t *testing.T) {
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	ctx, gate := t.Context(), fixture.gate

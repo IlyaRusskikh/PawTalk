@@ -270,9 +270,10 @@ func (gate *relayAuthorityGate) checkNewGrantWork(ctx context.Context, tx *sql.T
 	}
 }
 
-// No process can report a clean exit with observations still in RAM. The
-// session fence stays held from the final emptiness check through stop.
-func (gate *relayAuthorityGate) closeGrantInactivity(ctx context.Context) error {
+// A managed DRAIN keeps the same Server runtime eligible for a later OPEN.
+// Flush every observation before discarding the old owner, but leave the
+// durable marker dirty so a crash cannot be mistaken for a clean shutdown.
+func (gate *relayAuthorityGate) pauseGrantInactivity(ctx context.Context) error {
 	if gate.grantInactivity == nil {
 		return nil
 	}
@@ -286,6 +287,21 @@ func (gate *relayAuthorityGate) closeGrantInactivity(ctx context.Context) error 
 		if complete {
 			break
 		}
+	}
+	if !gate.completeGrantActivity(gate.clock().UnixMilli()) {
+		return errRelayHostObservationDenied
+	}
+	return nil
+}
+
+// No process can report a clean exit with observations still in RAM. The
+// session fence stays held from the final emptiness check through stop.
+func (gate *relayAuthorityGate) closeGrantInactivity(ctx context.Context) error {
+	if gate.grantInactivity == nil {
+		return nil
+	}
+	if err := gate.pauseGrantInactivity(ctx); err != nil {
+		return err
 	}
 	held, observation, release, err := gate.holdCurrent(ctx)
 	if err != nil {
