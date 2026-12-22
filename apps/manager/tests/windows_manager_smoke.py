@@ -380,6 +380,13 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                                                      community_status, command, database,
                                                      minimum_revision=expected_revision+2)
         (barrier/'continue-friend-code').write_text('ready')
+        wait_for_client_barrier('request-previewed')
+        expected_revision = await_managed_relay_open('before first-contact submission', None,
+                                                     community_status, command, database,
+                                                     minimum_revision=expected_revision)
+        readiness = run_client('relay-health', cutoverDigest=cutover_digest)
+        assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
+        (barrier/'continue-request-preview').write_text('ready')
         wait_for_client_barrier('request-queued')
         wait_for_friend_publication('request')
         (barrier/'continue-request-publication').write_text('ready')

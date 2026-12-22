@@ -996,7 +996,8 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
         lease.release();
         return { route, endpointId, authorityId };
       },
-      readOwnDevice: profileId => relayDevice.get(profileId) }),
+      readOwnDevice: profileId => relayDevice.get(profileId),
+      ...(stockQADiagnostics && { diagnose: (stage, code) => console.error('FRIENDS_STOCK_QA_FIRST_CONTACT', stage, code) }) }),
     async confirmRequest({ peerProfileId, route, serverId }) {
       firstContactForeground = foregroundRevision;
       const action = t('Отправить запрос в друзья');

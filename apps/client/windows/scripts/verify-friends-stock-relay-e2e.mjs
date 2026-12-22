@@ -571,8 +571,17 @@ try {
   assert.equal(selectedRoute.status, 'selected', `first-contact Relay selection: ${JSON.stringify(selectedRoute)}`);
   const request = await sender.call('previewFriendsFirstContact', ownInvite.cardText, ownInvite.friendCode);
   assert.equal(request.status, 'ready', `first contact preview: ${JSON.stringify(request)}`);
+  if (managed) {
+    writeFileSync(path.join(input.barrierDir, 'request-previewed'), 'ready', { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'continue-request-preview')), Boolean,
+      'managed Relay open before first-contact submission', 120_000);
+  }
   const queued = await sender.callWithConfirmation('queueFriendsFirstContact', request.token);
-  assert.equal(queued.status, 'queued', `first contact queue: ${JSON.stringify(queued)}`);
+  if (queued.status !== 'queued') {
+    const outgoing = await sender.call('listFriendsRequests', null).catch(error => ({ error: error.message }));
+    throw new Error(`first contact queue: ${JSON.stringify(queued)}; outgoing: ${JSON.stringify(outgoing)}; ` +
+      `QA phase: ${sender.stderr.match(/FRIENDS_STOCK_QA_FIRST_CONTACT[^\r\n]*/gu)?.at(-1) ?? 'not recorded'}`);
+  }
   assert.ok(!['locked', 'unavailable'].includes((await sender.call('resumeFriendsConversation')).status));
   if (managed) {
     writeFileSync(path.join(input.barrierDir, 'request-queued'), 'queued', { flag: 'wx' });

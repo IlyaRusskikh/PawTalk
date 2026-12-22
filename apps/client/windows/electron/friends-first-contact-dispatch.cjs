@@ -39,10 +39,12 @@ function retryId({ profileId, localDeviceId, peerProfileId, route, friendCode, t
   finally { frame.fill(0); }
 }
 
-function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwnDevice, inspectTemporaryRoute, now = Date.now }) {
+function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwnDevice, inspectTemporaryRoute, now = Date.now,
+  diagnose }) {
   if (typeof identity?.issuePrivateFriendRequest !== 'function' || typeof resolveAdmission !== 'function' || typeof now !== 'function' ||
       (readOwnDevice !== undefined && typeof readOwnDevice !== 'function') ||
-      (inspectTemporaryRoute !== undefined && typeof inspectTemporaryRoute !== 'function')) {
+      (inspectTemporaryRoute !== undefined && typeof inspectTemporaryRoute !== 'function') ||
+      (diagnose !== undefined && typeof diagnose !== 'function')) {
     throw new TypeError('Trusted first-contact dispatch is required');
   }
   const drafts = new WeakMap();
@@ -127,6 +129,8 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
     const check = guard(scope, requireCurrent, signal);
     let deadline = attempt.expiresAtMs;
     let admission;
+    let stage = 'initial';
+    let remoteHandoffStarted = false;
     const requireLive = () => Boolean(check(deadline));
     const storage = scope.storage;
     const selections = selection && new FriendsRelaySelections({ storage, localProfileId: profileId });
@@ -162,7 +166,9 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
     }
 
     try {
+      stage = 'device';
       await confirmDevice();
+      stage = 'prior-intent';
       const preceding = await inCurrentSelection(() => storage.transaction(async tx => {
         const pair = await readCurrentPair(tx);
         if (await alreadyQueued(tx, pair)) return 'already-queued';
@@ -188,6 +194,7 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
           const pair = await readCurrentPair(tx);
           if (await alreadyQueued(tx, pair) || !resolving || requireAuthority() !== true) throw unavailable();
           requireLive();
+          remoteHandoffStarted = true;
           start();
           return true;
         })));
@@ -195,6 +202,7 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
         handoffAccepted = true;
       };
       try {
+        stage = 'target-admission';
         admission = await resolveAdmission({ route, peerProfileId, peerRoot, profileId, localDeviceId, friendCode, requestId, storage,
           ...(temporaryRoom && { temporaryRoom }),
           signal: signal ?? scope.signal,
@@ -213,6 +221,7 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
       if (!isId(peerDeviceId) || !isTime(issuedNotBeforeMs) || !isTime(admissionExpiresAtMs) ||
           issuedNotBeforeMs >= admissionExpiresAtMs) throw unavailable();
       deadline = Math.min(deadline, admissionExpiresAtMs);
+      stage = 'before-sign';
       const beforeSign = await inCurrentSelection(() => storage.transaction(async tx => {
         const pair = await readCurrentPair(tx);
         return await alreadyQueued(tx, pair) ? 'already-queued' : 'fresh';
@@ -221,6 +230,7 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
       if (beforeSign !== 'fresh') throw unavailable();
       const issuedAtMs = check(deadline);
       if (issuedNotBeforeMs > issuedAtMs) throw unavailable();
+      stage = 'sign';
       const issued = await identity.issuePrivateFriendRequest({ expectedProfileId: profileId, recipientProfileId: peerProfileId,
         requestId, issuedAtMs, expiresAtMs: deadline });
       if (issued?.status !== 'issued-request' || issued.proof?.requestId !== requestId || issued.proof.issuedAtMs !== issuedAtMs ||
@@ -228,6 +238,7 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
       await confirmDevice();
 
       const holdQueue = admission.holdQueue ?? (work => work(() => true));
+      stage = 'store-intent';
       const queued = await inCurrentSelection(() => holdQueue(requireAuthority => {
         const beforeCommit = () => {
           requireLive();
@@ -249,8 +260,11 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
       }));
       if (queued?.status === 'saved') return { status: 'queued', requestId };
       if (queued?.status === 'already-saved') return { status: 'already-queued', requestId };
+      diagnose?.(`${stage}/${remoteHandoffStarted ? 'handoff' : 'local'}`, queued?.status ?? 'unknown');
       return { status: queued?.status === 'intent-expired' ? 'expired' : 'unavailable' };
     } catch (error) {
+      diagnose?.(`${stage}/${remoteHandoffStarted ? 'handoff' : 'local'}`,
+        error?.code ?? (error instanceof DispatchDenied ? error.status : 'error'));
       return { status: error instanceof DispatchDenied ? error.status : 'unavailable' };
     } finally {
       running.delete(requestId);
