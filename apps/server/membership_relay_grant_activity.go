@@ -25,6 +25,45 @@ type relayGrantActivityBuffer struct {
 	incomplete bool
 }
 
+// Capture the exact observations already accepted before an authority
+// mutation. The room effect fence serializes protected operations; the buffer
+// lock also protects a concurrent observation that arrives at its boundary.
+func (buffer *relayGrantActivityBuffer) prefix() []relayPendingGrantActivity {
+	if buffer == nil {
+		return nil
+	}
+	buffer.mu.Lock()
+	defer buffer.mu.Unlock()
+	batch := make([]relayPendingGrantActivity, 0, len(buffer.order))
+	for _, key := range buffer.order {
+		batch = append(batch, relayPendingGrantActivity{key, buffer.pending[key]})
+	}
+	return batch
+}
+
+// Remove only the values committed by the exact completed Host transition.
+// Later observations of the same grant stay pending for a subsequent writer.
+func (buffer *relayGrantActivityBuffer) committedPrefix(batch []relayPendingGrantActivity) {
+	if buffer == nil || len(batch) == 0 {
+		return
+	}
+	buffer.mu.Lock()
+	defer buffer.mu.Unlock()
+	for _, entry := range batch {
+		if buffer.pending[entry.relayGrantActivityKey] == entry.GrantActivity {
+			delete(buffer.pending, entry.relayGrantActivityKey)
+		}
+	}
+	retained := buffer.order[:0]
+	for _, key := range buffer.order {
+		if _, present := buffer.pending[key]; present {
+			retained = append(retained, key)
+		}
+	}
+	clear(buffer.order[len(retained):])
+	buffer.order = retained
+}
+
 func (gate *relayAuthorityGate) ensureGrantActivitySchema(ctx context.Context) error {
 	return gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := relaypolicy.EnsureGrantActivitySchema(ctx, tx); err != nil {
@@ -93,7 +132,7 @@ func (gate *relayAuthorityGate) flushGrantActivity(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, err = gate.changeObserved(held, observation, operation, func(ctx context.Context, tx *sql.Tx) error {
+	_, err = gate.changeObservedWithSettlementMode(held, held, observation, operation, func(ctx context.Context, tx *sql.Tx) error {
 		if err := verifyRelayWriteBoundary(ctx, tx, []string{relaypolicy.GrantActivityTable}, true); err != nil {
 			return err
 		}
@@ -109,7 +148,7 @@ func (gate *relayAuthorityGate) flushGrantActivity(ctx context.Context) error {
 			return errRelayGrantActivityUnchanged
 		}
 		return nil
-	})
+	}, nil, false)
 	if err != nil && !errors.Is(err, errRelayGrantActivityUnchanged) {
 		return err
 	}

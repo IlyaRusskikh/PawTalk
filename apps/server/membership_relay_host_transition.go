@@ -274,6 +274,35 @@ func (gate *relayAuthorityGate) changeObservedWithDeny(ctx context.Context, obse
 func (gate *relayAuthorityGate) changeObservedWithSettlement(ctx, settlement context.Context,
 	observation verifiedRelayHostObservation, operation string, mutate relayAuthorityMutation,
 	change *relayDenyPolicyChange) (result relayHostAuthorityHead, resultErr error) {
+	return gate.changeObservedWithSettlementMode(ctx, settlement, observation, operation, mutate, change, true)
+}
+
+func (gate *relayAuthorityGate) changeObservedWithSettlementMode(ctx, settlement context.Context,
+	observation verifiedRelayHostObservation, operation string, mutate relayAuthorityMutation,
+	change *relayDenyPolicyChange, includeActivity bool) (result relayHostAuthorityHead, resultErr error) {
+	var activity []relayPendingGrantActivity
+	if includeActivity && gate.grantActivity != nil {
+		activity = gate.grantActivity.prefix()
+		if len(activity) != 0 {
+			now := gate.clock()
+			original := mutate
+			mutate = func(ctx context.Context, tx *sql.Tx) error {
+				if err := original(ctx, tx); err != nil {
+					return err
+				}
+				if err := verifyRelayWriteBoundary(ctx, tx, []string{relaypolicy.GrantActivityTable}, true); err != nil {
+					return err
+				}
+				for _, entry := range activity {
+					if _, err := relaypolicy.StoreGrantActivity(ctx, tx, gate.authority.scope, now,
+						entry.profile, entry.grant, entry.GrantActivity); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+		}
+	}
 	stage := 0
 	defer func() {
 		if gate.denyPolicy == nil || stage < 2 || resultErr == nil {
@@ -400,5 +429,6 @@ func (gate *relayAuthorityGate) changeObservedWithSettlement(ctx, settlement con
 	}
 	stage = 7
 	gate.runtime.authorityUncertain = false
+	gate.grantActivity.committedPrefix(activity)
 	return successor, nil
 }

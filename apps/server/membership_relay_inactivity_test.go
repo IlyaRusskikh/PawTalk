@@ -384,6 +384,59 @@ func TestManagedActivityRecoveryCannotReopenAfterIncompleteCoverage(t *testing.T
 	}
 }
 
+func TestProtectedAuthorityMutationCommitsAcceptedActivityBeforeHostSuccessor(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	gate := fixture.gate
+	fixture.advance = 0
+	installTestRelayInactivity(t, gate, relayGrantInactivityPolicy{idle: 2 * time.Hour, drain: time.Hour})
+	profile := strings.Repeat("a", 64)
+	admission := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4})
+	admission.Grants.ActivePerProfile = 2
+	issue := func(id, operation string) error {
+		_, err := gate.change(t.Context(), strings.Repeat(operation, 64), func(ctx context.Context, tx *sql.Tx) error {
+			return relaypolicy.IssueGrant(ctx, tx, fixture.clock, admission, relaypolicy.GrantRequest{
+				ID: id, ProfileID: profile, Source: relaypolicy.OperatorGrant,
+				ExpiresAt: fixture.clock.Add(24 * time.Hour)})
+		})
+		return err
+	}
+	if err := issue("first", "2"); err != nil {
+		t.Fatal(err)
+	}
+	gate.recordGrantActivity(profile, "first", relaypolicy.GrantActivity{ConnectedMS: fixture.clock.UnixMilli()})
+	failed := errors.New("synthetic authority mutation rollback")
+	if _, err := gate.change(t.Context(), strings.Repeat("4", 64), func(context.Context, *sql.Tx) error {
+		return failed
+	}); !errors.Is(err, failed) {
+		t.Fatalf("failed authority mutation did not roll back: %v", err)
+	}
+	gate.grantActivity.mu.Lock()
+	stillPending := len(gate.grantActivity.pending)
+	gate.grantActivity.mu.Unlock()
+	if stillPending != 1 {
+		t.Fatal("failed authority mutation discarded accepted activity")
+	}
+	if err := issue("second", "3"); err != nil {
+		t.Fatal(err)
+	}
+	gate.grantActivity.mu.Lock()
+	pending := len(gate.grantActivity.pending)
+	gate.grantActivity.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("protected successor left %d accepted observations in RAM", pending)
+	}
+	tx, err := fixture.runtime.store.db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	lineage, err := relaypolicy.ReadGrantLineageActivity(t.Context(), tx, fixture.scope,
+		fixture.clock.UnixMilli(), "first")
+	if err != nil || len(lineage) != 1 || lineage[0].LatestMS != fixture.clock.UnixMilli() {
+		t.Fatalf("protected successor omitted durable prior activity: lineage=%+v error=%v", lineage, err)
+	}
+}
+
 func TestQualifiedRelayInactivitySoftFenceUsesExactPendingAndDurableLineage(t *testing.T) {
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	ctx, gate := t.Context(), fixture.gate
