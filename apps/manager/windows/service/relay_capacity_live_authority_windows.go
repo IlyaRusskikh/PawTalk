@@ -26,10 +26,17 @@ import (
 func windowsRelayCapacityLivePredecessor(records []map[string]any,
 	proof windowsRelayFreshPopulatedObservation, epoch map[string]string,
 	policy *windowsRelayCapacityPolicyJournal, selected map[string]any,
-	runtime, sessionNonce string) (map[string]any, map[string]any, uint64, bool) {
+	runtime, sessionNonce string, diagnostic *uint32) (map[string]any, map[string]any, uint64, bool) {
+	mark := func(stage uint32) {
+		if diagnostic != nil {
+			*diagnostic = stage
+		}
+	}
+	mark(1)
 	if len(records) < 5 || proof.snapshot == nil || policy == nil || selected == nil {
 		return nil, nil, 0, false
 	}
+	mark(2)
 	var confirmed map[string]any
 	for index := len(records) - 1; index >= 0; index-- {
 		if windowsRelayCapacityRecordString(records[index], "phase") == "OPEN_CONFIRMED" {
@@ -40,11 +47,13 @@ func windowsRelayCapacityLivePredecessor(records []map[string]any,
 	if confirmed == nil || windowsRelayCapacityRecordString(confirmed, "schemaVersion") != "2" {
 		return nil, nil, 0, false
 	}
+	mark(3)
 	for _, field := range []string{"serverPID", "serverCreatedFiletime", "serverServiceSID", "serverImageSHA256"} {
 		if windowsRelayCapacityRecordString(confirmed, field) != epoch[field] {
 			return nil, nil, 0, false
 		}
 	}
+	mark(4)
 	old, ok := confirmed["command"].(map[string]any)
 	if !ok || windowsRelayCapacityRecordString(old, "desiredState") != "OPEN" ||
 		windowsRelayCapacityRecordString(old, "runtimeInstanceID") != runtime ||
@@ -53,45 +62,55 @@ func windowsRelayCapacityLivePredecessor(records []map[string]any,
 		!proof.snapshot.matchesStoredCommand(old, proof.snapshot.cRevision, proof.snapshot.cDigest) {
 		return nil, nil, 0, false
 	}
+	mark(5)
 	previousRevision, ok := windowsRelayCapacityRecordDecimal(
 		windowsRelayCapacityRecordString(old, "capacityRevision"), true)
 	if !ok || previousRevision == 0 || previousRevision >= windowsRelayCapacityMaxInteger {
 		return nil, nil, 0, false
 	}
+	mark(6)
 	commandRevision, ok := windowsRelayCapacityRecordDecimal(
 		windowsRelayCapacityRecordString(old, "commandRevision"), true)
 	if !ok || commandRevision != previousRevision*2 {
 		return nil, nil, 0, false
 	}
+	mark(7)
 	policies, err := policy.read("policy")
 	if err != nil || len(policies) < int(previousRevision) || len(policies) > int(previousRevision)+1 {
 		return nil, nil, 0, false
 	}
+	mark(8)
 	previous, err := windowsRelayCapacityDecodeRecord(policies[previousRevision-1])
 	if err != nil || windowsRelayCapacityVerifyPolicy(previous, policy.key) != nil ||
 		windowsRelayCapacityRecordString(previous, "policyDigest") !=
 			windowsRelayCapacityRecordString(old, "policyDigest") {
 		return nil, nil, 0, false
 	}
+	mark(9)
 	heads, err := policy.read("head")
 	if err != nil || len(heads) < int(previousRevision) || len(heads) > int(previousRevision)+1 {
 		return nil, nil, 0, false
 	}
+	mark(10)
 	head, err := windowsRelayCapacityDecodeRecord(heads[previousRevision-1])
 	if err != nil {
 		return nil, nil, 0, false
 	}
+	mark(11)
 	projection, err := windowsRelayCapacityProjection(previous, head, policy.key)
 	if err != nil || !windowsRelayCapacityMatchesProjection(proof.snapshot.s, projection) {
 		return nil, nil, 0, false
 	}
+	mark(12)
 	for _, field := range []string{"limits", "operatorPlan"} {
+		mark(13)
 		before, beforeErr := json.Marshal(previous[field])
 		chosen, chosenErr := json.Marshal(selected[field])
 		if beforeErr != nil || chosenErr != nil || !bytes.Equal(before, chosen) {
 			return nil, nil, 0, false
 		}
 	}
+	mark(14)
 	return confirmed, previous, previousRevision, true
 }
 
@@ -302,9 +321,11 @@ func (owner *windowsRelayResidentOwner) commitLiveAuthorityCapacityPolicyNative(
 		return nil, denied
 	}
 	detail = 7
+	var predecessorDetail uint32
 	confirmed, previous, previousRevision, ok := windowsRelayCapacityLivePredecessor(records,
-		proof, epoch, policy, selected, runtime, sessionNonce)
+		proof, epoch, policy, selected, runtime, sessionNonce, &predecessorDetail)
 	if !ok {
+		detail = 70 + predecessorDetail
 		return nil, denied
 	}
 	detail = 8
@@ -513,7 +534,7 @@ func (owner *windowsRelayResidentOwner) beginLiveAuthorityCapacityOpenNative(ctx
 		return nil, denied
 	}
 	confirmed, previous, previousRevision, ok := windowsRelayCapacityLivePredecessor(records,
-		proof, epoch, policy, selected, runtime, sessionNonce)
+		proof, epoch, policy, selected, runtime, sessionNonce, nil)
 	if !ok {
 		return nil, denied
 	}
