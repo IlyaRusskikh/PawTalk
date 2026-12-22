@@ -328,23 +328,23 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                 assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
                 (barrier/f'continue-rejected-{index}').write_text('ready')
                 marker = wait_for_client_barrier(f'grant-committed-{index}')
-            expected_revision += 2
-            await_managed_relay_open(f'installed Client admission {index}', expected_revision,
-                                     community_status, command, database)
+            expected_revision = await_managed_relay_open(f'installed Client admission {index}', None,
+                                                         community_status, command, database,
+                                                         minimum_revision=expected_revision+2)
             assert community_status('/api/dm/v1/capabilities', '11.254.255.253') == 200
             readiness = run_client('relay-health', cutoverDigest=cutover_digest)
             assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
             (barrier/f'continue-{index}').write_text('ready')
             if marker.read_text() == 'roster-pending':
                 wait_for_client_barrier(f'roster-committed-{index}')
-                expected_revision += 2
-                await_managed_relay_open(f'installed Client roster {index}', expected_revision,
-                                         community_status, command, database)
+                expected_revision = await_managed_relay_open(f'installed Client roster {index}', None,
+                                                             community_status, command, database,
+                                                             minimum_revision=expected_revision+2)
                 (barrier/f'continue-roster-{index}').write_text('ready')
         wait_for_client_barrier('friend-code-committed')
-        expected_revision += 2
-        await_managed_relay_open('installed Friends code', expected_revision,
-                                 community_status, command, database)
+        expected_revision = await_managed_relay_open('installed Friends code', None,
+                                                     community_status, command, database,
+                                                     minimum_revision=expected_revision+2)
         (barrier/'continue-friend-code').write_text('ready')
         stdout, stderr = process.communicate(timeout=600)
     except Exception as error:

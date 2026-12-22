@@ -18,6 +18,8 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51120259520](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51120259520) passed the selected infrastructure, Linux and other Windows jobs but stopped before route selection in the Windows 2025 installed scenario. The first Client's grant committed; after command revision 14, a read-only operator health query met a temporary Relay HTTP 503 while the Host snapshot head differed. The next candidate permits a bounded retry for exactly this read-only 503 and still requires a normal health observation before releasing the Client barrier. The public IP selection change has not yet been reached in this installed run.
 
+[CI 51125959427](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51125959427) redeemed both installed Client invitations. After the second admission the Host performed an additional verified policy transition: the current command was C20 OPEN, with matching snapshot head and public capabilities, while the QA barrier demanded exactly C18 and timed out. The next candidate requires a current verified even OPEN at least two revisions after each Client mutation and carries its observed revision into subsequent checks. Route selection, friendship and message delivery were not reached in this run.
+
 ## Next large blocks
 
 Installed verification confirmed the F→P3/C6 transition. The next milestone is one end-to-end scenario with two installed Friends clients on this managed Relay, including failure and recovery.
