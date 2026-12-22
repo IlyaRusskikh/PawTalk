@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -48,7 +49,7 @@ func (host *windowsRelayCapacityManagedHost) poll(ctx context.Context) (*relayCa
 		if errors.Is(err, errRelayWindowsCapacityBusy) {
 			return nil, nil
 		}
-		return nil, errRelayCapacityLifecycle
+		return nil, fmt.Errorf("HOST_POLICY: %w", errRelayCapacityLifecycle)
 	}
 	if err := host.session.observeCapacity(ctx, host.store); err != nil {
 		if errors.Is(err, errRelayWindowsCapacityBusy) {
@@ -56,17 +57,17 @@ func (host *windowsRelayCapacityManagedHost) poll(ctx context.Context) (*relayCa
 			// Returning no command makes the driver drain and retry closed.
 			return nil, nil
 		}
-		return nil, errRelayCapacityLifecycle
+		return nil, fmt.Errorf("HOST_OBSERVE: %w", errRelayCapacityLifecycle)
 	}
 	command, phase, err := host.session.pollCapacityCommand(ctx)
 	if err != nil {
-		return nil, errRelayCapacityLifecycle
+		return nil, fmt.Errorf("HOST_COMMAND: %w", errRelayCapacityLifecycle)
 	}
 	if phase == "IDLE" && command == nil {
 		return nil, nil
 	}
 	if !host.currentCommand(command) {
-		return nil, errRelayCapacityLifecycle
+		return nil, fmt.Errorf("HOST_BINDING: %w", errRelayCapacityLifecycle)
 	}
 	if phase == "POLICY_COMMITTED" {
 		// The Host has durably advanced beyond DRAINED, but has not issued

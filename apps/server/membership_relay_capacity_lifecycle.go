@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strconv"
 	"time"
@@ -193,25 +194,36 @@ func (driver *relayCapacityManagedDriver) bootstrapInitialCommand(ctx context.Co
 	return nil
 }
 
-func (driver *relayCapacityManagedDriver) step(ctx context.Context) error {
+func (driver *relayCapacityManagedDriver) step(ctx context.Context) (result error) {
+	stage := "READY"
+	defer func() {
+		if errors.Is(result, errRelayCapacityLifecycle) {
+			result = fmt.Errorf("CAPACITY_%s: %w", stage, result)
+		}
+	}()
 	if !driver.ready() || ctx == nil || ctx.Err() != nil {
 		return errRelayCapacityLifecycle
 	}
+	stage = "POLL"
 	command, err := driver.host.poll(ctx)
 	if err != nil {
 		return err
 	}
 	if command == nil {
 		// IDLE is not an implicit lease extension for an already open Relay.
+		stage = "IDLE_DRAIN"
 		return driver.lifecycle.drain(ctx)
 	}
+	stage = "LOCAL_F"
 	localF, err := driver.readF(ctx)
 	if err != nil || !localF.valid() || relayCapacityString(command.record, "hostAuthorityHead") != localF.Digest {
 		return errRelayCapacityLifecycle
 	}
+	stage = "QUALIFY"
 	if err := driver.qualify(ctx, command, nil, localF); err != nil {
 		return err
 	}
+	stage = "PROJECTION"
 	prior, err := driver.store.readRelayCapacityProjection(ctx)
 	if err != nil {
 		if !driver.allowFirstBootstrap || relayCapacityString(command.record, "capacityRevision") != "1" {
@@ -243,6 +255,7 @@ func (driver *relayCapacityManagedDriver) step(ctx context.Context) error {
 		return errRelayCapacityLifecycle
 	}
 	if command.revision == prior.revision {
+		stage = "RETAIN_OPEN"
 		if relayCapacityString(command.record, "desiredState") != "OPEN" || command.digest != prior.digest {
 			return errRelayCapacityLifecycle
 		}
@@ -251,11 +264,13 @@ func (driver *relayCapacityManagedDriver) step(ctx context.Context) error {
 	operation := relayCapacityString(command.record, "operationID")
 	switch relayCapacityString(command.record, "desiredState") {
 	case "DRAIN":
+		stage = "DRAIN"
 		if err := driver.lifecycle.drainManaged(ctx, command.revision, operation, command.digest); err != nil {
 			return err
 		}
 		return driver.host.acknowledgeDrained(ctx, command)
 	case "OPEN":
+		stage = "OPEN"
 		return driver.open(ctx, command, localF)
 	default:
 		return errRelayCapacityLifecycle
