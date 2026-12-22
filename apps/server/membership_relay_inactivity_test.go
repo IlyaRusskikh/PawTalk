@@ -364,6 +364,26 @@ func TestManagedActivityRecoveryRetainsPendingPrefixUntilFreshHostProof(t *testi
 	}
 }
 
+func TestManagedActivityRecoveryCannotReopenAfterIncompleteCoverage(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	gate := fixture.gate
+	installTestRelayInactivity(t, gate, relayGrantInactivityPolicy{idle: 2 * time.Hour, drain: time.Hour})
+	gate.grantActivity.mu.Lock()
+	gate.grantActivity.incomplete = true
+	gate.grantActivity.mu.Unlock()
+	recovery := &relayManagedInactivityRecovery{}
+	recovery.retain(gate)
+	if err := recovery.reconcile(t.Context()); !errors.Is(err, errRelayCapacityHostRefreshPending) || recovery.gate != gate {
+		t.Fatalf("incomplete coverage permitted a replacement owner: %v", err)
+	}
+	gate.runtime.mu.Lock()
+	closed := gate.runtime.closed
+	gate.runtime.mu.Unlock()
+	if closed {
+		t.Fatal("incomplete coverage lost its retained runtime before a safe recovery")
+	}
+}
+
 func TestQualifiedRelayInactivitySoftFenceUsesExactPendingAndDurableLineage(t *testing.T) {
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	ctx, gate := t.Context(), fixture.gate

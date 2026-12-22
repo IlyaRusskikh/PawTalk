@@ -444,8 +444,8 @@ func TestRelayCapacityManagedDriverWaitsClosedForLiveAuthoritySuccessor(t *testi
 	if err := store.commitRelayCapacityProjection(t.Context(), projectionRaw, commandRaw, nil); err != nil {
 		t.Fatal(err)
 	}
-	host := &relayCapacityLifecycleTestHost{commands: []*relayCapacityCommand{command, command, command, command, command},
-		failPoll: 2, pollErr: errRelayCapacityHostRefreshPending,
+	host := &relayCapacityLifecycleTestHost{commands: []*relayCapacityCommand{command, command, command, command, command, command},
+		failPoll: 3, pollErr: errRelayCapacityHostRefreshPending,
 		proof: map[string]any{
 			"hostAuthorityID": command.record["hostAuthorityID"],
 			"authorityEpoch":  command.record["authorityEpoch"], "relayID": fixture.scope.RelayID,
@@ -484,21 +484,30 @@ func TestRelayCapacityManagedDriverWaitsClosedForLiveAuthoritySuccessor(t *testi
 		lifecycle.active != nil || lifecycle.managedAction != "REFRESH" {
 		t.Fatal("transient Host refresh did not close the Relay with a retryable exact command")
 	}
+	originalOwner := driver.ownerForSnapshot
+	driver.ownerForSnapshot = func(snapshot relayCapacitySnapshot) (standaloneRelayOwner, error) {
+		driver.ownerForSnapshot = originalOwner
+		return nil, errRelayCapacityHostRefreshPending
+	}
+	if err := driver.step(t.Context()); !errors.Is(err, errRelayCapacityHostRefreshPending) || lifecycle.active != nil ||
+		!driver.waitForLiveAuthoritySuccessor(t.Context(), err) {
+		t.Fatalf("pending activity replay did not keep the closed Host refresh retryable: %v", err)
+	}
 	if err := driver.step(t.Context()); err != nil || lifecycle.active == nil || lifecycle.managedClosed {
 		t.Fatalf("exact confirmed OPEN did not recover after Host refresh: %v", err)
 	}
 	host.before = func(index int) {
-		if index == 3 {
+		if index == 4 {
 			if lifecycle.active != nil || !lifecycle.managedClosed {
 				t.Error("Host policy refresh did not close the old Relay")
 			}
 			currentF.Digest = strings.Repeat("9", 64)
 		}
-		if index == 4 && (lifecycle.active != nil || !lifecycle.managedClosed) {
+		if index == 5 && (lifecycle.active != nil || !lifecycle.managedClosed) {
 			t.Error("old Relay remained open after F advance")
 		}
 	}
-	if err := driver.run(t.Context(), time.Millisecond); err == nil || err.Error() != "Host lost" || host.index != 5 {
+	if err := driver.run(t.Context(), time.Millisecond); err == nil || err.Error() != "Host lost" || host.index != 6 {
 		t.Fatalf("driver abandoned pinned session before successor C: error %v, polls %d", err, host.index)
 	}
 }
