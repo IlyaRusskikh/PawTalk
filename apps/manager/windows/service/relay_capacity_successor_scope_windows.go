@@ -244,6 +244,114 @@ func windowsRelayCapacityStaleConfirmedPollScopeLocked(lease *windowsRelayHostOp
 		windowsRelaySameSignedCapacityObservation(session, sequence, raw)
 }
 
+// A live F advance follows a confirmed OPEN from this same installed Server.
+// The authenticated Host journal can then carry a new DRAIN/OPEN command under
+// the new F. This scope only lets that exact process poll the descriptor; the
+// Server separately proves F, policy, S/C, resources and owner before OPEN.
+func windowsRelayCapacityLiveRefreshPollScopeLocked(lease *windowsRelayHostOperationLease,
+	root string, hostOwner *windows.SID, binding windowsRelayWorkerBinding,
+	runtime, artifactSHA string, active *windowsRelayPinnedCommunitySession,
+	session *windowsRelayCommunityAuthoritySession) bool {
+	if lease == nil || hostOwner == nil || active == nil || session == nil ||
+		active.session != session || !active.plan.native || !active.live() ||
+		active.plan.binding != binding || active.process == nil ||
+		windowsRelayInstalledArtifactDigest(active.plan.imageSHA256) != artifactSHA ||
+		lease.control != filepath.Join(root, "var", "lib", "pawtalk-manager") {
+		return false
+	}
+	session.mu.Lock()
+	issued := session.issued && session.genesis == "" && session.capacityNonce == "" &&
+		session.binding == binding && session.runtimeID == runtime && session.secret != [32]byte{}
+	raw := bytes.Clone(session.capacityObserved)
+	sequence, seenAt := session.capacitySequence, session.capacitySeenAt
+	session.mu.Unlock()
+	if !issued || time.Since(seenAt) < 0 || time.Since(seenAt) > 5*time.Second ||
+		!windowsRelaySameSignedCapacityObservation(session, sequence, raw) {
+		return false
+	}
+	snapshot := session.populatedSnapshot.Load()
+	if snapshot == nil || snapshot.sequence != sequence || snapshot.seenAt != seenAt ||
+		snapshot.f.state != "POPULATED" || session.populatedSnapshot.Load() != snapshot ||
+		!windowsRelayCapacitySuccessorCurrentF(root, lease.control, binding.Project,
+			binding.RelayID, binding.Generation, snapshot.f) {
+		return false
+	}
+	identity, err := openWindowsRelayCapacityHostIdentity(lease.control, binding.Project, hostOwner)
+	if err != nil {
+		return false
+	}
+	journal, err := openWindowsRelayCapacityCommandJournal(lease.control, identity, hostOwner)
+	if err != nil {
+		return false
+	}
+	defer clear(journal.key[:])
+	records, err := journal.readLocked()
+	if err != nil || len(records) < 2 {
+		return false
+	}
+	last := records[len(records)-1]
+	phase := windowsRelayCapacityRecordString(last, "phase")
+	switch phase {
+	case "DRAIN_INTENT", "DRAINED", "POLICY_COMMITTED", "OPEN_INTENT", "OPEN_CONFIRMED":
+	default:
+		return false
+	}
+	command, ok := last["command"].(map[string]any)
+	if !ok || windowsRelayCapacityRecordString(command, "runtimeInstanceID") != runtime ||
+		windowsRelayCapacityRecordString(command, "relayID") != binding.RelayID ||
+		windowsRelayCapacityRecordString(command, "relayGeneration") != binding.Generation ||
+		windowsRelayCapacityRecordString(command, "hostAuthorityHead") != snapshot.f.digest {
+		return false
+	}
+	epoch, err := windowsRelayCapacityPinnedProcessEpoch(active)
+	if err != nil {
+		return false
+	}
+	for index := len(records) - 2; index >= 0; index-- {
+		previous := records[index]
+		if windowsRelayCapacityRecordString(previous, "phase") != "OPEN_CONFIRMED" {
+			continue
+		}
+		prior, ok := previous["command"].(map[string]any)
+		if !ok || windowsRelayCapacityRecordString(previous, "schemaVersion") != "2" ||
+			windowsRelayCapacityRecordString(prior, "runtimeInstanceID") != runtime ||
+			windowsRelayCapacityRecordString(prior, "hostAuthorityHead") == snapshot.f.digest {
+			return false
+		}
+		priorRevision, priorOK := windowsRelayCapacityRecordDecimal(
+			windowsRelayCapacityRecordString(prior, "commandRevision"), true)
+		currentRevision, currentOK := windowsRelayCapacityRecordDecimal(
+			windowsRelayCapacityRecordString(command, "commandRevision"), true)
+		priorPolicy, priorPolicyOK := windowsRelayCapacityRecordDecimal(
+			windowsRelayCapacityRecordString(prior, "capacityRevision"), true)
+		currentPolicy, currentPolicyOK := windowsRelayCapacityRecordDecimal(
+			windowsRelayCapacityRecordString(command, "capacityRevision"), true)
+		suffix := records[index+1:]
+		phases := []string{"DRAIN_INTENT", "DRAINED", "POLICY_COMMITTED", "OPEN_INTENT", "OPEN_CONFIRMED"}
+		if !priorOK || !currentOK || !priorPolicyOK || !currentPolicyOK ||
+			priorRevision > windowsRelayHostMaxSafeInteger-2 ||
+			currentPolicy != priorPolicy+1 || len(suffix) == 0 || len(suffix) > len(phases) ||
+			(len(suffix) <= 3 && currentRevision != priorRevision+1) ||
+			(len(suffix) > 3 && currentRevision != priorRevision+2) {
+			return false
+		}
+		for position, record := range suffix {
+			if windowsRelayCapacityRecordString(record, "phase") != phases[position] {
+				return false
+			}
+		}
+		for _, field := range []string{"serverPID", "serverCreatedFiletime", "serverServiceSID", "serverImageSHA256"} {
+			if windowsRelayCapacityRecordString(previous, field) != epoch[field] {
+				return false
+			}
+		}
+		return active.live() && session.populatedSnapshot.Load() == snapshot &&
+			time.Since(seenAt) <= 5*time.Second &&
+			windowsRelaySameSignedCapacityObservation(session, sequence, raw)
+	}
+	return false
+}
+
 func findWindowsRelayCapacityRecord(records []map[string]any, digest string) int {
 	for i := len(records) - 1; i >= 0; i-- {
 		if windowsRelayCapacityRecordString(records[i], "recordDigest") == digest {

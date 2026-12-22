@@ -146,11 +146,16 @@ func handleWindowsRelayNativeCommandPoll(ctx context.Context, session *windowsRe
 	if !ok || phase != "SCHEMA_CONFIRMED" {
 		if len(active) != 1 || !windowsRelayCapacitySuccessorScopeLocked(lease, root, owner,
 			binding, runtime, artifactSHA, active[0], session) {
-			if len(active) != 1 || !windowsRelayCapacityStaleConfirmedPollScopeLocked(lease, root,
-				owner, binding, runtime, artifactSHA, active[0], session) {
+			if len(active) != 1 {
 				return nil, errWindowsRelayCapacityCommandWire
 			}
-			staleConfirmedOnly = true
+			if windowsRelayCapacityStaleConfirmedPollScopeLocked(lease, root, owner,
+				binding, runtime, artifactSHA, active[0], session) {
+				staleConfirmedOnly = true
+			} else if !windowsRelayCapacityLiveRefreshPollScopeLocked(lease, root, owner,
+				binding, runtime, artifactSHA, active[0], session) {
+				return nil, errWindowsRelayCapacityCommandWire
+			}
 		}
 	}
 	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
