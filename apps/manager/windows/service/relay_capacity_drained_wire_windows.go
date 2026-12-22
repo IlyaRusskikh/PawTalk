@@ -77,7 +77,10 @@ func handleWindowsRelayNativeDrained(ctx context.Context, session *windowsRelayC
 	if !ok || phase != "SCHEMA_CONFIRMED" {
 		if len(active) != 1 || !windowsRelayCapacitySuccessorScopeLocked(lease, root, owner,
 			binding, runtime, artifactSHA, active[0], session) {
-			return nil, errWindowsRelayCapacityDrainedWire
+			if len(active) != 1 || !windowsRelayCapacityLiveRefreshPollScopeLocked(lease, root,
+				owner, binding, runtime, artifactSHA, active[0], session) {
+				return nil, errWindowsRelayCapacityDrainedWire
+			}
 		}
 	}
 	control := filepath.Join(root, "var", "lib", "pawtalk-manager")

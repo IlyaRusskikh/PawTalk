@@ -113,7 +113,10 @@ func handleWindowsRelayNativeProof(ctx context.Context, session *windowsRelayCom
 	if !ok || phase != "SCHEMA_CONFIRMED" {
 		if len(active) != 1 || !windowsRelayCapacitySuccessorScopeLocked(lease, root, owner,
 			binding, runtime, artifactSHA, active[0], session) {
-			return nil, errWindowsRelayCapacityProofWire
+			if len(active) != 1 || !windowsRelayCapacityLiveRefreshPollScopeLocked(lease, root,
+				owner, binding, runtime, artifactSHA, active[0], session) {
+				return nil, errWindowsRelayCapacityProofWire
+			}
 		}
 	}
 	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
