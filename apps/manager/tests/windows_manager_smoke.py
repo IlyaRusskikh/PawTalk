@@ -181,6 +181,17 @@ def run_client(mode,address=None,**fields):
     if result.returncode:
         report=(result.stdout+result.stderr).decode(errors='replace')
         if address:report=report.replace(address,'[invitation redacted]')
+        if native_cutover_qa and mode == 'relay-invite':
+            observed = subprocess.run([str(stage/'pawtalkctl.exe'), 'relay-capacity-cutover-status', str(root)],
+                                      capture_output=True, timeout=15)
+            state = json.loads(observed.stdout) if observed.returncode == 0 else {}
+            details = {key: state.get(key) for key in ('nativePinned', 'nativeOpenConfirmed',
+                'nativeStatusStage', 'nativeCommandPhase', 'liveAuthorityStage', 'liveAuthorityDetail',
+                'denyTransitionStage', 'denyCapabilityStage')}
+            server_log = root/'var/log/pawtalk/server.log'
+            recent = server_log.read_text(encoding='utf-8', errors='replace')[-32768:] if server_log.is_file() else ''
+            events = [line.strip()[-260:] for line in recent.splitlines() if 'DM Relay' in line][-12:]
+            report += f'\nManaged Relay state: {details!r}; server events: {events!r}'
         raise RuntimeError(f'Native Client failed at {fields.get("phase",mode)}: '+report)
     output = json.loads(client_result.read_text())
     if fields.get('includeInvitationForInstalledQA'):
