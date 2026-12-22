@@ -299,12 +299,16 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         process.stdin.write(json.dumps(payload).encode())
         process.stdin.close()
         process.stdin = None
-        for index in (1, 2):
-            marker = barrier/f'grant-committed-{index}'
+        def wait_for_client_barrier(name):
+            marker = barrier/name
             deadline = time.monotonic() + 120
             while not marker.is_file() and process.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.2)
-            assert marker.is_file(), f'Installed Client did not confirm admission {index}'
+            assert marker.is_file(), f'Installed Client did not confirm {name}'
+            return marker
+
+        for index in (1, 2):
+            marker = wait_for_client_barrier(f'grant-committed-{index}')
             expected_revision += 2
             await_managed_relay_open(f'installed Client admission {index}', expected_revision,
                                      community_status, command, database)
@@ -312,6 +316,17 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
             readiness = run_client('relay-health', cutoverDigest=cutover_digest)
             assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
             (barrier/f'continue-{index}').write_text('ready')
+            if marker.read_text() == 'roster-pending':
+                wait_for_client_barrier(f'roster-committed-{index}')
+                expected_revision += 2
+                await_managed_relay_open(f'installed Client roster {index}', expected_revision,
+                                         community_status, command, database)
+                (barrier/f'continue-roster-{index}').write_text('ready')
+        wait_for_client_barrier('friend-code-committed')
+        expected_revision += 2
+        await_managed_relay_open('installed Friends code', expected_revision,
+                                 community_status, command, database)
+        (barrier/'continue-friend-code').write_text('ready')
         stdout, stderr = process.communicate(timeout=600)
     except Exception as error:
         failure = error
@@ -325,9 +340,22 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
             with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
                 states = connection.execute(
                     'SELECT state,count(*) FROM relay_admission_invitations GROUP BY state ORDER BY state').fetchall()
+                revision = connection.execute(
+                    'SELECT command_revision FROM relay_capacity_projection WHERE id=1').fetchone()
             output += f'\nRelay invitation state counts: {states!r}'
+            output += f'; capacity command revision: {revision[0] if revision else None!r}'
         except sqlite3.Error:
             output += '\nRelay invitation state counts: unavailable'
+        try:
+            observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                      capture_output=True, timeout=20)
+            state = json.loads(observed.stdout) if observed.returncode == 0 else {}
+            details = {key: state.get(key) for key in ('nativeOpenConfirmed', 'nativeCommandPhase',
+                'liveAuthorityStage', 'liveAuthorityDetail', 'liveSnapshotHeadDiffers',
+                'liveSnapshotCommandRevision')}
+            output += f'; Host state: {details!r}'
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            output += '; Host state: unavailable'
     assert failure is None and process.returncode == 0 and 'FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS' in output, \
         f'Installed Manager → Relay → two Friends clients failed: {failure!s}; ' + output[-3500:]
     report = next(json.loads(line) for line in output.splitlines()

@@ -514,6 +514,9 @@ try {
         assert.ok(publication.status === 'checked' && publication.accepted > 0 && publication.pending === 0 &&
           publication.quarantined === 0,
         `installed roster publication after managed reopen: ${JSON.stringify(publication)}`);
+        writeFileSync(path.join(input.barrierDir, `roster-committed-${index + 1}`), 'checked', { flag: 'wx' });
+        await eventually(() => existsSync(path.join(input.barrierDir, `continue-roster-${index + 1}`)), Boolean,
+          `managed Relay reopen after roster ${index + 1}`, 120_000);
       }
     }
   }
@@ -528,6 +531,11 @@ try {
   assert.equal(ownInvite.status, 'issued', `own invite issue: ${JSON.stringify(ownInvite)}; ` +
     `QA phase: ${receiver.stderr.match(/FRIENDS_STOCK_QA_OWN_INVITE[^\r\n]*/gu)?.at(-1) ?? 'not recorded'}`);
   assert.ok(ownInvite.cardText && ownInvite.friendCode);
+  if (managed) {
+    writeFileSync(path.join(input.barrierDir, 'friend-code-committed'), 'issued', { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'continue-friend-code')), Boolean,
+      'managed Relay reopen after friend code', 120_000);
+  }
   const choices = await sender.call('previewFriendsRelayChoices', ownInvite.cardText);
   assert.equal(choices.status, 'ready', `first-contact Relay choices: ${JSON.stringify(choices)}`);
   const choice = choices.choices.find(item => item.route?.relayId === input.relayId);
