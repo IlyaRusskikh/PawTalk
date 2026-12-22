@@ -362,6 +362,9 @@ func (driver *relayCapacityManagedDriver) openConfirmedProjection(ctx context.Co
 	}
 	owner, err := driver.ownerForSnapshot(snapshot)
 	if err != nil || owner == nil {
+		if errors.Is(err, errRelayCapacityHostRefreshPending) {
+			return err
+		}
 		return errRelayCapacityLifecycle
 	}
 	recheck := func(checkCtx context.Context) error {
@@ -406,6 +409,9 @@ func (driver *relayCapacityManagedDriver) open(ctx context.Context, command *rel
 	}
 	owner, err := driver.ownerForSnapshot(snapshot)
 	if err != nil || owner == nil {
+		if errors.Is(err, errRelayCapacityHostRefreshPending) {
+			return err
+		}
 		return errRelayCapacityLifecycle
 	}
 	commandRaw, err := json.Marshal(command.record)

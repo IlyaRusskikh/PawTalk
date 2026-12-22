@@ -302,6 +302,68 @@ func TestManagedDrainFlushesActivityWithoutClaimingCleanShutdown(t *testing.T) {
 	}
 }
 
+func TestManagedActivityRecoveryRetainsPendingPrefixUntilFreshHostProof(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	gate := fixture.gate
+	fixture.advance = 0
+	policy := relayGrantInactivityPolicy{idle: 2 * time.Hour, drain: time.Hour}
+	installTestRelayInactivity(t, gate, policy)
+	profile := strings.Repeat("a", 64)
+	admission := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4})
+	if _, err := gate.change(t.Context(), strings.Repeat("2", 64), func(ctx context.Context, tx *sql.Tx) error {
+		return relaypolicy.IssueGrant(ctx, tx, fixture.clock, admission, relaypolicy.GrantRequest{
+			ID: "recover-pause", ProfileID: profile, Source: relaypolicy.OperatorGrant,
+			ExpiresAt: fixture.clock.Add(24 * time.Hour)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gate.recordGrantActivity(profile, "recover-pause", relaypolicy.GrantActivity{ConnectedMS: fixture.clock.UnixMilli()})
+	observe := gate.observe
+	gate.observe = func(context.Context, relayHostObservationRequest) (relayHostObservationResponse, error) {
+		return relayHostObservationResponse{}, errRelayHostObservationDenied
+	}
+	if err := gate.pauseGrantInactivity(t.Context()); err == nil {
+		t.Fatal("pause accepted unflushed activity without Host proof")
+	}
+	recovery := &relayManagedInactivityRecovery{}
+	recovery.retain(gate)
+	if err := recovery.reconcile(t.Context()); !errors.Is(err, errRelayCapacityHostRefreshPending) || recovery.gate != gate {
+		t.Fatalf("unavailable Host discarded pending observations: %v", err)
+	}
+	gate.runtime.mu.Lock()
+	closed := gate.runtime.closed
+	gate.runtime.mu.Unlock()
+	if closed {
+		t.Fatal("recovery stopped the runtime before persisting its accepted activity")
+	}
+	gate.observe = observe
+	before := fixture.transitions
+	if err := recovery.reconcile(t.Context()); !errors.Is(err, errRelayCapacityHostRefreshPending) ||
+		recovery.gate != nil || fixture.transitions != before+2 {
+		t.Fatalf("recovery failed to commit the prefix and require fresh proof: error=%v retained=%t transitions=%d before=%d",
+			err, recovery.gate != nil, fixture.transitions, before)
+	}
+	gate.grantActivity.mu.Lock()
+	pending := len(gate.grantActivity.pending)
+	gate.grantActivity.mu.Unlock()
+	gate.runtime.mu.Lock()
+	closed = gate.runtime.closed
+	gate.runtime.mu.Unlock()
+	if pending != 0 || !closed || recovery.reconcile(t.Context()) != nil {
+		t.Fatalf("recovery did not finish exactly once: pending=%d closed=%t", pending, closed)
+	}
+	tx, err := fixture.runtime.store.db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	lineage, err := relaypolicy.ReadGrantLineageActivity(t.Context(), tx, fixture.scope,
+		fixture.clock.UnixMilli(), "recover-pause")
+	if err != nil || len(lineage) != 1 || lineage[0].LatestMS != fixture.clock.UnixMilli() {
+		t.Fatalf("accepted activity was not durable after recovery: lineage=%+v error=%v", lineage, err)
+	}
+}
+
 func TestQualifiedRelayInactivitySoftFenceUsesExactPendingAndDurableLineage(t *testing.T) {
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	ctx, gate := t.Context(), fixture.gate

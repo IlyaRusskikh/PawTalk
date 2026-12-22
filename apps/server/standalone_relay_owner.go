@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -42,9 +42,42 @@ type standaloneRelayPolicy struct {
 	resourcePressure    *relayPressurePolicy
 	trackGrantActivity  bool // selected only by a qualified embedded owner
 	grantInactivity     *relayGrantInactivityPolicy
-	// An installed managed owner may drain and reopen under a later Host P/C
-	// within the same process. A failed activity flush permanently fences it.
-	managedInactivityFailure *atomic.Bool
+	// A managed owner retains an unflushed activity prefix across a Host
+	// refresh. It cannot publish a replacement owner until that prefix has
+	// been committed under a fresh Host observation.
+	managedInactivityRecovery *relayManagedInactivityRecovery
+}
+
+// The managed route is closed before its owner is released. If Host proof is
+// temporarily unavailable, keep the old runtime only to commit observations
+// already accepted by that owner. No HTTP handler or broker remains reachable.
+type relayManagedInactivityRecovery struct {
+	mu   sync.Mutex
+	gate *relayAuthorityGate
+}
+
+func (recovery *relayManagedInactivityRecovery) retain(gate *relayAuthorityGate) {
+	recovery.mu.Lock()
+	defer recovery.mu.Unlock()
+	if recovery.gate == nil {
+		recovery.gate = gate
+	}
+}
+
+// A successful replay advances F when observations were pending. Force the
+// driver to obtain a new Host command/proof before it creates another owner.
+func (recovery *relayManagedInactivityRecovery) reconcile(ctx context.Context) error {
+	recovery.mu.Lock()
+	defer recovery.mu.Unlock()
+	if recovery.gate == nil {
+		return nil
+	}
+	if err := recovery.gate.pauseGrantInactivity(ctx); err != nil {
+		return errors.Join(errRelayCapacityHostRefreshPending, err)
+	}
+	recovery.gate.runtime.stop()
+	recovery.gate = nil
+	return errRelayCapacityHostRefreshPending
 }
 
 // V11 bounds the operator-selected lifetime of persistent Relay ciphertext.
@@ -199,10 +232,10 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 		if policy.volatileBroker || capacity.relayID != binding.RelayID || capacity.generation != binding.Generation ||
 			capacity.maxProfiles <= 0 || capacity.maxConnections <= 0 || capacity.maxQueuedBytes <= 0 ||
 			capacity.maxAttachmentBytes <= 0 || capacity.messageTTL <= 0 ||
-			(policy.managedInactivityFailure != nil && (!policy.trackGrantActivity || policy.grantInactivity == nil)) {
+			(policy.managedInactivityRecovery != nil && (!policy.trackGrantActivity || policy.grantInactivity == nil)) {
 			return nil, nil, errRelayCapacityApplication
 		}
-	} else if policy.managedInactivityFailure != nil {
+	} else if policy.managedInactivityRecovery != nil {
 		return nil, nil, errRelayCapacityApplication
 	}
 	if transport == nil || !policy.validRetention() || policy.maxInFlight <= 0 ||
@@ -314,12 +347,15 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 	}
 	var closePayload func()
 	stopPressure := func() {}
-	stop := func() {
-		sessions.stop()
+	stopResources := func() {
 		stopPressure()
 		if closePayload != nil {
 			closePayload()
 		}
+	}
+	stop := func() {
+		sessions.stop()
+		stopResources()
 	}
 	ready := false
 	defer func() {
@@ -490,10 +526,15 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 		stopMaintenance()
 		if gate.grantInactivity != nil {
 			closing, finish := context.WithTimeout(context.WithoutCancel(runtimeCtx), relayMaintenanceTimeout)
-			if policy.managedInactivityFailure != nil {
+			if policy.managedInactivityRecovery != nil {
 				if err := gate.pauseGrantInactivity(closing); err != nil {
-					policy.managedInactivityFailure.Store(true)
+					// The HTTP route is already drained. Keep the closed runtime
+					// and its exact pending prefix until Host proof returns.
+					policy.managedInactivityRecovery.retain(gate)
 					log.Printf("DM Relay managed inactivity coverage pause failed: %v", err)
+					finish()
+					stopResources()
+					return
 				}
 			} else if err := gate.closeGrantInactivity(closing); err != nil {
 				log.Printf("DM Relay clean inactivity coverage close failed: %v", err)

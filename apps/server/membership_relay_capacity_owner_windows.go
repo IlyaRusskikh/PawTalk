@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"sync/atomic"
 
 	"golang.org/x/sys/windows"
 	"pawtalk/server/internal/relaypolicy"
@@ -35,19 +34,27 @@ func windowsRelayCapacityOwnerFactory(store *membershipStore,
 		return nil, errRelayCapacityLifecycle
 	}
 	base = copyRelayCapacityOwnerPolicy(base)
-	inactivityFailure := &atomic.Bool{}
+	inactivityRecovery := &relayManagedInactivityRecovery{}
 	return func(snapshot relayCapacitySnapshot) (standaloneRelayOwner, error) {
 		if snapshot.relayID != scope.RelayID || snapshot.generation != scope.GenerationID ||
-			inactivityFailure.Load() ||
 			!snapshot.allowsConnection(0, 0) ||
 			validateRelayWindowsTransferredResources(session, resources, root, room, stateBinding) != nil {
 			return nil, errRelayCapacityLifecycle
+		}
+		// This factory is called only after a qualified Host capacity proof.
+		// Replay the old owner's pending observations before preparing a new
+		// handler, then require another fresh proof for the resulting F head.
+		recoveryCtx, finish := context.WithTimeout(context.Background(), relayMaintenanceTimeout)
+		recoveryErr := inactivityRecovery.reconcile(recoveryCtx)
+		finish()
+		if recoveryErr != nil {
+			return nil, recoveryErr
 		}
 		policy, err := base.withQualifiedCapacity(snapshot)
 		if err != nil {
 			return nil, errRelayCapacityLifecycle
 		}
-		policy.managedInactivityFailure = inactivityFailure
+		policy.managedInactivityRecovery = inactivityRecovery
 		return func(ctx context.Context, writer *membershipStore, roomDir string) (*relayMailboxHTTPHandler, func(), error) {
 			if ctx == nil || ctx.Err() != nil || writer != store || roomDir != room ||
 				validateRelayWindowsTransferredResources(session, resources, root, room, stateBinding) != nil {
