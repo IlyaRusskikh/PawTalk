@@ -218,11 +218,13 @@ def await_managed_relay_open(phase, expected_revision, community_status, command
         except sqlite3.OperationalError:
             revision = None
         last['commandRevision'] = revision
+        capability_status = community_status('/api/dm/v1/capabilities')
+        last['capabilitiesStatus'] = capability_status
         if (revision == expected_revision and state.get('nativeOpenConfirmed') is True and
                 state.get('liveSnapshotCommandRevision') == str(expected_revision) and
                 state.get('liveSnapshotHeadDiffers') is False and
                 state.get('liveSnapshotAgeMS', 100000) < 5000 and
-                community_status('/api/dm/v1/capabilities') == 200):
+                capability_status == 200):
             return
         time.sleep(1)
     server_log = root/'var/log/pawtalk/server.log'
@@ -256,7 +258,9 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         profile_ids.append(observed['profileId'])
     assert profile_ids[0] != profile_ids[1], 'Installed Friends profiles share an identity'
     admissions = []
-    expected_revision = base_command_revision + 2
+    # The base is the already confirmed initial Manager invitation. Each new
+    # invitation adds exactly one DRAIN/OPEN command pair.
+    expected_revision = base_command_revision
     for index, profile_id in enumerate(profile_ids, start=1):
         admissions.append(run_client('relay-invite', targetProfileId=profile_id,
                                      phase=f'installed-invite-{index}', cutoverDigest=cutover_digest,
