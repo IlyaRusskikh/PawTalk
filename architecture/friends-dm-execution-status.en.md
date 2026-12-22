@@ -30,6 +30,8 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51153845518](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51153845518) passed the selected jobs outside Windows 2025. The installed scenario reached both Client admissions and C18 OPEN_CONFIRMED, then closed before first-contact submission. Host still pinned the live Server, but its signed C/S snapshot did not match the confirmed OPEN predecessor (`liveAuthorityDetail=115`); the Relay returned HTTP 503. The next candidate reports only the index of the divergent signed field, preserving the refusal and excluding field values. Managed friendship and message delivery remain unverified.
 
+[CI 51159731444](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51159731444) passed Linux, infrastructure, Windows Server, and Windows 2022 Manager checks. The Windows 2025 installed scenario reached the second Client admission, received a definite pre-commit HTTP 503, and verified the invitation ledger was unchanged. During the recovery wait, Host advanced from the exact expected command to C16 OPEN_CONFIRMED with a fresh matching snapshot and HTTP 200; the QA wait still demanded the earlier command and timed out. The next candidate carries the observed current OPEN revision after this verified pre-commit rejection and after each Client invitation, as it already does after successful Client mutations. It does not retry lost or ambiguous admission responses. Managed friendship and delivery are still open.
+
 ## Next large blocks
 
 Installed verification confirmed the F→P3/C6 transition. The next milestone is one end-to-end scenario with two installed Friends clients on this managed Relay, including failure and recovery.

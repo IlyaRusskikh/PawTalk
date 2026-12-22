@@ -262,7 +262,8 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
     assert profile_ids[0] != profile_ids[1], 'Installed Friends profiles share an identity'
     admissions = []
     # The base is the already confirmed initial Manager invitation. Each new
-    # invitation adds exactly one DRAIN/OPEN command pair.
+    # invitation requires at least one DRAIN/OPEN pair; concurrent Host work
+    # may advance to a later verified command before the read-only barrier.
     expected_revision = await_managed_relay_open('before installed Client invitations', None,
                                                  community_status, command, database,
                                                  minimum_revision=base_command_revision)
@@ -270,9 +271,9 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         admissions.append(run_client('relay-invite', targetProfileId=profile_id,
                                      phase=f'installed-invite-{index}', cutoverDigest=cutover_digest,
                                      includeInvitationForInstalledQA=True))
-        expected_revision += 2
-        await_managed_relay_open(f'installed invitation {index}', expected_revision,
-                                 community_status, command, database)
+        expected_revision = await_managed_relay_open(f'installed invitation {index}', None,
+                                                     community_status, command, database,
+                                                     minimum_revision=expected_revision+2)
     assert all(item['relayInvitation']['relayId'] == relay_id and
                item['relayInvitation']['generationId'] == generation for item in admissions)
     assert admissions[0]['relayInvitation']['origin'] == admissions[1]['relayInvitation']['origin']
@@ -347,8 +348,12 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                 expected_states = {0: 4-index, **({1: index-1} if index > 1 else {})}
                 assert states == expected_states and revision == (expected_revision,), \
                     f'Definite 503 changed managed admission state: {states!r}, {revision!r}'
-                await_managed_relay_open(f'definite admission rejection {index}', expected_revision,
-                                         community_status, command, database)
+                # The rejection did not mutate the invitation ledger. Other
+                # Host authority work may still advance C while we wait for
+                # recovery, so use the next verified OPEN and carry its head.
+                expected_revision = await_managed_relay_open(f'definite admission rejection {index}', None,
+                                                             community_status, command, database,
+                                                             minimum_revision=expected_revision)
                 readiness = run_client('relay-health', cutoverDigest=cutover_digest)
                 assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
                 (barrier/f'continue-rejected-{index}').write_text('ready')
