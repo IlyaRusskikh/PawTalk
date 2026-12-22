@@ -18,7 +18,7 @@ import (
 func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRelayHostOperationLease,
 	active *windowsRelayPinnedCommunitySession, session *windowsRelayCommunityAuthoritySession,
 	live func() bool, root string, owner *windows.SID, binding windowsRelayWorkerBinding,
-	runtime, _ string) bool {
+	runtime, artifactSHA string) bool {
 	if session != nil {
 		session.planRouteStage.Store(40)
 	}
@@ -84,7 +84,7 @@ func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRe
 	defer clear(policy.key[:])
 	state, revision, err := policy.storageState()
 	if err != nil || state != "READY" || (preRestart && revision != 1) ||
-		(postRestart && revision != 1 && revision != 2) {
+		(postRestart && revision < 1) {
 		return false
 	}
 	session.planRouteStage.Store(47)
@@ -145,10 +145,36 @@ func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRe
 	if postRestart {
 		f := windowsRelaySchemaObservation{state: "POPULATED", revision: windowsRelayCapacityRecordString(closed, "restartFRevision"),
 			operation: windowsRelayCapacityRecordString(closed, "restartFOperation"), digest: windowsRelayCapacityRecordString(closed, "restartFHead")}
-		if strconv.FormatUint(view.floor.Authority.Committed.Revision, 10) != f.revision ||
-			view.floor.Authority.Committed.Operation != f.operation || view.floor.Authority.Committed.Digest != f.digest ||
-			!windowsRelayCapacityOldEpochExited(closedRetired) {
+		if !windowsRelayCapacityOldEpochExited(closedRetired) {
 			return false
+		}
+		if revision <= 2 {
+			if strconv.FormatUint(view.floor.Authority.Committed.Revision, 10) != f.revision ||
+				view.floor.Authority.Committed.Operation != f.operation || view.floor.Authority.Committed.Digest != f.digest {
+				return false
+			}
+		} else {
+			if !windowsRelayCapacityLiveRefreshPollScopeLocked(lease, root, owner, binding,
+				runtime, artifactSHA, active, session) {
+				return false
+			}
+			var predecessor map[string]any
+			for index := len(records) - 2; index >= 0; index-- {
+				if windowsRelayCapacityRecordString(records[index], "phase") == "OPEN_CONFIRMED" {
+					predecessor, _ = records[index]["command"].(map[string]any)
+					break
+				}
+			}
+			priorPolicy, priorErr := windowsRelayCapacityDecodeRecord(policies[revision-2])
+			if predecessor == nil || priorErr != nil ||
+				windowsRelayCapacityRecordString(predecessor, "policyDigest") !=
+					windowsRelayCapacityRecordString(priorPolicy, "policyDigest") ||
+				!windowsRelayCapacityLiveFDescendsPolicy(root, control, binding.Project,
+					binding.RelayID, binding.Generation, policy, priorPolicy, revision-1,
+					windowsRelayCapacityRecordString(predecessor, "hostAuthorityHead"),
+					view.floor.Authority.Committed.Digest) {
+				return false
+			}
 		}
 		plan := map[string]any{"schemaVersion": "2", "binding": map[string]any{
 			"relayID": binding.RelayID, "relayGeneration": binding.Generation,
