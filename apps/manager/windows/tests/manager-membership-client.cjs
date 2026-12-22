@@ -40,7 +40,8 @@ app.whenReady().then(async()=>{
     lastPressure=health.pressure;
     if(health.desiredMode==='running'&&health.pressure==='normal'){intakeReady=true;break;}
    }catch(error){
-    if(error.code!=='RELAY_UNAVAILABLE'&&error.code!=='RELAY_OPERATOR_DENIED')throw error;
+    if(error.code!=='RELAY_UNAVAILABLE'&&error.code!=='RELAY_OPERATOR_DENIED'&&
+       !(error.code==='INVALID_API_RESPONSE'&&error.status===503))throw error;
     lastPressure=error.code;
    }
    await new Promise(resolve=>setTimeout(resolve,500));

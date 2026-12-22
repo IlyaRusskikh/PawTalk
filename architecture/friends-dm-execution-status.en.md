@@ -16,6 +16,8 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51095175614](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51095175614) redeemed both installed Client invitations, reopened the managed Relay through command revision 18 and issued an own invitation. It then stopped at route selection: the signed card advertised a public numeric IP, which the selection UI rejected even though the protected automatic transport accepts public numeric IPs. The next candidate aligns selection with the existing public-address policy and retains explicit confirmation. Friendship, text, receipt and rendered history on the managed Relay remain unverified.
 
+[CI 51120259520](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51120259520) passed the selected infrastructure, Linux and other Windows jobs but stopped before route selection in the Windows 2025 installed scenario. The first Client's grant committed; after command revision 14, a read-only operator health query met a temporary Relay HTTP 503 while the Host snapshot head differed. The next candidate permits a bounded retry for exactly this read-only 503 and still requires a normal health observation before releasing the Client barrier. The public IP selection change has not yet been reached in this installed run.
+
 ## Next large blocks
 
 Installed verification confirmed the F→P3/C6 transition. The next milestone is one end-to-end scenario with two installed Friends clients on this managed Relay, including failure and recovery.
