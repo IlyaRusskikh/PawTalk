@@ -20,7 +20,10 @@ module.exports = {
     pawtalkFriendsNativeMessaging: createFriendsStockBuildProfile({
       root: path.resolve(__dirname, '../../..'),
       policy: { policy: 'community-members', maximumRequests: 4, directTextTTL: 30_000,
-        rosterLifetimeMs: 120_000, writerLifetimeMs: 240_000,
+        // The installed Manager scenario performs several real Host F/C
+        // transitions before first contact. Keep its signed roster live for
+        // that scenario; short-expiry behavior has separate protocol tests.
+        rosterLifetimeMs: 10 * 60_000, writerLifetimeMs: 20 * 60_000,
         ordinaryPreKeys: { lifetimeMs: 90_000, pairsPerRelay: 2 } },
     }),
   },

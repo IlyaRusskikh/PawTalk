@@ -558,6 +558,8 @@ try {
   assert.equal(ownInvite.status, 'issued', `own invite issue: ${JSON.stringify(ownInvite)}; ` +
     `QA phase: ${receiver.stderr.match(/FRIENDS_STOCK_QA_OWN_INVITE[^\r\n]*/gu)?.at(-1) ?? 'not recorded'}`);
   assert.ok(ownInvite.cardText && ownInvite.friendCode);
+  if (managed) assert.ok(ownInvite.expiresAtMs - Date.now() >= 5 * 60_000,
+    'Installed Friends card must remain valid across bounded Host transitions');
   if (managed) {
     writeFileSync(path.join(input.barrierDir, 'friend-code-committed'), 'issued', { flag: 'wx' });
     await eventually(() => existsSync(path.join(input.barrierDir, 'continue-friend-code')), Boolean,

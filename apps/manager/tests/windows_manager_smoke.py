@@ -880,9 +880,9 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
             'maxLeaseMs': '120000', 'policyDigest': 'b' * 64, 'siblingMaxCollections': '10',
             'siblingCollectionTTLms': '60000', 'readReceiptCapability': '1',
             'standbyCapability': '1', 'fileGalleryCapability': '1'},
-        # The installed Friends QA profile signs rosters for 120 seconds.
+        # The installed Friends QA profile signs rosters for ten minutes.
         # Relay must accept that full remaining lifetime at first admission.
-        'rosterPublication': {'maxWindowMs': '180000', 'maxStoredProfiles': '50'},
+        'rosterPublication': {'maxWindowMs': '720000', 'maxStoredProfiles': '50'},
         'enrollment': {'intentTTLms': '60000', 'grantTTLms': '120000',
             'maxPending': '25', 'maxPerSession': '5'},
         'checkpoint': {'maxAttachments': '25', 'maxBrokerBytes': '128000000',

@@ -46,6 +46,8 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51205184726](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51205184726) reached C12 and kept the Server driver closed in `REFRESH` after `HOST_POLICY`; it no longer logged a terminal driver stop. During the wait for the next OPEN, Manager reported `nativePinned=false`, no current command and HTTP 503. The installed scenario timed out before the first Client grant. This establishes that retrying the closed Server driver alone does not preserve the Manager's pinned process/session. The cause of that loss is not yet isolated. Managed two-Client delivery, production activation and release remain open.
 
+[CI 51210090004](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51210090004) kept the Manager process pinned and reached C18 `OPEN_CONFIRMED`; both installed Clients obtained grants. First contact did not complete: after temporary target-admission unavailability, its retry preview returned `card-expired`. The QA Client roster lived for 120 seconds, shorter than the real Host transitions and bounded recovery wait in this installed scenario. The next candidate extends only the QA roster to ten minutes, the Relay publication window to twelve minutes, and checks remaining card lifetime before first contact. Separate expired-roster and expired-card tests passed; end-to-end delivery remains unverified.
+
 ## Next large blocks
 
 Installed verification confirmed the F→P3/C6 transition. The next milestone is one end-to-end scenario with two installed Friends clients on this managed Relay, including failure and recovery.
