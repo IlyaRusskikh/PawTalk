@@ -59,6 +59,21 @@ app.whenReady().then(async()=>{
     diagnostic={access:access?'present':'denied',healthAdvertised:access?.observations.includes('health')??false,
      scopes:access?.scopes??null,headRevision:access?.head.revision??null};
    }catch(error){diagnostic={access:'error',code:error.code??null,status:error.status??null};}
+   try{
+    const state=await client.readProtectedRuntimeState(connection);
+    diagnostic.originalCommunity={available:true,protocol:state.apiProtocolVersion,canManageChannels:state.canManageChannels};
+   }catch(error){diagnostic.originalCommunity={available:false,code:error.code??null,status:error.status??null};}
+   let fresh;
+   try{fresh=await client.openStoredProtectedRuntime(record.serverId);}
+   catch(error){diagnostic.freshSession={opened:false,code:error.code??null,status:error.status??null};}
+   if(fresh){
+    try{
+     const access=await client.readProtectedRelayOperator(fresh,()=>true);
+     diagnostic.freshSession={opened:true,sameBinding:fresh.binding===connection.binding,
+      access:access?'present':'denied',healthAdvertised:access?.observations.includes('health')??false};
+    }catch(error){diagnostic.freshSession={opened:true,sameBinding:fresh.binding===connection.binding,
+     access:'error',code:error.code??null,status:error.status??null};}
+   }
    console.error('MANAGED_RELAY_OPERATOR_ACCESS',JSON.stringify(diagnostic));
   }
   assert.ok(intakeReady,`Managed Relay invitation intake did not become ready: ${lastPressure}`);

@@ -66,6 +66,8 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51266520570](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51266520570) on `6e3c3add` passed the selected platform jobs outside the installed Windows 2025 pair. Acceptance returned `unavailable`: C20 opened, then Host closed it during the action. The Client did not confirm that the resolution was queued, so the scenario stopped before exercising the new sender receive step. The next candidate permits one fresh explicit attempt only after proving the incoming request remains locally pending, Relay has no published resolution, and Host confirms its next OPEN. An ambiguous outcome still fails closed.
 
+[CI 51270019969](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51270019969) on `69403452` passed the selected platform jobs outside the installed Windows 2025 pair. The installed scenario stopped before retrying acceptance: before first-contact submission, the protected operator read returned `RELAY_OPERATOR_DENIED` for 120 seconds. Host was at C20 OPEN_CONFIRMED with a fresh matching snapshot; the active assignment and device sessions existed. The evidence does not yet distinguish denial of the particular old session from denial by the authority check. The next candidate compares ordinary Community access through the original session with Relay access through a fresh protected session, without logging tokens or identifiers.
+
 ## Next large blocks
 
 Installed verification confirmed F→P3/C6 and the core two-Client end-to-end scenario. The next milestone is attachment and failure/recovery on the same managed Relay, followed by qualification of Friends activation in the ordinary Windows installer.
