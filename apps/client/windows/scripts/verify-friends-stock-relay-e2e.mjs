@@ -807,6 +807,11 @@ try {
   const attachmentMessage = publishedFile.items.find(item => item.direction === 'outgoing' &&
     item.attachment?.name === attachmentName);
   assert.match(attachmentMessage.messageId, /^[a-f0-9]{64}$/u);
+  if (managed) {
+    writeFileSync(path.join(input.barrierDir, 'attachment-committed'), 'ready', { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'continue-attachment-receive')), Boolean,
+      'managed Relay reopen before attachment receive', 120_000);
+  }
   await receiver.call('resumeFriendsConversation');
   await eventually(() => receiver.call('openFriendsConversation', sender.identity.profileId), page =>
     page?.status === 'ready' && page.items?.some(item => item.messageId === attachmentMessage.messageId &&

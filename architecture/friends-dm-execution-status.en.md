@@ -74,6 +74,8 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51285254945](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51285254945) on `b50b1f18` passed operator access, friendship, text, the device receipt, gallery availability, and queueing a PNG in protected storage. The attachment received no Relay acknowledgement within 150 seconds and became `expired`; the recipient did not see it. Host closed and reopened the Relay several times during this window. The previous output cannot identify the exact file outbox failure because the worker collapsed distinct causes into a `failed` count. The next candidate records only delivery stages and refusal codes in the unpublished installed QA build, without message contents or secrets. Attachment delivery and reopen remain unverified.
 
+[CI 51292964210](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51292964210) on `a45c5f2f` published the encrypted PNG to the managed Relay: the sender observed `relay-accepted`. The recipient did not show the notification within 90 seconds. After publication, the installed check had not waited for a newly confirmed `OPEN`, although the first addressed submission records grant activity and may close the prior Host window. The next candidate adds that barrier before resuming the recipient inbox. Download, preview, and protected-store reopen remain unverified.
+
 ## Next large blocks
 
 Installed verification confirmed F→P3/C6 and the core two-Client end-to-end scenario. The next milestone is attachment and failure/recovery on the same managed Relay, followed by qualification of Friends activation in the ordinary Windows installer.
