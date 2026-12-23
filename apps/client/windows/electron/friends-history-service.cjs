@@ -707,7 +707,7 @@ function projectConversations(page) {
 }
 
 function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged, onTimelineChanged,
-  onNotificationCandidate, onFirstContactAttempt,
+  onNotificationCandidate, onFirstContactAttempt, onFileOutboxAttempt,
   readRelayDiagnostics, readRelaySelectionMissing, readRelaySelectionDevice, readOwnProfileDetails,
   messaging, attachmentFiles, fetchLinkPreview, signLifecycleClosure }) {
   const interactiveHistoryLimits = messaging?.interactiveHistoryLimits === undefined ? undefined
@@ -913,37 +913,45 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           await requireIdentity();
           return route;
         },
-        ...(file && { processPage: scope => processFriendsFileOutboxPage({
-          ...scope, directory: attachmentFiles.directory(profileId),
-          observeGalleryDelivery: (intent, outcome, currentTargets) => {
-            const requireCurrent = () => mayProceed() && (!currentTargets || currentTargets() === true);
-            return storage.transaction(async tx => {
-              if (!requireCurrent() || await readFileIntentPairState(tx, storage, profileId, intent.peerId,
-                intent.pairRevision, now()) !== 'current') return null;
-              return observeDMOutgoingGalleryDelivery(tx, { ...intent, profileId, outcome, requireCurrent });
-            }, () => { if (!requireCurrent()) throw new RequestActionRevoked(); });
-          },
-          async resolveTargets(request) {
-            await requireIdentity();
-            request.signal?.throwIfAborted();
-            if (request.gallery && typeof provider.withGalleryAudience === 'function') {
-              const status = await provider.withGalleryAudience({ storage, profileId, peerId: request.peerId,
-                expectedPairRevision: request.pairRevision, signal: request.signal, requireCurrent: mayProceed }, roster => {
-                const requireCurrent = () => mayProceed() && !request.signal?.aborted && roster.requireCurrent() === true;
+        ...(file && { async processPage(scope) {
+          try {
+            return await processFriendsFileOutboxPage({
+              ...scope, directory: attachmentFiles.directory(profileId),
+              ...(onFileOutboxAttempt && { diagnose: onFileOutboxAttempt }),
+              observeGalleryDelivery: (intent, outcome, currentTargets) => {
+                const requireCurrent = () => mayProceed() && (!currentTargets || currentTargets() === true);
                 return storage.transaction(async tx => {
-                  if (roster.localDeviceId !== deviceId || !requireCurrent() || await roster.verifyPair(tx) !== true) return null;
-                  return observeDMOutgoingGalleryDelivery(tx, { ...request, profileId, outcome: 'verify-audience',
-                    deviceIds: roster.deviceIds, requireCurrent });
+                  if (!requireCurrent() || await readFileIntentPairState(tx, storage, profileId, intent.peerId,
+                    intent.pairRevision, now()) !== 'current') return null;
+                  return observeDMOutgoingGalleryDelivery(tx, { ...intent, profileId, outcome, requireCurrent });
                 }, () => { if (!requireCurrent()) throw new RequestActionRevoked(); });
-              });
-              if (status === 'audience-changed') return null;
-            }
-            const targets = await provider.resolveTargets({ ...request, storage, requireCurrent: mayProceed });
-            request.signal?.throwIfAborted();
-            await requireIdentity();
-            return targets;
-          },
-        }) }),
+              },
+              async resolveTargets(request) {
+                await requireIdentity();
+                request.signal?.throwIfAborted();
+                if (request.gallery && typeof provider.withGalleryAudience === 'function') {
+                  const status = await provider.withGalleryAudience({ storage, profileId, peerId: request.peerId,
+                    expectedPairRevision: request.pairRevision, signal: request.signal, requireCurrent: mayProceed }, roster => {
+                    const requireCurrent = () => mayProceed() && !request.signal?.aborted && roster.requireCurrent() === true;
+                    return storage.transaction(async tx => {
+                      if (roster.localDeviceId !== deviceId || !requireCurrent() || await roster.verifyPair(tx) !== true) return null;
+                      return observeDMOutgoingGalleryDelivery(tx, { ...request, profileId, outcome: 'verify-audience',
+                        deviceIds: roster.deviceIds, requireCurrent });
+                    }, () => { if (!requireCurrent()) throw new RequestActionRevoked(); });
+                  });
+                  if (status === 'audience-changed') return null;
+                }
+                const targets = await provider.resolveTargets({ ...request, storage, requireCurrent: mayProceed });
+                request.signal?.throwIfAborted();
+                await requireIdentity();
+                return targets;
+              },
+            });
+          } catch (error) {
+            try { onFileOutboxAttempt?.('page', error?.code ?? error?.name ?? 'unknown'); } catch {}
+            throw error;
+          }
+        } }),
       };
       if (interactive) {
         const { pageLimit } = provider;
@@ -953,7 +961,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         lifecycle.worker = createRelayInteractiveOutboxWorker({ ...workerOptions, outbox, pageLimit });
         lifecycle.outbox = outbox;
       } else lifecycle.worker = createRelayOutboxWorker(workerOptions);
-    })().catch(() => {}).finally(() => {
+    })().catch(error => {
+      if (file) try { onFileOutboxAttempt?.('startup', error?.code ?? error?.name ?? 'unknown'); } catch {}
+    }).finally(() => {
       if (!lifecycle.worker && lease[lane] === lifecycle) lease[lane] = undefined;
     });
   }

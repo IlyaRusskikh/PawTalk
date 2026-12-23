@@ -107,7 +107,10 @@ async function queueAndDeliver(t, native) {
   assert.equal(file.length, payload.length + 16);
   await fs.unlink(f.sourcePath);
   assert.equal((await f.dispatch({ now: () => 1, resolveTargets: () => assert.fail('stale clock must not resolve') })).deferred, 1);
-  assert.equal((await f.dispatch({ resolveTargets: () => null })).deferred, 1);
+  const stages = [];
+  const diagnose = (stage, code) => stages.push([stage, code]);
+  assert.equal((await f.dispatch({ resolveTargets: () => null, diagnose })).deferred, 1);
+  assert.deepEqual(stages, [['targets', 'unavailable']]);
 
   const routes = peerDevices.map(deviceId => ({ deviceId, recipientAuthorization: id('6'), expiresAtMs: 300,
     relay: { expected: { ...local, relayId: id('7'), generationId: id('8') } }, bindCrypto: () => ({}),
@@ -130,7 +133,8 @@ async function queueAndDeliver(t, native) {
       return { status: 'relay-accepted' };
     },
   };
-  assert.equal((await f.dispatch(options)).deferred, 1);
+  assert.equal((await f.dispatch({ ...options, diagnose })).deferred, 1);
+  assert.deepEqual(stages.slice(-2), [['delivery', 'retry'], ['delivery', 'retry']]);
   assert.equal(attempted.length, 2);
   await f.reopen();
   loseReply = false;

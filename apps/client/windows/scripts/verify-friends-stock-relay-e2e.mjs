@@ -794,10 +794,16 @@ try {
     draftToken: selectedFile.selection.draftToken, caption: '',
   });
   assert.equal(sentFile.status, 'queued', `installed attachment queue: ${JSON.stringify(sentFile)}`);
-  const publishedFile = await eventually(() => sender.call('openFriendsConversation', receiver.identity.profileId), page =>
-    page?.status === 'ready' && page.items?.some(item => item.direction === 'outgoing' &&
-      item.attachment?.name === attachmentName && ['relay-accepted', 'device-delivered', 'read'].includes(item.deliveryStatus)),
-  'installed encrypted attachment Relay publication', 150_000);
+  let publishedFile;
+  try {
+    publishedFile = await eventually(() => sender.call('openFriendsConversation', receiver.identity.profileId), page =>
+      page?.status === 'ready' && page.items?.some(item => item.direction === 'outgoing' &&
+        item.attachment?.name === attachmentName && ['relay-accepted', 'device-delivered', 'read'].includes(item.deliveryStatus)),
+    'installed encrypted attachment Relay publication', 150_000);
+  } catch (error) {
+    const stages = sender.stderr.match(/FRIENDS_STOCK_QA_FILE [A-Za-z0-9_-]+ [A-Za-z0-9_-]+/gu)?.slice(-12) ?? [];
+    throw new Error(`${error.message}; file stages: ${stages.join(', ') || 'none'}`, { cause: error });
+  }
   const attachmentMessage = publishedFile.items.find(item => item.direction === 'outgoing' &&
     item.attachment?.name === attachmentName);
   assert.match(attachmentMessage.messageId, /^[a-f0-9]{64}$/u);

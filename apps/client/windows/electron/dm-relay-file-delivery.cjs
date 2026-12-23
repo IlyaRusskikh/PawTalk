@@ -22,7 +22,7 @@ const positive = value => Number.isSafeInteger(value) && value > 0;
 // its lock before awaiting the Relay response, like the text outbox.
 async function deliverRelayDMFile({ storage, directory, address: input, fileId, originAuthorization, recipientAuthorization,
   expiresAtMs, relay, routeRevision: expectedRouteRevision, withCurrent, requireCurrent, supportsRecipient,
-  trackHistory = false, group: rawGroup, preview, onTransmit, pairRevision, signal, now = Date.now }) {
+  trackHistory = false, group: rawGroup, preview, onTransmit, pairRevision, signal, now = Date.now, diagnose }) {
   const address = copyDMAddress(input);
   const expected = Object.freeze({ ...relay?.expected });
   const { relayId, generationId } = expected;
@@ -89,6 +89,7 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
   }
   let mailbox;
   let finishTransmit;
+  let phase = 'initial';
   async function openFileMailbox() {
     mailbox = await openRelayMailbox(mailboxOptions);
     requireDirectMailbox(mailbox, address.senderProfileId, address.senderDeviceId, 'send');
@@ -113,8 +114,10 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
       envelopeId: address.envelopeId, expiresAtMs };
     return await withFriendsSealedUploadSource({ directory, storage, manifest, signal: lifetime,
       requireCurrent: () => !!liveTime() }, async openSource => {
+      phase = 'source';
       let packet = initial.packet;
       if (!packet) {
+        phase = 'reserve';
         await openFileMailbox();
         const { objectId, routeRevision } = await mailbox.reserveAttachmentV2({ ...target, requestId: address.envelopeId,
           ciphertextBytes: manifest.ciphertextBytes, digest: manifest.ciphertextDigest,
@@ -139,6 +142,7 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
           }
         }
         let staged;
+        phase = 'stage';
         try {
           staged = await withCurrent(() => stageOutgoingDMFile({ storage, address, manifest,
             binding: { recipientAuthorization, reference, ...(group && { group }) }, requireCurrent: () => !!liveTime(),
@@ -168,6 +172,7 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
             requireCurrent(scope) === true && supportsRecipient(scope) === true;
         });
       }) : guard;
+      phase = 'upload';
       return uploadResumableRelayAttachment({ relay: mailboxOptions, objectId,
         ciphertextBytes: manifest.ciphertextBytes, openSource, guard, transmitGuard,
         async submitPublished(uploadMailbox, sendGuard) {
@@ -181,6 +186,7 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
         } });
     });
   } catch (error) {
+    try { diagnose?.(phase, error?.code ?? error?.name ?? 'unknown'); } catch { /* QA observation cannot affect delivery. */ }
     if (error instanceof FileAlreadyDelivered) return { status: 'delivered' };
     if (error instanceof FileSendUnavailable || error?.code === 'DM_RELAY_MAILBOX_DENIED') return { status: 'unavailable' };
     if (!lifetime?.aborted) {

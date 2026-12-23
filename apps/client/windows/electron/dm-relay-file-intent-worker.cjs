@@ -14,7 +14,7 @@ const acceptedRetryDelayMs = 30_000;
 // Each target owns the proof, pinned Relay and exact crypto binding. The
 // protected intent remains viable across process exits and offline periods.
 async function processFriendsFileOutboxPage({ storage, local, directory, cursor = null, resolveTargets,
-  observeGalleryDelivery, onTransmit, signal, mayProceed, now = Date.now, deliver = deliverRelayDMFile }) {
+  observeGalleryDelivery, onTransmit, diagnose, signal, mayProceed, now = Date.now, deliver = deliverRelayDMFile }) {
   const { profileId, deviceId } = local;
   const active = () => mayProceed() === true && !signal?.aborted;
   function check() {
@@ -25,6 +25,9 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
   const page = await listFriendsFileIntents({ storage, profileId, deviceId, cursor });
   const summary = { accepted: 0, delivered: 0, deferred: 0, failed: 0, nextCursor: page.nextCursor };
   for (const intent of page.items) {
+    const report = (stage, code = 'none') => {
+      try { diagnose?.(stage, code); } catch { /* QA observation cannot affect delivery. */ }
+    };
     const { peerId, messageId, fileId, cycleId, pairRevision, originAuthorization, recoveryDeviceId, group } = intent;
     const showWaiting = () => group && observeGalleryDelivery?.(intent, 'waiting', active);
     const logical = { profileId, peerId, messageId };
@@ -47,11 +50,13 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
       }
       const current = await storage.transaction(pairState);
       if (current === 'unavailable') {
+        report('pair', 'unavailable');
         await showWaiting();
         summary.deferred++;
         continue;
       }
       if (current === 'changed') {
+        report('pair', 'changed');
         await retireFriendsFileIntent(storage, profileId, fileId, cycleId, async tx => {
           check();
           if (await pairState(tx) !== 'changed') throw stale();
@@ -80,6 +85,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
         ...(recoveryDeviceId && { peerDeviceId: recoveryDeviceId }) });
       check();
       if (targets == null || (Array.isArray(targets) && targets.length === 0)) {
+        report('targets', 'unavailable');
         await showWaiting();
         summary.deferred++;
         continue;
@@ -127,6 +133,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
         check();
         if (!selection) continue;
         if (selection.expired) {
+          report('attempt', 'expired');
           expired++;
           continue;
         }
@@ -157,7 +164,8 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
           ...(group && { group }), ...(target.preview && { preview: target.preview }),
           ...(target.routeRevision !== undefined && { routeRevision: target.routeRevision }),
           withCurrent: work => target.withCurrent(work), requireCurrent: isCurrent, supportsRecipient, trackHistory: true, signal, now,
-          ...(onTransmit && { onTransmit, pairRevision }) });
+          ...(onTransmit && { onTransmit, pairRevision }), diagnose: (stage, code) => report(stage, code) });
+        report('delivery', result.status);
         check();
         if (result.status === 'delivered') deliveredAddresses.push(address);
         else if (result.status === 'relay-accepted') {
@@ -180,8 +188,9 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
         });
         if (!expired) summary.delivered++;
       } else summary.deferred++;
-    } catch {
+    } catch (error) {
       check();
+      report('worker', error?.code ?? error?.name ?? 'unknown');
       summary.failed++;
     } finally {
       if (Array.isArray(targets)) await Promise.allSettled(targets.map(async target => target?.release?.()));
