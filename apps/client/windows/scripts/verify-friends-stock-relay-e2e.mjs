@@ -704,21 +704,28 @@ try {
   }
   try {
     let nextReceiverWake = 0;
+    const published = reply => reply?.status === 'ready' && reply.items?.some(item => item.messageId === sent.messageId &&
+      ['relay-accepted', 'device-delivered', 'read'].includes(item.deliveryStatus));
     await eventually(async () => {
+      const current = await readCurrentDeliveryStatus();
+      if (published(current)) return current;
       // Both installed profiles share one Windows desktop. Foreground loss
-      // suspends protected work, so let the receiver process consent before
-      // returning the foreground to the sender's pending text worker.
+      // suspends protected work. A managed consent retry can wait up to 30 s,
+      // so each side needs an uninterrupted foreground interval to finish it.
       if (Date.now() >= nextReceiverWake) {
         const resumed = await receiver.call('resumeFriendsConversation');
         assert.ok(!['locked', 'unavailable'].includes(resumed.status));
-        await new Promise(resolve => setTimeout(resolve, 5_000));
-        nextReceiverWake = Date.now() + 12_000;
+        await new Promise(resolve => setTimeout(resolve, managed ? 35_000 : 5_000));
+        if (managed) {
+          const senderResumed = await sender.call('resumeFriendsConversation');
+          assert.ok(!['locked', 'unavailable'].includes(senderResumed.status));
+          await new Promise(resolve => setTimeout(resolve, 35_000));
+        }
+        nextReceiverWake = Date.now() + (managed ? 5_000 : 12_000);
       }
       return readCurrentDeliveryStatus();
     },
-      reply => reply?.status === 'ready' && reply.items?.some(item => item.messageId === sent.messageId &&
-        ['relay-accepted', 'device-delivered', 'read'].includes(item.deliveryStatus)),
-    'installed text Relay publication', 120_000);
+      published, 'installed text Relay publication', managed ? 300_000 : 120_000);
   } catch (error) {
     const currentOpen = await sender.call('openFriendsConversation', receiver.identity.profileId).catch(() => null);
     const latestStatus = currentOpen?.deliveryToken
@@ -728,7 +735,11 @@ try {
     const diagnostics = currentOpen?.draftToken
       ? await sender.call('readFriendsRelayDiagnostics', receiver.identity.profileId, currentOpen.draftToken)
         .catch(diagnosticError => ({ status: 'unavailable', reason: diagnosticError.message })) : null;
-    throw new Error(`${error.message}; ${JSON.stringify({ latestStatus, relayAckCount, diagnostics,
+    const receiverOpen = await receiver.call('openFriendsConversation', sender.identity.profileId).catch(() => null);
+    const receiverDiagnostics = receiverOpen?.draftToken
+      ? await receiver.call('readFriendsRelayDiagnostics', sender.identity.profileId, receiverOpen.draftToken)
+        .catch(diagnosticError => ({ status: 'unavailable', reason: diagnosticError.message })) : null;
+    throw new Error(`${error.message}; ${JSON.stringify({ latestStatus, relayAckCount, diagnostics, receiverDiagnostics,
       senderPhase: sender.phase, receiverPhase: receiver.phase })}`);
   }
   await eventually(() => receiver.call('openFriendsConversation', sender.identity.profileId), page =>
