@@ -619,6 +619,11 @@ try {
   }
   const row = incoming.rows.find(item => item.peerId === sender.identity.profileId && item.direction === 'incoming');
   assert.match(row.actionToken ?? '', /^[a-f0-9]{32}$/u);
+  if (managed) {
+    writeFileSync(path.join(input.barrierDir, 'request-received'), 'ready', { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'continue-request-received')), Boolean,
+      'managed Relay reopen before friendship acceptance', 270_000);
+  }
   const accepted = await receiver.call('resolveFriendsRequest', sender.identity.profileId, row.actionToken, 'accept');
   assert.equal(accepted.status, 'queued', `friendship acceptance: ${JSON.stringify(accepted)}`);
   assert.ok(!['locked', 'unavailable'].includes((await receiver.call('resumeFriendsConversation')).status));

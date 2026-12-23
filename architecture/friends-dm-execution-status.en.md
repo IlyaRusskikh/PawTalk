@@ -48,6 +48,8 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51210090004](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51210090004) kept the Manager process pinned and reached C18 `OPEN_CONFIRMED`; both installed Clients obtained grants. First contact did not complete: after temporary target-admission unavailability, its retry preview returned `card-expired`. The QA Client roster lived for 120 seconds, shorter than the real Host transitions and bounded recovery wait in this installed scenario. The next candidate extends only the QA roster to ten minutes, the Relay publication window to twelve minutes, and checks remaining card lifetime before first contact. Separate expired-roster and expired-card tests passed; end-to-end delivery remains unverified.
 
+[CI 51215405092](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51215405092) passed all selected platform jobs except the installed Windows 2025 pair. That pair delivered the first friend request through the managed Relay and displayed it to the second Client for the first time. Acceptance returned `unavailable`: request publication closed C18 for the next Host transition, but the scenario acted before a newly verified OPEN. The next candidate waits for that OPEN after receipt and only then permits explicit acceptance. Card expiry did not recur; friendship, text and receipt remain unverified.
+
 ## Next large blocks
 
 Installed verification confirmed the F→P3/C6 transition. The next milestone is one end-to-end scenario with two installed Friends clients on this managed Relay, including failure and recovery.

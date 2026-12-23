@@ -421,6 +421,15 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
             wait_for_client_barrier('request-queued')
         wait_for_friend_publication('request')
         (barrier/'continue-request-publication').write_text('ready')
+        wait_for_client_barrier('request-received')
+        # Publication records accepted activity and closes the old C. The
+        # recipient's explicit acceptance must use the next verified OPEN.
+        expected_revision = await_managed_relay_open('before friendship acceptance', None,
+                                                     community_status, command, database,
+                                                     minimum_revision=expected_revision+2)
+        readiness = run_client('relay-health', cutoverDigest=cutover_digest)
+        assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
+        (barrier/'continue-request-received').write_text('ready')
         wait_for_client_barrier('resolution-queued')
         wait_for_friend_publication('resolution')
         (barrier/'continue-resolution-publication').write_text('ready')
