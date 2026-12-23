@@ -64,6 +64,8 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51262550826](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51262550826) on `525a2fcf` passed the selected platform jobs outside the installed Windows 2025 pair. The new barrier awaited C24 OPEN after acceptance publication, but the sender did not apply that resolution within 90 seconds: its relationship remained `none`. The scenario stopped before sending text. The next candidate explicitly resumes the sender's protected receiver after OPEN and, on failure, records only request and relationship states without secrets. It does not resubmit acceptance. The cause of the missing application remains unproven.
 
+[CI 51266520570](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51266520570) on `6e3c3add` passed the selected platform jobs outside the installed Windows 2025 pair. Acceptance returned `unavailable`: C20 opened, then Host closed it during the action. The Client did not confirm that the resolution was queued, so the scenario stopped before exercising the new sender receive step. The next candidate permits one fresh explicit attempt only after proving the incoming request remains locally pending, Relay has no published resolution, and Host confirms its next OPEN. An ambiguous outcome still fails closed.
+
 ## Next large blocks
 
 Installed verification confirmed F→P3/C6 and the core two-Client end-to-end scenario. The next milestone is attachment and failure/recovery on the same managed Relay, followed by qualification of Friends activation in the ordinary Windows installer.

@@ -624,7 +624,24 @@ try {
     await eventually(() => existsSync(path.join(input.barrierDir, 'continue-request-received')), Boolean,
       'managed Relay reopen before friendship acceptance', 270_000);
   }
-  const accepted = await receiver.call('resolveFriendsRequest', sender.identity.profileId, row.actionToken, 'accept');
+  let accepted = await receiver.call('resolveFriendsRequest', sender.identity.profileId, row.actionToken, 'accept');
+  if (managed && accepted.status === 'unavailable') {
+    // The local pair transition and encrypted resolution outbox share one
+    // transaction. A still-pending row proves this attempt did not stage a
+    // resolution. Wait for a new Host OPEN before one fresh user action.
+    const pending = await receiver.call('listFriendsRequests', null);
+    const unchanged = pending.status === 'ready' && pending.rows.filter(item =>
+      item.peerId === sender.identity.profileId && item.direction === 'incoming');
+    assert.equal(unchanged?.length, 1, 'Uncertain friendship acceptance must not be retried');
+    writeFileSync(path.join(input.barrierDir, 'resolution-local-unavailable'), 'pre-stage', { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'continue-resolution-local-unavailable')), Boolean,
+      'managed Relay reopen before explicit friendship acceptance retry', 270_000);
+    const refreshed = await receiver.call('listFriendsRequests', null);
+    const exact = refreshed.status === 'ready' && refreshed.rows.filter(item =>
+      item.peerId === sender.identity.profileId && item.direction === 'incoming');
+    assert.equal(exact?.length, 1, 'Friendship acceptance changed during Host transition');
+    accepted = await receiver.call('resolveFriendsRequest', sender.identity.profileId, exact[0].actionToken, 'accept');
+  }
   assert.equal(accepted.status, 'queued', `friendship acceptance: ${JSON.stringify(accepted)}`);
   assert.ok(!['locked', 'unavailable'].includes((await receiver.call('resumeFriendsConversation')).status));
   if (managed) {

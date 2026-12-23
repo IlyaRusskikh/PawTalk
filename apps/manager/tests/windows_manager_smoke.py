@@ -437,7 +437,22 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         readiness = relay_health('before friendship acceptance')
         assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
         (barrier/'continue-request-received').write_text('ready')
-        wait_for_client_barrier('resolution-queued')
+        acceptance = wait_for_client_barrier('resolution-queued', 'resolution-local-unavailable')
+        if acceptance.name == 'resolution-local-unavailable':
+            # The Client proved its incoming pair is still pending. Also
+            # exclude a committed Relay resolution before reopening the exact
+            # same user action; an ambiguous outcome remains a hard failure.
+            with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
+                published = connection.execute('''
+                    SELECT COUNT(*) FROM relay_friend_resolutions
+                    WHERE relay_id=? AND generation_id=? AND requester_id=?''',
+                    (relay_id, generation, profile_ids[0])).fetchone()[0]
+            assert published == 0, 'Uncertain friendship resolution must not be retried'
+            expected_revision = await_managed_relay_open('before explicit friendship acceptance retry', None,
+                                                         community_status, command, database,
+                                                         minimum_revision=expected_revision+2)
+            (barrier/'continue-resolution-local-unavailable').write_text('ready')
+            wait_for_client_barrier('resolution-queued')
         wait_for_friend_publication('resolution')
         # Resolution publication closes the previous Host consent window.
         # Give the clients the next verified OPEN before they establish the
