@@ -52,11 +52,13 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51218560743](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51218560743) passed the selected platform jobs, but the installed Windows 2025 scenario stopped earlier: a protected operation was cancelled at Host PREPARE under C18, leaving the Relay closed with an uncertain outcome. Manager retained the pinned process but received no new F observation needed for another command. The next candidate keeps an already planned operation under the original five-second signed proof and local effect fence even when the Client stops waiting. Cancellation before planning still stops the operation. A targeted PREPARE cancellation test passed; installed and full regression results remain pending.
 
+[CI 51224753137](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51224753137) on `f1367024` passed on every selected platform. The installed Windows 2025 scenario verified Manager → ordinary Go Relay → two installed Friends Clients: friendship, text, application receipt, and rendered history. Installed READY restart, live F authority refresh without replacing the Community process, operator assignment, and ordinary Server invitation also passed. This result does not cover an attachment and full failure/recovery in the same two-Client sequence; the ordinary Windows installer still does not activate Friends.
+
 ## Next large blocks
 
-Installed verification confirmed the F→P3/C6 transition. The next milestone is one end-to-end scenario with two installed Friends clients on this managed Relay, including failure and recovery.
+Installed verification confirmed F→P3/C6 and the core two-Client end-to-end scenario. The next milestone is attachment and failure/recovery on the same managed Relay, followed by qualification of Friends activation in the ordinary Windows installer.
 
-1. Coordinate the durable capacity command with Host authority changes, then verify one ordinary Manager → Go Relay → two installed Friends Clients path, covering admission, routing, queue, receipt, attachment, and failure/recovery. Separate installed checks exist; this combined scenario is not proven.
+1. Extend the verified ordinary Manager → Go Relay → two installed Friends Clients path with attachment and failure/recovery. Admission, routing, friendship, text, queue, receipt, and rendered history passed together in the installed scenario.
 2. Complete approved own-device sync categories: EAR-08 shared-unpin, EAR-05 polls/checklists, and EAR-10 previews. Signed consent categories and freshness checks still need implementation and installed verification; the affected features remain disabled.
 3. Close the separate acceptance conditions for EAR-11 typing, EAR-16 Windows Hello, and EAR-18 remote request withdrawal. The owner chose to leave remote withdrawal disabled until its privacy problem has a solution.
 4. Qualify the ordinary Windows Client contents and connect approved Friends categories through a verified build profile, then pass installed regressions. The ordinary installer currently excludes this profile explicitly; a successful QA build does not replace this step.
