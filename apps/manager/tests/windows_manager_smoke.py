@@ -254,7 +254,9 @@ def await_managed_relay_open(phase, expected_revision, community_status, command
                          f'driver={driver_events!r}; server={events!r}')
 
 def verify_managed_friends_clients(relay_id, generation, cutover_digest, community_status, command,
-                                   database, base_command_revision):
+                                   database, base_command_revision, operator_device_id):
+    def relay_health(phase):
+        return run_client('relay-health', phase=phase, cutoverDigest=cutover_digest)
 
     installed = Path(os.environ['PAWTALK_FRIENDS_STOCK_INSTALLED'])
     assert installed.is_absolute() and (installed/'PawTalk.exe').is_file(), 'Installed Friends Client unavailable'
@@ -293,7 +295,7 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
     # constrained until its independent pressure monitor has qualified.
     assert community_status('/api/dm/v1/capabilities', '11.254.255.253') == 200, \
         'Published Relay address is not reachable on the disposable alias'
-    readiness = run_client('relay-health', cutoverDigest=cutover_digest)
+    readiness = relay_health('before installed Client invitations')
     assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
     invitations = [item['invitation'] for item in admissions]
     delivery = repository/'apps/client/windows/scripts/verify-friends-stock-relay-e2e.mjs'
@@ -368,7 +370,7 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                 expected_revision = await_managed_relay_open(f'definite admission rejection {index}', None,
                                                              community_status, command, database,
                                                              minimum_revision=expected_revision)
-                readiness = run_client('relay-health', cutoverDigest=cutover_digest)
+                readiness = relay_health(f'after admission rejection {index}')
                 assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
                 (barrier/f'continue-rejected-{index}').write_text('ready')
                 marker = wait_for_client_barrier(f'grant-committed-{index}')
@@ -376,7 +378,7 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                                                          community_status, command, database,
                                                          minimum_revision=expected_revision+2)
             assert community_status('/api/dm/v1/capabilities', '11.254.255.253') == 200
-            readiness = run_client('relay-health', cutoverDigest=cutover_digest)
+            readiness = relay_health(f'after installed Client admission {index}')
             assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
             (barrier/f'continue-{index}').write_text('ready')
             if marker.read_text() == 'roster-pending':
@@ -391,7 +393,7 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
             expected_revision = await_managed_relay_open('pre-handoff friend code rejection', None,
                                                          community_status, command, database,
                                                          minimum_revision=expected_revision+2)
-            readiness = run_client('relay-health', cutoverDigest=cutover_digest)
+            readiness = relay_health('after friend-code prehandoff rejection')
             assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
             (barrier/'continue-friend-code-prehandoff').write_text('ready')
             wait_for_client_barrier('friend-code-committed')
@@ -403,7 +405,7 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         expected_revision = await_managed_relay_open('before first-contact submission', None,
                                                      community_status, command, database,
                                                      minimum_revision=expected_revision)
-        readiness = run_client('relay-health', cutoverDigest=cutover_digest)
+        readiness = relay_health('before first-contact submission')
         assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
         (barrier/'continue-request-preview').write_text('ready')
         marker = wait_for_client_barrier('request-queued', 'request-local-unavailable')
@@ -418,7 +420,7 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
             expected_revision = await_managed_relay_open('pre-handoff first-contact refusal', None,
                                                          community_status, command, database,
                                                          minimum_revision=expected_revision)
-            readiness = run_client('relay-health', cutoverDigest=cutover_digest)
+            readiness = relay_health('after first-contact prehandoff refusal')
             assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
             (barrier/'continue-request-local-unavailable').write_text('ready')
             wait_for_client_barrier('request-queued')
@@ -430,7 +432,7 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         expected_revision = await_managed_relay_open('before friendship acceptance', None,
                                                      community_status, command, database,
                                                      minimum_revision=expected_revision+2)
-        readiness = run_client('relay-health', cutoverDigest=cutover_digest)
+        readiness = relay_health('before friendship acceptance')
         assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
         (barrier/'continue-request-received').write_text('ready')
         wait_for_client_barrier('resolution-queued')
@@ -440,14 +442,14 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         expected_revision = await_managed_relay_open('before installed attachment send', None,
                                                      community_status, command, database,
                                                      minimum_revision=expected_revision)
-        readiness = run_client('relay-health', cutoverDigest=cutover_digest)
+        readiness = relay_health('before installed attachment send')
         assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
         (barrier/'continue-attachment-send').write_text('ready')
         wait_for_client_barrier('attachment-received', timeout=270)
         expected_revision = await_managed_relay_open('before installed attachment download', None,
                                                      community_status, command, database,
                                                      minimum_revision=expected_revision)
-        readiness = run_client('relay-health', cutoverDigest=cutover_digest)
+        readiness = relay_health('before installed attachment download')
         assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
         (barrier/'continue-attachment-download').write_text('ready')
         stdout, stderr = process.communicate(timeout=600)
@@ -465,8 +467,14 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                     'SELECT state,count(*) FROM relay_admission_invitations GROUP BY state ORDER BY state').fetchall()
                 revision = connection.execute(
                     'SELECT command_revision FROM relay_capacity_projection WHERE id=1').fetchone()
+                operator_rows = connection.execute('''
+                    SELECT scopes, retired, COUNT(*) FROM relay_operator_scopes
+                    WHERE relay_id=? AND generation_id=? AND cutover_digest=? AND device_id=?
+                    GROUP BY scopes, retired ORDER BY scopes, retired''',
+                    (relay_id, generation, cutover_digest, operator_device_id)).fetchall()
             output += f'\nRelay invitation state counts: {states!r}'
             output += f'; capacity command revision: {revision[0] if revision else None!r}'
+            output += f'; operator scope rows: {operator_rows!r}'
         except sqlite3.Error:
             output += '\nRelay invitation state counts: unavailable'
         try:
@@ -1405,7 +1413,7 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
                              community_status, command, database)
     if friends_managed_e2e:
         verify_managed_friends_clients(relay_id, generation, cutover_digest, community_status, command,
-                                       database, previous_capacity_revision+4)
+                                       database, previous_capacity_revision+4, operator_device_id)
     else:
         next_target = secrets.token_hex(32)
         second = run_client('relay-invite', targetProfileId=next_target, cutoverDigest=cutover_digest)
