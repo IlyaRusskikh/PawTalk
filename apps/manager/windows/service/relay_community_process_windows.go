@@ -44,21 +44,34 @@ func (pinned *windowsRelayCommunityProcess) close() {
 }
 
 func (pinned *windowsRelayCommunityProcess) live() bool {
-	if pinned == nil || pinned.serverPID == 0 || pinned.parentPID == 0 || pinned.wrapperPID == 0 ||
-		!windowsRelayProcessAlive(pinned.server) || !windowsRelayProcessAlive(pinned.controller) ||
-		!windowsRelayProcessAlive(pinned.wrapper) {
-		return false
+	return pinned.liveReason() == 0
+}
+
+// Diagnostic codes describe which part of the exact process proof failed.
+// They contain no PID, path, identity or Host authority material.
+func (pinned *windowsRelayCommunityProcess) liveReason() uint32 {
+	if pinned == nil || pinned.serverPID == 0 || pinned.parentPID == 0 || pinned.wrapperPID == 0 {
+		return 1
+	}
+	if !windowsRelayProcessAlive(pinned.server) {
+		return 2
+	}
+	if !windowsRelayProcessAlive(pinned.controller) {
+		return 3
+	}
+	if !windowsRelayProcessAlive(pinned.wrapper) {
+		return 4
 	}
 	if pinned.image != nil {
 		if pinned.image.File == nil {
-			return false
+			return 5
 		}
 		if _, err := pinned.image.Stat(); err != nil {
-			return false
+			return 5
 		}
 	}
 	if !pinned.uniqueImage() {
-		return false
+		return 6
 	}
 	for _, item := range []struct {
 		handle windows.Handle
@@ -67,16 +80,19 @@ func (pinned *windowsRelayCommunityProcess) live() bool {
 		actual, err := windows.GetProcessId(item.handle)
 		if err != nil || actual != item.pid ||
 			item.handle != pinned.wrapper && !windowsRelayProcessInJob(item.handle, pinned.job) {
-			return false
+			return 7
 		}
 	}
 	if pinned.service != nil && (!windowsRelayCommunityServiceIdentity(pinned.wrapper, pinned.service) ||
 		!windowsRelayCommunityServiceIdentity(pinned.controller, pinned.service) ||
 		!windowsRelayCommunityServiceIdentity(pinned.server, pinned.service)) {
-		return false
+		return 8
 	}
-	return windowsRelayJobMemberHasParent(pinned.serverPID, pinned.parentPID) &&
-		windowsRelayJobMemberHasParent(pinned.parentPID, pinned.wrapperPID)
+	if !windowsRelayJobMemberHasParent(pinned.serverPID, pinned.parentPID) ||
+		!windowsRelayJobMemberHasParent(pinned.parentPID, pinned.wrapperPID) {
+		return 9
+	}
+	return 0
 }
 
 func windowsRelayProcessInJob(process, job windows.Handle) bool {

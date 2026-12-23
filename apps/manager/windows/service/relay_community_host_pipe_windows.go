@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -15,8 +16,9 @@ var errWindowsRelayCommunityHostPipe = errors.New("ordinary Community Server Hos
 // The ordinary SCM Go grandchild must never be passed to newWindowsRelayHostPipe:
 // that constructor requires the separate Relay launch's SYSTEM-only process DACL.
 type windowsRelayCommunityHostPipe struct {
-	transport *windowsRelayHostPipe
-	process   *windowsRelayCommunityProcess
+	transport  *windowsRelayHostPipe
+	process    *windowsRelayCommunityProcess
+	lossReason atomic.Uint32
 }
 
 func newWindowsRelayCommunityHostPipe(process *windowsRelayCommunityProcess) (*windowsRelayCommunityHostPipe, error) {
@@ -94,7 +96,8 @@ func (host *windowsRelayCommunityHostPipe) serveWithComplete(ctx context.Context
 			case <-active.Done():
 				return
 			case <-tick.C:
-				if !host.process.live() {
+				if reason := host.process.liveReason(); reason != 0 {
+					host.lossReason.Store(reason)
 					cancel()
 					return
 				}

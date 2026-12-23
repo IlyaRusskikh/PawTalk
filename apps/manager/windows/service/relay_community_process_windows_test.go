@@ -108,8 +108,8 @@ func TestWindowsRelayCommunityProcessPinsGrandchildInExactJob(t *testing.T) {
 		}
 		t.Fatalf("duplicate Server runtime was accepted: %v", err)
 	}
-	if pinned.live() {
-		t.Fatal("existing Host process proof remained valid after duplicate Server entered its Job")
+	if pinned.live() || pinned.liveReason() != 6 {
+		t.Fatalf("duplicate Server must invalidate the image proof, reason=%d", pinned.liveReason())
 	}
 	if err := os.WriteFile(filepath.Join(root, "stop"), nil, 0600); err != nil {
 		t.Fatal(err)
@@ -123,7 +123,7 @@ func TestWindowsRelayCommunityProcessPinsGrandchildInExactJob(t *testing.T) {
 	if err := <-secondFinished; err != nil {
 		t.Fatal(err)
 	}
-	if pinned.live() {
-		t.Fatal("Exited Server still retained a live Host process proof")
+	if pinned.live() || pinned.liveReason() != 2 {
+		t.Fatalf("exited Server must invalidate the pinned process, reason=%d", pinned.liveReason())
 	}
 }

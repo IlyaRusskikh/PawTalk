@@ -186,7 +186,8 @@ def run_client(mode,address=None,**fields):
             observed = subprocess.run([str(stage/'pawtalkctl.exe'), 'relay-capacity-cutover-status', str(root)],
                                       capture_output=True, timeout=15)
             state = json.loads(observed.stdout) if observed.returncode == 0 else {}
-            details = {key: state.get(key) for key in ('nativePinned', 'nativeOpenConfirmed',
+            details = {key: state.get(key) for key in ('nativePinned', 'nativeProcessPinned',
+                'nativeBootstrapIssued', 'pinStage', 'pinExitReason', 'openConfirmStage', 'nativeOpenConfirmed',
                 'nativeStatusStage', 'nativeCommandPhase', 'liveAuthorityStage', 'liveAuthorityDetail',
                 'liveSnapshotHeadDiffers', 'liveSnapshotAgeMS', 'liveSnapshotCommandRevision',
                 'denyTransitionStage', 'denyCapabilityStage')}
@@ -204,14 +205,17 @@ def await_managed_relay_open(phase, expected_revision, community_status, command
                              minimum_revision=0):
     deadline = time.monotonic() + 90
     last = {}
+    transitions = deque(maxlen=12)
+    previous_sample = None
     while time.monotonic() < deadline:
         observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
                                   capture_output=True, timeout=20)
         state = json.loads(observed.stdout) if observed.returncode == 0 else {}
-        last = {key: state.get(key) for key in ('nativePinned', 'nativeOpenConfirmed',
-            'nativeStatusStage', 'nativeCommandPhase', 'liveAuthorityStage',
+        last = {key: state.get(key) for key in ('nativePinned', 'nativeProcessPinned',
+            'nativeBootstrapIssued', 'pinStage', 'pinExitReason', 'openConfirmStage',
+            'nativeOpenConfirmed', 'nativeStatusStage', 'nativeCommandPhase', 'liveAuthorityStage',
             'liveAuthorityDetail', 'liveSnapshotHeadDiffers', 'liveSnapshotAgeMS',
-            'liveSnapshotCommandRevision', 'denyCapabilityStage')}
+            'liveSnapshotCommandRevision', 'denyCapabilityStage', 'reason')}
         try:
             with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
                 row = connection.execute(
@@ -222,6 +226,11 @@ def await_managed_relay_open(phase, expected_revision, community_status, command
         last['commandRevision'] = revision
         capability_status = community_status('/api/dm/v1/capabilities')
         last['capabilitiesStatus'] = capability_status
+        sample = (revision, last['nativePinned'], last['nativeCommandPhase'],
+                  last['liveAuthorityDetail'], last['pinExitReason'], capability_status)
+        if sample != previous_sample:
+            transitions.append(sample)
+            previous_sample = sample
         revision_matches = (revision == expected_revision if expected_revision is not None else
                             isinstance(revision, int) and revision >= minimum_revision and revision % 2 == 0)
         if (revision_matches and state.get('nativeOpenConfirmed') is True and
@@ -241,6 +250,7 @@ def await_managed_relay_open(phase, expected_revision, community_status, command
                 if 'DM Relay capacity driver' in line:
                     driver_events.append(line.strip()[-260:])
     raise AssertionError(f'Installed Relay did not reopen after {phase}: host={last!r}; '
+                         f'transitions={list(transitions)!r}; '
                          f'driver={driver_events!r}; server={events!r}')
 
 def verify_managed_friends_clients(relay_id, generation, cutover_digest, community_status, command,
@@ -437,7 +447,9 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
             observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
                                       capture_output=True, timeout=20)
             state = json.loads(observed.stdout) if observed.returncode == 0 else {}
-            details = {key: state.get(key) for key in ('nativeOpenConfirmed', 'nativeCommandPhase',
+            details = {key: state.get(key) for key in ('nativePinned', 'nativeProcessPinned',
+                'nativeBootstrapIssued', 'pinStage', 'pinExitReason', 'openConfirmStage',
+                'nativeOpenConfirmed', 'nativeCommandPhase',
                 'liveAuthorityStage', 'liveAuthorityDetail', 'liveSnapshotHeadDiffers',
                 'liveSnapshotCommandRevision')}
             output += f'; Host state: {details!r}'

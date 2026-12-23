@@ -59,7 +59,7 @@ func runWindowsRelayCommunityHostAttempts(ctx context.Context, interval time.Dur
 	}
 }
 
-func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRelayResidentOwner) error {
+func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRelayResidentOwner) (result error) {
 	if owner == nil || owner.life.Err() != nil || ctx.Err() != nil {
 		return errWindowsRelayCommunityProcess
 	}
@@ -146,7 +146,20 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		return errWindowsRelayCommunityCommandsUnavailable
 	}
 	owner.communityPinLastFailed.Store(0)
+	owner.communityPinExitReason.Store(0)
 	defer owner.clearPinnedCommunitySession(active)
+	defer func() {
+		reason := discovery.host.lossReason.Load()
+		if reason == 0 {
+			reason = process.liveReason()
+		}
+		if reason == 0 && ctx.Err() != nil {
+			reason = 101
+		} else if reason == 0 {
+			reason = 100 // Host pipe ended while the pinned process was still verified.
+		}
+		owner.communityPinExitReason.Store(reason)
+	}()
 	if plan.native {
 		go owner.runLiveAuthorityCapacityReconciler(active)
 	}

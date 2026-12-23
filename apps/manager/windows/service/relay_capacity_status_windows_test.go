@@ -40,6 +40,10 @@ func TestWindowsRelayCapacityCutoverStatusRetainedMarker(t *testing.T) {
 		t.Fatal(got)
 	}
 	owner.communityPinLastFailed.Store(0)
+	owner.communityPinExitReason.Store(6)
+	if got := string(owner.capacityCutoverObservation(context.Background())); !strings.Contains(got, `"pinExitReason":6`) {
+		t.Fatal(got)
+	}
 	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
 	if err := os.MkdirAll(control, 0700); err != nil {
 		t.Fatal(err)
