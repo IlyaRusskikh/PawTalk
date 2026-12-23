@@ -70,8 +70,8 @@ func (pinned *windowsRelayCommunityProcess) liveReason() uint32 {
 			return 5
 		}
 	}
-	if !pinned.uniqueImage() {
-		return 6
+	if reason := pinned.uniqueImageReason(); reason != 0 {
+		return reason
 	}
 	for _, item := range []struct {
 		handle windows.Handle
@@ -104,15 +104,44 @@ func windowsRelayProcessInJob(process, job windows.Handle) bool {
 	return ok != 0 && assigned != 0
 }
 
-func (pinned *windowsRelayCommunityProcess) uniqueImage() bool {
+func (pinned *windowsRelayCommunityProcess) uniqueImageReason() uint32 {
 	if pinned.imagePath == "" {
-		return false
+		return 10
 	}
+	// Job membership and process liveness are separate Windows snapshots.
+	// A short-lived non-Server child can exit between them. Retry only an
+	// inconclusive observation; a second Server image is a definite denial.
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for {
+		result := pinned.uniqueImageSnapshot()
+		if result == windowsRelayUniqueImageConfirmed {
+			return 0
+		}
+		if result == windowsRelayUniqueImageDuplicate {
+			return 6
+		}
+		if time.Now().After(deadline) {
+			return 10
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+type windowsRelayUniqueImageResult uint8
+
+const (
+	windowsRelayUniqueImageUncertain windowsRelayUniqueImageResult = iota
+	windowsRelayUniqueImageConfirmed
+	windowsRelayUniqueImageDuplicate
+)
+
+func (pinned *windowsRelayCommunityProcess) uniqueImageSnapshot() windowsRelayUniqueImageResult {
 	pids, err := windowsRelayCommunityJobPIDs(pinned.job)
 	if err != nil {
-		return false
+		return windowsRelayUniqueImageUncertain
 	}
 	found := false
+	uncertain := false
 	for _, pid := range pids {
 		if pid == pinned.serverPID {
 			found = true
@@ -120,16 +149,23 @@ func (pinned *windowsRelayCommunityProcess) uniqueImage() bool {
 		}
 		process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, pid)
 		if err != nil {
-			return false
+			uncertain = true
+			continue
 		}
 		match := windowsRelayMatchesImage(process, pinned.imagePath)
 		alive := windowsRelayProcessAlive(process)
 		_ = windows.CloseHandle(process)
-		if !alive || match {
-			return false
+		if match {
+			return windowsRelayUniqueImageDuplicate
+		}
+		if !alive {
+			uncertain = true
 		}
 	}
-	return found
+	if !found || uncertain {
+		return windowsRelayUniqueImageUncertain
+	}
+	return windowsRelayUniqueImageConfirmed
 }
 
 func windowsRelayCommunityJobPIDs(job windows.Handle) ([]uint32, error) {

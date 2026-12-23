@@ -85,6 +85,11 @@ func TestWindowsRelayCommunityProcessPinsGrandchildInExactJob(t *testing.T) {
 	if !pinned.live() || pinned.serverPID == pinned.parentPID || pinned.parentPID == pinned.wrapperPID {
 		t.Fatal("Grandchild process chain was not pinned")
 	}
+	withoutImage := *pinned
+	withoutImage.imagePath = ""
+	if got := withoutImage.uniqueImageReason(); got != 10 {
+		t.Fatalf("missing image path must remain inconclusive, reason=%d", got)
+	}
 	second := exec.CommandContext(ctx, "cmd.exe", "/c", executable(), "-test.run=^TestWindowsRelayCommunityProcessFixture$")
 	secondRoot := t.TempDir()
 	second.Env = append(os.Environ(), communityProcessFixtureRole+"=server", communityProcessFixtureRoot+"="+secondRoot)
