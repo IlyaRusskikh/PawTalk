@@ -524,5 +524,6 @@ func (driver *relayCapacityManagedDriver) waitForLiveAuthoritySuccessor(ctx cont
 			return false
 		}
 	}
-	return driver.lifecycle.pauseManagedForHostRefresh(ctx) == nil
+	return driver.lifecycle.pauseManagedForHostRefresh(ctx,
+		errors.Is(cause, errRelayManagedInactivityRecoveryPending)) == nil
 }

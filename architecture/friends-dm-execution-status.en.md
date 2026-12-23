@@ -42,6 +42,8 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51194160778](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51194160778) reached C20 `OPEN_CONFIRMED` but refused the earlier route selection locally. Its bounded Server trace showed repeated C16→C18→C20 reopen cycles at roughly the 15-second maintenance interval. Each accepted-activity flush advanced protected F and closed the managed Relay. The next candidate batches this activity for up to one hour on capacity-managed Relay, while retaining co-commit with other protected mutations and the mandatory flush at drain. An interrupted runtime has an unclean coverage marker and must restart inactivity coverage conservatively. This avoids continuous route churn; it may defer an inactivity retirement while Host remains available. The installed effect remains unverified.
 
+[CI 51200212097](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51200212097) verified the longer batch locally and on the selected platform jobs, but the installed Windows pair stopped after the second invitation at C10. The Server trace showed `CLOSED` followed by temporary `HOST_POLICY`: cleanup retained accepted activity, then the driver treated that already closed state as terminal before it could obtain new Host proof. The next candidate distinguishes this retained-activity condition from an unrelated Host policy error and keeps only that closed state retryable. The Relay stays unavailable until a newly verified command. The managed pair remains unverified.
+
 ## Next large blocks
 
 Installed verification confirmed the F→P3/C6 transition. The next milestone is one end-to-end scenario with two installed Friends clients on this managed Relay, including failure and recovery.

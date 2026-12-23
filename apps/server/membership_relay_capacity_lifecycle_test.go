@@ -548,6 +548,21 @@ func TestRelayCapacityManagedDriverIdleClosesRelayOnly(t *testing.T) {
 	}
 }
 
+func TestRetainedManagedActivityKeepsClosedCapacityDriverRetryable(t *testing.T) {
+	lifecycle := newManagedRelayLifecycleHTTP(http.NotFoundHandler())
+	lifecycle.managedAction = "CLOSED"
+	driver := &relayCapacityManagedDriver{lifecycle: lifecycle, allowLiveAuthorityRefresh: true}
+	if driver.waitForLiveAuthoritySuccessor(t.Context(), errRelayCapacityHostRefreshPending) ||
+		lifecycle.managedAction != "CLOSED" {
+		t.Fatal("an unrelated Host policy error reopened an explicitly closed Relay")
+	}
+	retained := errors.Join(errRelayCapacityHostRefreshPending, errRelayManagedInactivityRecoveryPending)
+	if !driver.waitForLiveAuthoritySuccessor(t.Context(), retained) ||
+		lifecycle.managedAction != "REFRESH" || !lifecycle.managedClosed {
+		t.Fatal("retained accepted activity made the closed capacity driver terminal")
+	}
+}
+
 func TestRelayCapacityLaterConfirmedOpenAfterHostProofDelay(t *testing.T) {
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	store := fixture.runtime.store

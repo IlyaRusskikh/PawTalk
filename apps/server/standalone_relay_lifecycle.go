@@ -343,13 +343,15 @@ func (l *relayLifecycleHTTP) drain(ctx context.Context) error {
 }
 
 // A transient Host policy or observation refresh closes the Relay without
-// retiring the exact confirmed command. Reopening still requires a fresh Host
-// proof, matching local F/S/C and the same process-bound command.
-func (l *relayLifecycleHTTP) pauseManagedForHostRefresh(ctx context.Context) error {
+// retiring the exact confirmed command. Retained accepted activity may reach
+// this call after an earlier drain already set CLOSED; other CLOSED states
+// remain terminal. Reopening still requires fresh Host proof and matching F/S/C.
+func (l *relayLifecycleHTTP) pauseManagedForHostRefresh(ctx context.Context, retainedActivity bool) error {
 	l.mu.Lock()
 	action := l.managedAction
 	l.mu.Unlock()
-	if action != "OPEN" && action != "REFRESH" && action != "DRAIN" {
+	if action != "OPEN" && action != "REFRESH" && action != "DRAIN" &&
+		!(retainedActivity && action == "CLOSED") {
 		return errRelayHostObservationDenied
 	}
 	if err := l.drain(ctx); err != nil {

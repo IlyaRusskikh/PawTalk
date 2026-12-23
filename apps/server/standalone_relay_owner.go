@@ -56,6 +56,8 @@ type relayManagedInactivityRecovery struct {
 	gate *relayAuthorityGate
 }
 
+var errRelayManagedInactivityRecoveryPending = errors.New("managed Relay accepted activity requires a fresh Host proof")
+
 func (recovery *relayManagedInactivityRecovery) retain(gate *relayAuthorityGate) {
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
@@ -73,11 +75,11 @@ func (recovery *relayManagedInactivityRecovery) reconcile(ctx context.Context) e
 		return nil
 	}
 	if err := recovery.gate.pauseGrantInactivity(ctx); err != nil {
-		return errors.Join(errRelayCapacityHostRefreshPending, err)
+		return errors.Join(errRelayCapacityHostRefreshPending, errRelayManagedInactivityRecoveryPending, err)
 	}
 	recovery.gate.runtime.stop()
 	recovery.gate = nil
-	return errRelayCapacityHostRefreshPending
+	return errors.Join(errRelayCapacityHostRefreshPending, errRelayManagedInactivityRecoveryPending)
 }
 
 // V11 bounds the operator-selected lifetime of persistent Relay ciphertext.
