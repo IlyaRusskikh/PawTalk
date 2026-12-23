@@ -474,9 +474,52 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                     WHERE relay_id=? AND generation_id=? AND cutover_digest=? AND device_id=?
                     GROUP BY scopes, retired ORDER BY scopes, retired''',
                     (relay_id, generation, cutover_digest, operator_device_id)).fetchall()
+                # The public operator API deliberately returns one denial for
+                # every failed binding check. Compare only equality/row counts
+                # in this disposable installed QA fixture, never log IDs or
+                # bearer tokens, so an admission failure can be distinguished
+                # from a missing or stale operator assignment.
+                bindings = connection.execute('''
+                    SELECT original_profile_id,effective_profile_id FROM relay_operator_scopes
+                    WHERE relay_id=? AND generation_id=? AND cutover_digest=? AND device_id=?
+                      AND retired=0''',
+                    (relay_id, generation, cutover_digest, operator_device_id)).fetchall()
+                session_rows = connection.execute('''
+                    SELECT COUNT(*), COALESCE(MAX(expires_at),0) FROM protected_runtime_sessions
+                    WHERE device_id=? AND expires_at>?''',
+                    (operator_device_id, int(time.time()*1000))).fetchone()
+                policy_device = connection.execute('''
+                    SELECT json_extract(snapshot,'$.PolicyDevices."' || ? || '".ProfileID'),
+                           json_extract(snapshot,'$.ProfileDeviceOrigins."' || ? || '"')
+                    FROM protected_policy WHERE id=1''',
+                    (operator_device_id, operator_device_id)).fetchone()
+                admission = connection.execute('''
+                    SELECT profile_id FROM protected_invite_admissions WHERE device_id=?''',
+                    (operator_device_id,)).fetchone()
+                imported = connection.execute('''
+                    SELECT original_profile_id FROM devices WHERE device_id=?''',
+                    (operator_device_id,)).fetchone()
+                source_profile = (admission or imported or (policy_device[:1] if policy_device else None))
+                source_profile = source_profile[0] if source_profile else None
+                linked = connection.execute('''
+                    SELECT json_extract(snapshot,'$.ProfileBindings."' || ? || '"')
+                    FROM protected_policy WHERE id=1''',
+                    (source_profile,)).fetchone() if source_profile else None
+                effective_profile = linked[0] if linked and linked[0] and policy_device and \
+                    policy_device[1] == source_profile else source_profile
+                origin = policy_device[1] if policy_device and policy_device[1] else source_profile
+                binding_checks = {
+                    'activeRows': len(bindings),
+                    'sourcePresent': source_profile is not None,
+                    'originMatches': len(bindings) == 1 and bindings[0][0] == origin,
+                    'effectiveMatches': len(bindings) == 1 and bindings[0][1] == effective_profile,
+                    'validSessionRows': session_rows[0],
+                    'sessionExpiresSoon': session_rows[0] > 0 and session_rows[1] < int(time.time()*1000)+60_000,
+                }
             output += f'\nRelay invitation state counts: {states!r}'
             output += f'; capacity command revision: {revision[0] if revision else None!r}'
             output += f'; operator scope rows: {operator_rows!r}'
+            output += f'; operator binding checks: {binding_checks!r}'
         except sqlite3.Error:
             output += '\nRelay invitation state counts: unavailable'
         try:
