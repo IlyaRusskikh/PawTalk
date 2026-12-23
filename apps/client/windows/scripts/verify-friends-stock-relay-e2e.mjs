@@ -674,7 +674,20 @@ try {
   'sendable installed conversation', 60_000);
   const acknowledgedBeforeText = managed ? null : await readRelayAckCount(sender.identity.profileId);
   const message = 'Stock installed Relay E2E ' + Date.now().toString(36);
-  const sent = await sender.call('sendFriendsConversation', receiver.identity.profileId, message, open.sendToken);
+  let sent = await sender.call('sendFriendsConversation', receiver.identity.profileId, message, open.sendToken);
+  if (sent.status === 'invalid-request') {
+    // A foreground UI refresh can replace the one-use send token between
+    // separate installed IPC calls. This refusal occurs before staging any
+    // ciphertext or outbox intent. Refresh the scope and make one explicit
+    // attempt while the same installed window holds focus.
+    await sender.focus('refresh installed send scope');
+    sent = await sender.evaluate(`(async () => {
+      const peerId = ${JSON.stringify(receiver.identity.profileId)};
+      const page = await window.desktop.openFriendsConversation(peerId);
+      if (page?.status !== 'ready' || !page.sendToken) return { status: 'unavailable' };
+      return window.desktop.sendFriendsConversation(peerId, ${JSON.stringify(message)}, page.sendToken);
+    })()`);
+  }
   assert.ok(['queued', 'recovered'].includes(sent.status), `installed send: ${JSON.stringify(sent)}`);
   let deliveryToken = open.deliveryToken;
   async function readCurrentDeliveryStatus() {

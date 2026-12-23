@@ -70,6 +70,8 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51275339843](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51275339843) on `3f416f1f` passed the operator gate, friendship, text and authenticated device receipt, then stopped at the first attachment check. The installed QA profile did not declare gallery support, so the Client correctly withheld its attachment token. The next candidate adds gallery capability to a versioned QA profile and keeps the ordinary installer unchanged. This run does not resolve the intermittent operator denial; its new diagnostics did not execute because that gate passed.
 
+[CI 51281237735](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51281237735) on `10cbdcdd` packaged the new gallery profile and passed the earlier operator/friendship gates, but the installed scenario stopped before attachment. The short-lived send token was no longer current between the test's conversation read and text send; the send returned `invalid-request` before staging. A foreground UI refresh is a plausible cause, not yet proven. The next candidate permits one fresh read-and-send attempt only after that explicit no-op refusal. The attachment path is still unverified.
+
 ## Next large blocks
 
 Installed verification confirmed F→P3/C6 and the core two-Client end-to-end scenario. The next milestone is attachment and failure/recovery on the same managed Relay, followed by qualification of Friends activation in the ordinary Windows installer.
