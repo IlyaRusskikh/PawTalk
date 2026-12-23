@@ -439,6 +439,12 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         (barrier/'continue-request-received').write_text('ready')
         wait_for_client_barrier('resolution-queued')
         wait_for_friend_publication('resolution')
+        # Resolution publication closes the previous Host consent window.
+        # Give the clients the next verified OPEN before they establish the
+        # exact-device consent used by the first ordinary text.
+        expected_revision = await_managed_relay_open('before installed text send', None,
+                                                     community_status, command, database,
+                                                     minimum_revision=expected_revision+2)
         (barrier/'continue-resolution-publication').write_text('ready')
         wait_for_client_barrier('text-committed', timeout=270)
         expected_revision = await_managed_relay_open('before installed device receipt', None,

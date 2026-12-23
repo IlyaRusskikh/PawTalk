@@ -60,6 +60,8 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51252758541](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51252758541) on `a404397d` passed the previously failing operator stage, delivered the request and friendship acceptance, and saved the text on the recipient device. The sender reached `relay-accepted`, but its authenticated device receipt did not arrive before timeout. Independent Host transitions closed and reopened the Relay; the last OPEN came only 14 seconds before failure, while the receiver's foreground retry may take longer. The next candidate adds a barrier after confirmed text storage, waits for a verified OPEN, and lets the receiver retry publication of its already saved exact receipt. Attachment and protected-store reopen remain unverified.
 
+[CI 51257664363](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51257664363) on `56910fac` passed every selected job except the installed Windows 2025 pair. The request and friendship acceptance were published, but the first text stayed in the local queue with `waitingForDevices` and no prepared packets; diagnostics reported `consent-missing`. The scenario had released the clients immediately after acceptance publication while Host was still moving to the next Relay admission. The next candidate waits for a verified new OPEN before continuing the Client flow. This corrects the verification order without bypassing exact-pair consent. Attachment was not reached.
+
 ## Next large blocks
 
 Installed verification confirmed F→P3/C6 and the core two-Client end-to-end scenario. The next milestone is attachment and failure/recovery on the same managed Relay, followed by qualification of Friends activation in the ordinary Windows installer.
