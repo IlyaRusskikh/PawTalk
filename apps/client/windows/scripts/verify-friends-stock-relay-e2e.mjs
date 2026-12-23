@@ -689,11 +689,28 @@ try {
   if (!managed) {
     await eventually(() => readRelayAckCount(sender.identity.profileId), count => count > acknowledgedBeforeText,
       'installed text transport acknowledgement', 60_000);
+  } else {
+    writeFileSync(path.join(input.barrierDir, 'text-committed'), 'ready', { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'continue-text-receipt')), Boolean,
+      'managed Relay reopen before device receipt', 120_000);
   }
-  await eventually(readCurrentDeliveryStatus,
+  let nextReceiptReceiverWake = 0;
+  await eventually(async () => {
+    // Saving the text and its exact encrypted receipt is atomic, but the
+    // receiver may lose foreground before publishing that receipt while Host
+    // advances F/C. Give its existing inbox worker a foreground retry, then
+    // return focus to the sender to observe the authenticated result.
+    if (managed && Date.now() >= nextReceiptReceiverWake) {
+      const resumed = await receiver.call('resumeFriendsConversation');
+      assert.ok(!['locked', 'unavailable'].includes(resumed.status));
+      await new Promise(resolve => setTimeout(resolve, 5_000));
+      nextReceiptReceiverWake = Date.now() + 12_000;
+    }
+    return readCurrentDeliveryStatus();
+  },
     reply => reply?.status === 'ready' && reply.items?.some(item => item.messageId === sent.messageId &&
       ['device-delivered', 'read'].includes(item.deliveryStatus)),
-  'authenticated device receipt', 90_000);
+  'authenticated device receipt', managed ? 180_000 : 90_000);
   if (managed) {
     writeFileSync(path.join(input.barrierDir, 'text-received'), 'ready', { flag: 'wx' });
     await eventually(() => existsSync(path.join(input.barrierDir, 'continue-attachment-send')), Boolean,

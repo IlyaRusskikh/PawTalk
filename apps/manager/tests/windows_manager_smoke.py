@@ -440,7 +440,12 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         wait_for_client_barrier('resolution-queued')
         wait_for_friend_publication('resolution')
         (barrier/'continue-resolution-publication').write_text('ready')
-        wait_for_client_barrier('text-received', timeout=270)
+        wait_for_client_barrier('text-committed', timeout=270)
+        expected_revision = await_managed_relay_open('before installed device receipt', None,
+                                                     community_status, command, database,
+                                                     minimum_revision=expected_revision)
+        (barrier/'continue-text-receipt').write_text('ready')
+        wait_for_client_barrier('text-received', timeout=240)
         expected_revision = await_managed_relay_open('before installed attachment send', None,
                                                      community_status, command, database,
                                                      minimum_revision=expected_revision)
