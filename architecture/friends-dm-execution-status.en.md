@@ -44,6 +44,8 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51200212097](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51200212097) verified the longer batch locally and on the selected platform jobs, but the installed Windows pair stopped after the second invitation at C10. The Server trace showed `CLOSED` followed by temporary `HOST_POLICY`: cleanup retained accepted activity, then the driver treated that already closed state as terminal before it could obtain new Host proof. The next candidate distinguishes this retained-activity condition from an unrelated Host policy error and keeps only that closed state retryable. The Relay stays unavailable until a newly verified command. The managed pair remains unverified.
 
+[CI 51205184726](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51205184726) reached C12 and kept the Server driver closed in `REFRESH` after `HOST_POLICY`; it no longer logged a terminal driver stop. During the wait for the next OPEN, Manager reported `nativePinned=false`, no current command and HTTP 503. The installed scenario timed out before the first Client grant. This establishes that retrying the closed Server driver alone does not preserve the Manager's pinned process/session. The cause of that loss is not yet isolated. Managed two-Client delivery, production activation and release remain open.
+
 ## Next large blocks
 
 Installed verification confirmed the F→P3/C6 transition. The next milestone is one end-to-end scenario with two installed Friends clients on this managed Relay, including failure and recovery.
