@@ -50,6 +50,8 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51215405092](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51215405092) passed all selected platform jobs except the installed Windows 2025 pair. That pair delivered the first friend request through the managed Relay and displayed it to the second Client for the first time. Acceptance returned `unavailable`: request publication closed C18 for the next Host transition, but the scenario acted before a newly verified OPEN. The next candidate waits for that OPEN after receipt and only then permits explicit acceptance. Card expiry did not recur; friendship, text and receipt remain unverified.
 
+[CI 51218560743](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51218560743) passed the selected platform jobs, but the installed Windows 2025 scenario stopped earlier: a protected operation was cancelled at Host PREPARE under C18, leaving the Relay closed with an uncertain outcome. Manager retained the pinned process but received no new F observation needed for another command. The next candidate keeps an already planned operation under the original five-second signed proof and local effect fence even when the Client stops waiting. Cancellation before planning still stops the operation. A targeted PREPARE cancellation test passed; installed and full regression results remain pending.
+
 ## Next large blocks
 
 Installed verification confirmed the F→P3/C6 transition. The next milestone is one end-to-end scenario with two installed Friends clients on this managed Relay, including failure and recovery.

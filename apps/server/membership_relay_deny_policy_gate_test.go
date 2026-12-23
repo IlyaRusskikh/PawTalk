@@ -120,9 +120,22 @@ func TestRelayDenyPolicyGateBindsBanToProtectedHead(t *testing.T) {
 	if err != nil || !qualified || gate.denyPolicy == nil {
 		t.Fatalf("signed v3 startup capability rejected: %v %v", qualified, err)
 	}
-	held, observation, release, err := gate.holdCurrent(t.Context())
+	requestCtx, cancelRequest := context.WithCancel(t.Context())
+	held, observation, release, err := gate.holdCurrent(requestCtx)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The transport drops the request while Host PREPARE is in flight. Once
+	// planning has succeeded, the exact bounded mutation must finish under
+	// its original proof instead of quarantining an otherwise healthy Relay.
+	initialExchange := gate.denyPolicy
+	cancelAtPrepare := true
+	gate.denyPolicy = func(ctx context.Context, wire []byte) ([]byte, error) {
+		if cancelAtPrepare {
+			cancelAtPrepare = false
+			cancelRequest()
+		}
+		return initialExchange(ctx, wire)
 	}
 	profile := strings.Repeat("d", 64)
 	change := &relayDenyPolicyChange{ProfileID: profile, Banned: true, ChangedAtMS: fixture.now.UnixMilli()}
@@ -132,7 +145,10 @@ func TestRelayDenyPolicyGateBindsBanToProtectedHead(t *testing.T) {
 			return err
 		}, change)
 	release()
-	if err != nil || len(actions) != 2 || actions[0] != relayHostPrepare || actions[1] != relayHostFinalize {
+	gate.denyPolicy = initialExchange
+	if err != nil || !errors.Is(requestCtx.Err(), context.Canceled) || cancelAtPrepare ||
+		gate.runtime.authorityUncertain || len(actions) != 2 ||
+		actions[0] != relayHostPrepare || actions[1] != relayHostFinalize {
 		t.Fatalf("v3 moderation transition failed: %v %v", actions, err)
 	}
 	verified, _, err := gate.observeCurrent(t.Context())

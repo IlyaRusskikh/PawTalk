@@ -132,7 +132,7 @@ func (gate *relayAuthorityGate) flushGrantActivity(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, err = gate.changeObservedWithSettlementMode(held, held, observation, operation, func(ctx context.Context, tx *sql.Tx) error {
+	_, err = gate.changeObservedWithSettlementMode(held, nil, observation, operation, func(ctx context.Context, tx *sql.Tx) error {
 		if err := verifyRelayWriteBoundary(ctx, tx, []string{relaypolicy.GrantActivityTable}, true); err != nil {
 			return err
 		}

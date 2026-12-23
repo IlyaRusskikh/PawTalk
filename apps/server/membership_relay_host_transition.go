@@ -264,7 +264,7 @@ func (gate *relayAuthorityGate) changeObserved(ctx context.Context, observation 
 
 func (gate *relayAuthorityGate) changeObservedWithDeny(ctx context.Context, observation verifiedRelayHostObservation,
 	operation string, mutate relayAuthorityMutation, change *relayDenyPolicyChange) (result relayHostAuthorityHead, resultErr error) {
-	return gate.changeObservedWithSettlement(ctx, ctx, observation, operation, mutate, change)
+	return gate.changeObservedWithSettlement(ctx, nil, observation, operation, mutate, change)
 }
 
 // settlement may outlive the initial observation only after SQLite has
@@ -347,6 +347,25 @@ func (gate *relayAuthorityGate) changeObservedWithSettlementMode(ctx, settlement
 	if err != nil {
 		return relayHostAuthorityHead{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return relayHostAuthorityHead{}, err
+	}
+	// An authenticated operation has crossed the planning boundary. A client
+	// disconnect must not strand an ambiguous Host PREPARE and leave the Relay
+	// closed indefinitely. Keep the effect fence and the original signed proof
+	// deadline while settling the exact operation; never extend its authority.
+	inflightDeadline := observation.deadline
+	if callerDeadline, ok := ctx.Deadline(); ok && callerDeadline.Before(inflightDeadline) {
+		inflightDeadline = callerDeadline
+	}
+	inflight, cancelInflight := context.WithDeadline(context.WithoutCancel(ctx), inflightDeadline)
+	defer cancelInflight()
+	if err := inflight.Err(); err != nil {
+		return relayHostAuthorityHead{}, err
+	}
+	if settlement == nil {
+		settlement = inflight
+	}
 	stage = 2
 	if (gate.transition == nil && gate.denyPolicy == nil) ||
 		!gate.runtime.matchesHostObservation(gate.project, predecessor, observation) {
@@ -367,10 +386,10 @@ func (gate *relayAuthorityGate) changeObservedWithSettlementMode(ctx, settlement
 	binding := gate.runtime.hostBinding(gate.project)
 	transition := func(action string) error {
 		if gate.denyPolicy != nil {
-			return queryRelayDenyPolicyTransition(ctx, binding, action, predecessor, successor,
+			return queryRelayDenyPolicyTransition(inflight, binding, action, predecessor, successor,
 				nextPolicyDigest, change, gate.secret, gate.clock, gate.denyPolicy)
 		}
-		return queryRelayHostTransition(ctx, binding, action, predecessor, successor,
+		return queryRelayHostTransition(inflight, binding, action, predecessor, successor,
 			gate.secret, gate.clock, gate.transition)
 	}
 	if err := transition(relayHostPrepare); err != nil {
@@ -383,7 +402,7 @@ func (gate *relayAuthorityGate) changeObservedWithSettlementMode(ctx, settlement
 		}
 		return relayHostAuthorityHead{}, errRelayHostObservationDenied
 	}
-	if err := gate.authority.commitPrepared(ctx, predecessor, successor, mutate); err != nil {
+	if err := gate.authority.commitPrepared(inflight, predecessor, successor, mutate); err != nil {
 		return relayHostAuthorityHead{}, err
 	}
 	stage = 4
