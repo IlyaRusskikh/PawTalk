@@ -75,6 +75,24 @@ test('a build-authored candidate binds only the qualified native and Signal API 
   assert.ok(calls[11][1].endsWith('pawtalk_dm_storage.node'));
 });
 
+test('a version 3 candidate exposes gallery only for a complete addressed route', async () => {
+  const attachments = { fileTTL: 10 * 60_000, relayGalleryCapability: true };
+  const candidate = { ...policy, version: 3, attachments };
+  const { input } = qualification({ packageMetadata: { pawtalkFriendsNativeMessaging: candidate } });
+  const messaging = await loadStockFriendsMessaging(input);
+  const gallery = messaging.firstContactRequests.nativeSignal.attachments;
+  assert.equal(gallery.fileTTL, attachments.fileTTL);
+  assert.equal(gallery.relayGalleryCapability, true);
+  const id = character => character.repeat(64);
+  const scope = { localProfileId: id('a'), localDeviceId: id('b'), peerProfileId: id('c'),
+    peerDeviceId: id('d'), consentDigest: id('e'), route: { relayId: id('f'), generationId: id('1'),
+      origin: 'https://relay.example.test' } };
+  assert.equal(gallery.supportsPeer(scope), true);
+  assert.equal(gallery.supportsPeer({ ...scope, consentDigest: undefined }), false);
+  assert.equal(gallery.supportsPeer({ ...scope, peerProfileId: scope.localProfileId }), false);
+  assert.equal(gallery.supportsPeer({ ...scope, route: { ...scope.route, generationId: undefined } }), false);
+});
+
 test('Main selects only the build-authored stock profile and preserves the ordinary and development paths', async () => {
   const seen = [];
   const fallback = () => { seen.push('fallback'); return { acceptedConsent: true }; };
@@ -111,6 +129,9 @@ test('missing policy fields, excessive lifetimes and unsupported admission modes
     { ...policy, nativeDigests: { ...nativeDigests, extra: '6'.repeat(64) } },
     { ...policy, runtimeClosureSha256: 'invalid' },
     { ...policy, version: 1 },
+    { ...policy, version: 3 },
+    { ...policy, version: 3, attachments: { fileTTL: 0, relayGalleryCapability: true } },
+    { ...policy, version: 3, attachments: { fileTTL: 60_000, relayGalleryCapability: false } },
     { ...policy, extra: true },
   ]) {
     const { input, calls } = qualification({ packageMetadata: { pawtalkFriendsNativeMessaging: bad } });

@@ -62,7 +62,7 @@ test('Friends stock candidate changes only output isolation, isolated dependenci
   // This config test supplies build artifacts to the profile builder. Its real
   // source/lock validation is exercised separately with temporary fixtures.
   const command = `const helper = require(${JSON.stringify(profileBuilderPath)});
-helper.createFriendsStockBuildProfile = ({ policy }) => ({ version: 2, ...policy,
+helper.createFriendsStockBuildProfile = ({ policy }) => ({ version: policy.attachments ? 3 : 2, ...policy,
   runtimeClosureSha256: 'b'.repeat(64),
   nativeDigests: Object.fromEntries(['dpapi', 'storage', 'signalNative', 'signalJavaScript',
     'signalManifest', 'platformManifest'].map(key => [key, 'a'.repeat(64)])) });
@@ -80,7 +80,8 @@ process.stdout.write(JSON.stringify(require(${JSON.stringify(qaPath)})));`;
   assert.deepEqual(Object.keys(config.extraMetadata ?? {}).sort(),
     [...Object.keys(stock.extraMetadata ?? {}), 'pawtalkFriendsNativeMessaging'].sort());
   const profile = config.extraMetadata.pawtalkFriendsNativeMessaging;
-  assert.equal(profile.version, 2);
+  assert.equal(profile.version, 3);
+  assert.deepEqual(profile.attachments, { fileTTL: 10 * 60_000, relayGalleryCapability: true });
   assert.equal(profile.runtimeClosureSha256, 'b'.repeat(64));
   assert.deepEqual(Object.keys(profile.nativeDigests).sort(),
     ['dpapi', 'storage', 'signalNative', 'signalJavaScript', 'signalManifest', 'platformManifest'].sort());

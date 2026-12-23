@@ -24,7 +24,8 @@ module.exports = {
         // transitions before first contact. Keep its signed roster live for
         // that scenario; short-expiry behavior has separate protocol tests.
         rosterLifetimeMs: 10 * 60_000, writerLifetimeMs: 20 * 60_000,
-        ordinaryPreKeys: { lifetimeMs: 90_000, pairsPerRelay: 2 } },
+        ordinaryPreKeys: { lifetimeMs: 90_000, pairsPerRelay: 2 },
+        attachments: { fileTTL: 10 * 60_000, relayGalleryCapability: true } },
     }),
   },
   directories: { ...stock.directories, output: 'release/friends-stock-qa' },
