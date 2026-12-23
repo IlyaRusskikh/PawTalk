@@ -2362,7 +2362,24 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             }
           }
           if (!['relay-accepted', 'intent-unavailable', 'intent-expired', 'device-mismatch', 'pair-unavailable'].includes(result?.status)) retry = true;
-        } catch { reportAttempt('worker-error'); retry = true; }
+        } catch (error) {
+          // The unpublished installed QA observes only a fixed error category.
+          // Never copy an exception message (which can contain route details)
+          // into the profile marker.
+          const categories = {
+            DM_RELAY_MAILBOX_BUSY: 'mailbox-busy',
+            DM_RELAY_MAILBOX_CLOSED: 'mailbox-closed',
+            DM_RELAY_MAILBOX_DENIED: 'mailbox-denied',
+            DM_RELAY_MAILBOX_PROTOCOL: 'mailbox-protocol',
+            ECONNREFUSED: 'connection-refused',
+            ECONNRESET: 'connection-reset',
+            ETIMEDOUT: 'connection-timeout',
+          };
+          const category = typeof error?.code === 'string' && Object.hasOwn(categories, error.code)
+            ? categories[error.code] : 'other';
+          reportAttempt(`worker-error-${category}`);
+          retry = true;
+        }
       }
       return retry;
     }
