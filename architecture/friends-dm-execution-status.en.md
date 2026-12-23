@@ -76,6 +76,8 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51292964210](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51292964210) on `a45c5f2f` published the encrypted PNG to the managed Relay: the sender observed `relay-accepted`. The recipient did not show the notification within 90 seconds. After publication, the installed check had not waited for a newly confirmed `OPEN`, although the first addressed submission records grant activity and may close the prior Host window. The next candidate adds that barrier before resuming the recipient inbox. Download, preview, and protected-store reopen remain unverified.
 
+[CI 51298388206](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51298388206) on `714957b2` failed before reaching the attachment: during the initial Manager invitation, the managed Relay closed after command revision 7 DRAIN while Host had already recorded `POLICY_COMMITTED`. The Server stopped its managed owner with a denied Host observation. The attachment receive barrier was therefore not exercised. A duplicate acknowledgement of the same closed DRAIN command can race the Host policy commit; the next candidate lets Host acknowledge that exact command after `POLICY_COMMITTED`, without granting OPEN. This requires another installed verification.
+
 ## Next large blocks
 
 Installed verification confirmed F→P3/C6 and the core two-Client end-to-end scenario. The next milestone is attachment and failure/recovery on the same managed Relay, followed by qualification of Friends activation in the ordinary Windows installer.

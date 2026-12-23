@@ -101,7 +101,7 @@ func handleWindowsRelayNativeDrained(ctx context.Context, session *windowsRelayC
 		func(command map[string]any) bool {
 			return windowsRelayCapacityCommandCurrentF(root, control, binding.Project, command)
 		}, nil)
-	if err != nil || (selected != "DRAIN_INTENT" && selected != "DRAINED") ||
+	if err != nil || (selected != "DRAIN_INTENT" && selected != "DRAINED" && selected != "POLICY_COMMITTED") ||
 		request.CommandDigest != digest ||
 		request.CommandRevision != windowsRelayCapacityRecordString(command, "commandRevision") ||
 		request.OperationID != windowsRelayCapacityRecordString(command, "operationID") {
@@ -118,6 +118,9 @@ func handleWindowsRelayNativeDrained(ctx context.Context, session *windowsRelayC
 	if !stillCurrent() {
 		return nil, errWindowsRelayCapacityDrainedWire
 	}
+	// An operator may commit the policy after an earlier DRAINED receipt while
+	// Server is retrying the same acknowledgement. The exact closed command
+	// remains safe to acknowledge; this response never grants OPEN.
 	if selected == "DRAIN_INTENT" {
 		last := records[len(records)-1]
 		_, err = journal.appendLocked(lease, "DRAINED", command,
