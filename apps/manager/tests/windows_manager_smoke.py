@@ -325,7 +325,10 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         def wait_for_friend_publication(kind):
             table = {'request': 'relay_friend_request_publications',
                      'resolution': 'relay_friend_resolutions'}[kind]
-            deadline = time.monotonic() + 90
+            # A queued operation can span a complete Host F/C close and
+            # verified reopen. Observe the same durable publication across
+            # that transition; never issue a second logical request here.
+            deadline = time.monotonic() + 180
             last = None
             while time.monotonic() < deadline:
                 try:
