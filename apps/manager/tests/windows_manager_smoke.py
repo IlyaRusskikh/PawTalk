@@ -311,8 +311,8 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         process.stdin.write(json.dumps(payload).encode())
         process.stdin.close()
         process.stdin = None
-        def wait_for_client_barrier(*names):
-            deadline = time.monotonic() + 120
+        def wait_for_client_barrier(*names, timeout=120):
+            deadline = time.monotonic() + timeout
             while process.poll() is None and time.monotonic() < deadline:
                 found = next((barrier/name for name in names if (barrier/name).is_file()), None)
                 if found is not None:
@@ -433,6 +433,20 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         wait_for_client_barrier('resolution-queued')
         wait_for_friend_publication('resolution')
         (barrier/'continue-resolution-publication').write_text('ready')
+        wait_for_client_barrier('text-received', timeout=270)
+        expected_revision = await_managed_relay_open('before installed attachment send', None,
+                                                     community_status, command, database,
+                                                     minimum_revision=expected_revision)
+        readiness = run_client('relay-health', cutoverDigest=cutover_digest)
+        assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
+        (barrier/'continue-attachment-send').write_text('ready')
+        wait_for_client_barrier('attachment-received', timeout=270)
+        expected_revision = await_managed_relay_open('before installed attachment download', None,
+                                                     community_status, command, database,
+                                                     minimum_revision=expected_revision)
+        readiness = run_client('relay-health', cutoverDigest=cutover_digest)
+        assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
+        (barrier/'continue-attachment-download').write_text('ready')
         stdout, stderr = process.communicate(timeout=600)
     except Exception as error:
         failure = error
@@ -481,8 +495,9 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
     report = next(json.loads(line) for line in output.splitlines()
                   if line.startswith('{"result":"FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS"'))
     assert report['receiptQualified'] and report['renderedConversationUIQualified']
+    assert report['attachmentQualified'] and report['attachmentReopenQualified']
     assert report['managedRelayQualified'] and not report['internetReachabilityQualified']
-    print('PASS installed Manager → Go Relay → two Friends clients: friendship, text, receipt and rendered history')
+    print('PASS installed Manager → Go Relay → two Friends clients: friendship, text, receipt, attachment and rendered history')
 
 def protected_migration(controller, expected_server, certificate, *, cutover):
     original = controller.state()

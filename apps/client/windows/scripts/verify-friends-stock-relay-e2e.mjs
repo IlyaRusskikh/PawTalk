@@ -694,12 +694,89 @@ try {
     reply => reply?.status === 'ready' && reply.items?.some(item => item.messageId === sent.messageId &&
       ['device-delivered', 'read'].includes(item.deliveryStatus)),
   'authenticated device receipt', 90_000);
+  if (managed) {
+    writeFileSync(path.join(input.barrierDir, 'text-received'), 'ready', { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'continue-attachment-send')), Boolean,
+      'managed Relay reopen before attachment', 120_000);
+  }
+  const attachmentName = `installed-friends-${Date.now().toString(36)}.png`;
+  const attachmentOpen = await sender.call('openFriendsConversation', receiver.identity.profileId);
+  assert.equal(attachmentOpen.status, 'ready');
+  assert.ok(attachmentOpen.canSendGallery && attachmentOpen.attachmentToken,
+    'installed Friends gallery is unavailable on the managed Relay');
+  await sender.focus('installed attachment selection');
+  const selectedFile = await sender.evaluate(`(async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 2; canvas.height = 2;
+    const context = canvas.getContext('2d');
+    context.fillStyle = '#2457a9'; context.fillRect(0, 0, 2, 2);
+    context.fillStyle = '#f1b930'; context.fillRect(1, 1, 1, 1);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    if (!blob || blob.type !== 'image/png') throw new Error('PNG fixture encoding failed');
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const selection = await window.desktop.pasteFriendsGallery({
+      peerId: ${JSON.stringify(receiver.identity.profileId)}, token: ${JSON.stringify(attachmentOpen.attachmentToken)},
+      files: [{ name: ${JSON.stringify(attachmentName)}, bytes }],
+    });
+    return { selection, bytes: Array.from(bytes) };
+  })()`);
+  assert.equal(selectedFile.selection?.status, 'selected',
+    `installed attachment selection: ${JSON.stringify(selectedFile.selection)}`);
+  assert.equal(selectedFile.selection.attachments?.length, 1);
+  assert.equal(selectedFile.selection.attachments[0].name, attachmentName);
+  assert.equal(selectedFile.selection.attachments[0].mediaType, 'image/png');
+  const sentFile = await sender.call('sendFriendsGallery', {
+    peerId: receiver.identity.profileId, token: attachmentOpen.attachmentToken,
+    draftToken: selectedFile.selection.draftToken, caption: '',
+  });
+  assert.equal(sentFile.status, 'queued', `installed attachment queue: ${JSON.stringify(sentFile)}`);
+  const publishedFile = await eventually(() => sender.call('openFriendsConversation', receiver.identity.profileId), page =>
+    page?.status === 'ready' && page.items?.some(item => item.direction === 'outgoing' &&
+      item.attachment?.name === attachmentName && ['relay-accepted', 'device-delivered', 'read'].includes(item.deliveryStatus)),
+  'installed encrypted attachment Relay publication', 150_000);
+  const attachmentMessage = publishedFile.items.find(item => item.direction === 'outgoing' &&
+    item.attachment?.name === attachmentName);
+  assert.match(attachmentMessage.messageId, /^[a-f0-9]{64}$/u);
+  await receiver.call('resumeFriendsConversation');
+  await eventually(() => receiver.call('openFriendsConversation', sender.identity.profileId), page =>
+    page?.status === 'ready' && page.items?.some(item => item.messageId === attachmentMessage.messageId &&
+      item.attachment?.name === attachmentName && item.attachment.mediaType === 'image/png'),
+  'installed authenticated attachment notification', 90_000);
+  if (managed) {
+    writeFileSync(path.join(input.barrierDir, 'attachment-received'), 'ready', { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'continue-attachment-download')), Boolean,
+      'managed Relay reopen before attachment download', 120_000);
+  }
+  const download = await receiver.call('requestFriendsAttachmentDownload', {
+    peerId: sender.identity.profileId, messageId: attachmentMessage.messageId,
+  });
+  assert.equal(download.status, 'queued', `installed attachment download: ${JSON.stringify(download)}`);
+  const previewExpression = `(async () => {
+    const result = await window.desktop.previewFriendsAttachment({
+      peerId: ${JSON.stringify(sender.identity.profileId)}, messageId: ${JSON.stringify(attachmentMessage.messageId)},
+    });
+    return result.status === 'ready'
+      ? { status: result.status, mediaType: result.mediaType, bytes: Array.from(new Uint8Array(result.bytes)) }
+      : { status: result.status };
+  })()`;
+  await receiver.focus('installed attachment preview');
+  const downloadedFile = await eventually(() => receiver.evaluate(previewExpression),
+    result => result?.status === 'ready', 'installed decrypted attachment preview', 150_000);
+  assert.equal(downloadedFile.mediaType, 'image/png');
+  assert.deepEqual(downloadedFile.bytes, selectedFile.bytes, 'received attachment bytes differ from selected PNG');
   await Promise.all(clients.map(client => client.close()));
   for (const client of clients) await client.start();
   const reopened = await sender.call('openFriendsConversation', receiver.identity.profileId);
   assert.equal(reopened.status, 'ready');
   assert.ok(reopened.items?.some(item => item.messageId === sent.messageId && item.text === message),
     'SQLCipher reopen lost the authenticated outgoing message');
+  const reopenedAttachment = await receiver.call('openFriendsConversation', sender.identity.profileId);
+  assert.equal(reopenedAttachment.status, 'ready');
+  assert.ok(reopenedAttachment.items?.some(item => item.messageId === attachmentMessage.messageId &&
+    item.attachment?.name === attachmentName), 'SQLCipher reopen lost the authenticated attachment');
+  const reopenedPreview = await receiver.evaluate(previewExpression);
+  assert.equal(reopenedPreview.status, 'ready', `installed attachment reopen: ${JSON.stringify(reopenedPreview)}`);
+  assert.deepEqual(reopenedPreview.bytes, selectedFile.bytes, 'protected attachment bytes changed after restart');
   // The protected inbox assertion above proves receipt, but the installed
   // renderer must also expose that same text through the ordinary Paw route.
   await receiver.focus('rendered received text');
@@ -722,6 +799,7 @@ try {
   console.log(JSON.stringify({ result: managed ? 'FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS' : 'FRIENDS_STOCK_INSTALLED_RELAY_E2E_PASS',
     profiles: clients.map(client => client.identity.profileId), relayId: input.relayId, syntheticPublicAlias: true,
     internetReachabilityQualified: false, messageId: sent.messageId, receiptQualified: true,
+    attachmentQualified: true, attachmentReopenQualified: true,
     renderedConversationUIQualified: true, managedRelayQualified: managed }));
 } finally {
   for (const client of clients) await client.close();
