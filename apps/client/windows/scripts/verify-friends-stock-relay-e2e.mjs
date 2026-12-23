@@ -632,9 +632,26 @@ try {
     await eventually(() => existsSync(path.join(input.barrierDir, 'continue-resolution-publication')), Boolean,
       'managed Relay resolution publication after Host reopen', 330_000);
   } else await waitForRelayPublication('resolution');
-  await eventually(() => sender.call('getFriendsRelationship', receiver.identity.profileId),
-    item => item?.status === 'ready' && item.relationship === 'friends',
-    'sender accepted friendship', 90_000);
+  // The receiving Client last held foreground during acceptance. Explicitly
+  // resume the sender after Host confirms the new OPEN so its protected
+  // response receiver can fetch the already-published resolution.
+  assert.ok(!['locked', 'unavailable'].includes((await sender.call('resumeFriendsConversation')).status));
+  try {
+    await eventually(() => sender.call('getFriendsRelationship', receiver.identity.profileId),
+      item => item?.status === 'ready' && item.relationship === 'friends',
+      'sender accepted friendship', 90_000);
+  } catch (error) {
+    const [outgoing, receiverRelation] = await Promise.all([
+      sender.call('listFriendsRequests', null).catch(() => null),
+      receiver.call('getFriendsRelationship', sender.identity.profileId).catch(() => null),
+    ]);
+    throw new Error(`${error.message}; ${JSON.stringify({
+      outgoingStatus: outgoing?.status ?? null,
+      outgoingStates: outgoing?.rows?.map(row => ({ direction: row.direction, status: row.status })) ?? null,
+      receiverRelation: receiverRelation?.relationship ?? receiverRelation?.status ?? null,
+      senderPhase: sender.phase, receiverPhase: receiver.phase,
+    })}`);
+  }
   const open = await eventually(() => sender.call('openFriendsConversation', receiver.identity.profileId),
     page => page?.status === 'ready' && Boolean(page.sendToken) && Boolean(page.deliveryToken),
   'sendable installed conversation', 60_000);
