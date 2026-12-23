@@ -328,9 +328,11 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
             table = {'request': 'relay_friend_request_publications',
                      'resolution': 'relay_friend_resolutions'}[kind]
             # A queued operation can span a complete Host F/C close and
-            # verified reopen. Observe the same durable publication across
-            # that transition; never issue a second logical request here.
-            deadline = time.monotonic() + 180
+            # verified reopen. The installed run observed OPEN only seven
+            # seconds before the old deadline, while the client's bounded
+            # retry interval may be thirty seconds. Observe the same durable
+            # publication across that transition; never issue a second request.
+            deadline = time.monotonic() + 270
             last = None
             while time.monotonic() < deadline:
                 try:
@@ -501,6 +503,13 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                     if 'DM Relay capacity driver' in line or 'DM Relay managed inactivity' in line:
                         driver_events.append(line.strip()[-180:])
             output += f'; Relay driver events: {list(driver_events)!r}'
+        worker_status = profiles[0]/'friends-first-contact-status.qa'
+        if worker_status.is_file():
+            observed = worker_status.read_text(encoding='ascii', errors='replace')[:80]
+            output += ('; first-contact worker: ' + observed if re.fullmatch(
+                r'[0-9]{13} [a-z0-9-]{1,48}', observed) else '; first-contact worker: invalid')
+        else:
+            output += '; first-contact worker: unobserved'
     assert failure is None and process.returncode == 0 and 'FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS' in output, \
         f'Installed Manager → Relay → two Friends clients failed: {failure!s}; ' + output[-3500:]
     report = next(json.loads(line) for line in output.splitlines()

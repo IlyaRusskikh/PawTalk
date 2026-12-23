@@ -498,6 +498,13 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     },
     onNotificationCandidate: toasts.offer,
     onTimelineChanged: publishFriendsActivity,
+    ...(stockQADiagnostics && { onFirstContactAttempt(status) {
+      if (!/^[a-z0-9-]{1,48}$/u.test(status)) return;
+      try {
+        fs.writeFileSync(path.join(app.getPath('userData'), 'friends-first-contact-status.qa'),
+          `${Date.now()} ${status}`, { mode: 0o600 });
+      } catch { /* QA observation cannot affect the protected outbox. */ }
+    } }),
     messaging: protectedMessaging,
     fetchLinkPreview: createFriendsLinkPreviewFetcher(),
     readOwnProfileDetails: profileId => loadFriendsProfileDetails(credentials, profileId),

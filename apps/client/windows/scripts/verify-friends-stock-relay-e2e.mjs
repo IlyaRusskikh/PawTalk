@@ -605,7 +605,7 @@ try {
   if (managed) {
     writeFileSync(path.join(input.barrierDir, 'request-queued'), 'queued', { flag: 'wx' });
     await eventually(() => existsSync(path.join(input.barrierDir, 'continue-request-publication')), Boolean,
-      'managed Relay request publication after Host reopen', 240_000);
+      'managed Relay request publication after Host reopen', 330_000);
   } else await waitForRelayPublication('request');
   let incoming;
   try {
@@ -630,7 +630,7 @@ try {
   if (managed) {
     writeFileSync(path.join(input.barrierDir, 'resolution-queued'), 'queued', { flag: 'wx' });
     await eventually(() => existsSync(path.join(input.barrierDir, 'continue-resolution-publication')), Boolean,
-      'managed Relay resolution publication after Host reopen', 240_000);
+      'managed Relay resolution publication after Host reopen', 330_000);
   } else await waitForRelayPublication('resolution');
   await eventually(() => sender.call('getFriendsRelationship', receiver.identity.profileId),
     item => item?.status === 'ready' && item.relationship === 'friends',

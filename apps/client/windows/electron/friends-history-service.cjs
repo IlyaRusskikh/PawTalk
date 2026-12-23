@@ -707,7 +707,7 @@ function projectConversations(page) {
 }
 
 function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged, onTimelineChanged,
-  onNotificationCandidate,
+  onNotificationCandidate, onFirstContactAttempt,
   readRelayDiagnostics, readRelaySelectionMissing, readRelaySelectionDevice, readOwnProfileDetails,
   messaging, attachmentFiles, fetchLinkPreview, signLifecycleClosure }) {
   const interactiveHistoryLimits = messaging?.interactiveHistoryLimits === undefined ? undefined
@@ -2319,20 +2319,31 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     let running = false;
     let pending = false;
     let failures = 0;
+    const reportAttempt = status => {
+      try { onFirstContactAttempt?.(status); } catch { /* Diagnostics cannot affect delivery. */ }
+    };
 
     async function drain({ store, profileId, signal, requireCurrent }) {
       const intents = (await listFirstContactIntents({ storage: store, localProfileId: profileId }))
         .filter(intent => intent.expiresAtMs > now());
-      if (!requireCurrent() || !intents.length) return false;
+      if (!requireCurrent() || !intents.length) {
+        reportAttempt(!intents.length ? 'no-live-intents' : 'worker-not-current');
+        return false;
+      }
       const worker = await provider.openWorker({ storage: store, profileId, signal, requireCurrent });
       if (!requireCurrent()) return false;
-      if (typeof worker?.resume !== 'function') return true;
+      if (typeof worker?.resume !== 'function') {
+        reportAttempt('worker-unavailable');
+        return true;
+      }
       let retry = false;
       for (const intent of intents) {
         if (!requireCurrent()) return false;
         if (now() >= intent.expiresAtMs) continue;
         try {
+          reportAttempt('attempt-started');
           const result = await worker.resume({ requestId: intent.requestId, signal });
+          reportAttempt(typeof result?.status === 'string' ? result.status : 'invalid-result');
           if (result?.status === 'relay-accepted' && requireCurrent()) {
             wakeRequestOutbox(lease, epoch);
             lease.requestResponseReceiver?.wake();
@@ -2341,7 +2352,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             }
           }
           if (!['relay-accepted', 'intent-unavailable', 'intent-expired', 'device-mismatch', 'pair-unavailable'].includes(result?.status)) retry = true;
-        } catch { retry = true; }
+        } catch { reportAttempt('worker-error'); retry = true; }
       }
       return retry;
     }
