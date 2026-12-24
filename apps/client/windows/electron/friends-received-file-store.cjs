@@ -138,6 +138,12 @@ async function persistReceivedFriendsFile({ directory, address: input, manifest:
   }
   const manifest = readFriendsFileManifest(rawManifest);
   const descriptor = receivedFriendsMediaDescriptor(input, manifest);
+  // A receiver may never have sent a file, so its private media directory may
+  // not exist yet. The trusted profile opener owns the parent; do not create
+  // missing ancestors or follow a pre-existing final symlink.
+  checkCurrent(requireCurrent, signal);
+  await fs.mkdir(directory, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
+  checkCurrent(requireCurrent, signal);
   return withFriendsMediaDirectory(directory, async ({ requireCapacity }) => {
     const profileId = input.recipientProfileId;
     const publicationScope = storage && { storage, directory, profileId, requireCurrent, signal };

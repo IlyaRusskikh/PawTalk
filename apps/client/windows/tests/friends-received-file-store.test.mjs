@@ -129,6 +129,15 @@ test('publish authenticated ciphertext exclusively and reuse it across physical 
   assert.equal((await fs.readdir(f.directory)).length, 2, 'the receiving device is part of the storage scope');
 });
 
+test('first received file creates only the private media directory', async t => {
+  const f = await fixture(t);
+  await fs.rmdir(f.directory);
+  await f.persist();
+  assert.equal((await fs.lstat(f.directory)).isDirectory(), true);
+  assert.equal((await fs.readdir(f.directory)).length, 1);
+  await assert.rejects(f.persist({ directory: path.join(f.root, 'missing-parent', 'media') }), { code: 'ENOENT' });
+});
+
 test('image preview returns only authenticated supported image content in memory', async t => {
   const f = await fixture(t);
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aR5sAAAAASUVORK5CYII=', 'base64');
