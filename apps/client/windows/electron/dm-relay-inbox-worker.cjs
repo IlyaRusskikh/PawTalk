@@ -298,7 +298,8 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
         route.inbox = inbox;
       }
       const page = await (route.processPage ?? processPage)({ inbox: route.inbox, local: receivingDevice,
-        cursor: route.cursor, resolvePeer, signal, mayProceed, onTextCommitted, ...(selected && { selected }) });
+        cursor: route.cursor, resolvePeer, signal, mayProceed, onTextCommitted,
+        ...(selected && { selected, onSelectedAttempt }) });
       if (selected) {
         const outcome = page.processed > 0 ? 'processed' : page.deferred > 0 ? 'deferred' :
           page.failed > 0 ? 'failed' : page.skipped > 0 ? 'skipped' : 'empty';

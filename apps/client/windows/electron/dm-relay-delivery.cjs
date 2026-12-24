@@ -237,7 +237,7 @@ async function receiveRelayDMReceipt({ address, expiresAtMs, storage, inbox }) {
 // Main supplies a freshly authorized pair owner. Null means the sender is
 // unknown or currently untrusted, so its ciphertext is never fetched.
 async function processRelayInboxPage({ inbox, local, cursor = null, selected, resolvePeer, signal, mayProceed, onTextCommitted,
-  onDeliveryCommitted, withHandoff }) {
+  onDeliveryCommitted, withHandoff, onSelectedAttempt }) {
   const { profileId, deviceId } = local;
   requireDirectMailbox(inbox, profileId, deviceId, 'receive');
   if (typeof resolvePeer !== 'function') throw new TypeError('Trusted DM peer resolver is required');
@@ -252,7 +252,7 @@ async function processRelayInboxPage({ inbox, local, cursor = null, selected, re
   activeInboxPages.add(inbox);
   try {
     return await readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, resolvePeer, signal, requireCurrent, onTextCommitted,
-      onDeliveryCommitted, withHandoff);
+      onDeliveryCommitted, withHandoff, onSelectedAttempt);
   } finally {
     activeInboxPages.delete(inbox);
   }
@@ -267,7 +267,7 @@ function selectInboxAttachment(input, route) {
 }
 
 async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, resolvePeer, signal, requireCurrent, onTextCommitted,
-  onDeliveryCommitted, withHandoff) {
+  onDeliveryCommitted, withHandoff, onSelectedAttempt) {
   const route = readAuthenticatedDirectMailboxRoute(inbox, profileId, deviceId, 'receive');
   // Main derives this selection from the authenticated protected file record.
   // The ordinary mailbox sweep remains available for unselected copies.
@@ -462,7 +462,8 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
       }
       await inbox.acknowledge(referenceAddress, packetDigest, result.kind === 'attachment' ? attachmentGuard : guard);
       summary.processed++;
-    } catch {
+    } catch (error) {
+      if (exact) try { onSelectedAttempt?.('item-error', error?.code ?? error?.name ?? 'unknown'); } catch { /* QA observer only. */ }
       requireCurrent();
       if (committed) summary.deferred++;
       else summary.failed++;
