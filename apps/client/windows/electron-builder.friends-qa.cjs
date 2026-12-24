@@ -24,7 +24,10 @@ module.exports = {
         // transitions before first contact. Keep its signed roster live for
         // that scenario; short-expiry behavior has separate protocol tests.
         rosterLifetimeMs: 10 * 60_000, writerLifetimeMs: 20 * 60_000,
-        ordinaryPreKeys: { lifetimeMs: 90_000, pairsPerRelay: 2 },
+        // The managed installed run spans multiple real Host DRAIN/OPEN
+        // transitions. Its claimed pair must remain usable across that
+        // bounded run; short-expiry behavior has separate protocol tests.
+        ordinaryPreKeys: { lifetimeMs: 10 * 60_000, pairsPerRelay: 2 },
         attachments: { fileTTL: 10 * 60_000, relayGalleryCapability: true } },
     }),
   },
