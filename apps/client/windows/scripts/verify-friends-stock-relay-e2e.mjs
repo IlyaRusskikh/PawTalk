@@ -946,11 +946,84 @@ try {
     '.friends-conversations-messages .member-message-text')).some(row =>
       row.textContent?.trim() === ${JSON.stringify(message)})`), Boolean,
   'authenticated text rendered in installed Friends conversation', 30_000);
+  if (managed) {
+    writeFileSync(path.join(input.barrierDir, 'clients-reopened'), 'ready', { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'continue-post-reopen-send')), Boolean,
+      'managed Relay reopen after installed Client restart', 120_000);
+  }
+  const postReopenText = 'Installed post-restart delivery ' + Date.now().toString(36);
+  const postReopenOpen = await sender.call('openFriendsConversation', receiver.identity.profileId);
+  assert.equal(postReopenOpen.status, 'ready');
+  assert.ok(postReopenOpen.sendToken && postReopenOpen.deliveryToken);
+  let postReopenSend = await sender.call('sendFriendsConversation', receiver.identity.profileId,
+    postReopenText, postReopenOpen.sendToken);
+  if (postReopenSend.status === 'invalid-request') {
+    // A renderer refresh may replace the one-use token before handoff. This
+    // exact refusal stages no ciphertext, so one fresh explicit send is safe.
+    await sender.focus('refresh post-restart send scope');
+    postReopenSend = await sender.evaluate(`(async () => {
+      const peerId = ${JSON.stringify(receiver.identity.profileId)};
+      const page = await window.desktop.openFriendsConversation(peerId);
+      if (page?.status !== 'ready' || !page.sendToken) return { status: 'unavailable' };
+      return window.desktop.sendFriendsConversation(peerId, ${JSON.stringify(postReopenText)}, page.sendToken);
+    })()`);
+  }
+  assert.ok(['queued', 'recovered'].includes(postReopenSend.status),
+    `installed post-restart send: ${JSON.stringify(postReopenSend)}`);
+  assert.notEqual(postReopenSend.messageId, sent.messageId,
+    'post-restart send reused the earlier message ID');
+  const postReopenSenderPage = await sender.call('openFriendsConversation', receiver.identity.profileId);
+  assert.ok(postReopenSenderPage.items?.some(item => item.messageId === postReopenSend.messageId &&
+    item.text === postReopenText), 'protected post-restart send did not commit the new text');
+  let postReopenDeliveryToken = postReopenOpen.deliveryToken;
+  async function postReopenDelivery() {
+    let reply = await sender.call('readFriendsDeliveryStatuses', receiver.identity.profileId,
+      postReopenDeliveryToken, [postReopenSend.messageId]);
+    if (reply?.status !== 'invalid-request') return reply;
+    const current = await sender.call('openFriendsConversation', receiver.identity.profileId);
+    assert.equal(current.status, 'ready');
+    assert.ok(current.deliveryToken);
+    postReopenDeliveryToken = current.deliveryToken;
+    reply = await sender.call('readFriendsDeliveryStatuses', receiver.identity.profileId,
+      postReopenDeliveryToken, [postReopenSend.messageId]);
+    return reply;
+  }
+  const hasPostReopenStatus = statuses => reply => reply?.status === 'ready' &&
+    reply.items?.some(item => item.messageId === postReopenSend.messageId &&
+      statuses.includes(item.deliveryStatus));
+  await eventually(async () => {
+    const current = await postReopenDelivery();
+    if (hasPostReopenStatus(['relay-accepted', 'device-delivered', 'read'])(current)) return current;
+    const resumed = await sender.call('resumeFriendsConversation');
+    assert.ok(!['locked', 'unavailable'].includes(resumed.status));
+    await new Promise(resolve => setTimeout(resolve, managed ? 35_000 : 5_000));
+    return postReopenDelivery();
+  }, hasPostReopenStatus(['relay-accepted', 'device-delivered', 'read']),
+  'post-restart Relay publication', managed ? 300_000 : 120_000);
+  await eventually(async () => {
+    const resumed = await receiver.call('resumeFriendsConversation');
+    assert.ok(!['locked', 'unavailable'].includes(resumed.status));
+    await new Promise(resolve => setTimeout(resolve, managed ? 35_000 : 5_000));
+    return receiver.call('openFriendsConversation', sender.identity.profileId);
+  }, page => page?.status === 'ready' && page.items?.some(item => item.text === postReopenText),
+  'post-restart authenticated receive', managed ? 240_000 : 90_000);
+  await eventually(async () => {
+    const current = await postReopenDelivery();
+    if (hasPostReopenStatus(['device-delivered', 'read'])(current)) return current;
+    const receiverResumed = await receiver.call('resumeFriendsConversation');
+    assert.ok(!['locked', 'unavailable'].includes(receiverResumed.status));
+    await new Promise(resolve => setTimeout(resolve, managed ? 35_000 : 5_000));
+    const senderResumed = await sender.call('resumeFriendsConversation');
+    assert.ok(!['locked', 'unavailable'].includes(senderResumed.status));
+    await new Promise(resolve => setTimeout(resolve, managed ? 35_000 : 5_000));
+    return postReopenDelivery();
+  }, hasPostReopenStatus(['device-delivered', 'read']),
+  'post-restart authenticated device receipt', managed ? 300_000 : 120_000);
   console.log(JSON.stringify({ result: managed ? 'FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS' : 'FRIENDS_STOCK_INSTALLED_RELAY_E2E_PASS',
     profiles: clients.map(client => client.identity.profileId), relayId: input.relayId, syntheticPublicAlias: true,
     internetReachabilityQualified: false, messageId: sent.messageId, receiptQualified: true,
     attachmentQualified: true, attachmentReopenQualified: true,
-    renderedConversationUIQualified: true, managedRelayQualified: managed }));
+    renderedConversationUIQualified: true, postReopenDeliveryQualified: true, managedRelayQualified: managed }));
 } finally {
   for (const client of clients) await client.close();
 }

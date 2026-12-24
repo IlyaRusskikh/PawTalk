@@ -512,7 +512,14 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         readiness = relay_health('before installed attachment download')
         assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
         (barrier/'continue-attachment-download').write_text('ready')
-        stdout, stderr = process.communicate(timeout=600)
+        wait_for_client_barrier('clients-reopened', timeout=240)
+        expected_revision = await_managed_relay_open('before post-restart installed delivery', None,
+                                                     community_status, command, database,
+                                                     minimum_revision=expected_revision)
+        readiness = relay_health('before post-restart installed delivery')
+        assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
+        (barrier/'continue-post-reopen-send').write_text('ready')
+        stdout, stderr = process.communicate(timeout=900)
     except Exception as error:
         failure = error
         process.kill()
@@ -647,8 +654,9 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                   if line.startswith('{"result":"FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS"'))
     assert report['receiptQualified'] and report['renderedConversationUIQualified']
     assert report['attachmentQualified'] and report['attachmentReopenQualified']
+    assert report['postReopenDeliveryQualified']
     assert report['managedRelayQualified'] and not report['internetReachabilityQualified']
-    print('PASS installed Manager → Go Relay → two Friends clients: friendship, text, receipt, attachment and rendered history')
+    print('PASS installed Manager → Go Relay → two Friends clients: friendship, text, receipt, attachment, rendered history and post-restart delivery')
 
 def protected_migration(controller, expected_server, certificate, *, cutover):
     original = controller.state()

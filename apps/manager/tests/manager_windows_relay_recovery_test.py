@@ -128,7 +128,9 @@ class WindowsRelayRecoveryTests(unittest.TestCase):
         self.initialize_export()
         relay = self.relay_tar.read_bytes()
         os.link(self.files.current/'state.json', self.files.current/'hardlink.json')
-        with self.assertRaisesRegex(ValueError, 'Unqualified Windows Relay evidence path'):
+        # A hard link is rejected by the pinned handle's link count before
+        # location validation, so assert the actual fail-closed object gate.
+        with self.assertRaisesRegex(ValueError, 'Unqualified Windows Relay evidence object'):
             self.publish_pair()
         self.assertFalse(self.pair.exists())
         self.assertEqual(self.relay_tar.read_bytes(), relay)
