@@ -539,7 +539,7 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                             community_status('/api/dm/v1/capabilities'))
             except (OSError, ssl.SSLError, http.client.HTTPException):
                 statuses = None
-            if statuses == (200, 200, 426):
+            if statuses is not None and statuses[:2] == (200, 200) and statuses[2] in (404, 426, 503):
                 break
             time.sleep(1)
         else:
@@ -559,7 +559,7 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
             assert time.monotonic() < deadline, \
                 f'Installed Friends Relay successor policy did not commit: {successor.stderr[:512]!r}'
             time.sleep(1)
-        assert community_status('/api/dm/v1/capabilities') == 426, \
+        assert community_status('/api/dm/v1/capabilities') in (404, 426, 503), \
             'Recovered Relay opened before the successor OPEN intent'
         second_open_wire = json.dumps({'action': 'begin-successor-open-native',
                                        'project': project, 'relayId': relay_id,

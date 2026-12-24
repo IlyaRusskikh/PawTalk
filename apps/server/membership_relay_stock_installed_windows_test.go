@@ -125,7 +125,11 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 		friendRequests: &relayFriendRequestPolicy{limits: limits, maxTTL: 2 * time.Minute, resolutions: true,
 			issuance: &relaypolicy.FriendCodeLimits{MaxStoredCodes: 8, MaxUsesPerCode: 1, MaxLifetime: 10 * time.Minute}},
 		directConsent: &relayDirectConsentHTTPPolicy{maxOffers: 8, limits: relayDirectConsentLimits{
-			maxPairs: 8, challengeTTL: 15 * time.Second, maxLease: 2 * time.Minute, policy: strings.Repeat("a", 64)}},
+			// This installed E2E tests the initial route and encrypted file handoff,
+			// not lease renewal. Match the ordinary temporary Relay's five-minute
+			// consent window so a slower source-built Windows binary does not lose
+			// its only approved pair midway through attachment publication.
+			maxPairs: 8, challengeTTL: 15 * time.Second, maxLease: 5 * time.Minute, policy: strings.Repeat("a", 64)}},
 	}
 	prepareNativeCombinedFirstContactBroker(t, ctx, &mailbox)
 	server := httptest.NewUnstartedServer(protectedStandaloneHTTPHandler(community, config{}, nil,

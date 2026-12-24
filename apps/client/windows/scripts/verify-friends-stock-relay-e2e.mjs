@@ -864,7 +864,12 @@ try {
     'installed encrypted attachment Relay publication', 150_000);
   } catch (error) {
     const stages = sender.stderr.match(/FRIENDS_STOCK_QA_FILE [A-Za-z0-9_-]+ [A-Za-z0-9_-]+/gu)?.slice(-12) ?? [];
-    throw new Error(`${error.message}; file stages: ${stages.join(', ') || 'none'}`, { cause: error });
+    const current = await sender.call('openFriendsConversation', receiver.identity.profileId).catch(() => null);
+    const diagnostics = current?.draftToken
+      ? await sender.call('readFriendsRelayDiagnostics', receiver.identity.profileId, current.draftToken)
+        .catch(diagnosticError => ({ status: 'unavailable', reason: diagnosticError.message })) : null;
+    throw new Error(`${error.message}; file stages: ${stages.join(', ') || 'none'}; ` +
+      `sender diagnostics: ${JSON.stringify(diagnostics)}`, { cause: error });
   }
   const attachmentMessage = publishedFile.items.find(item => item.direction === 'outgoing' &&
     item.attachment?.name === attachmentName);
