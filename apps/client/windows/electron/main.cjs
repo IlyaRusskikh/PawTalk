@@ -347,6 +347,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   const stockQADiagnostics = app.isPackaged && process.argv.includes('--friends-stock-qa-visible') &&
     process.env.GITHUB_ACTIONS === 'true' && process.env.CI === 'true' &&
     process.env.PAWTALK_FRIENDS_STOCK_QA === 'qualified-native-candidate';
+  const firstContactAttempts = [];
   const ear14PolicyDiagnostics = app.isPackaged && process.argv.includes('--ear14-qa-policy') &&
     process.env.GITHUB_ACTIONS === 'true' && process.env.CI === 'true' &&
     process.env.PAWTALK_EAR14_POLICY_QA === '1';
@@ -506,8 +507,10 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     ...(stockQADiagnostics && { onFirstContactAttempt(status) {
       if (!/^[a-z0-9-]{1,48}$/u.test(status)) return;
       try {
+        firstContactAttempts.push(`${Date.now()} ${status}`);
+        if (firstContactAttempts.length > 24) firstContactAttempts.shift();
         fs.writeFileSync(path.join(app.getPath('userData'), 'friends-first-contact-status.qa'),
-          `${Date.now()} ${status}`, { mode: 0o600 });
+          firstContactAttempts.join('\n') + '\n', { mode: 0o600 });
       } catch { /* QA observation cannot affect the protected outbox. */ }
     } }),
     messaging: protectedMessaging,

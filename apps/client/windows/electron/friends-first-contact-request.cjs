@@ -213,7 +213,7 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
             recipientDeviceId: peerDeviceId, requestId, friendCode: intent.friendCode }, { withSend: beforeClaim, signal });
         } catch (error) {
           if (error?.code !== 'DM_RELAY_MAILBOX_BUSY') throw error;
-          return live(deadline) ? { status: 'retry', requestId } : { status: 'authority-expired' };
+          return live(deadline) ? { status: 'retry', requestId, phase: 'prekey-claim' } : { status: 'authority-expired' };
         }
         if (!live(deadline)) return { status: 'authority-expired' };
         if (preKeyProof === null) return { status: 'waiting-for-prekeys', requestId };
@@ -290,7 +290,8 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
           friendCode: intent.friendCode, expiresAtMs: packet.expiresAtMs, ciphertext: packet.ciphertext }, { withSend: beforeSend, signal });
       } catch (error) {
         if (error?.code !== 'DM_RELAY_MAILBOX_BUSY') throw error;
-        return live(Math.min(deadline, packet.expiresAtMs)) ? { status: 'retry', requestId } : { status: 'authority-expired' };
+        return live(Math.min(deadline, packet.expiresAtMs))
+          ? { status: 'retry', requestId, phase: 'request-submit' } : { status: 'authority-expired' };
       }
       await clearFirstContactIntent({ storage, intent });
       return { status: 'relay-accepted', requestId, expiresAtMs: result.expiresAtMs };

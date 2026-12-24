@@ -327,7 +327,7 @@ test('a temporary request uses only its explicit route lease and preserves the e
   generationId = route.generationId;
   relay.publish();
   relay.pause();
-  assert.deepEqual(await worker.resume({ requestId, signal }), { status: 'retry', requestId });
+  assert.deepEqual(await worker.resume({ requestId, signal }), { status: 'retry', requestId, phase: 'request-submit' });
   const scope = { storage, direction: 'outgoing', localProfileId: local.profileId, localDeviceId: local.deviceId,
     peerProfileId: intent.peerProfileId, requestId, nowMs: now + 1 };
   assert.equal(await loadFirstContactReturn(scope), null);
@@ -350,7 +350,7 @@ test('a busy prekey claim keeps the first-contact intent eligible without commit
     await queueFirstContactRequest({ storage, intent, now: () => now + 1 });
     relay.publish();
     relay.setClaimPaused(true);
-    assert.deepEqual(await relay.worker(storage).resume({ requestId }), { status: 'retry', requestId });
+    assert.deepEqual(await relay.worker(storage).resume({ requestId }), { status: 'retry', requestId, phase: 'prekey-claim' });
     assert.equal(await storage.transaction(tx => tx.getState('fixture-signal', 'prepared')), null);
     assert.equal((await listFirstContactIntents({ storage, localProfileId: intent.localProfileId })).length, 1);
     relay.setClaimPaused(false);
@@ -387,7 +387,7 @@ test('persisted waiting can resume after a temporary hold and lost Relay ACK wit
 
     relay.publish();
     relay.pause();
-    assert.deepEqual(await relay.worker(storage).resume({ requestId }), { status: 'retry', requestId });
+    assert.deepEqual(await relay.worker(storage).resume({ requestId }), { status: 'retry', requestId, phase: 'request-submit' });
     assert.equal((await listFirstContactIntents({ storage, localProfileId: intent.localProfileId })).length, 1);
     relay.resumeIngress();
     relay.loseAck();

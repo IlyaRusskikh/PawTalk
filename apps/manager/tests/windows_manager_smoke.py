@@ -582,11 +582,17 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
             output += f'; Relay driver events: {list(driver_events)!r}'
         worker_status = profiles[0]/'friends-first-contact-status.qa'
         if worker_status.is_file():
-            observed = worker_status.read_text(encoding='ascii', errors='replace')[:80]
-            output += ('; first-contact worker: ' + observed if re.fullmatch(
-                r'[0-9]{13} [a-z0-9-]{1,48}', observed) else '; first-contact worker: invalid')
+            observed = worker_status.read_text(encoding='ascii', errors='replace')[:2048].splitlines()
+            output += ('; first-contact worker: ' + repr(observed) if observed and len(observed) <= 24 and
+                       all(re.fullmatch(r'[0-9]{13} [a-z0-9-]{1,48}', row) for row in observed)
+                       else '; first-contact worker: invalid')
         else:
             output += '; first-contact worker: unobserved'
+        try:
+            audit = run_client('relay-audit', cutoverDigest=cutover_digest)
+            output += f'; Relay aggregate intake: {audit.get("windows")!r}'
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+            output += f'; Relay aggregate intake: unavailable ({type(error).__name__})'
     assert failure is None and process.returncode == 0 and 'FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS' in output, \
         f'Installed Manager → Relay → two Friends clients failed: {failure!s}; ' + output[-3500:]
     report = next(json.loads(line) for line in output.splitlines()

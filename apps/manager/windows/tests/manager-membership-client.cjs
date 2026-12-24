@@ -13,6 +13,18 @@ app.whenReady().then(async()=>{
   await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,JSON.stringify(result),{mode:0o600});
   app.exit(0);return;
  }
+ if(input.mode==='relay-audit'){
+  assert.match(input.cutoverDigest,/^[a-f0-9]{64}$/);
+  const record=(await client.registry())[0];assert.ok(record);
+  const connection=await client.openStoredProtectedRuntime(record.serverId);
+  assert.equal(connection.cutoverDigest,input.cutoverDigest);
+  const audit=await client.readProtectedRelayObservation(connection,'audit',()=>true);
+  const counts=audit.windows.map(window=>({startMs:window.startMs,partial:window.partial,
+   counts:Object.fromEntries(['busy','requestRateDenied','ingressConstrained','ingressRecovered','quotaDenied']
+    .filter(name=>Number.isSafeInteger(window.counts[name])).map(name=>[name,window.counts[name]]))}));
+  await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,JSON.stringify({status:'ready',windows:counts}),{mode:0o600});
+  app.exit(0);return;
+ }
  if(input.mode==='relay-invite'||input.mode==='relay-health'){
   assert.match(input.cutoverDigest,/^[a-f0-9]{64}$/);
   if(input.mode==='relay-invite')assert.match(input.targetProfileId,/^[a-f0-9]{64}$/);

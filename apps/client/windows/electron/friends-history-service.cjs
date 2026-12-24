@@ -2353,7 +2353,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         try {
           reportAttempt('attempt-started');
           const result = await worker.resume({ requestId: intent.requestId, signal });
-          reportAttempt(typeof result?.status === 'string' ? result.status : 'invalid-result');
+          const attemptStatus = result?.status === 'retry' &&
+            ['prekey-claim', 'request-submit'].includes(result.phase)
+            ? `retry-${result.phase}` : result?.status;
+          reportAttempt(typeof attemptStatus === 'string' ? attemptStatus : 'invalid-result');
           if (result?.status === 'relay-accepted' && requireCurrent()) {
             wakeRequestOutbox(lease, epoch);
             lease.requestResponseReceiver?.wake();
