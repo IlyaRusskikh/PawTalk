@@ -742,8 +742,32 @@ try {
     throw new Error(`${error.message}; ${JSON.stringify({ latestStatus, relayAckCount, diagnostics, receiverDiagnostics,
       senderPhase: sender.phase, receiverPhase: receiver.phase })}`);
   }
-  await eventually(() => receiver.call('openFriendsConversation', sender.identity.profileId), page =>
-    page?.status === 'ready' && page.items?.some(item => item.text === message), 'received authenticated text', 90_000);
+  try {
+    let nextReceiverWake = 0;
+    await eventually(async () => {
+      if (managed && Date.now() >= nextReceiverWake) {
+        // Publication may finish while the sender owns the only native
+        // foreground. Give the receiver's protected inbox a full interval
+        // before asking whether the authenticated message was committed.
+        const resumed = await receiver.call('resumeFriendsConversation');
+        assert.ok(!['locked', 'unavailable'].includes(resumed.status));
+        await new Promise(resolve => setTimeout(resolve, 35_000));
+        nextReceiverWake = Date.now() + 5_000;
+      }
+      return receiver.call('openFriendsConversation', sender.identity.profileId);
+    }, page => page?.status === 'ready' && page.items?.some(item => item.text === message),
+    'received authenticated text', managed ? 180_000 : 90_000);
+  } catch (error) {
+    const senderOpen = await sender.call('openFriendsConversation', receiver.identity.profileId).catch(() => null);
+    const senderDiagnostics = senderOpen?.draftToken
+      ? await sender.call('readFriendsRelayDiagnostics', receiver.identity.profileId, senderOpen.draftToken).catch(() => null) : null;
+    const receiverOpen = await receiver.call('openFriendsConversation', sender.identity.profileId).catch(() => null);
+    const receiverDiagnostics = receiverOpen?.draftToken
+      ? await receiver.call('readFriendsRelayDiagnostics', sender.identity.profileId, receiverOpen.draftToken).catch(() => null) : null;
+    throw new Error(`${error.message}; ${JSON.stringify({ senderDiagnostics, receiverDiagnostics,
+      relayAckCount: await readRelayAckCount(sender.identity.profileId).catch(() => null),
+      senderPhase: sender.phase, receiverPhase: receiver.phase })}`);
+  }
   if (!managed) {
     await eventually(() => readRelayAckCount(sender.identity.profileId), count => count > acknowledgedBeforeText,
       'installed text transport acknowledgement', 60_000);
