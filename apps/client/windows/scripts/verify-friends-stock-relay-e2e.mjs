@@ -949,7 +949,7 @@ try {
   if (managed) {
     writeFileSync(path.join(input.barrierDir, 'clients-reopened'), 'ready', { flag: 'wx' });
     await eventually(() => existsSync(path.join(input.barrierDir, 'continue-post-reopen-send')), Boolean,
-      'managed Relay reopen after installed Client restart', 120_000);
+      'managed Relay recovery after installed Client restart', 600_000);
   }
   const postReopenText = 'Installed post-restart delivery ' + Date.now().toString(36);
   const postReopenOpen = await sender.call('openFriendsConversation', receiver.identity.profileId);
@@ -1023,7 +1023,8 @@ try {
     profiles: clients.map(client => client.identity.profileId), relayId: input.relayId, syntheticPublicAlias: true,
     internetReachabilityQualified: false, messageId: sent.messageId, receiptQualified: true,
     attachmentQualified: true, attachmentReopenQualified: true,
-    renderedConversationUIQualified: true, postReopenDeliveryQualified: true, managedRelayQualified: managed }));
+    renderedConversationUIQualified: true, postReopenDeliveryQualified: true,
+    managedRelayRestartQualified: managed, managedRelayQualified: managed }));
 } finally {
   for (const client of clients) await client.close();
 }

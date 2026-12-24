@@ -254,7 +254,8 @@ def await_managed_relay_open(phase, expected_revision, community_status, command
                          f'driver={driver_events!r}; server={events!r}')
 
 def verify_managed_friends_clients(relay_id, generation, cutover_digest, community_status, command,
-                                   database, base_command_revision, operator_device_id):
+                                   database, base_command_revision, operator_device_id, project,
+                                   service_pid, server_name):
     def relay_health(phase):
         return run_client('relay-health', phase=phase, cutoverDigest=cutover_digest)
 
@@ -513,9 +514,65 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
         (barrier/'continue-attachment-download').write_text('ready')
         wait_for_client_barrier('clients-reopened', timeout=240)
+        # Prove that the same installed pair can deliver after the ordinary
+        # Server process is replaced. A live Client reopen alone does not
+        # exercise the Host successor policy or Relay resource recovery.
+        prior_pid = service_pid()
+        stopped = subprocess.run(['sc.exe', 'stop', server_name], capture_output=True, timeout=30)
+        assert stopped.returncode == 0, f'Installed Friends Relay stop failed: {stopped.stderr[:512]!r}'
+        deadline = time.monotonic() + 120
+        successor_pid = 0
+        while time.monotonic() < deadline:
+            try:
+                candidate = service_pid()
+            except AssertionError:
+                candidate = 0
+            if candidate > 0 and candidate != prior_pid:
+                successor_pid = candidate
+                break
+            time.sleep(1)
+        assert successor_pid > 0, 'Installed Friends Relay did not start a successor Server process'
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            try:
+                statuses = (community_status('/api/config'), community_status('/rtc/'),
+                            community_status('/api/dm/v1/capabilities'))
+            except (OSError, ssl.SSLError, http.client.HTTPException):
+                statuses = None
+            if statuses == (200, 200, 426):
+                break
+            time.sleep(1)
+        else:
+            raise AssertionError(f'Recovered Community/Relay failed closed: {statuses!r}')
+        successor_wire = json.dumps({'action': 'commit-successor-policy-native',
+                                     'project': project, 'relayId': relay_id,
+                                     'generation': generation}, separators=(',', ':')).encode('ascii')
+        deadline = time.monotonic() + 120
+        while True:
+            successor = subprocess.run(command+['relay-capacity-commit-successor-policy-native', str(root)],
+                                       input=successor_wire, capture_output=True, timeout=60)
+            if successor.returncode == 0:
+                phase = json.loads(successor.stdout)['phase']
+                if phase == 'POLICY_COMMITTED_RELAY_CLOSED':
+                    break
+                assert phase == 'WAIT_DRAINED', f'Unexpected recovered Relay policy phase: {phase!r}'
+            assert time.monotonic() < deadline, \
+                f'Installed Friends Relay successor policy did not commit: {successor.stderr[:512]!r}'
+            time.sleep(1)
+        assert community_status('/api/dm/v1/capabilities') == 426, \
+            'Recovered Relay opened before the successor OPEN intent'
+        second_open_wire = json.dumps({'action': 'begin-successor-open-native',
+                                       'project': project, 'relayId': relay_id,
+                                       'generation': generation}, separators=(',', ':')).encode('ascii')
+        second_open = subprocess.run(command+['relay-capacity-begin-successor-open-native', str(root)],
+                                     input=second_open_wire, capture_output=True, timeout=60)
+        assert second_open.returncode == 0, \
+            f'Installed Friends Relay successor OPEN failed: {second_open.stderr[:512]!r}'
+        assert json.loads(second_open.stdout)['phase'] == 'OPEN_INTENT_RELAY_CLOSED'
         expected_revision = await_managed_relay_open('before post-restart installed delivery', None,
                                                      community_status, command, database,
                                                      minimum_revision=expected_revision)
+        assert service_pid() == successor_pid, 'Recovered Relay OPEN replaced the successor Server process'
         readiness = relay_health('before post-restart installed delivery')
         assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
         (barrier/'continue-post-reopen-send').write_text('ready')
@@ -655,8 +712,10 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
     assert report['receiptQualified'] and report['renderedConversationUIQualified']
     assert report['attachmentQualified'] and report['attachmentReopenQualified']
     assert report['postReopenDeliveryQualified']
+    assert report['managedRelayRestartQualified']
     assert report['managedRelayQualified'] and not report['internetReachabilityQualified']
-    print('PASS installed Manager → Go Relay → two Friends clients: friendship, text, receipt, attachment, rendered history and post-restart delivery')
+    print('PASS installed Manager → Go Relay → two Friends clients: friendship, text, receipt, '
+          'attachment, rendered history and delivery after Client and Server restart')
 
 def protected_migration(controller, expected_server, certificate, *, cutover):
     original = controller.state()
@@ -1565,7 +1624,8 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
                              community_status, command, database)
     if friends_managed_e2e:
         verify_managed_friends_clients(relay_id, generation, cutover_digest, community_status, command,
-                                       database, previous_capacity_revision+4, operator_device_id)
+                                       database, previous_capacity_revision+4, operator_device_id,
+                                       installed['project'], service_pid, server_name)
     else:
         next_target = secrets.token_hex(32)
         second = run_client('relay-invite', targetProfileId=next_target, cutoverDigest=cutover_digest)
