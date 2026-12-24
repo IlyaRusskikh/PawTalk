@@ -19,7 +19,11 @@ module.exports = {
     // Unpublished, hosted QA values. The ordinary installer has no profile.
     pawtalkFriendsNativeMessaging: createFriendsStockBuildProfile({
       root: path.resolve(__dirname, '../../..'),
-      policy: { policy: 'community-members', maximumRequests: 4, directTextTTL: 30_000,
+      policy: { policy: 'community-members', maximumRequests: 4,
+        // Two installed clients share one foreground desktop in this hosted
+        // scenario. A receiver interval alone exceeds the short 30 s text
+        // TTL, so keep the encrypted packet live across those intervals.
+        directTextTTL: 10 * 60_000,
         // The installed Manager scenario performs several real Host F/C
         // transitions before first contact. Keep its signed roster live for
         // that scenario; short-expiry behavior has separate protocol tests.

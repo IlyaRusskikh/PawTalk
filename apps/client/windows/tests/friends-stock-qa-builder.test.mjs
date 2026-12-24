@@ -81,6 +81,7 @@ process.stdout.write(JSON.stringify(require(${JSON.stringify(qaPath)})));`;
     [...Object.keys(stock.extraMetadata ?? {}), 'pawtalkFriendsNativeMessaging'].sort());
   const profile = config.extraMetadata.pawtalkFriendsNativeMessaging;
   assert.equal(profile.version, 3);
+  assert.equal(profile.directTextTTL, 10 * 60_000);
   assert.deepEqual(profile.attachments, { fileTTL: 10 * 60_000, relayGalleryCapability: true });
   assert.equal(profile.runtimeClosureSha256, 'b'.repeat(64));
   assert.deepEqual(Object.keys(profile.nativeDigests).sort(),
