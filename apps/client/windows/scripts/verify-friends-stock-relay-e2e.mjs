@@ -832,9 +832,22 @@ try {
   assert.equal(selectedFile.selection.attachments?.length, 1);
   assert.equal(selectedFile.selection.attachments[0].name, attachmentName);
   assert.equal(selectedFile.selection.attachments[0].mediaType, 'image/png');
+  // Pasting publishes a timeline change. The installed renderer may reopen
+  // the conversation and rotate its one-use attachment audience before the
+  // next CDP call. Restore the exact protected draft under the current token.
+  const refreshedAttachment = await sender.call('openFriendsConversation', receiver.identity.profileId);
+  assert.equal(refreshedAttachment.status, 'ready');
+  assert.ok(refreshedAttachment.canSendGallery && refreshedAttachment.attachmentToken);
+  const restoredDraft = await sender.call('getFriendsGalleryDraft', {
+    peerId: receiver.identity.profileId, token: refreshedAttachment.attachmentToken,
+  });
+  assert.equal(restoredDraft.status, 'selected', `installed attachment draft restore: ${JSON.stringify(restoredDraft)}`);
+  assert.deepEqual(restoredDraft.attachments, selectedFile.selection.attachments,
+    'installed attachment draft changed after conversation refresh');
+  assert.equal(restoredDraft.draftToken, selectedFile.selection.draftToken);
   const sentFile = await sender.call('sendFriendsGallery', {
-    peerId: receiver.identity.profileId, token: attachmentOpen.attachmentToken,
-    draftToken: selectedFile.selection.draftToken, caption: '',
+    peerId: receiver.identity.profileId, token: refreshedAttachment.attachmentToken,
+    draftToken: restoredDraft.draftToken, caption: '',
   });
   assert.equal(sentFile.status, 'queued', `installed attachment queue: ${JSON.stringify(sentFile)}`);
   let publishedFile;
