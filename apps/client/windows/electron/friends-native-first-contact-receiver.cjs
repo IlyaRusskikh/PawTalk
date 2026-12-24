@@ -13,7 +13,7 @@ const pagesBeforeRotation = 4;
 
 async function createNativeFriendsFirstContactReceiver({ identity, devices, rosters, membership, api, storage, profileId, signal, temporaryRoute,
   listTemporaryRoutes, requireCurrent, policy, maximumRequests, authorizePending, ordinaryPreKeys, clock = Date.now, openTLS,
-  openMailbox = openRelayMailbox, processPage = processFirstContactInboxPage }) {
+  openMailbox = openRelayMailbox, processPage = processFirstContactInboxPage, publishPreKey = publishNativeFriendsPreKey }) {
   let closed = false;
   const live = () => !closed && !signal?.aborted && requireCurrent() === true;
   if (!live()) return null;
@@ -67,7 +67,7 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
         lease.release();
         return null;
       }
-      return { mailbox, lease, cursor: null, pages: 0, route: selected, signal: room ? relaySignal : signal,
+      return { mailbox, lease, cursor: null, pages: 0, nextPreKeyAtMs: 0, route: selected, signal: room ? relaySignal : signal,
         expiresAtMs: Math.min(lease.expiresAtMs, receptionDeadline),
         withLocal: room ? lease.withAuthority : lease.withCurrent,
         ...(room && { preKeyRoom: Object.freeze({ endpointId: lease.endpointId, relayId, generationId }),
@@ -114,14 +114,22 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
       }
       if (!active) return { committed, more: hasMore() };
       const { mailbox, lease, cursor, route, signal: relaySignal, withLocal, temporaryRoom, preKeyRoom, expiresAtMs } = active;
-      if (ordinaryPreKeys && cursor === null) {
+      if (ordinaryPreKeys && clock() >= active.nextPreKeyAtMs) {
+        const session = active;
+        let complete = true;
         for (let slot = 0; slot < ordinaryPreKeys.pairsPerRelay && live(); slot++) {
           // A publication failure leaves the local pair staged for retry
           // and still allows the receiver to try its already queued packets.
-          const published = await publishNativeFriendsPreKey({ api, devices, storage, local, route, mailbox, lease, signal: relaySignal,
+          // Continue checking while the cursor is open: a failed publication
+          // or an expired/claimed pair must not strand a quiet route.
+          const published = await publishPreKey({ api, devices, storage, local, route, mailbox, lease, signal: relaySignal,
             temporaryRoom: preKeyRoom,
             lifetimeMs: ordinaryPreKeys.lifetimeMs, slot, clock }).catch(() => false);
-          if (!published) break;
+          if (!published) { complete = false; break; }
+        }
+        if (active === session && live()) {
+          session.nextPreKeyAtMs = clock() + (complete
+            ? Math.min(10_000, Math.max(1_000, Math.floor(ordinaryPreKeys.lifetimeMs / 3))) : 5_000);
         }
       }
       const result = await processPage({ mailbox, local, localRoot: root.profileKey, storage, rosters, api,

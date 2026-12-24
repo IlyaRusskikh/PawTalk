@@ -550,10 +550,15 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                     'validSessionRows': session_rows[0],
                     'sessionExpiresSoon': session_rows[0] > 0 and session_rows[1] < int(time.time()*1000)+60_000,
                 }
+                prekey_counts = connection.execute('''
+                    SELECT COUNT(*), COALESCE(SUM(expires_at_ms>?),0)
+                    FROM relay_signal_prekey_publications''', (int(time.time()*1000),)).fetchone()
+                prekey_claims = connection.execute('SELECT COUNT(*) FROM relay_signal_prekey_claims').fetchone()[0]
             output += f'\nRelay invitation state counts: {states!r}'
             output += f'; capacity command revision: {revision[0] if revision else None!r}'
             output += f'; operator scope rows: {operator_rows!r}'
             output += f'; operator binding checks: {binding_checks!r}'
+            output += f'; prekey publications (all, live): {prekey_counts!r}; claims: {prekey_claims!r}'
         except sqlite3.Error:
             output += '\nRelay invitation state counts: unavailable'
         try:
@@ -589,12 +594,12 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         else:
             output += '; first-contact worker: unobserved'
         try:
-            audit = run_client('relay-audit', cutoverDigest=cutover_digest)
-            output += f'; Relay aggregate intake: {audit.get("windows")!r}'
+            observation = run_client('relay-observation', cutoverDigest=cutover_digest)
+            output += f'; Relay health: {observation!r}'
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
-            output += f'; Relay aggregate intake: unavailable ({type(error).__name__})'
+            output += f'; Relay health: unavailable ({type(error).__name__})'
     assert failure is None and process.returncode == 0 and 'FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS' in output, \
-        f'Installed Manager → Relay → two Friends clients failed: {failure!s}; ' + output[-3500:]
+        f'Installed Manager → Relay → two Friends clients failed: {failure!s}; ' + output[-5000:]
     report = next(json.loads(line) for line in output.splitlines()
                   if line.startswith('{"result":"FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS"'))
     assert report['receiptQualified'] and report['renderedConversationUIQualified']

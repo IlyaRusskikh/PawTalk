@@ -87,6 +87,51 @@ test('continued pages from one Relay cannot starve the next admitted route', asy
   }
 });
 
+test('a failed ordinary prekey publication retries on the same open cursor without a busy loop', async () => {
+  const profileId = id('a'), deviceId = id('b');
+  let now = 1_000_000;
+  const clock = () => now;
+  const storage = testStorage();
+  await storage.transaction(tx => provisionDMSignalIdentity(tx, { profileId, deviceId, registrationId: 42 },
+    { serialize: () => Buffer.of(1) }));
+  const route = { origin: 'https://relay.pawtalk.net', relayId: id('1'), generationId: id('3'), fingerprint: id('4'),
+    grantId: id('5'), profileId, deviceId, expiresAtMs: now + 120_000 };
+  const admissions = new FriendsRelayAdmissions({ storage, profileId, clock });
+  assert.equal((await admissions.save({ result: route, expectedRevision: 0, requireCurrent: () => true })).status, 'saved');
+  const roster = { rosterHead: id('e'), deviceKey: 'fixture-device-key', expiresAtMs: route.expiresAtMs };
+  const published = [];
+  const receiver = await createNativeFriendsFirstContactReceiver({ storage, profileId, clock, requireCurrent: () => true,
+    identity: { get: async () => ({ profileId, profileKey: 'fixture-root' }) },
+    devices: { get: async () => ({ profileId, deviceId, deviceKey: roster.deviceKey }) },
+    rosters: { readStoredProof: async () => ({}), readCurrentDevice: async () => roster },
+    ordinaryPreKeys: { lifetimeMs: 90_000, pairsPerRelay: 1 },
+    async publishPreKey({ route: selected }) {
+      assert.equal(selected.relayId, route.relayId);
+      published.push(now);
+      return published.length !== 1;
+    },
+    async openMailbox() { return { close() {} }; },
+    async processPage({ cursor }) {
+      assert.equal(cursor === null || cursor === id('6'), true);
+      return { nextCursor: id('6'), ackDeferred: 0 };
+    },
+  });
+  try {
+    assert.deepEqual(await receiver.poll(), { committed: 0, more: true });
+    assert.deepEqual(await receiver.poll(), { committed: 0, more: true });
+    assert.deepEqual(published, [1_000_000]);
+    now += 5_000;
+    assert.deepEqual(await receiver.poll(), { committed: 0, more: true });
+    assert.deepEqual(published, [1_000_000, 1_005_000]);
+    now += 10_000;
+    assert.deepEqual(await receiver.poll(), { committed: 0, more: true });
+    assert.deepEqual(published, [1_000_000, 1_005_000, 1_015_000]);
+    now += 90_000;
+    assert.deepEqual(await receiver.poll(), { committed: 0, more: true });
+    assert.deepEqual(published, [1_000_000, 1_005_000, 1_015_000, 1_105_000]);
+  } finally { receiver.close(); }
+});
+
 async function temporaryCapability(t, relayId, generationId) {
   const der = (tag, ...parts) => {
     const body = Buffer.concat(parts);

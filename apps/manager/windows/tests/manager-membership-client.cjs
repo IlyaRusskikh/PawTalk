@@ -13,16 +13,22 @@ app.whenReady().then(async()=>{
   await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,JSON.stringify(result),{mode:0o600});
   app.exit(0);return;
  }
- if(input.mode==='relay-audit'){
+ if(input.mode==='relay-observation'){
   assert.match(input.cutoverDigest,/^[a-f0-9]{64}$/);
   const record=(await client.registry())[0];assert.ok(record);
   const connection=await client.openStoredProtectedRuntime(record.serverId);
   assert.equal(connection.cutoverDigest,input.cutoverDigest);
-  const audit=await client.readProtectedRelayObservation(connection,'audit',()=>true);
-  const counts=audit.windows.map(window=>({startMs:window.startMs,partial:window.partial,
-   counts:Object.fromEntries(['busy','requestRateDenied','ingressConstrained','ingressRecovered','quotaDenied']
-    .filter(name=>Number.isSafeInteger(window.counts[name])).map(name=>[name,window.counts[name]]))}));
-  await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,JSON.stringify({status:'ready',windows:counts}),{mode:0o600});
+  let observation;
+  try{
+   const health=await client.readProtectedRelayObservation(connection,'health',()=>true);
+   observation={status:'ready',desiredMode:health.desiredMode,appliedMode:health.appliedMode,
+    health:health.health,pressure:health.pressure,diskPressure:health.diskPressure,
+    brokerObservation:health.brokerObservation};
+  }catch(error){
+   const known=['RELAY_UNAVAILABLE','RELAY_OPERATOR_DENIED','RELAY_OPERATOR_HEAD_CHANGED','INVALID_API_RESPONSE'];
+   observation={status:'unavailable',code:known.includes(error.code)?error.code:'other'};
+  }
+  await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,JSON.stringify(observation),{mode:0o600});
   app.exit(0);return;
  }
  if(input.mode==='relay-invite'||input.mode==='relay-health'){
