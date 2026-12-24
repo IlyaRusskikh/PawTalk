@@ -2301,6 +2301,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       // Publish only after the sealed response has committed and IPC may return.
       await new Promise(resolve => setImmediate(resolve));
       await drainFriendResolutions({ ...scope,
+        onAttempt: onResolutionAttempt,
         listPendingResolutions: input => provider.listPendingResolutions(input),
         async submitResolution(input) {
           const result = await provider.submitResolution(input);

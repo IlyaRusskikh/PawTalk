@@ -654,8 +654,24 @@ try {
   assert.ok(!['locked', 'unavailable'].includes((await receiver.call('resumeFriendsConversation')).status));
   if (managed) {
     writeFileSync(path.join(input.barrierDir, 'resolution-queued'), 'queued', { flag: 'wx' });
-    await eventually(() => existsSync(path.join(input.barrierDir, 'continue-resolution-publication')), Boolean,
-      'managed Relay resolution publication after Host reopen', 330_000);
+    try {
+      await eventually(async () => {
+        if (existsSync(path.join(input.barrierDir, 'continue-resolution-publication'))) return true;
+        // The exact accepted event is already protected in the outbox. Keep
+        // its publisher eligible while Host advances F/C, without repeating
+        // the user's acceptance or creating another resolution packet.
+        await receiver.focus('publish accepted friendship');
+        await receiver.call('resumeFriendsConversation');
+        await new Promise(resolve => setTimeout(resolve, 35_000));
+        return existsSync(path.join(input.barrierDir, 'continue-resolution-publication'));
+      }, Boolean, 'managed Relay resolution publication after Host reopen', 330_000);
+    } catch (error) {
+      const current = await receiver.call('openFriendsConversation', sender.identity.profileId).catch(() => null);
+      const diagnostics = current?.draftToken
+        ? await receiver.call('readFriendsRelayDiagnostics', sender.identity.profileId, current.draftToken)
+          .catch(diagnosticError => ({ status: 'unavailable', reason: diagnosticError.message })) : null;
+      throw new Error(`${error.message}; receiver diagnostics: ${JSON.stringify(diagnostics)}`, { cause: error });
+    }
   } else await waitForRelayPublication('resolution');
   // The receiving Client last held foreground during acceptance. Explicitly
   // resume the sender after Host confirms the new OPEN so its protected

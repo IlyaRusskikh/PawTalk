@@ -233,6 +233,8 @@ async function assertNoPlaintextInFixture(root, markers) {
   let scanned = 0;
   const unreadable = [];
   const vanishedChromiumTemps = [];
+  const isTransientElectronTemp = (directory, name) => path.basename(directory) === 'electron' &&
+    /^(?:Local State)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/i.test(name);
   async function visit(directory) {
     for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
       const file = path.join(directory, entry.name);
@@ -241,18 +243,23 @@ async function assertNoPlaintextInFixture(root, markers) {
       let found;
       try { found = await containsMarker(file); }
       catch (error) {
-        // Chromium atomically replaces Local State through a short-lived temp
-        // file. It can disappear between readdir and readFile while this
-        // running-Electron fixture is being inspected. The committed Local
-        // State remains part of the scan below.
-        if (error.code === 'ENOENT' && path.basename(directory) === 'electron' &&
-            /^Local State[0-9a-f-]{36}\.tmp$/i.test(entry.name) &&
+        // Chromium writes short-lived UUID temp files in its own directory.
+        // They can disappear between listing, reading and checking attributes
+        // while this Electron fixture runs. Inspect persistent files normally.
+        if (error.code === 'ENOENT' && isTransientElectronTemp(directory, entry.name) &&
             await fs.lstat(file).then(() => false, missing => missing.code === 'ENOENT')) {
           vanishedChromiumTemps.push(path.relative(root, file));
           continue;
         }
         if (error.code !== 'EBUSY') throw error;
-        const held = await fs.lstat(file);
+        const held = await fs.lstat(file).catch(missing => {
+          if (missing.code === 'ENOENT' && isTransientElectronTemp(directory, entry.name)) {
+            vanishedChromiumTemps.push(path.relative(root, file));
+            return null;
+          }
+          throw missing;
+        });
+        if (held === null) continue;
         assert.ok(entry.name === 'LOCK' && held.isFile() && held.size === 0,
           'A content-bearing fixture file is unreadable during physical inspection');
         unreadable.push(path.relative(root, file));

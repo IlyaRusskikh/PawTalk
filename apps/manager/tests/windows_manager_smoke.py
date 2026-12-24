@@ -333,7 +333,7 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
             # seconds before the old deadline, while the client's bounded
             # retry interval may be thirty seconds. Observe the same durable
             # publication across that transition; never issue a second request.
-            deadline = time.monotonic() + 270
+            deadline = time.monotonic() + (370 if kind == 'resolution' else 270)
             last = None
             while time.monotonic() < deadline:
                 try:
@@ -700,6 +700,8 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                        else '; first-contact worker: invalid')
         else:
             output += '; first-contact worker: unobserved'
+        resolution_events = re.findall(r'FRIENDS_STOCK_QA_RESOLUTION [a-z0-9-]{1,32} [A-Za-z0-9_-]{1,64}', output)
+        output += f'; resolution worker: {resolution_events[-16:]!r}'
         try:
             observation = run_client('relay-observation', cutoverDigest=cutover_digest)
             output += f'; Relay health: {observation!r}'
