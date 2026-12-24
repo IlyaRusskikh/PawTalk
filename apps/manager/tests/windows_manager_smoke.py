@@ -498,12 +498,12 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
         (barrier/'continue-attachment-send').write_text('ready')
         wait_for_client_barrier('attachment-committed', timeout=270)
-        # A first attached-envelope acceptance records grant activity and can
-        # close the previous Host consent window. Let the receiver fetch only
-        # after the next verified OPEN, as for the ordinary text receipt.
+        # Attachment publication may retain the current Host command or close
+        # it while activity is recorded. Require a current verified OPEN in
+        # either case; a newer revision is not guaranteed by this operation.
         expected_revision = await_managed_relay_open('before installed attachment receive', None,
                                                      community_status, command, database,
-                                                     minimum_revision=expected_revision+2)
+                                                     minimum_revision=expected_revision)
         (barrier/'continue-attachment-receive').write_text('ready')
         wait_for_client_barrier('attachment-received', timeout=270)
         expected_revision = await_managed_relay_open('before installed attachment download', None,

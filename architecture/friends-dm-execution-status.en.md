@@ -102,6 +102,8 @@ The combined installed Manager → Relay → two Client scenario remains open. [
 
 [CI 51632053953](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51632053953) on `4467bb09` again passed first contact, friendship and Relay acceptance of the text, but the recipient did not commit the text within 180 seconds. Both Clients later reported `consent-missing`, which is a late observation rather than proof of the cause at publication. The installed QA operator plan capped direct consent at two minutes while this managed scenario includes several Host barriers and foreground intervals. The next candidate extends only the QA consent and signed roster lifetimes; ordinary production policy is unchanged. The installed managed receipt and attachment path remain unverified in this run.
 
+[CI 51638037363](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51638037363) on `975e6949` passed the installed managed text, authenticated device receipt, and encrypted PNG publication barriers. The test stopped before the attachment receiver was released: it demanded a command revision two greater than the prior OPEN, but Host remained at verified C32 OPEN and `/api/dm/v1/capabilities` returned 200. This attachment publication does not guarantee a Host revision change. The next candidate accepts the current or a newer verified OPEN, while retaining the signed snapshot and capability checks. Attachment receipt, download, protected reopen and rendered history were not reached in this run.
+
 ## Next large blocks
 
 Installed verification confirmed F→P3/C6 and the core two-Client end-to-end scenario. The next milestone is attachment and failure/recovery on the same managed Relay, followed by qualification of Friends activation in the ordinary Windows installer.
