@@ -707,7 +707,7 @@ function projectConversations(page) {
 }
 
 function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged, onTimelineChanged,
-  onNotificationCandidate, onFirstContactAttempt, onFileOutboxAttempt,
+  onNotificationCandidate, onFirstContactAttempt, onFileOutboxAttempt, onFileInboxAttempt,
   readRelayDiagnostics, readRelaySelectionMissing, readRelaySelectionDevice, readOwnProfileDetails,
   messaging, attachmentFiles, fetchLinkPreview, signLifecycleClosure }) {
   const interactiveHistoryLimits = messaging?.interactiveHistoryLimits === undefined ? undefined
@@ -998,6 +998,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (typeof deviceId !== 'string' || !profilePattern.test(deviceId)) throw new Error('Friends inbox device unavailable');
       lifecycle.deviceId = deviceId;
       lifecycle.worker = createRelayInboxWorker({ local: { profileId, deviceId }, mayRead,
+        ...(onFileInboxAttempt && { onSelectedAttempt: onFileInboxAttempt }),
         onTextCommitted(kind, notification) {
           if (kind === 'friends-relay-route-proposal') {
             const port = messaging?.relayCandidates;

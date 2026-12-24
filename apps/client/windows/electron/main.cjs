@@ -504,6 +504,11 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
         console.error('FRIENDS_STOCK_QA_FILE', stage, code);
       }
     } }),
+    ...(stockQADiagnostics && { onFileInboxAttempt(stage, code) {
+      if (/^[a-z0-9-]{1,32}$/u.test(stage) && /^[A-Za-z0-9_-]{1,64}$/u.test(code)) {
+        console.error('FRIENDS_STOCK_QA_INBOX_FILE', stage, code);
+      }
+    } }),
     ...(stockQADiagnostics && { onFirstContactAttempt(status) {
       if (!/^[a-z0-9-]{1,48}$/u.test(status)) return;
       try {

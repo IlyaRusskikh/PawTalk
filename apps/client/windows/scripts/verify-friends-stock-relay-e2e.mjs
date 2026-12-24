@@ -896,8 +896,21 @@ try {
       : { status: result.status };
   })()`;
   await receiver.focus('installed attachment preview');
-  const downloadedFile = await eventually(() => receiver.evaluate(previewExpression),
-    result => result?.status === 'ready', 'installed decrypted attachment preview', 150_000);
+  let downloadedFile;
+  try {
+    downloadedFile = await eventually(() => receiver.evaluate(previewExpression),
+      result => result?.status === 'ready', 'installed decrypted attachment preview', 150_000);
+  } catch (error) {
+    const page = await receiver.call('openFriendsConversation', sender.identity.profileId).catch(() => null);
+    const row = page?.items?.find(item => item.messageId === attachmentMessage.messageId);
+    const diagnostics = page?.draftToken
+      ? await receiver.call('readFriendsRelayDiagnostics', sender.identity.profileId, page.draftToken).catch(() => null) : null;
+    const stages = receiver.stderr.match(/FRIENDS_STOCK_QA_INBOX_FILE [a-z0-9-]+ [A-Za-z0-9_-]+/gu)?.slice(-16) ?? [];
+    throw new Error(`${error.message}; ${JSON.stringify({ downloadRequest: download.status,
+      item: row && { attachmentDownload: row.attachmentDownload, attachmentExpiresAtMs: row.attachmentExpiresAtMs,
+        attachmentRequestExpiresAtMs: row.attachmentRequestExpiresAtMs, deliveryStatus: row.deliveryStatus },
+      diagnostics, stages })}`, { cause: error });
+  }
   assert.equal(downloadedFile.mediaType, 'image/png');
   assert.deepEqual(downloadedFile.bytes, selectedFile.bytes, 'received attachment bytes differ from selected PNG');
   await Promise.all(clients.map(client => client.close()));

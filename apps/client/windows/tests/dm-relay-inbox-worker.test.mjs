@@ -91,10 +91,14 @@ test('a shared Relay keeps the standby cursor and routes attachment wakes only t
   const pages = [];
   const selections = [];
   const closed = [];
+  const selectedAttempts = [];
   const worker = fixture(t, async ({ selected, inbox }) => {
     if (selected) selections.push({ selected, inbox });
     return finished;
-  }, { wallTimeMs: () => 1 });
+  }, { wallTimeMs: () => 1, onSelectedAttempt(stage, code) {
+    selectedAttempts.push([stage, code]);
+    throw new Error('QA observer must not affect inbox work');
+  } });
   const qualified = { ...reserve.config, relayId: primary.config.relayId, supportsSelection: false,
     processPage(input) {
       assert.equal(input.selected, undefined);
@@ -107,6 +111,8 @@ test('a shared Relay keeps the standby cursor and routes attachment wakes only t
   assert.equal(pages[0].inbox, pages[1].inbox);
   worker.wake(selection(primary.config));
   await until('the ordinary same-Relay attachment selection did not run', () => selections.length > 0);
+  await until('selected attachment attempt was not observed', () => selectedAttempts.length > 0);
+  assert.deepEqual(selectedAttempts, [['page', 'empty']]);
   assert.equal(selections[0].inbox, primary.attempts[0].inbox);
   await worker.stop();
   assert.deepEqual(closed, [pages[0].inbox]);
@@ -307,6 +313,7 @@ test('a selected failure skips its retry and drops the cursor of its closed conn
   const relay = route(1);
   const release = Promise.withResolvers();
   const pages = [];
+  const selectedAttempts = [];
   const worker = fixture(t, async input => {
     pages.push(input);
     if (pages.length === 1) {
@@ -315,7 +322,8 @@ test('a selected failure skips its retry and drops the cursor of its closed conn
     }
     if (input.selected) throw new Error('synthetic exact lookup failure');
     return finished;
-  }, { wallTimeMs: () => 10_000, idleDelayMs: 60_000 });
+  }, { wallTimeMs: () => 10_000, idleDelayMs: 60_000,
+    onSelectedAttempt: (stage, code) => selectedAttempts.push([stage, code]) });
   worker.replaceRoutes([relay.config]);
   try {
     await until('ordinary sweep was not active', () => pages.length === 1);
@@ -329,6 +337,7 @@ test('a selected failure skips its retry and drops the cursor of its closed conn
   assert.equal(pages[2].cursor, null);
   assert.notEqual(pages[2].inbox, pages[1].inbox);
   assert.equal(relay.attempts[0].closes, 1);
+  assert.deepEqual(selectedAttempts, [['error', 'Error']]);
 });
 
 test('removal aborts a pending open, closes a late handle once, and never restarts the removed route', async t => {

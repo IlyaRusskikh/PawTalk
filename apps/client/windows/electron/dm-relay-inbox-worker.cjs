@@ -31,9 +31,10 @@ function readSelection(value, now) {
 // callback only for the same pin, roster and authorization generation. Open
 // and peer resolution must honor cancellation and settle before teardown.
 function createRelayInboxWorker({ local, resolvePeer, processPage = processRelayInboxPage, mayRead = () => true, onTextCommitted,
-  nowMs = () => Math.floor(performance.now()), wallTimeMs = Date.now, idleDelayMs = 5000, pageDelayMs = 100 }) {
+  onSelectedAttempt, nowMs = () => Math.floor(performance.now()), wallTimeMs = Date.now, idleDelayMs = 5000, pageDelayMs = 100 }) {
   if (![local?.profileId, local?.deviceId].every(id => typeof id === 'string' && hexID.test(id)) ||
       typeof mayRead !== 'function' || typeof resolvePeer !== 'function' || typeof processPage !== 'function' || typeof wallTimeMs !== 'function' ||
+      (onSelectedAttempt !== undefined && typeof onSelectedAttempt !== 'function') ||
       ![idleDelayMs, pageDelayMs].every(delay => Number.isSafeInteger(delay) && delay > 0)) {
     throw new TypeError('Invalid Relay inbox worker profile or timing');
   }
@@ -299,6 +300,9 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
       const page = await (route.processPage ?? processPage)({ inbox: route.inbox, local: receivingDevice,
         cursor: route.cursor, resolvePeer, signal, mayProceed, onTextCommitted, ...(selected && { selected }) });
       if (selected) {
+        const outcome = page.processed > 0 ? 'processed' : page.deferred > 0 ? 'deferred' :
+          page.failed > 0 ? 'failed' : page.skipped > 0 ? 'skipped' : 'empty';
+        try { onSelectedAttempt?.('page', outcome); } catch { /* QA observer cannot affect delivery. */ }
         if (!mayProceed()) disconnect(route);
         return;
       }
@@ -316,8 +320,9 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
         disconnect(route);
         route.dueAtMs = nowMs() + idleDelayMs;
       }
-    } catch {
+    } catch (error) {
       if (selected) {
+        try { onSelectedAttempt?.('error', error?.code ?? error?.name ?? 'unknown'); } catch { /* QA observer only. */ }
         disconnect(route);
         return;
       }
