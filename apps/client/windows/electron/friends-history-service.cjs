@@ -707,7 +707,7 @@ function projectConversations(page) {
 }
 
 function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged, onTimelineChanged,
-  onNotificationCandidate, onFirstContactAttempt, onFileOutboxAttempt, onFileInboxAttempt,
+  onNotificationCandidate, onFirstContactAttempt, onFileOutboxAttempt, onFileInboxAttempt, onResolutionAttempt,
   readRelayDiagnostics, readRelaySelectionMissing, readRelaySelectionDevice, readOwnProfileDetails,
   messaging, attachmentFiles, fetchLinkPreview, signLifecycleClosure }) {
   const interactiveHistoryLimits = messaging?.interactiveHistoryLimits === undefined ? undefined
@@ -2487,8 +2487,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             more = hasMore === true;
             delay = more ? 100 + randomInt(151) : 5000 + randomInt(501);
             failures = 0;
-          } catch {
+          } catch (error) {
             if (!requireCurrent()) break;
+            if (slot === 'requestResponseReceiver') {
+              try { onResolutionAttempt?.('poll-error', error?.code ?? error?.name ?? 'unknown'); } catch {}
+            }
             const plan = planDMRetry({ failedAttemptIndex: failures, maxAttempts: 5, baseDelayMs: 5000,
               maxDelayMs: 30000, nowMs: 0, expiresAtMs: 30001, random: randomInt(1_000_000) / 1_000_000, retryable: true });
             failures = Math.min(4, failures + 1);
@@ -2599,14 +2602,17 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       return {
         close() {},
         async poll() {
-          const page = await actions.listIncomingResolutions({ ...scope, cursor });
+          const page = await actions.listIncomingResolutions({ ...scope, cursor,
+            ...(onResolutionAttempt && { diagnose: onResolutionAttempt }) });
           if (!requireCurrent()) return { committed: 0 };
+          try { onResolutionAttempt?.('page', page.items.length ? 'candidates' : 'empty'); } catch {}
           cursor = page.nextCursor;
           let committed = 0;
           for (const { peerProfileId, requestId } of page.items) {
             if (!requireCurrent()) break;
             try {
               const result = await actions.receiveResolution({ ...scope, peerId: peerProfileId, requestId });
+              try { onResolutionAttempt?.('receive', result?.status ?? 'unknown'); } catch {}
               if (!requireCurrent()) continue;
               if (result?.status === 'duplicate' && result.decision === 'crossed-consent' && result.acknowledged) {
                 lease.acceptedConsent?.wake();
@@ -2615,7 +2621,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
               if (result.decision !== 'crossed-consent') invalidateRelationship(peerProfileId);
               if (result.decision === 'friends' || result.decision === 'crossed-consent') lease.acceptedConsent?.wake();
               committed++;
-            } catch {
+            } catch (error) {
+              try { onResolutionAttempt?.('error', error?.code ?? error?.name ?? 'unknown'); } catch {}
               // A single unavailable return route cannot delay other responses.
             }
           }

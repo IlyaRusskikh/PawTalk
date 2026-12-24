@@ -32,10 +32,13 @@ function indexAfter(requests, requestId) {
   return low;
 }
 
-async function listIncomingFriendResolutions({ store, profileId, localDeviceId, signal, requireCurrent, cursor = null, now = Date.now }) {
+async function listIncomingFriendResolutions({ store, profileId, localDeviceId, signal, requireCurrent, cursor = null,
+  now = Date.now, diagnose }) {
   if (!isId(profileId) || !isId(localDeviceId) || !checkCursor(cursor, profileId, localDeviceId) ||
       typeof requireCurrent !== 'function' || typeof now !== 'function') throw new TypeError('Invalid incoming Friends resolution scope');
   const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
+  const reasons = new Set();
+  const note = reason => { if (diagnose) reasons.add(reason); };
   let lastTime = 0;
   function requireLive() {
     if (signal?.aborted || requireCurrent() !== true) throw new ResolutionScanStale();
@@ -58,7 +61,7 @@ async function listIncomingFriendResolutions({ store, profileId, localDeviceId, 
       for (const peerProfileId of peers.slice(0, peersPerPage)) {
         requireLive();
         const snapshot = await pairs.readPairFromTransaction(tx, profileId, peerProfileId);
-        if (!snapshot || snapshot.pair.blocked) continue;
+        if (!snapshot || snapshot.pair.blocked) { note('blocked-or-missing'); continue; }
         let afterRequestId = cursor?.peerProfileId === peerProfileId ? cursor.afterRequestId ?? '' : '';
         const { requests } = snapshot.pair;
         for (let index = indexAfter(requests, afterRequestId); index < requests.length; index++) {
@@ -70,27 +73,35 @@ async function listIncomingFriendResolutions({ store, profileId, localDeviceId, 
           rows++;
           const at = requireLive();
           if (request.senderProfileId !== profileId || request.recipientProfileId !== peerProfileId || request.expiresAtMs <= at ||
-              !['pending', 'accepted', 'declined'].includes(request.status)) continue;
+              !['pending', 'accepted', 'declined'].includes(request.status)) { note('request-ineligible'); continue; }
           reads++;
           const scope = { localProfileId: profileId, localDeviceId, peerProfileId, requestId: request.requestId };
           const locator = await findFirstContactReturnFromTransaction(tx, { ...scope, direction: 'outgoing' }, at);
-          if (!locator || locator.requestDigest !== request.requestDigest || locator.peerRoot !== snapshot.peerRoot) continue;
+          if (!locator) { note('locator-missing'); continue; }
+          if (locator.requestDigest !== request.requestDigest || locator.peerRoot !== snapshot.peerRoot) {
+            note('locator-mismatch'); continue;
+          }
           const receipt = await readFirstContactResolutionStateFromTransaction(tx, { ...scope, peerDeviceId: locator.peerDeviceId,
             envelopeId: request.requestId, ...(locator.temporaryRoom ? { temporaryRoom: locator.temporaryRoom } : { route: locator.route }),
             nowMs: requireLive() });
-          if (receipt?.acknowledged) continue;
+          if (receipt?.acknowledged) { note('already-acknowledged'); continue; }
           const needsCrossedAuthority = !locator.temporaryRoom && (receipt?.episodeId !== undefined || (!receipt && request.status === 'accepted'));
           const crossing = needsCrossedAuthority && await readCrossedResolution(tx, { pair: snapshot.pair, locator, nowMs: requireLive(),
             episodeId: receipt?.episodeId, selectionRevision: receipt?.selectionRevision });
-          if ((needsCrossedAuthority && !crossing) || (!receipt && request.status !== 'pending' && !crossing)) continue;
+          if ((needsCrossedAuthority && !crossing) || (!receipt && request.status !== 'pending' && !crossing)) {
+            note('crossing-missing'); continue;
+          }
           const expiresAtMs = Math.min(request.expiresAtMs, locator.expiresAtMs, receipt?.expiresAtMs ?? Infinity,
             crossing?.expiresAtMs ?? Infinity);
           if (expiresAtMs > requireLive()) items.push({ peerProfileId, requestId: request.requestId, expiresAtMs, pendingAck: !!receipt });
+          else note('scope-expired');
         }
       }
       return { items, nextCursor: peers.length > peersPerPage ? position(peers[peersPerPage - 1], null) : null };
     });
     const finalAt = requireLive();
+    if (!result.items.length && !reasons.size) note('no-eligible-requests');
+    for (const reason of reasons) try { diagnose?.('scan', reason); } catch {}
     return { items: result.items.filter(item => item.expiresAtMs > finalAt), nextCursor: result.nextCursor };
   } catch (error) {
     if (error instanceof ResolutionScanStale || error?.status === 'locked' || signal?.aborted) return { items: [], nextCursor: null };

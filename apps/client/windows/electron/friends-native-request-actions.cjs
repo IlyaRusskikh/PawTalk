@@ -137,6 +137,9 @@ function createNativeFriendsRequestActions({ identity, devices, rosters, members
     listPendingResolutions: input => actions(input).listPendingResolutions(input),
     async listIncomingResolutions(input) {
       const local = await readLocal(input);
+      if (!local) {
+        try { input.diagnose?.('scan', 'no-local'); } catch {}
+      }
       return local ? listIncomingFriendResolutions({ ...input, localDeviceId: local.local.deviceId, now: clock }) : emptyPage();
     },
   });

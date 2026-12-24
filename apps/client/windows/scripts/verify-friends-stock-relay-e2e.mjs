@@ -675,6 +675,7 @@ try {
       outgoingStates: outgoing?.rows?.map(row => ({ direction: row.direction, status: row.status })) ?? null,
       receiverRelation: receiverRelation?.relationship ?? receiverRelation?.status ?? null,
       senderPhase: sender.phase, receiverPhase: receiver.phase,
+      resolutionStages: sender.stderr.match(/FRIENDS_STOCK_QA_RESOLUTION [a-z0-9-]+ [A-Za-z0-9_-]+/gu)?.slice(-24) ?? [],
     })}`);
   }
   const open = await eventually(() => sender.call('openFriendsConversation', receiver.identity.profileId),
