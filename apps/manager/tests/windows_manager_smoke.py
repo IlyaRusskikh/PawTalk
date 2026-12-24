@@ -403,6 +403,28 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                                                      community_status, command, database,
                                                      minimum_revision=expected_revision+2)
         (barrier/'continue-friend-code').write_text('ready')
+        wait_for_client_barrier('recipient-prekeys-started')
+        prekey_deadline = time.monotonic() + 120
+        live_prekeys = 0
+        while time.monotonic() < prekey_deadline:
+            try:
+                with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
+                    live_prekeys = connection.execute('''
+                        SELECT COUNT(*) FROM relay_signal_prekey_publications
+                        WHERE relay_id=? AND generation_id=? AND profile_id=? AND expires_at_ms>?''',
+                        (relay_id, generation, profile_ids[1], int(time.time()*1000)+30_000)).fetchone()[0]
+            except sqlite3.Error:
+                live_prekeys = 0
+            if live_prekeys > 0:
+                break
+            time.sleep(0.25)
+        assert live_prekeys > 0, 'Installed recipient did not publish a live first-contact prekey'
+        # A successful publication advances F and can close the old C. Open
+        # the current signed command before the sender selects its route.
+        expected_revision = await_managed_relay_open('after recipient prekey publication', None,
+                                                     community_status, command, database,
+                                                     minimum_revision=expected_revision)
+        (barrier/'continue-recipient-prekeys').write_text('ready')
         wait_for_client_barrier('request-previewed')
         expected_revision = await_managed_relay_open('before first-contact submission', None,
                                                      community_status, command, database,
@@ -555,17 +577,27 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                     'validSessionRows': session_rows[0],
                     'sessionExpiresSoon': session_rows[0] > 0 and session_rows[1] < int(time.time()*1000)+60_000,
                 }
-                prekey_counts = connection.execute('''
-                    SELECT COUNT(*), COALESCE(SUM(expires_at_ms>?),0)
-                    FROM relay_signal_prekey_publications''', (int(time.time()*1000),)).fetchone()
-                prekey_claims = connection.execute('SELECT COUNT(*) FROM relay_signal_prekey_claims').fetchone()[0]
             output += f'\nRelay invitation state counts: {states!r}'
             output += f'; capacity command revision: {revision[0] if revision else None!r}'
             output += f'; operator scope rows: {operator_rows!r}'
             output += f'; operator binding checks: {binding_checks!r}'
-            output += f'; prekey publications (all, live): {prekey_counts!r}; claims: {prekey_claims!r}'
-        except sqlite3.Error:
+        except sqlite3.Error as error:
             output += '\nRelay invitation state counts: unavailable'
+            output += f' ({type(error).__name__})'
+        try:
+            with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
+                prekey_counts = connection.execute('''
+                    SELECT COUNT(*), COALESCE(SUM(expires_at_ms>?),0)
+                    FROM relay_signal_prekey_publications
+                    WHERE relay_id=? AND generation_id=? AND profile_id=?''',
+                    (int(time.time()*1000), relay_id, generation, profile_ids[1])).fetchone()
+                prekey_claims = connection.execute('''
+                    SELECT COUNT(*) FROM relay_signal_prekey_claims
+                    WHERE relay_id=? AND generation_id=? AND recipient_id=?''',
+                    (relay_id, generation, profile_ids[1])).fetchone()[0]
+            output += f'; recipient prekey publications (all, live): {prekey_counts!r}; claims: {prekey_claims!r}'
+        except sqlite3.Error as error:
+            output += f'; recipient prekey counts: unavailable ({type(error).__name__})'
         try:
             observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
                                       capture_output=True, timeout=20)

@@ -564,6 +564,14 @@ try {
     writeFileSync(path.join(input.barrierDir, 'friend-code-committed'), 'issued', { flag: 'wx' });
     await eventually(() => existsSync(path.join(input.barrierDir, 'continue-friend-code')), Boolean,
       'managed Relay reopen after friend code', 120_000);
+    // Keep the recipient in the foreground while its normal first-contact
+    // receiver publishes a usable prekey pair. The Manager checks the actual
+    // Relay ledger before releasing the sender's first-contact path.
+    const resumed = await receiver.call('resumeFriendsConversation');
+    assert.ok(!['locked', 'unavailable'].includes(resumed.status));
+    writeFileSync(path.join(input.barrierDir, 'recipient-prekeys-started'), 'ready', { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'continue-recipient-prekeys')), Boolean,
+      'managed Relay recipient prekey readiness', 270_000);
   }
   const choices = await sender.call('previewFriendsRelayChoices', ownInvite.cardText);
   assert.equal(choices.status, 'ready', `first-contact Relay choices: ${JSON.stringify(choices)}`);
