@@ -27,7 +27,7 @@ module.exports = {
         // The installed Manager scenario performs several real Host F/C
         // transitions before first contact. Keep its signed roster live for
         // that scenario; short-expiry behavior has separate protocol tests.
-        rosterLifetimeMs: 10 * 60_000, writerLifetimeMs: 20 * 60_000,
+        rosterLifetimeMs: 30 * 60_000, writerLifetimeMs: 40 * 60_000,
         // The managed installed run spans multiple real Host DRAIN/OPEN
         // transitions. Its claimed pair must remain usable across that
         // bounded run; short-expiry behavior has separate protocol tests.

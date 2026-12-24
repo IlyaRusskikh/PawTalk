@@ -1051,13 +1051,15 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
             'resolutions': '1', 'maxStoredCodes': '100', 'maxUsesPerCode': '10',
             'codeMaxLifetimeMs': '1209600000'},
         'signalPreKeys': {'maxTotal': '100', 'maxPerDevice': '20'},
+        # This smoke covers several Host DRAIN/OPEN barriers and foreground
+        # intervals. Expiry behavior is covered by the direct-consent tests.
         'directConsent': {'maxOffers': '100', 'maxPairs': '100', 'challengeTTLms': '60000',
-            'maxLeaseMs': '120000', 'policyDigest': 'b' * 64, 'siblingMaxCollections': '10',
+            'maxLeaseMs': '1200000', 'policyDigest': 'b' * 64, 'siblingMaxCollections': '10',
             'siblingCollectionTTLms': '60000', 'readReceiptCapability': '1',
             'standbyCapability': '1', 'fileGalleryCapability': '1'},
-        # The installed Friends QA profile signs rosters for ten minutes.
+        # The installed Friends QA profile signs rosters for thirty minutes.
         # Relay must accept that full remaining lifetime at first admission.
-        'rosterPublication': {'maxWindowMs': '720000', 'maxStoredProfiles': '50'},
+        'rosterPublication': {'maxWindowMs': '1920000', 'maxStoredProfiles': '50'},
         'enrollment': {'intentTTLms': '60000', 'grantTTLms': '120000',
             'maxPending': '25', 'maxPerSession': '5'},
         'checkpoint': {'maxAttachments': '25', 'maxBrokerBytes': '128000000',
@@ -1071,6 +1073,8 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
         'brokerBudgetDigest': broker_budget_digest(budgets)}
     validate_limits(limits)
     validate_operator_plan(operator_plan, limits)
+    assert int(operator_plan['directConsent']['maxLeaseMs']) >= 10 * 60_000, \
+        'installed two-client smoke needs a live direct-consent lease across Host barriers'
     selection = {'schemaVersion': '2', 'relayID': relay_id,
                  'relayGeneration': generation, 'limits': limits,
                  'operatorPlan': operator_plan, 'brokerBudgets': budgets}
