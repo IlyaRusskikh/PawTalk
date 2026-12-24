@@ -785,22 +785,27 @@ try {
       'managed Relay reopen before device receipt', 120_000);
   }
   let nextReceiptReceiverWake = 0;
+  const receiptDelivered = reply => reply?.status === 'ready' && reply.items?.some(item => item.messageId === sent.messageId &&
+    ['device-delivered', 'read'].includes(item.deliveryStatus));
   await eventually(async () => {
     // Saving the text and its exact encrypted receipt is atomic, but the
     // receiver may lose foreground before publishing that receipt while Host
-    // advances F/C. Give its existing inbox worker a foreground retry, then
-    // return focus to the sender to observe the authenticated result.
+    // advances F/C. Give both the receipt publisher and the sender's inbox
+    // an uninterrupted foreground interval around a bounded consent retry.
     if (managed && Date.now() >= nextReceiptReceiverWake) {
       const resumed = await receiver.call('resumeFriendsConversation');
       assert.ok(!['locked', 'unavailable'].includes(resumed.status));
-      await new Promise(resolve => setTimeout(resolve, 5_000));
-      nextReceiptReceiverWake = Date.now() + 12_000;
+      await new Promise(resolve => setTimeout(resolve, 35_000));
+      const afterReceiver = await readCurrentDeliveryStatus();
+      if (receiptDelivered(afterReceiver)) return afterReceiver;
+      const senderResumed = await sender.call('resumeFriendsConversation');
+      assert.ok(!['locked', 'unavailable'].includes(senderResumed.status));
+      await new Promise(resolve => setTimeout(resolve, 35_000));
+      nextReceiptReceiverWake = Date.now() + 5_000;
     }
     return readCurrentDeliveryStatus();
-  },
-    reply => reply?.status === 'ready' && reply.items?.some(item => item.messageId === sent.messageId &&
-      ['device-delivered', 'read'].includes(item.deliveryStatus)),
-  'authenticated device receipt', managed ? 180_000 : 90_000);
+  }, receiptDelivered,
+  'authenticated device receipt', managed ? 240_000 : 90_000);
   if (managed) {
     writeFileSync(path.join(input.barrierDir, 'text-received'), 'ready', { flag: 'wx' });
     await eventually(() => existsSync(path.join(input.barrierDir, 'continue-attachment-send')), Boolean,

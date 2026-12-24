@@ -488,7 +488,9 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                                                      community_status, command, database,
                                                      minimum_revision=expected_revision)
         (barrier/'continue-text-receipt').write_text('ready')
-        wait_for_client_barrier('text-received', timeout=240)
+        # Leave room for the Client's bounded two-window receipt retry and
+        # its own failure report before declaring the managed barrier lost.
+        wait_for_client_barrier('text-received', timeout=300)
         expected_revision = await_managed_relay_open('before installed attachment send', None,
                                                      community_status, command, database,
                                                      minimum_revision=expected_revision)
