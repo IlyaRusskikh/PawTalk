@@ -166,12 +166,19 @@ func TestRelayWindowsStartupTransportUsesFramedAuthorityAndChecksPipeOwner(t *te
 			<-release
 		}()
 		defer close(release)
-		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 		defer cancel()
-		result := make(chan error, 1)
+		result := make(chan struct {
+			err     error
+			elapsed time.Duration
+		}, 1)
+		started := time.Now()
 		go func() {
 			_, err := transport.exchangeFrame(ctx, []byte(`{"operation":"capacity-wait"}`))
-			result <- err
+			result <- struct {
+				err     error
+				elapsed time.Duration
+			}{err, time.Since(started)}
 		}()
 		select {
 		case err := <-ready:
@@ -182,11 +189,16 @@ func TestRelayWindowsStartupTransportUsesFramedAuthorityAndChecksPipeOwner(t *te
 			t.Fatal("the Host did not read the accepted request")
 		}
 		select {
-		case err := <-result:
-			if !errors.Is(err, errRelayHostObservationDenied) || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				t.Fatalf("withheld Host reply escaped deadline: exchange = %v, context = %v", err, ctx.Err())
+		case completed := <-result:
+			// Windows file deadlines can wake just before the context timer is
+			// observed. Require the withheld read to wait until near the deadline
+			// and then deny, regardless of which timer wins that race.
+			if !errors.Is(completed.err, errRelayHostObservationDenied) ||
+				completed.elapsed < 200*time.Millisecond || completed.elapsed > time.Second {
+				t.Fatalf("withheld Host reply escaped deadline: exchange = %v, context = %v, elapsed = %v",
+					completed.err, ctx.Err(), completed.elapsed)
 			}
-		case <-time.After(time.Second):
+		case <-time.After(2 * time.Second):
 			t.Fatal("accepted Windows pipe read remained blocked after its deadline")
 		}
 	})

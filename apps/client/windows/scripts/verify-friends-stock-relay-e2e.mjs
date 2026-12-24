@@ -764,7 +764,9 @@ try {
     const receiverDiagnostics = receiverOpen?.draftToken
       ? await receiver.call('readFriendsRelayDiagnostics', sender.identity.profileId, receiverOpen.draftToken)
         .catch(diagnosticError => ({ status: 'unavailable', reason: diagnosticError.message })) : null;
+    const textStages = sender.stderr.match(/FRIENDS_STOCK_QA_TEXT [a-z0-9-]+ [A-Za-z0-9_-]+/gu)?.slice(-16) ?? [];
     throw new Error(`${error.message}; ${JSON.stringify({ latestStatus, relayAckCount, diagnostics, receiverDiagnostics,
+      textStages,
       senderPhase: sender.phase, receiverPhase: receiver.phase })}`);
   }
   try {

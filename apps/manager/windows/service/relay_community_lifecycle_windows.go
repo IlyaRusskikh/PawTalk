@@ -140,6 +140,7 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		cutoverExchangeDone: make(chan struct{}), sessionEnded: make(chan struct{})}
 	pinned = active
 	defer close(active.sessionEnded)
+	owner.capacityRestartFStage.Store(0)
 	owner.communityPinStage.Store(8)
 	if !owner.publishPinnedCommunitySession(active) {
 		_ = discovery.close()

@@ -65,6 +65,7 @@ type windowsRelayResidentOwner struct {
 	capacityOpenConfirmStage      atomic.Uint32
 	capacityLiveAuthorityStage    atomic.Uint32
 	capacityLiveAuthorityDetail   atomic.Uint32
+	capacityRestartFStage         atomic.Uint32
 	capacityQuiesceStage          atomic.Uint32
 	capacityQuiesceFailed         atomic.Uint32
 	capacityMarkerStage           atomic.Uint32

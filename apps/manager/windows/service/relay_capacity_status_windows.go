@@ -318,6 +318,7 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		OpenConfirmStage            uint32 `json:"openConfirmStage,omitempty"`
 		LiveAuthorityStage          uint32 `json:"liveAuthorityStage,omitempty"`
 		LiveAuthorityDetail         uint32 `json:"liveAuthorityDetail,omitempty"`
+		RestartFStage               uint32 `json:"restartFStage,omitempty"`
 		LiveSnapshotHeadDiffers     bool   `json:"liveSnapshotHeadDiffers"`
 		LiveSnapshotAgeMS           int64  `json:"liveSnapshotAgeMS"`
 		LiveSnapshotCommandRevision string `json:"liveSnapshotCommandRevision,omitempty"`
@@ -353,6 +354,7 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		owner.capacityOpenConfirmStage.Load(),
 		owner.capacityLiveAuthorityStage.Load(),
 		owner.capacityLiveAuthorityDetail.Load(),
+		owner.capacityRestartFStage.Load(),
 		liveSnapshotHeadDiffers,
 		liveSnapshotAgeMS,
 		liveSnapshotCommandRevision,

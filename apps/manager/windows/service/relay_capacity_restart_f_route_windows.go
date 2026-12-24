@@ -128,6 +128,9 @@ func (observed *windowsRelayRestartObservation) current(active *windowsRelayPinn
 func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeRestartF(ctx context.Context,
 	active *windowsRelayPinnedCommunitySession, raw []byte, live func() bool,
 	hostOwner *windows.SID) ([]byte, error) {
+	if owner != nil {
+		owner.capacityRestartFStage.Store(1)
+	}
 	if owner == nil || active == nil || ctx == nil || ctx.Err() != nil || live == nil || !live() ||
 		hostOwner == nil || !hostOwner.IsValid() || len(raw) > windowsRelayFrameLimit ||
 		rejectDuplicateJSON(raw) != nil {
@@ -148,6 +151,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeRestartF(ctx con
 	if !bytes.Equal(raw, canonical) {
 		return nil, errWindowsRelayCapacityRestartF
 	}
+	owner.capacityRestartFStage.Store(2)
 	observed, err := windowsRelayRestartReadObservation(active, request.ObservationNonce)
 	if err != nil {
 		return nil, err
@@ -167,6 +171,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeRestartF(ctx con
 		owner.communityCurrent.Load() != active || !observed.current(active) {
 		return nil, errWindowsRelayCapacityRestartF
 	}
+	owner.capacityRestartFStage.Store(3)
 	epoch, err := windowsRelayCapacityPinnedProcessEpoch(active)
 	if err != nil {
 		return nil, errWindowsRelayCapacityRestartF
@@ -176,6 +181,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeRestartF(ctx con
 		return nil, errWindowsRelayCapacityRestartF
 	}
 	defer lease.close()
+	owner.capacityRestartFStage.Store(4)
 	control := filepath.Join(owner.root, "var", "lib", "pawtalk-manager")
 	identity, err := openWindowsRelayCapacityHostIdentity(control, observed.binding.Project, hostOwner)
 	if err != nil {
@@ -206,6 +212,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeRestartF(ctx con
 	if err != nil || len(records) < 2 {
 		return nil, errWindowsRelayCapacityRestartF
 	}
+	owner.capacityRestartFStage.Store(5)
 	last := records[len(records)-1]
 	retired := last
 	if windowsRelayCapacityRecordString(last, "phase") == "RESTART_F_INTENT" {
@@ -221,6 +228,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeRestartF(ctx con
 		!journal.policyMatches(retired["command"].(map[string]any)) {
 		return nil, errWindowsRelayCapacityRestartF
 	}
+	owner.capacityRestartFStage.Store(6)
 	policies, err := policy.read("policy")
 	if err != nil || len(policies) != int(revision) {
 		return nil, errWindowsRelayCapacityRestartF
@@ -245,6 +253,7 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeRestartF(ctx con
 	if err != nil || !windowsRelayCapacityMatchesProjection(observed.snapshot.s, projection) {
 		return nil, errWindowsRelayCapacityRestartF
 	}
+	owner.capacityRestartFStage.Store(7)
 	currentF := make(map[string]any)
 	for key, value := range retired["command"].(map[string]any) {
 		currentF[key] = value
@@ -275,11 +284,13 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeRestartF(ctx con
 	if !stillCurrent() {
 		return nil, errWindowsRelayCapacityRestartF
 	}
+	owner.capacityRestartFStage.Store(8)
 	intent, err := journal.appendRestartFIntentLocked(lease, observed.runtime, observed.sessionNonce,
 		observed.snapshot.f, observed.sDigest, observed.budgetDigest, epoch, stillCurrent)
 	if err != nil {
 		return nil, errWindowsRelayCapacityRestartF
 	}
+	owner.capacityRestartFStage.Store(9)
 	response := windowsRelayRestartFResponse{Operation: "capacity-restart-f-result",
 		Nonce: request.Nonce, ObservationNonce: request.ObservationNonce,
 		RuntimeInstanceID: observed.runtime, Phase: "RESTART_F_INTENT",

@@ -556,8 +556,20 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                 if phase == 'POLICY_COMMITTED_RELAY_CLOSED':
                     break
                 assert phase == 'WAIT_DRAINED', f'Unexpected recovered Relay policy phase: {phase!r}'
-            assert time.monotonic() < deadline, \
-                f'Installed Friends Relay successor policy did not commit: {successor.stderr[:512]!r}'
+            if time.monotonic() >= deadline:
+                observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                          capture_output=True, timeout=20)
+                status = json.loads(observed.stdout) if observed.returncode == 0 else {}
+                transitions = deque(maxlen=8)
+                server_log = root/'var/log/pawtalk/server.log'
+                if server_log.is_file():
+                    with server_log.open(encoding='utf-8', errors='replace') as lines:
+                        for line in lines:
+                            if 'DM Relay Host schema transition stopped' in line:
+                                transitions.append(line.strip()[-512:])
+                raise AssertionError('Installed Friends Relay successor policy did not commit: '
+                                     f'host={status!r}; server_transitions={list(transitions)!r}; '
+                                     f'command={successor.stderr[:512]!r}')
             time.sleep(1)
         assert community_status('/api/dm/v1/capabilities') in (404, 426, 503), \
             'Recovered Relay opened before the successor OPEN intent'

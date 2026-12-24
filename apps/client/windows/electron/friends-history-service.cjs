@@ -707,7 +707,7 @@ function projectConversations(page) {
 }
 
 function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged, onTimelineChanged,
-  onNotificationCandidate, onFirstContactAttempt, onFileOutboxAttempt, onFileInboxAttempt, onResolutionAttempt,
+  onNotificationCandidate, onFirstContactAttempt, onTextOutboxAttempt, onFileOutboxAttempt, onFileInboxAttempt, onResolutionAttempt,
   readRelayDiagnostics, readRelaySelectionMissing, readRelaySelectionDevice, readOwnProfileDetails,
   messaging, attachmentFiles, fetchLinkPreview, signLifecycleClosure }) {
   const interactiveHistoryLimits = messaging?.interactiveHistoryLimits === undefined ? undefined
@@ -893,6 +893,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       }
       const workerOptions = { local: { profileId, deviceId }, mayProceed, now,
         storage,
+        ...(!file && !interactive && onTextOutboxAttempt && { onAttempt: onTextOutboxAttempt }),
         ...(!interactive && { onTransmit(attempt) {
           if (!mayProceed()) return;
           const relevant = () => mayProceed() && deliverySlot?.profileId === profileId &&

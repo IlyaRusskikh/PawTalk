@@ -115,7 +115,7 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
 }
 
 async function processRelayOutboxPage({ storage, local, cursor = null, resolveRoute, signal, mayProceed,
-  shouldAttempt = () => true, onAccepted, onTransmit, now = Date.now }) {
+  shouldAttempt = () => true, onAccepted, onTransmit, onAttempt, now = Date.now }) {
   if (typeof resolveRoute !== 'function' || typeof mayProceed !== 'function') {
     throw new TypeError('Trusted DM outbox route authority is required');
   }
@@ -135,6 +135,7 @@ async function processRelayOutboxPage({ storage, local, cursor = null, resolveRo
       route = await resolveRoute({ ...address }, signal);
       checkCurrent();
       if (!route) {
+        try { onAttempt?.('route', 'unavailable'); } catch {}
         summary.deferred++;
         continue;
       }
@@ -144,12 +145,14 @@ async function processRelayOutboxPage({ storage, local, cursor = null, resolveRo
         routeRevision: route.routeRevision, standbyDigest: route.standbyDigest,
         requireCurrent: () => mayProceed() === true && route.requireCurrent() === true, signal, onTransmit, now });
       checkCurrent();
+      try { onAttempt?.('submit', result?.status ?? 'unknown'); } catch {}
       if (result.status === 'relay-accepted') {
         summary.accepted++;
         onAccepted?.(address, expiresAtMs);
       } else if (result.status === 'delivered') summary.delivered++;
       else summary.deferred++;
-    } catch {
+    } catch (error) {
+      try { onAttempt?.('error', error?.code ?? error?.name ?? 'unknown'); } catch {}
       checkCurrent();
       summary.failed++;
     } finally {

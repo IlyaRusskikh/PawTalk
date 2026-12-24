@@ -499,6 +499,11 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     },
     onNotificationCandidate: toasts.offer,
     onTimelineChanged: publishFriendsActivity,
+    ...(stockQADiagnostics && { onTextOutboxAttempt(stage, code) {
+      if (/^[a-z0-9-]{1,32}$/u.test(stage) && /^[A-Za-z0-9_-]{1,64}$/u.test(code)) {
+        console.error('FRIENDS_STOCK_QA_TEXT', stage, code);
+      }
+    } }),
     ...(stockQADiagnostics && { onFileOutboxAttempt(stage, code) {
       if (/^[a-z0-9-]{1,32}$/u.test(stage) && /^[A-Za-z0-9_-]{1,64}$/u.test(code)) {
         console.error('FRIENDS_STOCK_QA_FILE', stage, code);
