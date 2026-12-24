@@ -12,10 +12,14 @@ assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.CI, 'true');
 assert.equal(process.env.GITHUB_EVENT_NAME, 'workflow_dispatch');
 assert.equal(process.env.PAWTALK_FRIENDS_STOCK_QA, 'qualified-native-candidate');
+const sourceStage = process.env.PAWTALK_FRIENDS_SOURCE_ACTIVE_QA === 'source-stage-e2e';
+assert.ok(process.env.PAWTALK_FRIENDS_SOURCE_ACTIVE_QA === undefined || sourceStage,
+  'Unqualified Friends source-stage QA request');
+if (sourceStage) assert.equal(process.env.PAWTALK_FRIENDS_PRODUCTION_STAGE, 'prepared-source-native');
 assert.ok(path.isAbsolute(process.env.RUNNER_TEMP ?? ''), 'Hosted runner temp directory required');
 const root = path.resolve(import.meta.dirname, '../../../..');
 const version = JSON.parse(await readFile(path.join(root, 'apps/client/windows/package.json'))).version;
-const output = path.join(root, 'release/friends-stock-qa');
+const output = path.join(root, sourceStage ? 'release/friends-source-active-qa' : 'release/friends-stock-qa');
 const installer = path.join(output, `PawTalk Setup ${version}.exe`);
 assert.ok((await stat(installer)).size > 0);
 const work = await mkdtemp(path.join(process.env.RUNNER_TEMP, 'pawtalk-friends-stock-install-'));
@@ -35,7 +39,9 @@ for (const packageDir of [path.join(output, 'win-unpacked'), installed]) {
   });
   if (check.error) throw check.error;
   assert.equal(check.status, 0, `Stock candidate verification failed: ${check.stderr}`);
-  assert.equal(JSON.parse(check.stdout.trim()).result, 'FRIENDS_STOCK_CANDIDATE_NATIVE_PASS');
+  const packageReport = JSON.parse(check.stdout.trim());
+  assert.equal(packageReport.result, 'FRIENDS_STOCK_CANDIDATE_NATIVE_PASS');
+  assert.equal(packageReport.sourceStageQualified, sourceStage);
 }
 // After the native confirmation modal, a headless runner cannot reliably
 // reactivate that same window. Reopen the installed app with the same profile
@@ -225,4 +231,5 @@ console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_NATIVE_PASS',
   installerSha256, installed, updateDowngradeQualified: false, stockFriendsUIQualified: false,
   stockFriendsMainQualified: true, installedProfilesQualified: 2, renderedProfileUIQualified: true,
   renderedConversationUIQualified,
-  relayE2EQualified: true, relaySyntheticPublicAliasOnly: true, relayInternetReachabilityQualified: false }));
+  relayE2EQualified: true, sourceStageQualified: sourceStage,
+  relaySyntheticPublicAliasOnly: true, relayInternetReachabilityQualified: false }));

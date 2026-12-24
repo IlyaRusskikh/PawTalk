@@ -14,7 +14,10 @@ const { assertFriendsProductionStage, assertSourceQualification, assertStorageQu
   require('../scripts/friends-production-stage.cjs');
 const { runtimePackages } = require('../electron/friends-runtime-closure.cjs');
 const { withPreparedFriendsNative, signalPackages } = require('../scripts/friends-native-packaging.cjs');
+const { createFriendsStagedBuildProfile } = require('../scripts/friends-stock-build-profile.cjs');
+const qaPolicy = require('../scripts/friends-stock-qa-policy.cjs');
 const builder = path.resolve(import.meta.dirname, '../electron-builder.cjs');
+const sourceQaBuilder = path.resolve(import.meta.dirname, '../electron-builder.friends-source-qa.cjs');
 const repositoryRoot = path.resolve(import.meta.dirname, '../../../..');
 const publishedSignal = path.join(repositoryRoot,
   'node_modules/@signalapp/libsignal-client-win32/prebuilds/win32-x64/@signalapp+libsignal-client.node');
@@ -39,6 +42,11 @@ test('ordinary Client keeps Friends native assets dormant unless an exact stage 
   assert.equal(stock.extraMetadata.pawtalkFriendsNativeMessaging, undefined);
   assert.ok(stock.extraResources.every(resource => !/^(?:friends-signal|friends-native-receipt\.json|pawtalk_(?:friends_dpapi|dm_storage)\.node)/u
     .test(resource.to)));
+  const activeQa = spawnSync(process.execPath, ['-e', `require(${JSON.stringify(sourceQaBuilder)})`], {
+    env: cleanEnv, encoding: 'utf8', windowsHide: true,
+  });
+  assert.notEqual(activeQa.status, 0);
+  assert.match(activeQa.stderr, /requires the hosted manual qualification job/);
 });
 
 test('source-built Signal and SQLCipher receipts bind exact files, sources and hosted run', async () => {
@@ -148,6 +156,14 @@ test('source-qualified stage copies complete runtime and rejects a later byte ch
     assert.equal(existsSync(path.join(output, 'friends-signal/node_modules/@signalapp/types/node_modules/.bin')), false,
       'Install-time npm command shims are outside the installed Signal runtime');
     assert.deepEqual(assertFriendsProductionStage(output, env), manifest);
+    const stagedProfile = createFriendsStagedBuildProfile({ stage: output, policy: qaPolicy, env });
+    assert.equal(stagedProfile.version, 3);
+    assert.equal(stagedProfile.nativeDigests.signalNative, manifest.signalNativeSha256);
+    assert.equal(stagedProfile.nativeDigests.storage, manifest.storageSha256);
+    assert.equal(stagedProfile.nativeDigests.dpapi, manifest.dpapiSha256);
+    assert.equal(stagedProfile.runtimeClosureSha256, manifest.signalRuntimeClosureSha256);
+    assert.throws(() => createFriendsStagedBuildProfile({ stage: output, policy: qaPolicy,
+      env: { ...env, GITHUB_RUN_ATTEMPT: '3' } }), /receipt differs/);
     const packageConfig = withPreparedFriendsNative({ extraMetadata: {}, extraResources: [] }, {
       root, env: { ...env, PAWTALK_FRIENDS_PRODUCTION_STAGE: 'prepared-source-native' },
     });
@@ -161,6 +177,8 @@ test('source-qualified stage copies complete runtime and rejects a later byte ch
     const copiedManifest = path.join(output, 'friends-signal/node_modules/@signalapp/libsignal-client/package.json');
     await writeFile(copiedManifest, `${await readFile(copiedManifest, 'utf8')}\n`);
     assert.throws(() => assertFriendsProductionStage(output, env), /runtime closure differs/);
+    assert.throws(() => createFriendsStagedBuildProfile({ stage: output, policy: qaPolicy, env }),
+      /runtime closure differs/);
   } finally {
     assert.equal(path.dirname(temp), path.resolve(os.tmpdir()));
     assert.ok(path.basename(temp).startsWith('pawtalk-friends-production-stage-'));

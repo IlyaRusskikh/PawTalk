@@ -7,13 +7,17 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { friendsStockProbeEnv } from './friends-stock-probe-env.mjs';
 
-// Read-only check of the exact output from electron-builder.friends-qa.cjs.
-// This does not certify update/downgrade behavior or enable the ordinary package.
+// Read-only check of the exact unpublished QA output. The source-stage mode
+// verifies the prepared ordinary-package native bytes with an active profile;
+// neither mode certifies update/downgrade or activates the ordinary package.
 assert.equal(process.platform, 'win32');
 assert.equal(process.arch, 'x64');
 const root = path.resolve(import.meta.dirname, '../../../..');
+const sourceStage = process.env.PAWTALK_FRIENDS_SOURCE_ACTIVE_QA === 'source-stage-e2e';
+const stage = path.join(root, 'release', 'friends-production-stage');
 const packageDir = path.resolve(process.argv[2] ??
-  path.join(root, 'release/friends-stock-qa/win-unpacked'));
+  path.join(root, sourceStage ? 'release/friends-source-active-qa/win-unpacked' :
+    'release/friends-stock-qa/win-unpacked'));
 assert.ok(path.isAbsolute(packageDir));
 const resources = path.join(packageDir, 'resources');
 const archive = path.join(resources, 'app.asar');
@@ -28,20 +32,30 @@ function packagedFile(relative) {
 }
 const require = createRequire(import.meta.url);
 const { parseStockProfile } = require('../electron/friends-stock-messaging.cjs');
-const { sourcePaths } = require('./friends-stock-build-profile.cjs');
+const { createFriendsStockBuildProfile, createFriendsStagedBuildProfile } =
+  require('./friends-stock-build-profile.cjs');
+const qaPolicy = require('./friends-stock-qa-policy.cjs');
+const { assertFriendsProductionStage } = require('./friends-production-stage.cjs');
 const { friendsRuntimeClosureDigest, runtimePackages } = require('../electron/friends-runtime-closure.cjs');
 const metadata = JSON.parse(packagedFile('package.json').toString('utf8'));
 const profile = parseStockProfile(metadata.pawtalkFriendsNativeMessaging);
-assert.equal(profile.policy, 'community-members');
+const expectedProfile = sourceStage
+  ? createFriendsStagedBuildProfile({ stage, policy: qaPolicy })
+  : createFriendsStockBuildProfile({ root, policy: qaPolicy });
+assert.deepEqual(profile, parseStockProfile(expectedProfile),
+  'QA profile differs from its reviewed source');
 for (const name of ['main.cjs', 'friends-startup-stage.cjs', 'friends-stock-messaging.cjs',
   'friends-runtime-closure.cjs']) {
   const relative = `apps/client/windows/electron/${name}`;
   assert.deepEqual(packagedFile(relative), await readFile(path.join(root, relative)),
     `${name} in installed QA Client differs from reviewed source`);
 }
-for (const [key, relative] of Object.entries(sourcePaths)) {
-  const expected = createHash('sha256').update(await readFile(path.join(root, relative))).digest('hex');
-  assert.equal(profile.nativeDigests[key], expected, `${key} build-authored digest differs from source`);
+if (sourceStage) {
+  assert.equal(process.env.PAWTALK_FRIENDS_PRODUCTION_STAGE, 'prepared-source-native');
+  assertFriendsProductionStage(stage);
+  assert.deepEqual(await readFile(path.join(resources, 'friends-native-receipt.json')),
+    await readFile(path.join(stage, 'friends-native-receipt.json')),
+    'installed source-stage receipt differs from the exact hosted stage');
 }
 for (const name of [
   'THIRD_PARTY_NOTICES.md',
@@ -60,10 +74,13 @@ const native = {
     'libsignal-client-win32', 'prebuilds', 'win32-x64', '@signalapp+libsignal-client.node'),
 };
 const source = {
-  dpapi: path.join(root, 'apps/client/windows/native/friends-protection/build/Release', native.dpapi),
-  storage: path.join(root, 'apps/client/windows/native/dm-storage/build/Release', native.storage),
-  signal: path.join(root, 'node_modules', '@signalapp', 'libsignal-client-win32',
-    'prebuilds', 'win32-x64', '@signalapp+libsignal-client.node'),
+  dpapi: sourceStage ? path.join(stage, native.dpapi) :
+    path.join(root, 'apps/client/windows/native/friends-protection/build/Release', native.dpapi),
+  storage: sourceStage ? path.join(stage, native.storage) :
+    path.join(root, 'apps/client/windows/native/dm-storage/build/Release', native.storage),
+  signal: sourceStage ? path.join(stage, native.signal) :
+    path.join(root, 'node_modules', '@signalapp', 'libsignal-client-win32',
+      'prebuilds', 'win32-x64', '@signalapp+libsignal-client.node'),
 };
 const digest = async file => createHash('sha256').update(await readFile(file)).digest('hex');
 async function treeManifest(directory) {
@@ -94,12 +111,14 @@ for (const name of Object.keys(native)) {
   hashes[name] = expected;
 }
 const signalRoot = path.join(resources, 'friends-signal/node_modules');
-assert.equal(profile.runtimeClosureSha256, friendsRuntimeClosureDigest(path.join(root, 'node_modules')),
+const sourceSignalRoot = sourceStage ? path.join(stage, 'friends-signal/node_modules') :
+  path.join(root, 'node_modules');
+assert.equal(profile.runtimeClosureSha256, friendsRuntimeClosureDigest(sourceSignalRoot),
   'Signal runtime commitment differs from build source');
 assert.equal(friendsRuntimeClosureDigest(signalRoot), profile.runtimeClosureSha256,
   'installed Signal runtime differs from build commitment');
 for (const name of runtimePackages) {
-  const original = path.join(root, 'node_modules', name);
+  const original = path.join(sourceSignalRoot, name);
   const packaged = path.join(signalRoot, name);
   const sourceFiles = await treeManifest(original);
   const copiedFiles = await treeManifest(packaged);
@@ -189,4 +208,4 @@ assert.deepEqual(JSON.parse(result.stdout.trim()), {
   dpapi: true, storage: true, signal: true, signalJs: true, stockProvider: true,
 });
 console.log(JSON.stringify({ result: 'FRIENDS_STOCK_CANDIDATE_NATIVE_PASS',
-  packageDir, hashes }));
+  packageDir, hashes, sourceStageQualified: sourceStage }));

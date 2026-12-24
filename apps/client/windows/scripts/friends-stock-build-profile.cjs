@@ -5,6 +5,7 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { parseStockProfile } = require('../electron/friends-stock-messaging.cjs');
 const { friendsRuntimeClosureDigest } = require('../electron/friends-runtime-closure.cjs');
+const { assertFriendsProductionStage } = require('./friends-production-stage.cjs');
 
 const signalVersion = '0.108.7';
 const sourcePaths = Object.freeze({
@@ -44,4 +45,37 @@ function createFriendsStockBuildProfile({ root, policy, readFile = fs.readFileSy
   return profile;
 }
 
-module.exports = { createFriendsStockBuildProfile, sourcePaths };
+// The active source-stage QA package uses the exact receipt-verified native
+// files that the ordinary installer can carry. It is still an unpublished QA
+// profile; this function never selects activation in the ordinary builder.
+function createFriendsStagedBuildProfile({ stage, policy, env = process.env,
+  readFile = fs.readFileSync }) {
+  if (typeof stage !== 'string' || !path.isAbsolute(stage) || typeof readFile !== 'function') {
+    throw new Error('Friends staged build source is unavailable');
+  }
+  const receipt = assertFriendsProductionStage(stage, env);
+  const files = {
+    dpapi: 'pawtalk_friends_dpapi.node',
+    storage: 'pawtalk_dm_storage.node',
+    signalNative: 'friends-signal/node_modules/@signalapp/libsignal-client-win32/prebuilds/win32-x64/@signalapp+libsignal-client.node',
+    signalJavaScript: 'friends-signal/node_modules/@signalapp/libsignal-client/dist/index.js',
+    signalManifest: 'friends-signal/node_modules/@signalapp/libsignal-client/package.json',
+    platformManifest: 'friends-signal/node_modules/@signalapp/libsignal-client-win32/package.json',
+  };
+  const nativeDigests = Object.fromEntries(Object.entries(files).map(([key, file]) =>
+    [key, createHash('sha256').update(readFile(path.join(stage, file))).digest('hex')]));
+  if (nativeDigests.dpapi !== receipt.dpapiSha256 ||
+      nativeDigests.storage !== receipt.storageSha256 ||
+      nativeDigests.signalNative !== receipt.signalNativeSha256) {
+    throw new Error('Friends staged build binaries differ from their receipt');
+  }
+  const runtimeClosureSha256 = friendsRuntimeClosureDigest(path.join(stage, 'friends-signal', 'node_modules'));
+  if (runtimeClosureSha256 !== receipt.signalRuntimeClosureSha256) {
+    throw new Error('Friends staged build runtime differs from its receipt');
+  }
+  const profile = { version: policy.attachments ? 3 : 2, ...policy, nativeDigests, runtimeClosureSha256 };
+  parseStockProfile(profile);
+  return profile;
+}
+
+module.exports = { createFriendsStockBuildProfile, createFriendsStagedBuildProfile, sourcePaths };
