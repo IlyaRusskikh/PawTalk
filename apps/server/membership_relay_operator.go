@@ -4,12 +4,40 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log"
+	"sync/atomic"
+	"time"
 
 	"pawtalk/server/internal/access"
 	"pawtalk/server/internal/relaypolicy"
 )
 
 var errRelayOperatorDenied = errors.New("Relay operator authority unavailable")
+
+type relayOperatorDenialLimiter struct {
+	at [8]atomic.Int64
+}
+
+// The HTTP response remains uniform. The host log records only a bounded
+// validation stage, without a bearer, device, profile, grant or policy head.
+// Limit each stage to one line per minute so invalid callers cannot flood it.
+func (gate *relayAuthorityGate) noteOperatorDenial(stage int) {
+	if gate == nil || gate.operatorDenials == nil || stage < 1 || stage >= len(gate.operatorDenials.at) {
+		return
+	}
+	now := time.Now().UnixMilli()
+	last := &gate.operatorDenials.at[stage]
+	for {
+		previous := last.Load()
+		if now-previous < 60_000 {
+			return
+		}
+		if last.CompareAndSwap(previous, now) {
+			log.Printf("DM Relay operator access refused stage=%d", stage)
+			return
+		}
+	}
+}
 
 func (s *membershipStore) currentRelayOperatorCutover(ctx context.Context, tx *sql.Tx) (string, error) {
 	if s == nil || tx == nil || !validHexID(s.protectedBinding, 64) {
@@ -84,21 +112,34 @@ func (gate *relayAuthorityGate) RequireRelayOperator(ctx context.Context, tx *sq
 	store := gate.runtime.store
 	cutover, err := store.currentRelayOperatorCutover(ctx, tx)
 	if err != nil {
+		gate.noteOperatorDenial(1)
 		return deny, relaypolicy.RelayOperatorAssignment{}, err
 	}
 	member, principal, err := store.runtimeIdentityForToken(ctx, tx, bearer)
 	if err != nil {
+		gate.noteOperatorDenial(2)
 		return deny, relaypolicy.RelayOperatorAssignment{}, err
 	}
 	binding, err := relayOperatorBindingForMember(ctx, tx, gate.authority.scope, cutover, member, principal)
 	if err != nil {
+		gate.noteOperatorDenial(3)
 		return deny, relaypolicy.RelayOperatorAssignment{}, err
 	}
 	assignment, err := relaypolicy.ReadRelayOperator(ctx, tx, binding)
 	if err != nil {
+		gate.noteOperatorDenial(4)
 		return deny, relaypolicy.RelayOperatorAssignment{}, err
 	}
-	if assignment.Retired || !assignment.Scopes.Has(required) {
+	if assignment.Revision == 0 {
+		gate.noteOperatorDenial(5)
+		return deny, relaypolicy.RelayOperatorAssignment{}, errRelayOperatorDenied
+	}
+	if assignment.Retired {
+		gate.noteOperatorDenial(6)
+		return deny, relaypolicy.RelayOperatorAssignment{}, errRelayOperatorDenied
+	}
+	if !assignment.Scopes.Has(required) {
+		gate.noteOperatorDenial(7)
 		return deny, relaypolicy.RelayOperatorAssignment{}, errRelayOperatorDenied
 	}
 	return binding, assignment, nil

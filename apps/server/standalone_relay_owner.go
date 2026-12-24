@@ -369,6 +369,7 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 		authority: startupRelayAuthority(store, binding), runtime: sessions, project: binding.Project,
 		secret: secret, clock: time.Now, observe: transport.observe, transition: transport.transition, pausedIngress: policy.pausedIngress,
 		intakeControl: policy.intakeControl, operatorAccess: policy.operatorAccess, invitePolicy: policy.invitePolicy,
+		operatorDenials: &relayOperatorDenialLimiter{},
 	}
 	mailbox := relayDeviceMailbox{
 		gate: gate, broker: policy.broker, limits: policy.queue, maxTTL: policy.maxTTL, authorize: directRoute,
@@ -689,7 +690,8 @@ func bootstrapInstalledRelayBrokerBudgets(ctx context.Context, store *membership
 	defer sessions.stop()
 	gate := &relayAuthorityGate{authority: startupRelayAuthority(store, binding), runtime: sessions,
 		project: binding.Project, secret: secret, clock: time.Now,
-		observe: transport.observe, transition: transport.transition}
+		observe: transport.observe, transition: transport.transition,
+		operatorDenials: &relayOperatorDenialLimiter{}}
 	v3, err := qualifyRelayDenyPolicyStartup(ctx, gate, transport, "")
 	if err != nil || !v3 {
 		return errRelayHostObservationDenied

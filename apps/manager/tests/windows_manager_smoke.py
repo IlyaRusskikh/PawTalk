@@ -542,11 +542,16 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                 effective_profile = linked[0] if linked and linked[0] and policy_device and \
                     policy_device[1] == source_profile else source_profile
                 origin = policy_device[1] if policy_device and policy_device[1] else source_profile
+                cutover_row = connection.execute('''
+                    SELECT json_extract(receipt,'$.cutoverDigest')
+                    FROM protected_standalone_bootstrap WHERE id=1''').fetchone()
                 binding_checks = {
                     'activeRows': len(bindings),
                     'sourcePresent': source_profile is not None,
                     'originMatches': len(bindings) == 1 and bindings[0][0] == origin,
                     'effectiveMatches': len(bindings) == 1 and bindings[0][1] == effective_profile,
+                    'originAllowed': origin == source_profile or source_profile == effective_profile,
+                    'cutoverMatches': cutover_row is not None and cutover_row[0] == cutover_digest,
                     'validSessionRows': session_rows[0],
                     'sessionExpiresSoon': session_rows[0] > 0 and session_rows[1] < int(time.time()*1000)+60_000,
                 }
@@ -580,11 +585,15 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                       if 'DM Relay' in line][-6:]
             output += f'; recent Relay events: {events!r}'
             driver_events = deque(maxlen=8)
+            operator_events = deque(maxlen=8)
             with server_log.open(encoding='utf-8', errors='replace') as source:
                 for line in source:
                     if 'DM Relay capacity driver' in line or 'DM Relay managed inactivity' in line:
                         driver_events.append(line.strip()[-180:])
+                    if 'DM Relay operator access refused stage=' in line:
+                        operator_events.append(line.strip()[-90:])
             output += f'; Relay driver events: {list(driver_events)!r}'
+            output += f'; Relay operator refusal stages: {list(operator_events)!r}'
         worker_status = profiles[0]/'friends-first-contact-status.qa'
         if worker_status.is_file():
             observed = worker_status.read_text(encoding='ascii', errors='replace')[:2048].splitlines()

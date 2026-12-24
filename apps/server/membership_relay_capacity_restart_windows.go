@@ -127,7 +127,8 @@ func renewWindowsRelayCapacityCoverage(ctx context.Context, store *membershipSto
 	defer sessions.stop()
 	gate := &relayAuthorityGate{authority: startupRelayAuthority(store, binding), runtime: sessions,
 		project: binding.Project, secret: session.secret, clock: time.Now,
-		observe: transport.observe, transition: transport.transition}
+		observe: transport.observe, transition: transport.transition,
+		operatorDenials: &relayOperatorDenialLimiter{}}
 	v3, err := qualifyRelayDenyPolicyStartup(ctx, gate, transport, "")
 	if err != nil || !v3 {
 		return fmt.Errorf("COVERAGE_STARTUP: %w", errRelayCapacityLifecycle)

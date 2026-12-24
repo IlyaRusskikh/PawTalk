@@ -110,6 +110,7 @@ type relayAuthorityGate struct {
 	operations       *relayOperations
 	grantActivity    *relayGrantActivityBuffer
 	grantInactivity  *relayGrantInactivity
+	operatorDenials  *relayOperatorDenialLimiter
 }
 
 func (gate *relayAuthorityGate) observeCurrent(ctx context.Context) (relayHostAuthorityHead, verifiedRelayHostObservation, error) {
