@@ -49,6 +49,14 @@ skip required integration tests or replace them with a apps/client/windows/build
 Do not run npm ci while other jobs use node_modules; avoid unnecessary installs,
 full builds and heavy tests. No test-result hash cache is required.
 
+Before a manual `check.yml` dispatch, inspect active runs for the same branch and
+component. Its standard manual concurrency group has `cancel-in-progress: true`:
+a new run cancels an older one even when their SHAs differ. Wait for the older
+run to finish unless replacing it is intentional, and record a replacement as
+cancelled evidence rather than a product failure. The opt-in EAR-14 installed
+transition uses a separate group and excludes the other jobs; selecting its flag
+does not combine its acceptance with the standard Client checks.
+
 Before pushing run affected CI checks against the final candidate, inspect output
 and exit codes, `npm run check:public`, and staged diff. List unavailable checks.
 Local success does not guarantee GitHub success. After opening PR give its direct
