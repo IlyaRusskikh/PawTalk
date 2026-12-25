@@ -663,6 +663,8 @@ jobs:
         timeout-minutes: 45
         env:
           PAWTALK_FRIENDS_PRODUCTION_STAGE: prepared-source-native
+          PAWTALK_FRIENDS_ORDINARY_ACTIVE_QA: source-stage-e2e
+          PAWTALK_FRIENDS_STOCK_QA: qualified-native-candidate
           ELECTRON_BUILDER_CACHE: ${{ runner.temp }}\electron-builder-cache
           ELECTRON_BUILDER_BINARIES_MIRROR: https://npmmirror.com/mirrors/electron-builder-binaries/
         run: |
@@ -673,6 +675,8 @@ jobs:
           node apps/client/windows/scripts/packaged-smoke.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node apps/client/windows/scripts/verify-friends-production-installer.mjs | Tee-Object -FilePath "${{ runner.temp }}\signal-link-evidence\ordinary-installed-result.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node apps/client/windows/scripts/qualify-friends-stock-installer.mjs | Tee-Object -FilePath "${{ runner.temp }}\signal-link-evidence\ordinary-relay-result.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Qualify exact source-built Friends natives with active installed QA profile
         if: github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022'
@@ -695,6 +699,7 @@ jobs:
           name: friends-ordinary-native-composition-evidence
           path: |
             ${{ runner.temp }}\signal-link-evidence\ordinary-installed-result.json
+            ${{ runner.temp }}\signal-link-evidence\ordinary-relay-result.json
             ${{ runner.temp }}\signal-link-evidence\source-active-result.json
             ${{ runner.temp }}\pawtalk-friends-native\qualification-result.json
             release/friends-production-stage/friends-native-receipt.json
