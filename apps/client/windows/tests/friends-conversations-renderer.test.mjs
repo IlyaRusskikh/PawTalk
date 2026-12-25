@@ -6724,6 +6724,43 @@ async function runFriendsAttachmentGroupHistory() {
   }
 }
 
+async function runFriendsPreviewOnlyHistory() {
+  const host = document.body.appendChild(document.createElement('div'));
+  const renderer = createRoot(host);
+  const opens = [], previews = [], downloads = [], saves = [];
+  const messageId = '7'.repeat(64);
+  const props = { list: () => { throw Error('Preview-only history opened a list'); },
+    read: () => { throw Error('Preview-only history opened another page'); },
+    open:(...args) => deferred(opens, args), previewAttachment:(...args) => deferred(previews, args),
+    downloadAttachment:(...args) => deferred(downloads, args),
+    saveAttachment:(...args) => deferred(saves, args),
+    runConversationOperation: operation => operation(), onClear: () => () => {} };
+  try {
+    renderer.render(createElement(FriendsConversations, { ...props, notificationTarget: { peerId, messageId } }));
+    const opening = await request(opens, 0, [peerId, null]);
+    renderer.render(createElement(FriendsConversations, props));
+    opening.resolve({ status:'ready', peerId, nextCursor:null, items:[{
+      messageId, direction:'incoming', sequence:null, historyImported:true,
+      text:'Imported preview.jpg', attachment:{ name:'Imported preview.jpg', bytes:4096,
+        kind:'image', mediaType:'image/jpeg' }, attachmentPreviewOnly:true,
+      attachmentThumbnailAvailable:true,
+    }] });
+    const row = await until(() => host.querySelector('.friends-attachment'), 'Preview-only historical card did not render');
+    check(row.textContent.includes('Только миниатюра') &&
+      ![...row.querySelectorAll('button')].some(button => /Загрузить файл|Сохранить|Просмотр изображения|Запросить копию/.test(button.textContent)),
+    'Preview-only history offered original-file actions or omitted its status');
+    const bytes = Uint8Array.fromBase64('${jpeg.toString("base64")}');
+    (await request(previews, 0, [{ peerId, messageId, thumbnail:true }]))
+      .resolve({ status:'ready', mediaType:'image/jpeg', bytes:bytes.buffer });
+    await until(() => row.querySelector('.friends-attachment-thumbnail')?.naturalWidth === 8 &&
+      bytes.every(byte => byte === 0), 'Imported preview-only JPEG did not display through the protected thumbnail path');
+    check(downloads.length === 0 && saves.length === 0, 'Showing the imported JPEG requested original bytes');
+  } finally {
+    flushSync(() => renderer.unmount());
+    host.remove();
+  }
+}
+
 async function runFriendsQueuedDraftConfirmation() {
   const host = document.body.appendChild(document.createElement('div'));
   const renderer = createRoot(host);
@@ -7352,7 +7389,7 @@ async function runPawLockSettings() {
 }
 
 const result = document.getElementById('test-result');
-run().then(runUnreadDirectoryPagination).then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runMutationOnlyMessageMenu).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsAttachmentGroupUnreadBoundary).then(runFriendsQueuedDraftConfirmation).then(runFriendsTransientSending).then(runFriendsTextRetryReadiness).then(runFriendsGalleryDeliveryStatus).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(runPawLockSettings).then(() => {
+run().then(runUnreadDirectoryPagination).then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runMutationOnlyMessageMenu).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsPreviewOnlyHistory).then(runFriendsAttachmentGroupUnreadBoundary).then(runFriendsQueuedDraftConfirmation).then(runFriendsTransientSending).then(runFriendsTextRetryReadiness).then(runFriendsGalleryDeliveryStatus).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(runPawLockSettings).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;
