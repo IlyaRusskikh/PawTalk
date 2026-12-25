@@ -118,7 +118,10 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 	}
 	limits := relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 64 << 10, MaxReservedBytes: 1 << 20,
 		MaxReservations: 32, MaxRetainedReservations: 64}
-	mailbox := relayDeviceMailbox{gate: gate, maxTTL: 2 * time.Minute, limits: limits,
+	// The installed QA Client may stage an exact packet for ten minutes. The
+	// disposable Relay must accept that deadline, while short-TTL rejection is
+	// exercised by the ordinary mailbox tests.
+	mailbox := relayDeviceMailbox{gate: gate, maxTTL: 12 * time.Minute, limits: limits,
 		authorize: authorizeStoredRelayDirectRoute, ownRosterRead: true,
 		rosterPublisher: &relayRosterPublisher{gate: gate, policy: relayRosterPublicationPolicy{maxWindow: time.Hour, maxStoredProfiles: 4}},
 		signalPreKeys:   &relaySignalPreKeyPolicy{maxTotal: 64, maxPerDevice: 16},
