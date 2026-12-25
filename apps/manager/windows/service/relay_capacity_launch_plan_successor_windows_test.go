@@ -4,12 +4,17 @@ package main
 
 import "testing"
 
-func TestWindowsRelaySuccessorPlanRequiresRetiredOpenC2(t *testing.T) {
+func TestWindowsRelaySuccessorPlanRequiresRetiredOpen(t *testing.T) {
 	command := map[string]any{"commandRevision": "2", "capacityRevision": "1", "desiredState": "OPEN"}
 	intent := map[string]any{"phase": "RETIRE_INTENT"}
 	retired := map[string]any{"phase": "RETIRED", "command": command, "recordDigest": "head"}
 	if _, got, ok := windowsRelaySuccessorPlanRetiredCommand([]map[string]any{intent, retired}); !ok || got["desiredState"] != "OPEN" {
 		t.Fatal("exact retired predecessor refused")
+	}
+	live := map[string]any{"commandRevision": "34", "capacityRevision": "17", "desiredState": "OPEN"}
+	liveRetired := map[string]any{"phase": "RETIRED", "command": live, "recordDigest": "head"}
+	if _, got, ok := windowsRelaySuccessorPlanRetiredCommand([]map[string]any{intent, liveRetired}); !ok || got["capacityRevision"] != "17" {
+		t.Fatal("retired live policy P17/C34 refused")
 	}
 	for _, records := range [][]map[string]any{
 		{retired},
@@ -17,9 +22,11 @@ func TestWindowsRelaySuccessorPlanRequiresRetiredOpenC2(t *testing.T) {
 		{intent, map[string]any{"phase": "RESTART_CLOSED", "command": command, "recordDigest": "head"}},
 		{intent, map[string]any{"phase": "RETIRED", "command": map[string]any{"commandRevision": "1", "capacityRevision": "1", "desiredState": "OPEN"}, "recordDigest": "head"}},
 		{intent, map[string]any{"phase": "RETIRED", "command": map[string]any{"commandRevision": "2", "capacityRevision": "1", "desiredState": "DRAIN"}, "recordDigest": "head"}},
+		{intent, map[string]any{"phase": "RETIRED", "command": map[string]any{"commandRevision": "2", "capacityRevision": "17", "desiredState": "OPEN"}, "recordDigest": "head"}},
+		{intent, map[string]any{"phase": "RETIRED", "command": map[string]any{"commandRevision": "35", "capacityRevision": "17", "desiredState": "OPEN"}, "recordDigest": "head"}},
 	} {
 		if _, _, ok := windowsRelaySuccessorPlanRetiredCommand(records); ok {
-			t.Fatal("non-retired or non-OPEN C2 admitted")
+			t.Fatal("non-retired or non-OPEN predecessor admitted")
 		}
 	}
 }

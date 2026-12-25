@@ -42,8 +42,8 @@ func parseWindowsRelayCapacitySuccessorCommand(raw, action string) (windowsRelay
 	return command, err == nil && string(canonical) == raw
 }
 
-// Only the inherited P1 plan is eligible. The selected plan is write-once;
-// changing limits in a successor needs its own operator selection protocol.
+// Kept for the initial P1 successor contract. Later revisions use the generic
+// next-policy calculation and retain the same operator-selected limits.
 func windowsRelayCapacitySuccessorPolicyDigest(identity windowsRelayCapacityIdentityRecord,
 	policy *windowsRelayCapacityPolicyJournal, p1 map[string]any,
 	fHead, operation string) (string, error) {
@@ -109,10 +109,10 @@ func windowsRelayCapacityNextPolicyDigest(identity windowsRelayCapacityIdentityR
 // proves the new exact process and F; it does not itself authorize a new P.
 func windowsRelayCapacitySuccessorPredecessor(records []map[string]any,
 	proof windowsRelayFreshPopulatedObservation, epoch map[string]string,
-	policy *windowsRelayCapacityPolicyJournal, selected map[string]any) (map[string]any, map[string]any, bool) {
+	policy *windowsRelayCapacityPolicyJournal, selected map[string]any) (map[string]any, map[string]any, uint64, bool) {
 	if len(records) < 9 || proof.active == nil || proof.active.session == nil ||
 		proof.snapshot == nil || policy == nil || selected == nil {
-		return nil, nil, false
+		return nil, nil, 0, false
 	}
 	var closed map[string]any
 	for i := len(records) - 1; i >= 0; i-- {
@@ -121,7 +121,7 @@ func windowsRelayCapacitySuccessorPredecessor(records []map[string]any,
 				windowsRelayCapacityRecordString(records[i-2], "phase") != "RETIRED" ||
 				windowsRelayCapacityRecordString(records[i-3], "phase") != "RETIRE_INTENT" ||
 				!windowsRelayCapacityOldEpochExited(records[i-2]) {
-				return nil, nil, false
+				return nil, nil, 0, false
 			}
 			closed = records[i]
 			break
@@ -134,48 +134,51 @@ func windowsRelayCapacitySuccessorPredecessor(records []map[string]any,
 		windowsRelayCapacityRecordString(closed, "restartFHead") != proof.snapshot.f.digest ||
 		windowsRelayCapacityRecordString(closed, "observedServerRevision") != proof.snapshot.cRevision ||
 		windowsRelayCapacityRecordString(closed, "observedServerDigest") != proof.snapshot.cDigest {
-		return nil, nil, false
+		return nil, nil, 0, false
 	}
 	serverS, err := json.Marshal(proof.snapshot.s)
 	if err != nil || windowsRelayCapacityRecordString(closed, "restartServerSDigest") !=
 		windowsRelayCapacityRecordDigest(windowsRelayRestartServerSDomain, serverS) {
-		return nil, nil, false
+		return nil, nil, 0, false
 	}
 	old, ok := closed["command"].(map[string]any)
-	if !ok || windowsRelayCapacityRecordString(old, "commandRevision") != "2" ||
-		windowsRelayCapacityRecordString(old, "capacityRevision") != "1" ||
+	priorRevision, revisionOK := windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(old, "capacityRevision"), true)
+	commandRevision, commandOK := windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(old, "commandRevision"), true)
+	if !ok || !revisionOK || !commandOK || priorRevision == 0 || priorRevision >= windowsRelayCapacityMaxInteger/2 ||
+		commandRevision != priorRevision*2 || windowsRelayCapacityRecordString(old, "desiredState") != "OPEN" ||
 		!proof.snapshot.matchesStoredCommand(old, proof.snapshot.cRevision, proof.snapshot.cDigest) {
-		return nil, nil, false
+		return nil, nil, 0, false
 	}
 	policies, err := policy.read("policy")
-	if err != nil || len(policies) < 1 {
-		return nil, nil, false
+	if err != nil || len(policies) < int(priorRevision) || len(policies) > int(priorRevision)+1 {
+		return nil, nil, 0, false
 	}
-	p1, err := windowsRelayCapacityDecodeRecord(policies[0])
-	if err != nil || windowsRelayCapacityRecordString(p1, "policyDigest") !=
-		windowsRelayCapacityRecordString(old, "policyDigest") {
-		return nil, nil, false
+	previous, err := windowsRelayCapacityDecodeRecord(policies[priorRevision-1])
+	if err != nil || windowsRelayCapacityVerifyPolicy(previous, policy.key) != nil ||
+		windowsRelayCapacityRecordString(previous, "policyDigest") !=
+			windowsRelayCapacityRecordString(old, "policyDigest") {
+		return nil, nil, 0, false
 	}
 	heads, err := policy.read("head")
-	if err != nil || len(heads) < 1 {
-		return nil, nil, false
+	if err != nil || len(heads) < int(priorRevision) || len(heads) > int(priorRevision)+1 {
+		return nil, nil, 0, false
 	}
-	head, err := windowsRelayCapacityDecodeRecord(heads[0])
+	head, err := windowsRelayCapacityDecodeRecord(heads[priorRevision-1])
 	if err != nil {
-		return nil, nil, false
+		return nil, nil, 0, false
 	}
-	projection, err := windowsRelayCapacityProjection(p1, head, policy.key)
+	projection, err := windowsRelayCapacityProjection(previous, head, policy.key)
 	if err != nil || !windowsRelayCapacityMatchesProjection(proof.snapshot.s, projection) {
-		return nil, nil, false
+		return nil, nil, 0, false
 	}
 	for _, key := range []string{"limits", "operatorPlan"} {
-		prior, a := json.Marshal(p1[key])
+		prior, a := json.Marshal(previous[key])
 		chosen, b := json.Marshal(selected[key])
 		if a != nil || b != nil || !bytes.Equal(prior, chosen) {
-			return nil, nil, false
+			return nil, nil, 0, false
 		}
 	}
-	return closed, p1, true
+	return closed, previous, priorRevision, true
 }
 
 func windowsRelayCapacitySuccessorResourcesClaimed(lease *windowsRelayHostOperationLease,
@@ -261,8 +264,8 @@ func windowsRelayCapacitySuccessorReadySCM(owner *windowsRelayResidentOwner,
 	return verifyWindowsRelayCapacityReadySCM(service, executable(), owner.root, active.process.wrapperPID)
 }
 
-// This operator action does not open Relay. First it publishes command 3/P2
-// DRAIN; after an exact Server DRAINED receipt it commits P2 and records that
+// This operator action does not open Relay. First it publishes the next DRAIN
+// command; after an exact Server DRAINED receipt it commits the next policy and records that
 // commit. All Server observation waits happen before the Host operation lock.
 func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx context.Context,
 	raw string, authorized func() bool) ([]byte, error) {
@@ -371,7 +374,7 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
 	owner.capacitySuccessorPolicyStage.Store(12)
-	closed, p1, ok := windowsRelayCapacitySuccessorPredecessor(records, proof, epoch, policy, selected)
+	closed, previous, priorRevision, ok := windowsRelayCapacitySuccessorPredecessor(records, proof, epoch, policy, selected)
 	if !ok || windowsRelayCapacityRecordString(closed, "restartSessionNonce") != sessionNonce ||
 		windowsRelayCapacityRecordString(closed, "restartBrokerBudgetDigest") !=
 			windowsRelayCapacityRecordDigest("pawtalk/relay-capacity/broker-budget/v1", observation.BrokerBudgets) {
@@ -411,7 +414,7 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 	if phase == "RESTART_CLOSED" {
 		owner.capacitySuccessorPolicyStage.Store(16)
 		state, revision, stateErr := policy.storageState()
-		if stateErr != nil || state != "READY" || revision != 1 {
+		if stateErr != nil || state != "READY" || revision != priorRevision {
 			return nil, errWindowsRelayCapacitySuccessorPolicy
 		}
 		var operation [32]byte
@@ -419,16 +422,17 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 			return nil, errWindowsRelayCapacitySuccessorPolicy
 		}
 		operationID := hex.EncodeToString(operation[:])
-		digest, err := windowsRelayCapacitySuccessorPolicyDigest(identity.record, policy, p1,
-			proof.snapshot.f.digest, operationID)
+		digest, err := windowsRelayCapacityNextPolicyDigest(identity.record, policy, previous,
+			priorRevision, proof.snapshot.f.digest, operationID)
 		if err != nil {
 			return nil, errWindowsRelayCapacitySuccessorPolicy
 		}
-		planned = map[string]any{"wireVersion": "1", "commandRevision": "3", "operationID": operationID,
+		planned = map[string]any{"wireVersion": "1", "commandRevision": strconv.FormatUint(priorRevision*2+1, 10), "operationID": operationID,
 			"desiredState": "DRAIN", "hostAuthorityID": identity.record.HostAuthorityID,
 			"authorityEpoch": identity.record.AuthorityEpoch, "hostAuthorityHead": proof.snapshot.f.digest,
-			"relayID": command.RelayID, "relayGeneration": command.Generation, "capacityRevision": "2",
-			"policyDigest": digest, "runtimeInstanceID": runtime, "sessionNonce": sessionNonce}
+			"relayID": command.RelayID, "relayGeneration": command.Generation,
+			"capacityRevision": strconv.FormatUint(priorRevision+1, 10),
+			"policyDigest":     digest, "runtimeInstanceID": runtime, "sessionNonce": sessionNonce}
 		owner.capacitySuccessorPolicyStage.Store(17)
 		_, err = journal.appendLocked(lease, "DRAIN_INTENT", planned, proof.snapshot.cRevision,
 			proof.snapshot.cDigest, func(_ map[string]any, revision, digest string) bool {
@@ -444,8 +448,8 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 	}
 	owner.capacitySuccessorPolicyStage.Store(18)
 	planned, ok = last["command"].(map[string]any)
-	if !ok || windowsRelayCapacityRecordString(planned, "commandRevision") != "3" ||
-		windowsRelayCapacityRecordString(planned, "capacityRevision") != "2" ||
+	if !ok || windowsRelayCapacityRecordString(planned, "commandRevision") != strconv.FormatUint(priorRevision*2+1, 10) ||
+		windowsRelayCapacityRecordString(planned, "capacityRevision") != strconv.FormatUint(priorRevision+1, 10) ||
 		windowsRelayCapacityRecordString(planned, "desiredState") != "DRAIN" ||
 		windowsRelayCapacityRecordString(planned, "runtimeInstanceID") != runtime ||
 		windowsRelayCapacityRecordString(planned, "sessionNonce") != sessionNonce ||
@@ -455,8 +459,8 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
 	owner.capacitySuccessorPolicyStage.Store(19)
-	digest, err := windowsRelayCapacitySuccessorPolicyDigest(identity.record, policy, p1,
-		proof.snapshot.f.digest, windowsRelayCapacityRecordString(planned, "operationID"))
+	digest, err := windowsRelayCapacityNextPolicyDigest(identity.record, policy, previous,
+		priorRevision, proof.snapshot.f.digest, windowsRelayCapacityRecordString(planned, "operationID"))
 	if err != nil || digest != windowsRelayCapacityRecordString(planned, "policyDigest") {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
@@ -470,7 +474,7 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 	operatorPlan := selected["operatorPlan"].(map[string]any)
 	committed, err := policy.commitAfterDrainedLocked(lease, identity, schema, command.RelayID,
 		command.Generation, proof.snapshot.f.revision, proof.snapshot.f.operation, proof.snapshot.f.digest,
-		windowsRelayCapacityRecordString(planned, "operationID"), 1, limits, operatorPlan,
+		windowsRelayCapacityRecordString(planned, "operationID"), priorRevision, limits, operatorPlan,
 		func(revision, operation, digest string) bool {
 			return revision == proof.snapshot.f.revision && operation == proof.snapshot.f.operation &&
 				digest == proof.snapshot.f.digest && stillCurrent()
@@ -496,7 +500,7 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 		"operationID": windowsRelayCapacityRecordString(planned, "operationID"), "policyDigest": digest})
 }
 
-// OPEN command 4/P2 is an operator intent only. Server must still obtain its
+// The next OPEN command is an operator intent only. Server must still obtain its
 // independent Host proof and append closed S/C before Relay can run.
 func (owner *windowsRelayResidentOwner) beginSuccessorCapacityOpenNative(ctx context.Context,
 	raw string, authorized func() bool) ([]byte, error) {
@@ -567,10 +571,6 @@ func (owner *windowsRelayResidentOwner) beginSuccessorCapacityOpenNative(ctx con
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
 	defer clear(policy.key[:])
-	state, revision, err := policy.storageState()
-	if err != nil || state != "READY" || revision != 2 {
-		return nil, errWindowsRelayCapacitySuccessorPolicy
-	}
 	journal, err := openWindowsRelayCapacityCommandJournal(control, identity, user.User.Sid)
 	if err != nil {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
@@ -595,12 +595,16 @@ func (owner *windowsRelayResidentOwner) beginSuccessorCapacityOpenNative(ctx con
 		!validWindowsRelayCapacityBrokerBudgets(observation.BrokerBudgets) {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
-	closed, _, ok := windowsRelayCapacitySuccessorPredecessor(records, proof, epoch, policy, selected)
+	closed, _, priorRevision, ok := windowsRelayCapacitySuccessorPredecessor(records, proof, epoch, policy, selected)
 	if !ok || windowsRelayCapacityRecordString(closed, "restartSessionNonce") != sessionNonce ||
 		windowsRelayCapacityRecordString(closed, "restartBrokerBudgetDigest") !=
 			windowsRelayCapacityRecordDigest("pawtalk/relay-capacity/broker-budget/v1", observation.BrokerBudgets) ||
 		!windowsRelayCapacitySuccessorResourcesClaimed(lease, user.User.Sid, active, closed,
 			proof, selected, sessionNonce) {
+		return nil, errWindowsRelayCapacitySuccessorPolicy
+	}
+	state, revision, err := policy.storageState()
+	if err != nil || state != "READY" || revision != priorRevision+1 {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
 	owner.capacitySuccessorOpenStage.Store(8)
@@ -610,7 +614,7 @@ func (owner *windowsRelayResidentOwner) beginSuccessorCapacityOpenNative(ctx con
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
 	prior, ok := last["command"].(map[string]any)
-	if !ok || windowsRelayCapacityRecordString(prior, "capacityRevision") != "2" ||
+	if !ok || windowsRelayCapacityRecordString(prior, "capacityRevision") != strconv.FormatUint(priorRevision+1, 10) ||
 		windowsRelayCapacityRecordString(prior, "runtimeInstanceID") != runtime ||
 		windowsRelayCapacityRecordString(prior, "sessionNonce") != sessionNonce ||
 		windowsRelayCapacityRecordString(prior, "hostAuthorityHead") != proof.snapshot.f.digest ||
@@ -639,7 +643,7 @@ func (owner *windowsRelayResidentOwner) beginSuccessorCapacityOpenNative(ctx con
 	}
 	owner.capacitySuccessorOpenStage.Store(9)
 	if phase == "OPEN_INTENT" {
-		if windowsRelayCapacityRecordString(prior, "commandRevision") != "4" ||
+		if windowsRelayCapacityRecordString(prior, "commandRevision") != strconv.FormatUint(priorRevision*2+2, 10) ||
 			windowsRelayCapacityRecordString(prior, "desiredState") != "OPEN" {
 			return nil, errWindowsRelayCapacitySuccessorPolicy
 		}
@@ -647,7 +651,7 @@ func (owner *windowsRelayResidentOwner) beginSuccessorCapacityOpenNative(ctx con
 		return json.Marshal(map[string]string{"phase": "OPEN_INTENT_RELAY_CLOSED",
 			"operationID": windowsRelayCapacityRecordString(prior, "operationID")})
 	}
-	if windowsRelayCapacityRecordString(prior, "commandRevision") != "3" ||
+	if windowsRelayCapacityRecordString(prior, "commandRevision") != strconv.FormatUint(priorRevision*2+1, 10) ||
 		windowsRelayCapacityRecordString(prior, "desiredState") != "DRAIN" {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
@@ -661,7 +665,7 @@ func (owner *windowsRelayResidentOwner) beginSuccessorCapacityOpenNative(ctx con
 		next[key] = value
 	}
 	next["desiredState"] = "OPEN"
-	next["commandRevision"] = "4"
+	next["commandRevision"] = strconv.FormatUint(priorRevision*2+2, 10)
 	next["operationID"] = hex.EncodeToString(operation[:])
 	if !journal.policyMatches(next) || !stillCurrent() {
 		return nil, errWindowsRelayCapacitySuccessorPolicy
@@ -679,8 +683,8 @@ func (owner *windowsRelayResidentOwner) beginSuccessorCapacityOpenNative(ctx con
 		"operationID": hex.EncodeToString(operation[:])})
 }
 
-// The same authenticated wire operation used by P1 confirms C4/P2 only after
-// Server has committed a fresh, closed S/C. A retry proves the same process.
+// The same authenticated wire operation confirms the next OPEN command only
+// after Server has committed a fresh, closed S/C. A retry proves the same process.
 func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeSuccessorOpenConfirm(ctx context.Context,
 	active *windowsRelayPinnedCommunitySession, raw []byte, live func() bool,
 	hostOwner *windows.SID, artifactSHA string) ([]byte, error) {
@@ -818,7 +822,11 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeSuccessorOpenCon
 	}
 	switch sourcePhase {
 	case "RESTART_CLOSED":
-		if commandRevision != 4 || capacityRevision != 2 ||
+		previous, previousOK := source["command"].(map[string]any)
+		if !previousOK || commandRevision != capacityRevision*2 ||
+			windowsRelayCapacityRecordString(previous, "commandRevision") != strconv.FormatUint((capacityRevision-1)*2, 10) ||
+			windowsRelayCapacityRecordString(previous, "capacityRevision") != strconv.FormatUint(capacityRevision-1, 10) ||
+			windowsRelayCapacityRecordString(previous, "desiredState") != "OPEN" ||
 			!windowsRelayCapacityRestartEpochMatches(source, epoch) ||
 			windowsRelayCapacityRecordString(source, "restartRuntimeInstanceID") != runtime ||
 			windowsRelayCapacityRecordString(source, "restartSessionNonce") != windowsRelayCapacityRecordString(command, "sessionNonce") ||
@@ -856,6 +864,17 @@ func (owner *windowsRelayResidentOwner) handleWindowsRelayNativeSuccessorOpenCon
 	currentPolicy, err := windowsRelayCapacityDecodeRecord(policies[capacityRevision-1])
 	if err != nil {
 		return nil, errWindowsRelayCapacityOpenConfirm
+	}
+	if sourcePhase == "RESTART_CLOSED" {
+		priorPolicy, priorErr := windowsRelayCapacityDecodeRecord(policies[capacityRevision-2])
+		previous := source["command"].(map[string]any)
+		if priorErr != nil || windowsRelayCapacityVerifyPolicy(priorPolicy, policy.key) != nil ||
+			windowsRelayCapacityRecordString(priorPolicy, "policyDigest") != windowsRelayCapacityRecordString(previous, "policyDigest") ||
+			!windowsRelayCapacityLiveFDescendsPolicy(owner.root, control, binding.Project,
+				binding.RelayID, binding.Generation, policy, priorPolicy, capacityRevision-1,
+				windowsRelayCapacityRecordString(previous, "hostAuthorityHead"), snapshot.f.digest) {
+			return nil, errWindowsRelayCapacityOpenConfirm
+		}
 	}
 	heads, err := policy.read("head")
 	if err != nil || len(heads) != int(capacityRevision) {

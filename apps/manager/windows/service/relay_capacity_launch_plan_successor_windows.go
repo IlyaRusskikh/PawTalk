@@ -13,7 +13,7 @@ import (
 )
 
 // Before the successor has its own F, its launch plan may only inherit the
-// selected P1 from an exactly retired, exited predecessor. This is data for
+// latest selected policy from an exactly retired, exited predecessor. This is data for
 // the pinned process, never an OPEN or F permit.
 func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRelayHostOperationLease,
 	active *windowsRelayPinnedCommunitySession, session *windowsRelayCommunityAuthoritySession,
@@ -83,7 +83,11 @@ func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRe
 	}
 	defer clear(policy.key[:])
 	state, revision, err := policy.storageState()
-	if err != nil || state != "READY" || (preRestart && revision != 1) ||
+	priorRevision := uint64(0)
+	if preRestart {
+		priorRevision, _ = windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(command, "capacityRevision"), true)
+	}
+	if err != nil || state != "READY" || (preRestart && (priorRevision == 0 || revision != priorRevision)) ||
 		(postRestart && revision < 1) {
 		return false
 	}
@@ -127,14 +131,14 @@ func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRe
 	session.planRouteStage.Store(50)
 	if preRestart && view.floor.Authority.Committed.Digest != windowsRelayCapacityRecordString(command, "hostAuthorityHead") {
 		// A later authenticated F transition can change authority while the
-		// retired C2 still names its original F. The plan is only
+		// retired command still names its original F. The plan is only
 		// process-bound data; prove the complete Host lineage before passing
 		// it to the successor, which must obtain a fresh F before OPEN.
 		anchors, readErr := policy.read("anchor")
-		if readErr != nil || len(anchors) != 1 {
+		if readErr != nil || len(anchors) != int(priorRevision) {
 			return false
 		}
-		anchor, decodeErr := windowsRelayCapacityDecodeRecord(anchors[0])
+		anchor, decodeErr := windowsRelayCapacityDecodeRecord(anchors[priorRevision-1])
 		if decodeErr != nil || windowsRelayCapacityVerifyAnchor(anchor, p, policy.key) != nil ||
 			!windowsRelaySuccessorPlanFContinues(floor, binding, anchor,
 				windowsRelayCapacityRecordString(command, "hostAuthorityHead"), view.floor.Authority.Committed.Digest) {
@@ -148,7 +152,12 @@ func qualifyWindowsRelaySuccessorPlanScope(ctx context.Context, lease *windowsRe
 		if !windowsRelayCapacityOldEpochExited(closedRetired) {
 			return false
 		}
-		if revision <= 2 {
+		old, oldOK := closed["command"].(map[string]any)
+		oldRevision, revisionOK := windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(old, "capacityRevision"), true)
+		if !oldOK || !revisionOK || oldRevision == 0 || revision < oldRevision {
+			return false
+		}
+		if revision <= oldRevision+1 {
 			if strconv.FormatUint(view.floor.Authority.Committed.Revision, 10) != f.revision ||
 				view.floor.Authority.Committed.Operation != f.operation || view.floor.Authority.Committed.Digest != f.digest {
 				return false
@@ -258,10 +267,14 @@ func windowsRelaySuccessorPlanRetiredCommand(records []map[string]any) (map[stri
 	}
 	retired, intent := records[len(records)-1], records[len(records)-2]
 	command, ok := retired["command"].(map[string]any)
+	capacityRevision, capacityOK := windowsRelayCapacityRecordDecimal(
+		windowsRelayCapacityRecordString(command, "capacityRevision"), true)
+	commandRevision, commandOK := windowsRelayCapacityRecordDecimal(
+		windowsRelayCapacityRecordString(command, "commandRevision"), true)
 	if !ok || windowsRelayCapacityRecordString(retired, "phase") != "RETIRED" ||
 		windowsRelayCapacityRecordString(intent, "phase") != "RETIRE_INTENT" ||
-		windowsRelayCapacityRecordString(command, "commandRevision") != "2" ||
-		windowsRelayCapacityRecordString(command, "capacityRevision") != "1" ||
+		!capacityOK || !commandOK || capacityRevision == 0 || capacityRevision >= windowsRelayCapacityMaxInteger/2 ||
+		commandRevision != capacityRevision*2 ||
 		windowsRelayCapacityRecordString(command, "desiredState") != "OPEN" ||
 		windowsRelayCapacityRecordString(retired, "recordDigest") == "" {
 		return nil, nil, false
