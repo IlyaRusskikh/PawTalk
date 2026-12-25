@@ -118,23 +118,35 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 	}
 	limits := relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 64 << 10, MaxReservedBytes: 1 << 20,
 		MaxReservations: 32, MaxRetainedReservations: 64}
+	attachmentLease, _ := openManagedAttachmentTestLease(t, t.TempDir(), fixture.scope)
+	attachments, err := newRelayAttachmentMailbox(gate, attachmentLease, authorizeStoredRelayDirectRoute,
+		relaypolicy.AttachmentLimits{MaxAttachmentBytes: 2 << 20, MaxReservedBytes: 8 << 20,
+			MaxReservations: 8, MaxRetainedReservations: 16, MaxSenderReservedBytes: 8 << 20,
+			MaxSenderReservations: 8, MaxSenderRetained: 16, MaxTTL: 12 * time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
 	// The installed QA Client may stage an exact packet for ten minutes. The
 	// disposable Relay must accept that deadline, while short-TTL rejection is
 	// exercised by the ordinary mailbox tests.
 	mailbox := relayDeviceMailbox{gate: gate, maxTTL: 12 * time.Minute, limits: limits,
-		authorize: authorizeStoredRelayDirectRoute, ownRosterRead: true,
+		authorize: authorizeStoredRelayDirectRoute, ownRosterRead: true, attachments: attachments,
 		rosterPublisher: &relayRosterPublisher{gate: gate, policy: relayRosterPublicationPolicy{maxWindow: time.Hour, maxStoredProfiles: 4}},
 		signalPreKeys:   &relaySignalPreKeyPolicy{maxTotal: 64, maxPerDevice: 16},
 		friendRequests: &relayFriendRequestPolicy{limits: limits, maxTTL: 2 * time.Minute, resolutions: true,
 			issuance: &relaypolicy.FriendCodeLimits{MaxStoredCodes: 8, MaxUsesPerCode: 1, MaxLifetime: 10 * time.Minute}},
-		directConsent: &relayDirectConsentHTTPPolicy{maxOffers: 8, limits: relayDirectConsentLimits{
-			// This installed E2E tests the initial route and encrypted file handoff,
-			// not lease renewal. Keep this isolated fixture's explicit consent
-			// valid across native Windows setup and the full installed handoff;
-			// production consent policy is exercised by its own tests.
-			maxPairs: 8, challengeTTL: 15 * time.Second, maxLease: 15 * time.Minute, policy: strings.Repeat("a", 64)}},
+		directConsent: &relayDirectConsentHTTPPolicy{maxOffers: 8, signalIdentity: true, fileGalleryCapability: true,
+			limits: relayDirectConsentLimits{
+				// This installed E2E tests the initial route and encrypted file handoff,
+				// not lease renewal. Keep this isolated fixture's explicit consent
+				// valid across native Windows setup and the full installed handoff;
+				// production consent policy is exercised by its own tests.
+				maxPairs: 8, challengeTTL: 15 * time.Second, maxLease: 15 * time.Minute, policy: strings.Repeat("a", 64)}},
 	}
 	prepareNativeCombinedFirstContactBroker(t, ctx, &mailbox)
+	if !mailbox.fileGalleryCapabilityHTTPEnabled() || !mailbox.attachmentStorageReady() {
+		t.Fatal("installed QA Relay lacks its required encrypted attachment gallery")
+	}
 	server := httptest.NewUnstartedServer(protectedStandaloneHTTPHandler(community, config{}, nil,
 		newRelayMailboxHTTPHandler(mailbox, 8).(*relayMailboxHTTPHandler)))
 	_ = server.Listener.Close()
