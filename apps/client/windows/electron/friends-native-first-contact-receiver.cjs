@@ -13,7 +13,12 @@ const pagesBeforeRotation = 4;
 
 async function createNativeFriendsFirstContactReceiver({ identity, devices, rosters, membership, api, storage, profileId, signal, temporaryRoute,
   listTemporaryRoutes, requireCurrent, policy, maximumRequests, authorizePending, ordinaryPreKeys, clock = Date.now, openTLS,
-  openMailbox = openRelayMailbox, processPage = processFirstContactInboxPage, publishPreKey = publishNativeFriendsPreKey }) {
+  openMailbox = openRelayMailbox, processPage = processFirstContactInboxPage, publishPreKey = publishNativeFriendsPreKey,
+  diagnose }) {
+  const report = (stage, code) => {
+    const safeCode = typeof code === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(code) ? code : 'unknown';
+    try { diagnose?.(stage, safeCode); } catch { /* QA observation must not affect delivery. */ }
+  };
   let closed = false;
   const live = () => !closed && !signal?.aborted && requireCurrent() === true;
   if (!live()) return null;
@@ -63,6 +68,7 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
         withHandshakeSend: start => lease.withCurrent(current => { if (current()) start(); }),
       });
       if (!lease.requireCurrent()) {
+        report('route-stale', 'AUTHORITY');
         mailbox.close();
         lease.release();
         return null;
@@ -73,6 +79,7 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
         ...(room && { preKeyRoom: Object.freeze({ endpointId: lease.endpointId, relayId, generationId }),
           temporaryRoom: Object.freeze({ serverId: room.serverId, authorityId: lease.authorityId, relayId, generationId }) }) };
     } catch (error) {
+      report('route-error', error?.code ?? error?.name ?? 'unknown');
       mailbox?.close();
       lease.release();
       throw error;
@@ -105,8 +112,12 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
           if (!page || !live()) return { committed, more: false };
           routes = page.routes;
           admissionCursor = page.nextCursor;
+          report('routes', routes.length ? 'available' : 'empty');
         }
-        if (routes.length) active = await openRoute(routes.shift());
+        if (routes.length) {
+          active = await openRoute(routes.shift());
+          report('route-open', active ? 'ready' : 'unavailable');
+        }
       }
       if (!live()) {
         disconnect();
@@ -136,6 +147,8 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
         cursor, signal: relaySignal, leaseExpiresAtMs: expiresAtMs, requireCurrent: lease.requireCurrent, withLocal,
         ...(temporaryRoom && { temporaryRoom }),
         policy, maximumRequests, authorizePending, now: clock, onCommitted() { committed++; } });
+      report('page', result.committed ? 'committed' : result.rejected ? 'rejected' :
+        result.deferred ? 'deferred' : result.duplicate ? 'duplicate' : result.ackDeferred ? 'ack-deferred' : 'empty');
       if (live() && active && result.nextCursor !== null && !result.ackDeferred) {
         active.pages++;
         // A Relay may always return another page. Give other known
@@ -148,6 +161,7 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
         else active.cursor = result.nextCursor;
       } else disconnect();
     } catch (error) {
+      report('poll-error', error?.code ?? error?.name ?? 'unknown');
       disconnect();
       // A failed Relay must leave later routes in the sweep reachable.
       // On the last route the outer job uses its bounded failure backoff.

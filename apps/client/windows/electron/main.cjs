@@ -307,6 +307,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
       openReceiver: scope => createNativeFriendsFirstContactReceiver({ ...nativeContext, ...scope, membership: membershipClient,
         ...(enableTemporaryFirstContact && { listTemporaryRoutes: input =>
           readTemporaryFriendsReception({ storage: scope.storage, ...input }).catch(() => []) }),
+        ...(stockQADiagnostics && { diagnose: (stage, code) => console.error('FRIENDS_STOCK_QA_REQUEST_INBOX', stage, code) }),
       }),
     },
   } : messaging;

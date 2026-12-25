@@ -623,7 +623,8 @@ try {
   } catch (error) {
     const resumed = await receiver.call('resumeFriendsConversation').catch(failure => ({ error: failure.message }));
     throw new Error(`${error.message}; ${JSON.stringify({ resumed, receiverPhase: receiver.phase,
-      receiverAlive: receiver.child?.exitCode === null && receiver.child?.signalCode === null })}`);
+      receiverAlive: receiver.child?.exitCode === null && receiver.child?.signalCode === null,
+      inboxStages: receiver.stderr.match(/FRIENDS_STOCK_QA_REQUEST_INBOX [a-z0-9-]+ [A-Za-z0-9_-]+/gu)?.slice(-16) ?? [] })}`);
   }
   const row = incoming.rows.find(item => item.peerId === sender.identity.profileId && item.direction === 'incoming');
   assert.match(row.actionToken ?? '', /^[a-f0-9]{32}$/u);
