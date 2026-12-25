@@ -341,7 +341,8 @@ client.then(async window => {
 
   focused = false;
   window.emit('blur');
-  if (withQualifiedPreview) assert.equal(qualifiedPreviewScope.allowsIncoming(), false);
+  if (withQualifiedPreview) assert.equal(qualifiedPreviewScope.allowsIncoming(), true,
+    'background E2EE preview receipt remains eligible while presentation is locked');
   assert.equal(await run(rejected(copy('synthetic blurred clipboard text'), 'FRIENDS_MESSAGE_COPY_UNAVAILABLE')), true);
   assert.equal(await run(rejected(showOwn, 'FRIENDS_CONTACT_CARD_UNAVAILABLE')), true);
   assert.equal(await run(rejected(copyShown, 'FRIENDS_CONTACT_CARD_UNAVAILABLE')), true);

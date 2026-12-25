@@ -2,6 +2,8 @@
 
 const path = require('node:path');
 const { assertFriendsProductionStage } = require('./friends-production-stage.cjs');
+const { createFriendsStagedBuildProfile } = require('./friends-stock-build-profile.cjs');
+const productionPolicy = require('./friends-stock-production-policy.cjs');
 
 // The same runtime files are used by the unpublished native candidate and by
 // its installed-byte verifier. Listing them here keeps the qualification
@@ -38,10 +40,9 @@ function assertOrdinaryFriendsDisabled(config) {
   return config;
 }
 
-// The ordinary builder may include dormant native assets only after the
-// source-built Signal and MSVC storage receipts have been checked in this
-// exact hosted run. The profile that activates Friends remains a separate
-// product/security gate and is deliberately absent from this package.
+// Selecting the exact source-qualified stage also selects the ordinary Friends
+// provider. No stage means the unchanged Community-only package. The installed
+// verifier checks every packaged byte against this same stage before release.
 function withPreparedFriendsNative(config, { root, env = process.env } = {}) {
   assertOrdinaryFriendsDisabled(config);
   if (env.PAWTALK_FRIENDS_PRODUCTION_STAGE === undefined) return config;
@@ -53,6 +54,10 @@ function withPreparedFriendsNative(config, { root, env = process.env } = {}) {
   assertFriendsProductionStage(stage, env);
   return {
     ...config,
+    extraMetadata: { ...config.extraMetadata,
+      pawtalkFriendsNativeMessaging: createFriendsStagedBuildProfile({
+        stage, policy: productionPolicy, env }),
+    },
     extraResources: [
       ...config.extraResources,
       { from: path.join(stage, 'pawtalk_friends_dpapi.node'), to: 'pawtalk_friends_dpapi.node' },

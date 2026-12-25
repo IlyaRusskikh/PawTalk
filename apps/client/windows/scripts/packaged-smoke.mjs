@@ -33,8 +33,10 @@ for (const name of ['libsignal-client', 'libsignal-client-win32']) {
   assert.ok(!existsSync(path.join(packagedResources, 'app.asar.unpacked/node_modules/@signalapp', name)),
     `ordinary installer must not include an unpacked npm ${name}`);
 }
-assert.equal(JSON.parse(extractFile(path.join(packagedResources, 'app.asar'), 'package.json').toString('utf8'))
-  .pawtalkFriendsNativeMessaging, undefined, 'ordinary installer must not select the Friends stock provider');
+const packagedFriendsProfile = JSON.parse(extractFile(path.join(packagedResources, 'app.asar'),
+  'package.json').toString('utf8')).pawtalkFriendsNativeMessaging;
+assert.equal(packagedFriendsProfile !== undefined, stagedFriends,
+  'ordinary installer Friends activation must match its source-qualified stage');
 const receipt = JSON.parse(await readFile(path.join(packagedServer,'bundled-server.json'),'utf8'));
 const definition = await serverDefinition();
 for (const field of ['schema','source','version','livekitVersion','goVersion','sourceSha256']) assert.equal(receipt[field],definition[field],'packaged shared server source: '+field);

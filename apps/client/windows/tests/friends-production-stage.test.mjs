@@ -16,6 +16,7 @@ const { runtimePackages } = require('../electron/friends-runtime-closure.cjs');
 const { withPreparedFriendsNative, signalPackages } = require('../scripts/friends-native-packaging.cjs');
 const { createFriendsStagedBuildProfile } = require('../scripts/friends-stock-build-profile.cjs');
 const qaPolicy = require('../scripts/friends-stock-qa-policy.cjs');
+const productionPolicy = require('../scripts/friends-stock-production-policy.cjs');
 const builder = path.resolve(import.meta.dirname, '../electron-builder.cjs');
 const sourceQaBuilder = path.resolve(import.meta.dirname, '../electron-builder.friends-source-qa.cjs');
 const repositoryRoot = path.resolve(import.meta.dirname, '../../../..');
@@ -167,6 +168,8 @@ test('source-qualified stage copies complete runtime and rejects a later byte ch
     const packageConfig = withPreparedFriendsNative({ extraMetadata: {}, extraResources: [] }, {
       root, env: { ...env, PAWTALK_FRIENDS_PRODUCTION_STAGE: 'prepared-source-native' },
     });
+    assert.deepEqual(packageConfig.extraMetadata.pawtalkFriendsNativeMessaging,
+      createFriendsStagedBuildProfile({ stage: output, policy: productionPolicy, env }));
     assert.deepEqual(packageConfig.extraResources.slice(2, -1), signalPackages.map(name => ({
       from: path.join(output, 'friends-signal', 'node_modules', name),
       to: `friends-signal/node_modules/${name}`,

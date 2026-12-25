@@ -1,6 +1,6 @@
 // Unpublished active Friends qualification using the exact source-built
 // Signal and official MSVC SQLCipher/DPAPI stage of this hosted run. The
-// ordinary Client builder retains its inactive production profile.
+// ordinary Client builder activates only with the same qualified native stage.
 if (process.env.GITHUB_ACTIONS !== 'true' || process.env.CI !== 'true' ||
     process.env.GITHUB_EVENT_NAME !== 'workflow_dispatch' ||
     process.env.PAWTALK_FRIENDS_SOURCE_ACTIVE_QA !== 'source-stage-e2e' ||

@@ -10,15 +10,18 @@ import { friendsStockProbeEnv } from './friends-stock-probe-env.mjs';
 
 // Qualify the normal electron-builder output after its source-qualified native
 // stage was selected. The stage and installed bytes are checked separately;
-// neither a receipt inside the installer nor a successful build activates DM.
+// the build-authored profile selects the Friends provider only for this stage.
 assert.equal(process.platform, 'win32');
 assert.equal(process.arch, 'x64');
 assert.equal(process.env.PAWTALK_FRIENDS_PRODUCTION_STAGE, 'prepared-source-native');
 const root = path.resolve(import.meta.dirname, '../../../..');
 const require = createRequire(import.meta.url);
 const { assertFriendsProductionStage } = require('./friends-production-stage.cjs');
+const { createFriendsStagedBuildProfile } = require('./friends-stock-build-profile.cjs');
+const productionPolicy = require('./friends-stock-production-policy.cjs');
 const stage = path.join(root, 'release', 'friends-production-stage');
 const receipt = assertFriendsProductionStage(stage);
+const expectedProfile = createFriendsStagedBuildProfile({ stage, policy: productionPolicy });
 const version = JSON.parse(await readFile(path.join(root, 'apps/client/windows/package.json'))).version;
 const installer = path.join(root, 'release', `PawTalk Setup ${version}.exe`);
 assert.ok((await stat(installer)).size > 0);
@@ -60,8 +63,8 @@ async function verifyPackage(packageDir) {
   }
   const metadata = JSON.parse(packagedFile('package.json'));
   assert.equal(metadata.version, version);
-  assert.equal(metadata.pawtalkFriendsNativeMessaging, undefined,
-    'Source-qualified native assets must not activate Friends in the normal installer');
+  assert.deepEqual(metadata.pawtalkFriendsNativeMessaging, expectedProfile,
+    'Ordinary Friends profile differs from its source-qualified policy and bytes');
   for (const relative of ['apps/client/windows/electron/main.cjs',
     'apps/client/windows/electron/friends-stock-messaging.cjs',
     'apps/client/windows/electron/friends-runtime-closure.cjs']) {
@@ -146,6 +149,26 @@ const installation = spawnSync(installer, ['/S', `/D=${installed}`], {
 if (installation.error) throw installation.error;
 assert.equal(installation.status, 0, `Ordinary installer installation failed: ${installation.stderr}`);
 await verifyPackage(installed);
-console.log(JSON.stringify({ result: 'FRIENDS_ORDINARY_INSTALLER_NATIVE_COMPOSITION_PASS',
+const profileDir = path.join(work, 'friends-profile');
+let profileId;
+for (const phase of ['initialize', 'reopen']) {
+  const checked = spawnSync(process.execPath,
+    [path.join(root, 'apps/client/windows/scripts/verify-friends-stock-main.mjs'),
+      installed, profileDir, phase, ...(profileId ? [profileId] : [])], {
+      cwd: root, windowsHide: true, encoding: 'utf8', timeout: 120_000,
+      maxBuffer: 1024 * 1024,
+      env: friendsStockProbeEnv(process.env, { PAWTALK_FRIENDS_STOCK_QA: 'qualified-native-candidate' }),
+    });
+  if (checked.error) throw checked.error;
+  assert.equal(checked.status, 0, `Ordinary installed Friends ${phase} failed: ${checked.stderr}`);
+  const observed = JSON.parse(checked.stdout.trim());
+  assert.equal(observed.result, phase === 'initialize' ? 'FRIENDS_STOCK_INSTALLED_MAIN_APPLY_PASS'
+    : 'FRIENDS_STOCK_INSTALLED_MAIN_REOPEN_PASS');
+  assert.match(observed.profileId, /^[a-f0-9]{64}$/u);
+  if (profileId) assert.equal(observed.profileId, profileId, 'Ordinary Friends identity changed on reopen');
+  profileId = observed.profileId;
+}
+console.log(JSON.stringify({ result: 'FRIENDS_ORDINARY_INSTALLER_ACTIVE_MAIN_PASS',
+  installedMainInitializeAndReopen: true,
   installerSha256: await digest(installer), nativeStage: receipt,
-  stockFriendsActivation: false, updateDowngradeQualified: false }));
+  stockFriendsActivation: true, updateDowngradeQualified: false }));

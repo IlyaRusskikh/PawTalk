@@ -1002,11 +1002,17 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         const scope = nativeInteractiveScope(lease, false);
         const proof = scope && await publishFriendsFilePreview({ api, lease, storage, signal, clock, supported,
           requireCurrent: () => live() && allowsIncoming() === supported && attachments.supportsPeer(scope.permission) === true });
+        if (process.env.PAWTALK_FRIENDS_STOCK_QA === 'qualified-native-candidate') {
+          console.error(`FRIENDS_STOCK_QA_PREVIEW publication=${Boolean(proof)} supported=${supported} scope=${Boolean(scope)}`);
+        }
         if (proof) {
           const now = clock();
           scheduled.set(record.digest, proof.expiresAtMs - Math.min(galleryPublicationLeadMs, Math.floor((proof.expiresAtMs - now) / 2)));
         }
-      } catch {
+      } catch (error) {
+        if (process.env.PAWTALK_FRIENDS_STOCK_QA === 'qualified-native-candidate') {
+          console.error(`FRIENDS_STOCK_QA_PREVIEW publication_error=${error?.code ?? error?.name ?? 'unknown'}`);
+        }
         // A preview publication can be retried while baseline files remain available.
       } finally {
         await lease?.release?.();

@@ -198,7 +198,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   const enableTemporaryFirstContact = messaging?.enableOwnInvites === true && Boolean(nativeSignal?.ordinaryPreKeys);
   const nativeAttachments = messaging?.fileOutbox ? undefined : nativeSignal?.attachments;
   const nativePreviewQualification = nativeAttachments?.previewQualification === true
-    ? Object.freeze({ BrowserWindow, nativeImage, allowsIncoming: mayRead }) : undefined;
+    ? Object.freeze({ BrowserWindow, nativeImage, allowsIncoming: mayReceivePreview }) : undefined;
   const nativeInteractive = nativeSignal?.interactive;
   const textMutations = nativeSignal?.textMutations;
   const sharedPins = nativeSignal?.sharedPins;
@@ -405,6 +405,11 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   };
   function mayRead() {
     return isBound() && win.isVisible() && !win.isMinimized() && win.isFocused() && access.status() === 'available';
+  }
+  function mayReceivePreview() {
+    // The protected receiver stores authenticated JPEG bytes even while its
+    // window is behind another app. Renderer access still requires mayRead().
+    return isBound() && access.status() === 'available';
   }
   const galleryEnabled = nativeAttachments?.relayGalleryCapability === true || typeof nativeAttachments?.readGalleryCapability === 'function';
   const galleryDraft = galleryEnabled && createFriendsGalleryDraft({
