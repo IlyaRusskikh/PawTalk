@@ -4,8 +4,8 @@ Updated: 25 December 2026. Working branch `rename-me-before-pr`. This is a hando
 
 | Block | Current state |
 | --- | --- |
-| Core DM on installed components | Friendship, text, device receipt, attachment, protected reopen, and new delivery after Client termination passed. Repeated Server/Relay restart remains open: one run stopped after recovery, another earlier at operator access. |
-| Ordinary Windows installer | Friends is still enabled only in an unpublished QA build. Windows 2025 passed; installed source-built Signal on Windows 2022 stopped while publishing text. Checks of the adjusted isolated fixture are running in [Client CI 51693307330](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51693307330) and [Manager CI 51693295917](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51693295917); neither result is claimed as a pass yet. |
+| Core DM on installed components | Friendship, text, device receipt, attachment, protected reopen, and new delivery after Client termination passed. Repeated Server/Relay restart remains open. [Manager CI 51693295917](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51693295917) stopped earlier: Relay accepted a friend request, but the installed recipient did not display it. A diagnostic rerun is in [Manager CI 51697157654](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51697157654). |
+| Ordinary Windows installer | Friends is still enabled only in an unpublished QA build. Windows 2025 passed; installed source-built Signal on Windows 2022 stopped while publishing text. The adjusted isolated fixture is being checked in [Client CI 51693307330](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51693307330); no pass is claimed yet. |
 | Additional scenarios | Stock own-device sync, polls and checklists, previews, typing, and Windows Hello still need separate activation and acceptance. Remote request withdrawal remains disabled by owner decision pending a privacy solution. |
 | Final acceptance | Failure recovery, external-network operation, full UX review, and independent security review remain. Release is outside the current stage by owner decision. |
 
