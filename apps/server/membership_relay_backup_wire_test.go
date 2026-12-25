@@ -23,6 +23,50 @@ import (
 	"time"
 )
 
+type blockedCheckpointDeadline struct {
+	net.Conn
+	started chan struct{}
+	release chan struct{}
+}
+
+func (stream *blockedCheckpointDeadline) SetDeadline(time.Time) error {
+	close(stream.started)
+	<-stream.release
+	return nil
+}
+
+func TestRelayCheckpointCancellationJoinsDeadlineWriterBeforeReuse(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	stream := &blockedCheckpointDeadline{started: make(chan struct{}), release: make(chan struct{})}
+	released := false
+	defer func() {
+		if !released {
+			close(stream.release)
+		}
+	}()
+	stop := armRelayCheckpointCancelDeadline(ctx, stream)
+	cancel()
+	select {
+	case <-stream.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled checkpoint did not start its deadline write")
+	}
+	done := make(chan struct{})
+	go func() { stop(); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("checkpoint stream can be reused before its prior deadline write finishes")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(stream.release)
+	released = true
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("checkpoint cleanup did not join the completed deadline write")
+	}
+}
+
 func openTestCheckpointWire(t *testing.T, mailbox relayDeviceMailbox, staging *os.Root, expected relaySQLiteCheckpointRequest,
 	requirePaused func(relayHostBinding) error) (net.Conn, <-chan error) {
 	t.Helper()

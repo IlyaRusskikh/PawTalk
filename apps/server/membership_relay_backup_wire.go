@@ -184,6 +184,21 @@ func writeRelayCheckpointFrame(stream io.Writer, body []byte, limit uint32) erro
 	return nil
 }
 
+// Wait for a cancellation deadline write before a managed stream can be reused.
+// Stopping an AfterFunc does not wait when its callback has already started.
+func armRelayCheckpointCancelDeadline(ctx context.Context, stream relayCheckpointDuplex) func() {
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		_ = stream.SetDeadline(time.Now())
+	})
+	return func() {
+		if !stop() {
+			<-done
+		}
+	}
+}
+
 // Serve one exchange on the private channel already pinned and owned by the
 // supervisor. There is no listener or retry here. A staged receipt attests the
 // copied bytes. Final mode also verifies release before resuming any writer.
@@ -213,8 +228,7 @@ func serveRelayCheckpointCapture(ctx context.Context, stream relayCheckpointDupl
 	if ctx.Err() != nil || stream.SetDeadline(deadline) != nil {
 		return errRelayCheckpointWireDenied
 	}
-	stop := context.AfterFunc(ctx, func() { _ = stream.SetDeadline(time.Now()) })
-	defer stop()
+	defer armRelayCheckpointCancelDeadline(ctx, stream)()
 	nonce, err := randomHex(32)
 	if err != nil {
 		return err
@@ -277,8 +291,7 @@ func serveRelayCheckpointCapture(ctx context.Context, stream relayCheckpointDupl
 				if err := stream.SetDeadline(captureDeadline); err != nil {
 					return err
 				}
-				stopCapture := context.AfterFunc(capture, func() { _ = stream.SetDeadline(time.Now()) })
-				defer stopCapture()
+				defer armRelayCheckpointCancelDeadline(capture, stream)()
 				requirePause := func() error {
 					return requireCurrent()
 				}
