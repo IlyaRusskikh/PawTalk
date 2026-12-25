@@ -1,6 +1,13 @@
 # Friends and DM Relay: implementation status
 
-Updated: 24 December 2026. Working branch `rename-me-before-pr`; the installed Manager → Go Relay → two Client scenario has passed through attachment download, protected reopen and new delivery after forcibly ending both Client processes. Relay failure/restore and ordinary installer activation are the next blocks. This is a short handoff pointer. Requirements come from `plans/friends-dm/PAWTALK-DM-SPEC.md`, owner decisions, and the current branch source. The detailed local ledger is `plans/friends-dm/execution-now.ru.md` (`plans/` is excluded from Git). The [requirements table](friends-dm-requirements.tsv) has stale status fields and is not yet a completion counter.
+Updated: 25 December 2026. Working branch `rename-me-before-pr`. This is a handoff pointer. Requirements come from `plans/friends-dm/PAWTALK-DM-SPEC.md`, owner decisions, and the current branch source. The detailed local ledger is `plans/friends-dm/execution-now.ru.md` (`plans/` is excluded from Git). The [requirements table](friends-dm-requirements.tsv) has stale status fields and is not yet a completion counter.
+
+| Block | Current state |
+| --- | --- |
+| Core DM on installed components | Friendship, text, device receipt, attachment, protected reopen, and new delivery after Client termination passed. Repeated Server/Relay restart remains open: one run stopped after recovery, another earlier at operator access. |
+| Ordinary Windows installer | Friends is still enabled only in an unpublished QA build. Windows 2025 passed; installed source-built Signal on Windows 2022 stopped while publishing text. Checks of the adjusted isolated fixture are running in [Client CI 51693307330](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51693307330) and [Manager CI 51693295917](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51693295917); neither result is claimed as a pass yet. |
+| Additional scenarios | Stock own-device sync, polls and checklists, previews, typing, and Windows Hello still need separate activation and acceptance. Remote request withdrawal remains disabled by owner decision pending a privacy solution. |
+| Final acceptance | Failure recovery, external-network operation, full UX review, and independent security review remain. Release is outside the current stage by owner decision. |
 
 ## Verified
 
