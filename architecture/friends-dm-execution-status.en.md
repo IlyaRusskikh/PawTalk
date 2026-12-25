@@ -4,10 +4,19 @@ Updated: 25 December 2026. Working branch `rename-me-before-pr`. This is a hando
 
 | Block | Current state |
 | --- | --- |
-| Core DM on installed components | Friendship, text, device receipt, attachment, protected reopen, and new delivery after Client termination passed. Repeated Server/Relay restart remains open. [Manager CI 51693295917](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51693295917) stopped earlier: Relay accepted a friend request, but the installed recipient did not display it. A diagnostic rerun is in [Manager CI 51697157654](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51697157654). |
-| Ordinary Windows installer | Friends is still enabled only in an unpublished QA build. Windows 2025 passed; installed source-built Signal on Windows 2022 stopped while publishing text. The adjusted isolated fixture is being checked in [Client CI 51693307330](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51693307330); no pass is claimed yet. |
-| Additional scenarios | Stock own-device sync, polls and checklists, previews, typing, and Windows Hello still need separate activation and acceptance. Remote request withdrawal remains disabled by owner decision pending a privacy solution. |
+| Core DM on installed components | [Manager CI 51714806864](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51714806864) at `e0f221b5` passed: Manager → Go Relay → two installed Friends Clients, friendship, E2EE text, device receipt, encrypted attachment, history, delivery after Client and Server restarts, Host F refresh, and operator assignment. The cause of an earlier intermittent response-publication failure remains unproven. |
+| Ordinary Windows installer | [Client CI 51711985304](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51711985304) passed source-built Signal, SQLCipher/OpenSSL, installed QA Client, and packaging of qualified but dormant native assets in the ordinary installer. Stock Friends activation, update/downgrade, and external-network operation remain unqualified. |
+| Additional scenarios | Addressed v5 preview before original download is implemented and passed a separate native scenario; own-device preview transfer remains open. Stock own-device sync, polls/checklists, typing, and Windows Hello still need separate activation and acceptance. Remote request withdrawal remains disabled by owner decision pending a privacy solution. |
 | Final acceptance | Failure recovery, external-network operation, full UX review, and independent security review remain. Release is outside the current stage by owner decision. |
+
+## Current queue
+
+1. Move the ordinary Windows installer from packaged but dormant Friends components to qualified stock activation. Verify the installed ordinary Client, update and downgrade, exact native receipts, and Community regressions; a passing QA profile does not establish these results.
+2. Finish the approved own-device scenarios with separate consent and freshness for shared unpin, polls/checklists, and preview transfer. Positive sync remains disabled until completeness of friendship-closure authors can be proved; the choice of completeness authority still needs an owner decision in this chat.
+3. Qualify the separate live typing and Windows Hello prerequisites, then verify both in the installed Client. Do not bypass their cryptographic or platform gates.
+4. Verify an external route, power-loss recovery, full UX, and independent security on the final tree. Group hosted CI after related local blocks; PR, merge, and release remain separate owner decisions.
+
+The summary and queue above describe the current candidate. The chronology below preserves earlier candidates' results and is not the task queue; the detailed local ledger is `plans/friends-dm/execution-now.ru.md`.
 
 ## Verified
 
