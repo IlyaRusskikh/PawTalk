@@ -560,6 +560,14 @@ function projectPage(page, includeReceivedAt = false, outgoingMode = false, canR
     if (item.attachment !== undefined) {
       projection.attachment = projectHistoryAttachment(item.attachment);
       if (projection.text !== projection.attachment.name) throw new Error('Invalid Friends attachment text');
+      if (item.attachmentPreviewOnly === true) {
+        if (item.historyImported !== true || item.attachmentThumbnailAvailable !== true ||
+            !['image', 'video'].includes(projection.attachment.kind)) throw new Error('Invalid imported Friends preview state');
+        projection.attachmentPreviewOnly = true;
+      }
+      if (item.historyImported === true && item.attachmentThumbnailAvailable === true) {
+        projection.attachmentThumbnailAvailable = true;
+      }
       if (item.historyImported === true && item.attachmentGroup !== undefined &&
           (projection.attachment.kind === 'image' || projection.attachment.kind === 'video')) {
         projection.attachmentGroup = projectArchivedFriendsGallery(item.attachmentGroup);
@@ -1456,6 +1464,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (!record) {
         const archived = await tx.readImportedFriendsHistoryAttachment?.({ profileId, peerId, messageId, direction: direction ?? 'incoming' });
         if (archived) record = { manifest: archived.manifest, archivedSealed: archived.sealed };
+      }
+      if (!record && thumbnail) {
+        const archivedPreview = await tx.readImportedFriendsHistoryPreview?.({ profileId, peerId, messageId,
+          direction: direction ?? 'incoming' });
+        if (archivedPreview) record = { preview: archivedPreview.preview };
       }
       const confirmed = await readIdentity();
       if (!requireCurrent() || confirmed?.profileId !== profileId) throw new AttachmentActionStopped('locked');
@@ -3725,7 +3738,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   async function readHistoryAttachmentPresentation(tx, { profileId, peerId, deviceId }, row) {
-    if (row.attachmentGroup) return { group: row.attachmentGroup };
+    if (row.attachmentGroup || row.attachmentThumbnailAvailable === true) {
+      return { group: row.attachmentGroup, hasThumbnail: row.attachmentThumbnailAvailable === true };
+    }
     if (typeof tx.getState !== 'function' || (row.attachment?.kind !== 'image' && row.attachment?.kind !== 'video')) return {};
     const selection = { profileId, peerId, messageId: row.messageId, deviceId };
     const incoming = row.direction !== 'outgoing' && typeof tx.readIncomingFileLocator === 'function'

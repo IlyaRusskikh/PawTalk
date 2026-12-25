@@ -43,7 +43,9 @@ async function readPublications(tx) {
 }
 
 async function verifyAdvertisement(tx, { api, lease, scope, proof, nowMs }) {
-  if (!proof || proof.expiresAtMs > lease.expiresAtMs) return null;
+  // A newly acquired lease can end earlier than the signed publication.
+  // The exact route/revision key and the caller's current lease still gate use.
+  if (!proof || nowMs >= lease.expiresAtMs) return null;
   const signalPublicKey = await readDMLocalSignalPublicKey(api, tx, { profileId: scope.localProfileId, deviceId: scope.localDeviceId });
   return verifyFriendsFilePreviewAdvertisement({ proof, device: lease.localPreviewDevice, peerProfileId: scope.localProfileId,
     signalPublicKey, relayId: scope.relayId, generationId: scope.generationId, nowMs,
@@ -81,7 +83,8 @@ async function publishFriendsFilePreview({ api, lease, storage, signal, requireC
   const identity = await lease.issueSignalIdentityProof(issue);
   const proof = await lease.issueFilePreviewCapability({ ...issue,
     previewBinding: { consentDigest: scope.consentDigest, routeRevision: scope.routeRevision, supported } });
-  if (!current() || !proof || proof.supported !== supported || identity?.profileId !== scope.localProfileId ||
+  if (!current() || !proof || proof.expiresAtMs > lease.expiresAtMs || proof.supported !== supported ||
+      identity?.profileId !== scope.localProfileId ||
       identity.deviceId !== scope.localDeviceId || identity.rosterHead !== proof.rosterHead ||
       identity.signalPublicKey !== proof.signalPublicKey) return null;
 

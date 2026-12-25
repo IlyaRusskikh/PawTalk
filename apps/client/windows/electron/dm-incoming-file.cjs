@@ -167,6 +167,9 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
       const { manifest, group, preview, original } = qualified
         ? readQualifiedDMFilePreviewCandidate(address, plaintext, scope, await canPreview(tx))
         : readDMFileEnvelopeCandidate(address, plaintext, scope);
+      if (process.env.PAWTALK_FRIENDS_STOCK_QA === 'qualified-native-candidate') {
+        console.error(`FRIENDS_STOCK_QA_PREVIEW received_v5=${Boolean(qualified)} retained=${Boolean(preview)}`);
+      }
       let record;
       try {
         const membership = { address, group, messageId: manifest.file.messageId, manifestDigest: manifestDigest(manifest) };

@@ -194,7 +194,7 @@ function galleryDeliveryNotice(items: readonly HistoryItem[]) {
 
 function canPreviewAttachment(item: HistoryItem | undefined) {
   const file = item?.attachment;
-  if (!file || item.attachmentDownload !== undefined || !Number.isSafeInteger(file.bytes) || file.bytes <= 0) return false;
+  if (!file || item.attachmentPreviewOnly || item.attachmentDownload !== undefined || !Number.isSafeInteger(file.bytes) || file.bytes <= 0) return false;
   if (isFriendsGIFFile(file.kind, file.mediaType, file.name)) return file.bytes <= maxLocalFriendsGIFBytes;
   return file.kind !== 'voice' && file.kind !== 'video' && file.bytes <= previewImageLimit &&
     (previewImageTypes.has(file.mediaType) || /\.(?:png|jpe?g|webp)$/i.test(file.name));
@@ -202,7 +202,7 @@ function canPreviewAttachment(item: HistoryItem | undefined) {
 
 function videoAttachmentType(item: HistoryItem | undefined): FriendsVideoMediaType | undefined {
   const file = item?.attachment;
-  if (!file || file.kind !== 'video' || item.attachmentDownload !== undefined ||
+  if (!file || item.attachmentPreviewOnly || file.kind !== 'video' || item.attachmentDownload !== undefined ||
       !Number.isSafeInteger(file.bytes) || file.bytes < 1 || file.bytes > previewVideoLimit) return;
   if (file.mediaType === 'video/mp4' && /\.mp4$/i.test(file.name)) return 'video/mp4';
   if (file.mediaType === 'video/webm' && /\.webm$/i.test(file.name)) return 'video/webm';
@@ -313,7 +313,7 @@ function attachmentAvailability(item: HistoryItem | undefined, time: number) {
 function thumbnailKey(peerId: string, item: HistoryItem) {
   const file = item.attachment;
   if (!file || !Number.isSafeInteger(file.bytes) || file.bytes < 1) return null;
-  const attachedThumbnail = item.direction !== 'outgoing' && item.attachmentThumbnailAvailable === true &&
+  const attachedThumbnail = item.attachmentThumbnailAvailable === true &&
     (file.kind === 'image' || file.kind === 'video');
   if (!attachedThumbnail && (item.attachmentDownload !== undefined || file.bytes > thumbnailSourceLimit ||
       !videoAttachmentType(item) && (file.kind !== 'image' || !previewImageTypes.has(file.mediaType)))) return null;
@@ -2789,7 +2789,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               const key = historyKey(item);
               const rowId = `${id}-${key}`;
               const downloadStatus = attachmentAvailability(item, attachmentTime);
-              const canSaveAttachment = !!(item.direction !== 'outgoing' && item.attachment && item.attachmentDownload === undefined &&
+              const canSaveAttachment = !!(item.direction !== 'outgoing' && item.attachment && !item.attachmentPreviewOnly && item.attachmentDownload === undefined &&
                 saveAttachment && view.status === 'ready');
               const canPreview = previewAttachment && view.status === 'ready' && canPreviewAttachment(item);
               const canViewVideo = previewAttachment && view.status === 'ready' && videoAttachmentType(item);
@@ -2854,6 +2854,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                   disabled={writingConversation || searching}
                   loadPreview={() => loadCurrentVoice(view.peerId, { messageId: item.messageId, direction: item.direction ?? 'incoming' }, voiceType)}/>}
                 {thumbnail && <FriendsAttachmentThumbnail thumbnail={thumbnail} bindImage={bindThumbnail}/>}
+                {item.attachmentPreviewOnly && <p role="status">{t('Только миниатюра')}</p>}
                 {(canDownload || canRecoverAttachment || canSaveAttachment || canPreview || canViewVideo) && <div className="friends-attachment-actions">
                   {(canViewVideo || canPreview && galleryMediaKind(item) === 'image') &&
                     <Button type="button" aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}

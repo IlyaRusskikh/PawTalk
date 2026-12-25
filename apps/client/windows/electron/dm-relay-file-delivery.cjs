@@ -153,6 +153,9 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
         }
         if (staged?.status !== 'staged' && staged?.status !== 'already-staged') throw new FileSendUnavailable();
         packet = checkPacket(await withCurrent(() => storage.transaction(readPacket)), manifest, objectId);
+        if (process.env.PAWTALK_FRIENDS_STOCK_QA === 'qualified-native-candidate') {
+          console.error(`FRIENDS_STOCK_QA_PREVIEW staged=${packet.preview === true} negotiated=${Boolean(preview)}`);
+        }
         if (packet.descriptor.reference.routeRevision !== routeRevision) throw new FileSendUnavailable();
       }
       const { objectId, routeRevision } = packet.descriptor.reference;

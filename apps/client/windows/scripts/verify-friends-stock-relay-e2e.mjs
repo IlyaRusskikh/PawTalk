@@ -936,10 +936,17 @@ try {
     // The source-qualified stock profile and this disposable Relay both opt in
     // to addressed v5 previews. Verify the pending JPEG before any original
     // download request is made by this Client.
-    const pendingPreview = await eventually(() => receiver.call('openFriendsConversation', sender.identity.profileId), page =>
-      page?.status === 'ready' && page.items?.some(item => item.messageId === attachmentMessage.messageId &&
-        item.attachmentThumbnailAvailable === true),
-    'installed addressed preview before original download', 30_000);
+    let pendingPreview;
+    try {
+      pendingPreview = await eventually(() => receiver.call('openFriendsConversation', sender.identity.profileId), page =>
+        page?.status === 'ready' && page.items?.some(item => item.messageId === attachmentMessage.messageId &&
+          item.attachmentThumbnailAvailable === true),
+      'installed addressed preview before original download', 30_000);
+    } catch (error) {
+      const markers = [sender.stderr, receiver.stderr].map(value =>
+        value.match(/FRIENDS_STOCK_QA_PREVIEW [^\r\n]*/gu)?.slice(-4) ?? []);
+      throw new Error(`${error.message}; preview stages: ${JSON.stringify(markers)}`, { cause: error });
+    }
     assert.ok(pendingPreview.items.some(item => item.messageId === attachmentMessage.messageId &&
       item.attachmentThumbnailAvailable === true));
     await receiver.focus('installed pending attachment thumbnail');

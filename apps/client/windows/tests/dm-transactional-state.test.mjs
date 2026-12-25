@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,8 +8,15 @@ import test from 'node:test';
 import storage from '../electron/dm-transactional-state.cjs';
 import delivery from '../electron/dm-message-delivery.cjs';
 import preferences from '../electron/friends-read-receipt-preferences.cjs';
+import { jpeg } from './fixtures/dm-attachment-preview.mjs';
 
 const { DMTransactionalState, openDMTransactionalState } = storage;
+const require = createRequire(import.meta.url);
+const { buildFriendsFileManifest } = require('../electron/friends-file-manifest.cjs');
+const { createOwnPreviewTransfer } = require('../electron/friends-own-preview-transfer.cjs');
+const { sealFriendsFile } = require('../electron/friends-file-crypto.cjs');
+const { friendsFileAAD } = require('../electron/friends-file-manifest.cjs');
+const { dmFileManifestDigest, dmFileCaptionDigest } = require('../electron/dm-file-envelope.cjs');
 const { receiveDMText, acceptDMReceipt, encodeDMText, encodeDMReceipt } = delivery;
 const hex = value => value.repeat(64);
 const address = { envelopeId: hex('1'), senderProfileId: hex('2'), senderDeviceId: hex('3'),
@@ -50,6 +57,109 @@ function memoryConnection() {
     async close() { this.calls.push('close'); },
   };
 }
+
+test('own-device preview import is atomic, idempotent and carries no original download authority', async () => {
+  const owner = hex('4');
+  const peerId = hex('2');
+  const messageId = hex('a');
+  const episodeId = hex('b');
+  const db = { ...memoryConnection(), listInbox: async () => [], listConversationTimeline: async () => [] };
+  const store = new DMTransactionalState(db, owner);
+  const manifest = buildFriendsFileManifest({ fileId: hex('c'), messageId, originProfileId: peerId,
+    originDeviceId: hex('d'), originAuthorization: hex('e'), peerProfileId: owner,
+    plaintextBytes: 1234, kind: 'image', mediaType: 'image/jpeg', originalName: 'photo.jpg' },
+  { plaintextBytes: 1234, ciphertextBytes: 1250, key: Buffer.alloc(32, 8), nonce: Buffer.alloc(12, 9),
+    blobDigest: Buffer.alloc(32, 10) });
+  const transfer = createOwnPreviewTransfer({ profileId: owner, peerId, episodeId, direction: 'incoming', messageId,
+    manifest, sourcePacketDigest: hex('f'), timeMs: 2000,
+    preview: { mediaType: 'image/jpeg', width: 8, height: 6, byteLength: jpeg.length,
+      digest: digest(jpeg), originalEnvelopeDigest: hex('1'), bytes: jpeg.toString('base64') } });
+  const scope = { profileId: owner, peerId, direction: 'incoming', messageId, episodeId };
+  let allowed = false;
+  await assert.rejects(store.transaction(tx => tx.importFriendsHistoryPreview({ ...scope, transfer,
+    requireCurrent: () => allowed })), /Expired Friends preview authorization/);
+  assert.equal(db.records.size, 0);
+  allowed = true;
+  await assert.rejects(store.transaction(tx => tx.importFriendsHistoryPreview({ ...scope, transfer,
+    requireCurrent: () => allowed }), () => { throw new Error('friendship revoked before commit'); }),
+  /friendship revoked before commit/);
+  assert.equal(db.records.size, 0, 'a late revocation rolls back the card and its index');
+  assert.equal(await store.transaction(tx => tx.importFriendsHistoryPreview({ ...scope, transfer,
+    requireCurrent: () => allowed })), true);
+  assert.equal(await store.transaction(tx => tx.importFriendsHistoryPreview({ ...scope, transfer,
+    requireCurrent: () => allowed })), false);
+  const imported = await store.transaction(tx => tx.readImportedFriendsHistoryPreview(scope));
+  assert.deepEqual(imported, transfer);
+  const timeline = await store.transaction(tx => tx.readConversationTimeline({ profileId: owner, peerId,
+    cursor: null, limit: 10, nowMs: 2000 }));
+  assert.equal(timeline.items.length, 1);
+  assert.equal(timeline.items[0].attachmentPreviewOnly, true);
+  assert.equal(timeline.items[0].attachmentThumbnailAvailable, true);
+  assert.equal(await store.transaction(tx => tx.readImportedFriendsHistoryAttachment(scope)), null);
+  assert.equal([...db.records.keys()].some(key => /unread|notification|file-download|receipt/.test(key)), false);
+  await store.transaction(tx => tx.removeIncomingHistory({ profileId: owner, peerId, messageId }));
+  assert.equal(await store.transaction(tx => tx.readImportedFriendsHistoryPreview(scope)), null);
+  assert.equal(await store.transaction(tx => tx.importFriendsHistoryPreview({ ...scope, transfer,
+    requireCurrent: () => true })), false, 'a deleted card must not return');
+});
+
+test('a later verified original upgrades one imported preview card without duplicating history', async t => {
+  const owner = hex('4'), peerId = hex('2'), messageId = hex('a'), episodeId = hex('b');
+  const directory = await mkdtemp(join(tmpdir(), 'pawtalk-preview-upgrade-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const source = join(directory, 'source'), sealedPath = join(directory, 'sealed');
+  await writeFile(source, jpeg);
+  const context = { fileId: hex('c'), messageId, originProfileId: peerId,
+    originDeviceId: hex('d'), originAuthorization: hex('e'), peerProfileId: owner,
+    plaintextBytes: jpeg.length, kind: 'image', mediaType: 'image/jpeg', originalName: 'photo.jpg' };
+  const input = await open(source, 'r'), output = await open(sealedPath, 'wx');
+  let manifest;
+  try {
+    const sealed = await sealFriendsFile(input, output, { plaintextBytes: jpeg.length, aad: friendsFileAAD(context) });
+    manifest = buildFriendsFileManifest(context, sealed);
+    sealed.key.fill(0);
+  } finally { await input.close(); await output.close(); }
+  const ciphertext = await readFile(sealedPath);
+  const secondId = hex('5');
+  const secondManifest = buildFriendsFileManifest({ ...context, fileId: hex('7'), messageId: secondId },
+    { plaintextBytes: jpeg.length, ciphertextBytes: jpeg.length + 16, key: Buffer.alloc(32, 8),
+      nonce: Buffer.alloc(12, 9), blobDigest: Buffer.alloc(32, 10) });
+  const group = { groupId: hex('3'), index: 0,
+    members: [{ messageId, manifestDigest: dmFileManifestDigest(manifest) },
+      { messageId: secondId, manifestDigest: dmFileManifestDigest(secondManifest) }], captionDigest: dmFileCaptionDigest() };
+  const transfer = createOwnPreviewTransfer({ profileId: owner, peerId, episodeId, direction: 'incoming', messageId,
+    manifest, sourcePacketDigest: hex('f'), timeMs: 2000, group,
+    preview: { mediaType: 'image/jpeg', width: 8, height: 6, byteLength: jpeg.length,
+      digest: digest(jpeg), originalEnvelopeDigest: hex('1'), bytes: jpeg.toString('base64') } });
+  const db = { ...memoryConnection(), listInbox: async () => [], listConversationTimeline: async () => [] };
+  const store = new DMTransactionalState(db, owner);
+  const scope = { profileId: owner, peerId, direction: 'incoming', messageId };
+  assert.equal(await store.transaction(tx => tx.importFriendsHistoryPreview({ ...scope, episodeId, transfer,
+    requireCurrent: () => true })), true);
+  const before = await store.transaction(tx => tx.readConversationTimeline({ profileId: owner, peerId,
+    cursor: null, limit: 10, nowMs: 2000 }));
+  assert.equal(before.items[0].attachmentPreviewOnly, true);
+  assert.equal(await store.transaction(tx => tx.importFriendsHistoryAttachment({ ...scope, requireCurrent: () => true,
+    attachment: { row: transfer.row, manifest, sealed: ciphertext.toString('base64url'), group } })), true);
+  const after = await store.transaction(tx => tx.readConversationTimeline({ profileId: owner, peerId,
+    cursor: null, limit: 10, nowMs: 2000 }));
+  assert.equal(after.items.length, 1);
+  assert.equal(after.items[0].attachmentPreviewOnly, undefined);
+  assert.equal(after.items[0].attachmentThumbnailAvailable, true);
+  assert.equal((await store.transaction(tx => tx.readImportedFriendsHistoryAttachment(scope))).manifest.file.messageId, messageId);
+  assert.equal(await store.transaction(tx => tx.importFriendsHistoryAttachment({ ...scope, requireCurrent: () => true,
+    attachment: { row: transfer.row, manifest, sealed: ciphertext.toString('base64url'), group } })), false);
+  const secondTransfer = createOwnPreviewTransfer({ profileId: owner, peerId, episodeId, direction: 'incoming',
+    messageId: secondId, manifest: secondManifest, sourcePacketDigest: hex('f'), timeMs: 2001,
+    group: { ...group, index: 1 }, preview: transfer.preview });
+  const secondScope = { ...scope, messageId: secondId };
+  await assert.rejects(store.transaction(tx => tx.importFriendsHistoryPreview({ ...secondScope, episodeId,
+    transfer: { ...secondTransfer, group: { ...secondTransfer.group, groupId: hex('8') } },
+    requireCurrent: () => true })), /group binding mismatch/);
+  assert.equal(await store.transaction(tx => tx.importFriendsHistoryPreview({ ...secondScope, episodeId,
+    transfer: secondTransfer, requireCurrent: () => true })), true);
+  ciphertext.fill(0);
+});
 
 test('receive and confirm keep ratchet writes and durable delivery facts in one transaction', async () => {
   const db = memoryConnection();

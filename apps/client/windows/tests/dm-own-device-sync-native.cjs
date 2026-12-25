@@ -62,7 +62,8 @@ const { fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
 const { encodeDMFileEnvelope, dmFileManifestDigest, dmFileCaptionDigest } = require('../electron/dm-file-envelope.cjs');
 const { encodeDMFilePreviewEnvelope, decodeDMFilePreviewEnvelope } = require('../electron/dm-file-preview-envelope.cjs');
 const { stageDMIncomingFileGroup, verifyDMIncomingFileGroup } = require('../electron/dm-incoming-file-group.cjs');
-const { projectFriendsGalleryDescriptor } = require('../electron/friends-history-attachment-transfer.cjs');
+const { projectFriendsGalleryDescriptor, captureArchivedFriendsAttachment } = require('../electron/friends-history-attachment-transfer.cjs');
+const { createOwnPreviewTransfer } = require('../electron/friends-own-preview-transfer.cjs');
 const { projectFileManifest } = require('../electron/dm-history-attachment.cjs');
 const { sealFriendsFile } = require('../electron/friends-file-crypto.cjs');
 const { friendsFileAAD, buildFriendsFileManifest } = require('../electron/friends-file-manifest.cjs');
@@ -2389,11 +2390,24 @@ async function exercise() {
       }));
       await assert.rejects(rejectPreviewOnly(), /Invalid protected Friends attachment archive/);
       assert.equal(await replica.storage.transaction(tx => tx.readImportedFriendsHistoryAttachment(fileQuery)), null);
+      const sourceArchive = await writer.storage.transaction(tx => captureArchivedFriendsAttachment(tx,
+        fileQuery, media, clock(), () => active));
+      assert.equal(sourceArchive.status, 'captured');
+      const previewEpisode = id();
+      const transfer = createOwnPreviewTransfer({ ...fileQuery, episodeId: previewEpisode,
+        manifest: fileManifest, preview, sourcePacketDigest: sha(previewEnvelope),
+        group, timeMs: sourceArchive.attachment.row.timeMs,
+        ...(sourceArchive.attachment.row.replyTo && { replyTo: sourceArchive.attachment.row.replyTo }) });
+      assert.equal(await replica.storage.transaction(tx => tx.importFriendsHistoryPreview({ ...fileQuery,
+        episodeId: previewEpisode, transfer, requireCurrent: () => active })), true);
+      assert.deepEqual(await replica.storage.transaction(tx => tx.readImportedFriendsHistoryPreview(fileQuery)), transfer);
+      assert.equal(await replica.storage.transaction(tx => tx.readImportedFriendsHistoryAttachment(fileQuery)), null);
       await replica.storage.close();
       replica.storage = replica.open('open');
       await assert.rejects(rejectPreviewOnly(), /Invalid protected Friends attachment archive/);
+      assert.deepEqual(await replica.storage.transaction(tx => tx.readImportedFriendsHistoryPreview(fileQuery)), transfer);
       assert.equal(await replica.storage.transaction(tx => tx.readImportedFriendsHistoryAttachment(fileQuery)), null);
-      console.log('PASS authenticated v5 preview-only archive is refused before and after SQLCipher reopen; wrong device and generation denied');
+      console.log('PASS verified v5 JPEG imports alone into SQLCipher and survives reopen; full-archive API still refuses preview-only bytes');
     }
     const corruptedAttachment = await readFile(fixtureSealed);
     corruptedAttachment[0] ^= 1;

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test from 'node:test';
+import { jpeg } from './fixtures/dm-attachment-preview.mjs';
 import acceptedConsent from '../electron/friends-accepted-consent.cjs';
 import consentRevocations from '../electron/friends-consent-revocations.cjs';
 import firstContactIntents from '../electron/friends-first-contact-intent.cjs';
@@ -1809,6 +1810,34 @@ test('automatic thumbnails yield to manual preview and stay in the current frien
   await setup.setFriend(contact, null, true);
   assert.deepEqual(await service.previewAttachment(automatic, () => true), { status: 'none' });
   assert.equal(thumbnail.mock.callCount(), 2);
+});
+
+test('imported preview-only card serves its verified JPEG without reading the original', async t => {
+  const setup = conversationFixture(t, undefined, undefined, {
+    async readImportedFriendsHistoryPreview() {
+      return { preview: { mediaType: 'image/jpeg', width: 8, height: 6, byteLength: jpeg.length,
+        digest: createHash('sha256').update(jpeg).digest('hex'), originalEnvelopeDigest: id('a'),
+        bytes: jpeg.toString('base64') } };
+    },
+  });
+  const contact = setup.peer();
+  await setup.setFriend(contact, 40);
+  let originalReads = 0;
+  const service = setup.start(undefined, {
+    directory: () => 'protected media',
+    async read() { originalReads++; return null; },
+    async thumbnail() { assert.fail('an imported JPEG must not download or decode the original'); },
+    async preview() { assert.fail('an imported JPEG must not preview the original'); },
+  });
+  assert.equal((await service.conversation({ peerId: contact.id })).status, 'ready');
+  const result = await service.previewAttachment({ peerId: contact.id, messageId, thumbnail: true }, () => true);
+  assert.equal(result.status, 'ready');
+  assert.equal(result.mediaType, 'image/jpeg');
+  assert.deepEqual(Buffer.from(result.bytes), jpeg);
+  assert.equal(originalReads, 2, 'both guarded reads may observe absence without fetching bytes');
+  await setup.setFriend(contact, null, true);
+  assert.deepEqual(await service.previewAttachment({ peerId: contact.id, messageId, thumbnail: true }, () => true),
+    { status: 'none' });
 });
 
 test('switching conversations aborts automatic decoding and discards a late poster', async t => {

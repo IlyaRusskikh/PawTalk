@@ -422,6 +422,9 @@ async function openRoute(api, relay, name, sender, recipients) {
           readLocalFriendsFilePreviewAdvertisement(tx, { api, lease: selected, nowMs: clock() }));
         const activeLease = lease(true);
         assert.equal((await readLocal(activeLease)).supported, true);
+        const shorterCurrentLease = { ...activeLease, expiresAtMs: previewProof.expiresAtMs - 1 };
+        assert.equal((await readLocal(shorterCurrentLease)).supported, true,
+          'a fresh route lease must still recognize the exact signed publication while both are current');
         const otherRevision = { ...activeLease, routeBinding: { ...activeLease.routeBinding, receiveRevision: receiveRoute.receiveRevision + 1 } };
         assert.equal(await readLocal(otherRevision), null);
         withdraw = async () => {
