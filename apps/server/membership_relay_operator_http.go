@@ -89,6 +89,7 @@ func (handler *protectedRelayOperatorHTTP) ServeHTTP(w http.ResponseWriter, r *h
 		return
 	}
 	if !relayMailboxTLSRequest(r) || !r.TLS.HandshakeComplete || !directRelayEnrollmentHeaders(r.Header) {
+		handler.gate.noteOperatorDenial(8)
 		memberFail(w, memberError(http.StatusForbidden, "RELAY_OPERATOR_DENIED"))
 		return
 	}
@@ -141,10 +142,18 @@ func (handler *protectedRelayOperatorHTTP) ServeHTTP(w http.ResponseWriter, r *h
 	case relayOperatorLifetimePath, relayOperatorLifetimeSetPath:
 		required = relayOperatorLifetimeScopes
 	}
+	entered, granted := false, false
 	if err := handler.gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		entered = true
 		_, _, err := handler.gate.RequireRelayOperator(ctx, tx, memberBearer(r), required)
+		granted = err == nil
 		return err
 	}); err != nil {
+		if !entered {
+			handler.gate.noteOperatorDenial(9)
+		} else if granted {
+			handler.gate.noteOperatorDenial(10)
+		}
 		memberFail(w, memberError(http.StatusForbidden, "RELAY_OPERATOR_DENIED"))
 		return
 	}

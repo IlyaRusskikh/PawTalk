@@ -15,7 +15,7 @@ import (
 var errRelayOperatorDenied = errors.New("Relay operator authority unavailable")
 
 type relayOperatorDenialLimiter struct {
-	at [8]atomic.Int64
+	at [11]atomic.Int64
 }
 
 // The HTTP response remains uniform. The host log records only a bounded
