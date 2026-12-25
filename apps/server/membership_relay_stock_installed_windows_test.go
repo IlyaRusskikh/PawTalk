@@ -16,6 +16,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -136,6 +138,7 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 		friendRequests: &relayFriendRequestPolicy{limits: limits, maxTTL: 2 * time.Minute, resolutions: true,
 			issuance: &relaypolicy.FriendCodeLimits{MaxStoredCodes: 8, MaxUsesPerCode: 1, MaxLifetime: 10 * time.Minute}},
 		directConsent: &relayDirectConsentHTTPPolicy{maxOffers: 8, signalIdentity: true, fileGalleryCapability: true,
+			filePreviewCapability: true,
 			limits: relayDirectConsentLimits{
 				// This installed E2E tests the initial route and encrypted file handoff,
 				// not lease renewal. Keep this isolated fixture's explicit consent
@@ -144,11 +147,32 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 				maxPairs: 8, challengeTTL: 15 * time.Second, maxLease: 15 * time.Minute, policy: strings.Repeat("a", 64)}},
 	}
 	prepareNativeCombinedFirstContactBroker(t, ctx, &mailbox)
-	if !mailbox.fileGalleryCapabilityHTTPEnabled() || !mailbox.attachmentStorageReady() {
-		t.Fatal("installed QA Relay lacks its required encrypted attachment gallery")
+	if !mailbox.fileGalleryCapabilityHTTPEnabled() || !mailbox.filePreviewCapabilityHTTPEnabled() || !mailbox.attachmentStorageReady() {
+		t.Fatal("installed QA Relay lacks its required encrypted attachment gallery and addressed preview")
 	}
-	server := httptest.NewUnstartedServer(protectedStandaloneHTTPHandler(community, config{}, nil,
-		newRelayMailboxHTTPHandler(mailbox, 8).(*relayMailboxHTTPHandler)))
+	var originalFetches atomic.Int64
+	protected := protectedStandaloneHTTPHandler(community, config{}, nil,
+		newRelayMailboxHTTPHandler(mailbox, 8).(*relayMailboxHTTPHandler))
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Test-only observation of the exact mailbox request. Keep the bounded
+		// body intact for the real handler and leave streaming uploads untouched.
+		if r.URL.Path == relayMailboxHTTPPath && r.ContentLength > 0 && r.ContentLength <= relayMailboxRequestLimit {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, "fixture read failed", http.StatusInternalServerError)
+				return
+			}
+			_ = r.Body.Close()
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			var request struct {
+				Op string `json:"op"`
+			}
+			if json.Unmarshal(body, &request) == nil && request.Op == "fetchAttachment" {
+				originalFetches.Add(1)
+			}
+		}
+		protected.ServeHTTP(w, r)
+	}))
 	_ = server.Listener.Close()
 	server.Listener = listener
 	certificate := stockInstalledRelayCertificate(t)
@@ -171,6 +195,9 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 			table = "relay_friend_request_publications"
 		case "/resolution":
 			table = "relay_friend_resolutions"
+		case "/original-count":
+			_, _ = w.Write([]byte(strconv.FormatInt(originalFetches.Load(), 10)))
+			return
 		case "/ack-count":
 			sender := r.URL.Query().Get("sender")
 			if len(sender) != 64 {

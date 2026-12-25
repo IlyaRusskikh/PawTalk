@@ -78,6 +78,15 @@ async function readRelayAckCount(senderProfileId) {
   return count;
 }
 
+async function readOriginalFetchCount() {
+  if (managed) return null;
+  const response = await fetch(new URL('/original-count', publicationProbe), { signal: AbortSignal.timeout(1500) });
+  if (!response.ok) throw new Error(`Relay original-fetch probe returned ${response.status}`);
+  const count = Number(await response.text());
+  if (!Number.isSafeInteger(count) || count < 0) throw new Error('Invalid Relay original-fetch count');
+  return count;
+}
+
 function approveModal(pid) {
   const command = `
 $ErrorActionPreference = 'Stop'
@@ -908,6 +917,32 @@ try {
     page?.status === 'ready' && page.items?.some(item => item.messageId === attachmentMessage.messageId &&
       item.attachment?.name === attachmentName && item.attachment.mediaType === 'image/png'),
   'installed authenticated attachment notification', 90_000);
+  if (!managed) {
+    // The source-qualified stock profile and this disposable Relay both opt in
+    // to addressed v5 previews. Verify the pending JPEG before any original
+    // download request is made by this Client.
+    const pendingPreview = await eventually(() => receiver.call('openFriendsConversation', sender.identity.profileId), page =>
+      page?.status === 'ready' && page.items?.some(item => item.messageId === attachmentMessage.messageId &&
+        item.attachmentThumbnailAvailable === true),
+    'installed addressed preview before original download', 30_000);
+    assert.ok(pendingPreview.items.some(item => item.messageId === attachmentMessage.messageId &&
+      item.attachmentThumbnailAvailable === true));
+    await receiver.focus('installed pending attachment thumbnail');
+    const thumbnail = await receiver.evaluate(`(async () => {
+      const result = await window.desktop.previewFriendsAttachment({
+        peerId: ${JSON.stringify(sender.identity.profileId)}, messageId: ${JSON.stringify(attachmentMessage.messageId)},
+        thumbnail: true,
+      });
+      return result.status === 'ready'
+        ? { status: result.status, mediaType: result.mediaType, bytes: Array.from(new Uint8Array(result.bytes)) }
+        : { status: result.status };
+    })()`);
+    assert.equal(thumbnail.status, 'ready', `installed pending thumbnail: ${JSON.stringify(thumbnail)}`);
+    assert.equal(thumbnail.mediaType, 'image/jpeg');
+    assert.ok(thumbnail.bytes.length > 3 && thumbnail.bytes.length <= 12_288);
+    assert.deepEqual(thumbnail.bytes.slice(0, 3), [0xff, 0xd8, 0xff]);
+    assert.equal(await readOriginalFetchCount(), 0, 'pending thumbnail fetched the encrypted original');
+  }
   if (managed) {
     writeFileSync(path.join(input.barrierDir, 'attachment-received'), 'ready', { flag: 'wx' });
     await eventually(() => existsSync(path.join(input.barrierDir, 'continue-attachment-download')), Boolean,
@@ -943,6 +978,7 @@ try {
   }
   assert.equal(downloadedFile.mediaType, 'image/png');
   assert.deepEqual(downloadedFile.bytes, selectedFile.bytes, 'received attachment bytes differ from selected PNG');
+  if (!managed) assert.ok(await readOriginalFetchCount() > 0, 'explicit original download never reached Relay');
   await Promise.all(clients.map(client => client.close()));
   for (const client of clients) await client.start();
   const reopened = await sender.call('openFriendsConversation', receiver.identity.profileId);
@@ -1052,6 +1088,7 @@ try {
     profiles: clients.map(client => client.identity.profileId), relayId: input.relayId, syntheticPublicAlias: true,
     internetReachabilityQualified: false, messageId: sent.messageId, receiptQualified: true,
     attachmentQualified: true, attachmentReopenQualified: true,
+    pendingPreviewIPCQualified: !managed,
     renderedConversationUIQualified: true, postReopenDeliveryQualified: true,
     managedRelayRestartQualified: managed, managedRelayQualified: managed }));
 } finally {

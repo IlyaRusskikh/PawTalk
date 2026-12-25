@@ -93,6 +93,15 @@ test('a version 3 candidate exposes gallery only for a complete addressed route'
   assert.equal(gallery.supportsPeer({ ...scope, route: { ...scope.route, generationId: undefined } }), false);
 });
 
+test('a version 4 candidate explicitly enables addressed preview on the qualified build', async () => {
+  const attachments = { fileTTL: 10 * 60_000, relayGalleryCapability: true, previewQualification: true };
+  const candidate = { ...policy, version: 4, attachments };
+  const { input } = qualification({ packageMetadata: { pawtalkFriendsNativeMessaging: candidate } });
+  const messaging = await loadStockFriendsMessaging(input);
+  assert.equal(messaging.firstContactRequests.nativeSignal.attachments.previewQualification, true);
+  assert.deepEqual(parseStockProfile(candidate).attachments, attachments);
+});
+
 test('Main selects only the build-authored stock profile and preserves the ordinary and development paths', async () => {
   const seen = [];
   const fallback = () => { seen.push('fallback'); return { acceptedConsent: true }; };
@@ -132,6 +141,9 @@ test('missing policy fields, excessive lifetimes and unsupported admission modes
     { ...policy, version: 3 },
     { ...policy, version: 3, attachments: { fileTTL: 0, relayGalleryCapability: true } },
     { ...policy, version: 3, attachments: { fileTTL: 60_000, relayGalleryCapability: false } },
+    { ...policy, version: 3, attachments: { fileTTL: 60_000, relayGalleryCapability: true, previewQualification: true } },
+    { ...policy, version: 4, attachments: { fileTTL: 60_000, relayGalleryCapability: true } },
+    { ...policy, version: 4, attachments: { fileTTL: 60_000, relayGalleryCapability: true, previewQualification: false } },
     { ...policy, extra: true },
   ]) {
     const { input, calls } = qualification({ packageMetadata: { pawtalkFriendsNativeMessaging: bad } });

@@ -11,6 +11,7 @@ const signalVersion = '0.108.7';
 const maxDurationMs = 366 * 24 * 60 * 60 * 1000;
 const profileKeys = ['directTextTTL', 'maximumRequests', 'nativeDigests', 'ordinaryPreKeys', 'policy', 'rosterLifetimeMs', 'runtimeClosureSha256', 'version', 'writerLifetimeMs'];
 const attachmentKeys = ['fileTTL', 'relayGalleryCapability'];
+const previewAttachmentKeys = [...attachmentKeys, 'previewQualification'];
 const preKeyKeys = ['lifetimeMs', 'pairsPerRelay'];
 const digestKeys = ['dpapi', 'storage', 'signalNative', 'signalJavaScript', 'signalManifest', 'platformManifest'];
 const digestPattern = /^[a-f0-9]{64}$/;
@@ -36,9 +37,9 @@ function assertPinnedSignalNativeSelection({ platformIndexFile, platformPackage,
 }
 
 function parseStockProfile(profile) {
-  const withAttachments = profile?.version === 3;
+  const withAttachments = profile?.version === 3 || profile?.version === 4;
   if (!exactKeys(profile, withAttachments ? [...profileKeys, 'attachments'] : profileKeys) ||
-      ![2, 3].includes(profile.version) ||
+      ![2, 3, 4].includes(profile.version) ||
       !['community-members', 'codes-only'].includes(profile.policy) ||
       !Number.isSafeInteger(profile.maximumRequests) || profile.maximumRequests < 1 || profile.maximumRequests > 16 ||
       !validDuration(profile.directTextTTL) || !validDuration(profile.rosterLifetimeMs) ||
@@ -50,8 +51,10 @@ function parseStockProfile(profile) {
       !validDuration(profile.ordinaryPreKeys.lifetimeMs) ||
       !Number.isSafeInteger(profile.ordinaryPreKeys.pairsPerRelay) ||
       profile.ordinaryPreKeys.pairsPerRelay < 1 || profile.ordinaryPreKeys.pairsPerRelay > 16 ||
-      withAttachments && (!exactKeys(profile.attachments, attachmentKeys) ||
-        !validDuration(profile.attachments.fileTTL) || profile.attachments.relayGalleryCapability !== true)) {
+      withAttachments && (!exactKeys(profile.attachments,
+        profile.version === 4 ? previewAttachmentKeys : attachmentKeys) ||
+        !validDuration(profile.attachments.fileTTL) || profile.attachments.relayGalleryCapability !== true ||
+        profile.version === 4 && profile.attachments.previewQualification !== true)) {
     throw new Error('Unqualified Friends stock policy');
   }
   return Object.freeze({ policy: profile.policy, maximumRequests: profile.maximumRequests,

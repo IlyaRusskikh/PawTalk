@@ -157,7 +157,7 @@ test('source-qualified stage copies complete runtime and rejects a later byte ch
       'Install-time npm command shims are outside the installed Signal runtime');
     assert.deepEqual(assertFriendsProductionStage(output, env), manifest);
     const stagedProfile = createFriendsStagedBuildProfile({ stage: output, policy: qaPolicy, env });
-    assert.equal(stagedProfile.version, 3);
+    assert.equal(stagedProfile.version, 4);
     assert.equal(stagedProfile.nativeDigests.signalNative, manifest.signalNativeSha256);
     assert.equal(stagedProfile.nativeDigests.storage, manifest.storageSha256);
     assert.equal(stagedProfile.nativeDigests.dpapi, manifest.dpapiSha256);

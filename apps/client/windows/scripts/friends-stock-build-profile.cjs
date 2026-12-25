@@ -40,7 +40,8 @@ function createFriendsStockBuildProfile({ root, policy, readFile = fs.readFileSy
   const nativeDigests = Object.fromEntries(Object.entries(sourcePaths).map(([key, file]) =>
     [key, createHash('sha256').update(readFile(path.join(root, file))).digest('hex')]));
   const runtimeClosureSha256 = friendsRuntimeClosureDigest(path.join(root, 'node_modules'));
-  const profile = { version: policy.attachments ? 3 : 2, ...policy, nativeDigests, runtimeClosureSha256 };
+  const profile = { version: policy.attachments?.previewQualification ? 4 : policy.attachments ? 3 : 2,
+    ...policy, nativeDigests, runtimeClosureSha256 };
   parseStockProfile(profile);
   return profile;
 }
@@ -73,7 +74,8 @@ function createFriendsStagedBuildProfile({ stage, policy, env = process.env,
   if (runtimeClosureSha256 !== receipt.signalRuntimeClosureSha256) {
     throw new Error('Friends staged build runtime differs from its receipt');
   }
-  const profile = { version: policy.attachments ? 3 : 2, ...policy, nativeDigests, runtimeClosureSha256 };
+  const profile = { version: policy.attachments?.previewQualification ? 4 : policy.attachments ? 3 : 2,
+    ...policy, nativeDigests, runtimeClosureSha256 };
   parseStockProfile(profile);
   return profile;
 }
