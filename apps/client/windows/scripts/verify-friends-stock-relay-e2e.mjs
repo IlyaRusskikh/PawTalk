@@ -671,7 +671,12 @@ try {
       const diagnostics = current?.draftToken
         ? await receiver.call('readFriendsRelayDiagnostics', sender.identity.profileId, current.draftToken)
           .catch(diagnosticError => ({ status: 'unavailable', reason: diagnosticError.message })) : null;
-      throw new Error(`${error.message}; receiver diagnostics: ${JSON.stringify(diagnostics)}`, { cause: error });
+      const resolutionStatus = path.join(receiver.profile, 'friends-resolution-status.qa');
+      const savedStages = existsSync(resolutionStatus) ? readFileSync(resolutionStatus, 'ascii').slice(0, 4096).trim().split('\n') : [];
+      const resolutionStages = savedStages.length <= 24 && savedStages.every(row =>
+        /^[0-9]{13} [a-z0-9-]{1,32} [A-Za-z0-9_-]{1,64}$/u.test(row)) ? savedStages : ['invalid-qa-status'];
+      throw new Error(`${error.message}; receiver diagnostics: ${JSON.stringify(diagnostics)}; ` +
+        `resolution worker: ${JSON.stringify(resolutionStages)}`, { cause: error });
     }
   } else await waitForRelayPublication('resolution');
   // The receiving Client last held foreground during acceptance. Explicitly

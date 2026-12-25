@@ -2297,10 +2297,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (!provider || !allowed(epoch) || current !== lease) return;
     const lifecycle = lease.requestOutbox ??= { pending: false };
     lifecycle.pending = true;
+    try { onResolutionAttempt?.('outbox-wake', lifecycle.running ? 'running' : 'start'); } catch {}
     if (lifecycle.running) return;
     lifecycle.running = runRequestJob(lease, epoch, async scope => {
       // Publish only after the sealed response has committed and IPC may return.
       await new Promise(resolve => setImmediate(resolve));
+      try { onResolutionAttempt?.('outbox-run', 'started'); } catch {}
       await drainFriendResolutions({ ...scope,
         onAttempt: onResolutionAttempt,
         listPendingResolutions: input => provider.listPendingResolutions(input),
@@ -2318,7 +2320,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           return pending;
         },
       });
-    }).catch(() => {}).finally(() => {
+    }).catch(error => {
+      try { onResolutionAttempt?.('outbox-run-error', error?.code ?? error?.status ?? error?.name ?? 'unknown'); } catch {}
+    }).finally(() => {
       lifecycle.running = undefined;
       if (lifecycle.pending) wakeRequestOutbox(lease, epoch);
     });
