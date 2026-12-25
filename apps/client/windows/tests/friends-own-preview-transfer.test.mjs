@@ -7,6 +7,7 @@ import { jpeg } from './fixtures/dm-attachment-preview.mjs';
 const require = createRequire(import.meta.url);
 const { buildFriendsFileManifest } = require('../electron/friends-file-manifest.cjs');
 const { dmFileManifestDigest, dmFileCaptionDigest } = require('../electron/dm-file-envelope.cjs');
+const { maxGalleryFiles } = require('../electron/friends-media-publication.cjs');
 const { createOwnPreviewTransfer, readOwnPreviewTransfer, splitOwnPreviewTransfer,
   ownPreviewPage, assembleOwnPreviewTransfer, maxPageBytes } = require('../electron/friends-own-preview-transfer.cjs');
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -90,4 +91,11 @@ test('maximum accepted JPEG fits the 32-page plaintext budget with all bindings'
   const split = splitOwnPreviewTransfer(record, now + 60_000);
   assert.ok(split.fragments.length <= 32);
   assert.ok(split.fragments.length >= 19);
+  const group = { groupId: id('c'), index: 0, captionDigest: dmFileCaptionDigest(),
+    members: Array.from({ length: maxGalleryFiles }, (_, index) => ({
+      messageId: index === 0 ? messageId : index.toString(16).padStart(64, '0'),
+      manifestDigest: index === 0 ? dmFileManifestDigest(input.manifest) : id('e'),
+    })) };
+  const grouped = splitOwnPreviewTransfer(createOwnPreviewTransfer({ ...input, group }), now + 60_000);
+  assert.ok(grouped.fragments.length <= 32, 'the largest gallery must fit without increasing the queue');
 });

@@ -22,7 +22,7 @@ const { readArchivedFriendsAttachment, useArchivedFriendsAttachment, maxArchived
   projectArchivedFriendsGallery, projectFriendsGalleryDescriptor } =
   require('./friends-history-attachment-transfer.cjs');
 const { hasDMIncomingFileGroupMember, stageArchivedFriendsFileGroup, verifyArchivedFriendsFileGroup,
-  verifyArchivedFriendsPreviewGallery } = require('./dm-incoming-file-group.cjs');
+  stageArchivedFriendsPreviewGallery } = require('./dm-incoming-file-group.cjs');
 const { readOwnPreviewTransfer } = require('./friends-own-preview-transfer.cjs');
 const { dmFileManifestDigest } = require('./dm-file-envelope.cjs');
 
@@ -1884,6 +1884,7 @@ function openTransaction(connection, profileId) {
             if (valid.manifestDigest !== dmFileManifestDigest(original.manifest) ||
                 JSON.stringify(valid.row) !== JSON.stringify(original.row) ||
                 JSON.stringify(valid.metadata) !== JSON.stringify(visible.attachment) ||
+                JSON.stringify(valid.gallery ?? null) !== JSON.stringify(original.group ?? null) ||
                 JSON.stringify(valid.group ?? null) !== JSON.stringify(visible.attachmentGroup ?? null)) {
               throw new Error('Conflicting imported Friends preview and original');
             }
@@ -1895,10 +1896,13 @@ function openTransaction(connection, profileId) {
             }
           }
           if (requireCurrent() !== true) throw new Error('Expired Friends preview authorization');
-          await verifyArchivedFriendsPreviewGallery(archivedGalleryState, {
+          await stageArchivedFriendsPreviewGallery(archivedGalleryState, {
             senderProfileId: valid.authorProfileId, senderDeviceId: valid.authorDeviceId,
             recipientProfileId: direction === 'incoming' ? owner : peerId, messageId,
-            manifestDigest: valid.manifestDigest, group: valid.group,
+            manifestDigest: valid.manifestDigest, gallery: valid.gallery,
+          }, async memberId => {
+            const member = importedHistoryKeys(timeline, direction, memberId);
+            return await connection.get(member.local) !== null || await connection.get(member.imported) !== null;
           });
           await connection.put(keys.attachmentPreview, blob(bytes, maxImportedPreviewBytes), true);
           if (!visible) {
@@ -1910,6 +1914,7 @@ function openTransaction(connection, profileId) {
             await writeImportedHistoryIndex(timeline, index, [...index, importedReference(direction, messageId)].sort());
             await advanceActivity(timeline.incoming);
           }
+          if (requireCurrent() !== true) throw new Error('Expired Friends preview authorization');
           return true;
         } finally { bytes.fill(0); previous?.fill(0); }
       });
@@ -1950,6 +1955,7 @@ function openTransaction(connection, profileId) {
             const file = valid.manifest.file;
             if (preview.manifestDigest !== dmFileManifestDigest(valid.manifest) ||
                 JSON.stringify(preview.row) !== JSON.stringify(valid.row) ||
+                JSON.stringify(preview.gallery ?? null) !== JSON.stringify(valid.group ?? null) ||
                 preview.metadata.name !== file.originalName || preview.metadata.bytes !== file.plaintextBytes ||
                 preview.metadata.mediaType !== file.mediaType || preview.metadata.kind !== file.kind ||
                 JSON.stringify(preview.group ?? null) !==

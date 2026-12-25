@@ -67,18 +67,19 @@ function createOwnPreviewTransfer({ profileId, peerId, episodeId, direction, mes
       !id(sourcePacketDigest) || !['image', 'video'].includes(file.kind)) throw invalid();
   const [row] = readFriendsHistoryTransferRows([{ direction, messageId, text: file.originalName, timeMs,
     ...(replyTo && { replyTo }) }]);
+  const gallery = group && readDMFileGallery(group, checked);
   return readOwnPreviewTransfer({ version: 1, kind: 'own-file-preview', peerId, episodeId,
     row, metadata: { name: file.originalName, bytes: file.plaintextBytes, mediaType: file.mediaType, kind: file.kind },
     authorProfileId: file.originProfileId, authorDeviceId: file.originDeviceId,
     manifestDigest: dmFileManifestDigest(checked), sourcePacketDigest, preview,
-    ...(group && { group: projectFriendsGalleryDescriptor(readDMFileGallery(group, checked)) }) },
+    ...(gallery && { group: projectFriendsGalleryDescriptor(gallery), gallery }) },
   { peerId, episodeId, direction, messageId });
 }
 
 function readOwnPreviewTransfer(value, expected = {}) {
   const grouped = value != null && Object.hasOwn(value, 'group');
   if (!exact(value, ['version', 'kind', 'peerId', 'episodeId', 'row', 'metadata', 'authorProfileId',
-    'authorDeviceId', 'manifestDigest', 'sourcePacketDigest', 'preview', ...(grouped ? ['group'] : [])]) ||
+    'authorDeviceId', 'manifestDigest', 'sourcePacketDigest', 'preview', ...(grouped ? ['group', 'gallery'] : [])]) ||
       value.version !== 1 || value.kind !== 'own-file-preview' ||
       ![value.peerId, value.episodeId, value.authorProfileId, value.authorDeviceId,
         value.manifestDigest, value.sourcePacketDigest].every(id)) throw invalid();
@@ -94,10 +95,14 @@ function readOwnPreviewTransfer(value, expected = {}) {
   const metadata = readMetadata(value.metadata, row.text);
   const preview = readPreview(value.preview);
   const group = grouped ? projectArchivedFriendsGallery(value.group) : null;
+  const gallery = grouped ? readDMFileGallery(value.gallery) : null;
+  if (gallery && (gallery.members[gallery.index].messageId !== row.messageId ||
+      gallery.members[gallery.index].manifestDigest !== value.manifestDigest ||
+      JSON.stringify(projectFriendsGalleryDescriptor(gallery)) !== JSON.stringify(group))) throw invalid();
   return Object.freeze({ version: 1, kind: 'own-file-preview', peerId: value.peerId, episodeId: value.episodeId,
     row, metadata, authorProfileId: value.authorProfileId, authorDeviceId: value.authorDeviceId,
     manifestDigest: value.manifestDigest, sourcePacketDigest: value.sourcePacketDigest, preview,
-    ...(group && { group }) });
+    ...(group && { group, gallery }) });
 }
 
 function encodeOwnPreviewTransfer(value, expected) {

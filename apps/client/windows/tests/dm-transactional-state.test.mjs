@@ -136,6 +136,16 @@ test('a later verified original upgrades one imported preview card without dupli
   const scope = { profileId: owner, peerId, direction: 'incoming', messageId };
   assert.equal(await store.transaction(tx => tx.importFriendsHistoryPreview({ ...scope, episodeId, transfer,
     requireCurrent: () => true })), true);
+  const secondPreview = createOwnPreviewTransfer({ profileId: owner, peerId, episodeId, direction: 'incoming',
+    messageId: secondId, manifest: secondManifest, sourcePacketDigest: hex('f'), timeMs: 2001,
+    group: { ...group, index: 1 }, preview: transfer.preview });
+  const conflictingPreview = createOwnPreviewTransfer({ profileId: owner, peerId, episodeId, direction: 'incoming',
+    messageId: secondId, manifest: secondManifest, sourcePacketDigest: hex('f'), timeMs: 2001,
+    group: { ...group, groupId: hex('8'), index: 1 }, preview: transfer.preview });
+  await assert.rejects(store.transaction(tx => tx.importFriendsHistoryPreview({ ...scope, messageId: secondId,
+    episodeId, transfer: conflictingPreview,
+    requireCurrent: () => true })), /group binding mismatch/,
+  'a second preview cannot redefine a gallery before either original arrives');
   const before = await store.transaction(tx => tx.readConversationTimeline({ profileId: owner, peerId,
     cursor: null, limit: 10, nowMs: 2000 }));
   assert.equal(before.items[0].attachmentPreviewOnly, true);
@@ -154,7 +164,7 @@ test('a later verified original upgrades one imported preview card without dupli
     group: { ...group, index: 1 }, preview: transfer.preview });
   const secondScope = { ...scope, messageId: secondId };
   await assert.rejects(store.transaction(tx => tx.importFriendsHistoryPreview({ ...secondScope, episodeId,
-    transfer: { ...secondTransfer, group: { ...secondTransfer.group, groupId: hex('8') } },
+    transfer: conflictingPreview,
     requireCurrent: () => true })), /group binding mismatch/);
   assert.equal(await store.transaction(tx => tx.importFriendsHistoryPreview({ ...secondScope, episodeId,
     transfer: secondTransfer, requireCurrent: () => true })), true);

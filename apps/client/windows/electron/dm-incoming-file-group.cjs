@@ -2,7 +2,6 @@
 
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
 const { readDMFileGallery, dmFileManifestDigest } = require('./dm-file-envelope.cjs');
-const { projectFriendsGalleryDescriptor } = require('./friends-history-attachment-transfer.cjs');
 
 const groups = 'in-file-group';
 const members = 'in-file-group-member';
@@ -154,22 +153,12 @@ function verifyArchivedFriendsFileGroup(tx, { manifest, group }) {
   return verifyGroup(tx, archiveScope(manifest, group));
 }
 
-async function verifyArchivedFriendsPreviewGallery(tx, { senderProfileId, senderDeviceId,
-  recipientProfileId, messageId, manifestDigest, group }) {
-  if (![senderProfileId, senderDeviceId, recipientProfileId, messageId, manifestDigest].every(id) ||
-      senderProfileId === recipientProfileId) throw invalid();
-  const pair = `${recipientProfileId}.${senderProfileId}`;
-  const groupId = await readMembership(tx, pair, messageId);
-  if (groupId === null) return;
-  const saved = await readGroup(tx, `${pair}.${groupId}`);
-  if (!saved) throw invalid();
-  const index = saved.group.members.findIndex(member => member.messageId === messageId);
-  if (!group || saved.senderDeviceId !== senderDeviceId || index < 0 ||
-      saved.group.members[index].manifestDigest !== manifestDigest) throw invalid();
-  const projected = projectFriendsGalleryDescriptor({ ...saved.group, index,
-    ...(index !== 0 && { caption: undefined }) });
-  if (JSON.stringify(projected) !== JSON.stringify(group)) throw invalid();
+async function stageArchivedFriendsPreviewGallery(tx, { senderProfileId, senderDeviceId,
+  recipientProfileId, messageId, manifestDigest, gallery }, hasLocalAttachment) {
+  const scope = fileGroupScope({ senderProfileId, senderDeviceId, recipientProfileId,
+    messageId, manifestDigest, group: gallery });
+  await stageGroup(tx, scope, hasLocalAttachment);
 }
 
 module.exports = { stageDMIncomingFileGroup, verifyDMIncomingFileGroup, hasDMIncomingFileGroupMember,
-  stageArchivedFriendsFileGroup, verifyArchivedFriendsFileGroup, verifyArchivedFriendsPreviewGallery };
+  stageArchivedFriendsFileGroup, verifyArchivedFriendsFileGroup, stageArchivedFriendsPreviewGallery };
