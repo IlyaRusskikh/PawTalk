@@ -156,8 +156,18 @@ func (gate *relayAuthorityGate) openGrantInactivityExact(ctx context.Context,
 	if expectedF != nil && observation.head != *expectedF {
 		return errRelayHostObservationDenied
 	}
+	// An exact restart permit pins both the predecessor and the operation.
+	// Keep the room fence while finalizing that same committed transition with
+	// fresh Host proof if the initial observation expires after SQLite commit.
+	// Ordinary inactivity changes retain the original observation deadline.
+	var settlement context.Context
+	if exactOperation != "" {
+		var cancel context.CancelFunc
+		settlement, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
 	var next relayInactivityCoverage
-	_, err = gate.changeObserved(held, observation, operation, func(ctx context.Context, tx *sql.Tx) error {
+	_, err = gate.changeObservedWithSettlement(held, settlement, observation, operation, func(ctx context.Context, tx *sql.Tx) error {
 		if verify != nil {
 			if err := verify(ctx, tx); err != nil {
 				return err
@@ -194,7 +204,7 @@ func (gate *relayAuthorityGate) openGrantInactivityExact(ctx context.Context,
 			next.sinceMS = previous.sinceMS
 		}
 		return writeRelayInactivityCoverage(ctx, tx, scope, next)
-	})
+	}, nil)
 	if errors.Is(err, errRelayInactivityUnchanged) && !gate.runtime.authorityUncertain {
 		return nil
 	}

@@ -288,8 +288,16 @@ func (owner *windowsRelayResidentOwner) commitSuccessorCapacityPolicyNative(ctx 
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
 	owner.capacitySuccessorPolicyStage.Store(3)
-	current, err := owner.inspectInstalledPlan(ctx)
-	if err != nil || !windowsRelayCapacitySameNativePlan(active.plan, current) {
+	current, err := owner.inspectInstalledPlanWithStage(ctx, func(stage uint32) {
+		// Keep the worker stage visible if successor recovery cannot qualify
+		// the installed plan.
+		owner.capacitySuccessorPolicyStage.Store(100 + stage)
+	})
+	if err != nil {
+		return nil, errWindowsRelayCapacitySuccessorPolicy
+	}
+	if !windowsRelayCapacitySameNativePlan(active.plan, current) {
+		owner.capacitySuccessorPolicyStage.Store(35)
 		return nil, errWindowsRelayCapacitySuccessorPolicy
 	}
 	owner.capacitySuccessorPolicyStage.Store(4)

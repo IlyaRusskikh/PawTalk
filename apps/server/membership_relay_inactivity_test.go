@@ -64,6 +64,46 @@ func TestExactRestartInactivityOperationChecksPredecessorAndWriter(t *testing.T)
 	}
 }
 
+func TestExactRestartInactivityFinalizesWithFreshHostWindow(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	gate := fixture.gate
+	policy := relayGrantInactivityPolicy{idle: 2 * time.Hour, drain: time.Hour}
+	if err := gate.ensureGrantActivitySchema(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	gate.grantActivity = &relayGrantActivityBuffer{limit: gate.authority.maxRows,
+		pending: make(map[relayGrantActivityKey]relaypolicy.GrantActivity)}
+	head, _, err := gate.observeCurrent(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := gate.transition
+	var finalizeWindow time.Duration
+	gate.transition = func(ctx context.Context, request relayHostTransitionRequest) (relayHostObservationResponse, error) {
+		if request.Action == relayHostFinalize {
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				t.Fatal("finalize has no deadline")
+			}
+			finalizeWindow = time.Until(deadline)
+		}
+		return original(ctx, request)
+	}
+	operation := strings.Repeat("d", 64)
+	if err := gate.openGrantInactivityExact(t.Context(), &policy, operation, &head,
+		func(context.Context, *sql.Tx) error {
+			// The initial proof remains valid for this commit. Finalization
+			// must receive a fresh, bounded request window afterward.
+			time.Sleep(2 * time.Second)
+			return nil
+		}); err != nil {
+		t.Fatalf("exact F settlement failed: %v", err)
+	}
+	if finalizeWindow < 4*time.Second || finalizeWindow > 5*time.Second {
+		t.Fatalf("finalize reused the initial observation window: %v", finalizeWindow)
+	}
+}
+
 func TestQualifiedRelayInactivityRetiresExactLineageAfterDrainWithoutFalseAck(t *testing.T) {
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	ctx, gate := t.Context(), fixture.gate
