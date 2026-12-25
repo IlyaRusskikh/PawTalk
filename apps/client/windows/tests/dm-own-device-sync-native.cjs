@@ -2373,6 +2373,7 @@ async function exercise() {
         manifestDigest: signedManifest, metadata: projectFileManifest(fileManifest) });
     });
     const fileSelection = { messageId: fileQuery.messageId, direction: 'incoming' };
+    let previewSourceArchive;
     if (galleryArchive) {
       const { jpeg } = await import('./fixtures/dm-attachment-preview.mjs');
       const expectedPreview = { originAuthorization: fileContext.originAuthorization, recipientAuthorization,
@@ -2393,6 +2394,7 @@ async function exercise() {
       const sourceArchive = await writer.storage.transaction(tx => captureArchivedFriendsAttachment(tx,
         fileQuery, media, clock(), () => active));
       assert.equal(sourceArchive.status, 'captured');
+      previewSourceArchive = sourceArchive.attachment;
       const previewEpisode = id();
       const transfer = createOwnPreviewTransfer({ ...fileQuery, episodeId: previewEpisode,
         manifest: fileManifest, preview, sourcePacketDigest: sha(previewEnvelope),
@@ -2412,8 +2414,10 @@ async function exercise() {
     const corruptedAttachment = await readFile(fixtureSealed);
     corruptedAttachment[0] ^= 1;
     await assert.rejects(replica.storage.transaction(tx => tx.importFriendsHistoryAttachment({ ...fileQuery, requireCurrent: () => true,
-      attachment: { row: { ...fileSelection, text: fileContext.originalName, timeMs: clock() },
-        manifest: fileManifest, sealed: corruptedAttachment.toString('base64url'), ...(group && { group }) } })), { code: 'FRIENDS_FILE_INTEGRITY' });
+      attachment: galleryArchive
+        ? { ...previewSourceArchive, sealed: corruptedAttachment.toString('base64url') }
+        : { row: { ...fileSelection, text: fileContext.originalName, timeMs: clock() },
+          manifest: fileManifest, sealed: corruptedAttachment.toString('base64url') } })), { code: 'FRIENDS_FILE_INTEGRITY' });
     corruptedAttachment.fill(0);
     assert.equal(await replica.storage.transaction(tx => tx.readImportedFriendsHistoryAttachment(fileQuery)), null);
     const fileConsent = randomBytes(16).toString('hex');

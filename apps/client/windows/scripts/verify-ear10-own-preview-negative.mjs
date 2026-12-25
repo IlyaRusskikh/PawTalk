@@ -35,7 +35,7 @@ try { exit = await new Promise((resolve, reject) => {
 const output = Buffer.concat(chunks).toString('utf8');
 await writeFile(log, output);
 assert.equal(exit.code, 0, 'native gallery fixture failed; inspect ignored log');
-assert.match(output, /PASS authenticated v5 preview-only archive is refused before and after SQLCipher reopen; wrong device and generation denied/);
+assert.match(output, /PASS verified v5 JPEG imports alone into SQLCipher and survives reopen; full-archive API still refuses preview-only bytes/);
 assert.match(output, /PASS archived sealed attachment resumed after separate SQLCipher reopens/);
 console.log(JSON.stringify({ result: 'PASS', exitCode: exit.code, log, logSha256: sha(Buffer.from(output)),
   electronSha256: '32e357fc856feadd1e51531f47811d2621483e5a58815eb4999154d7c9baea3b',
