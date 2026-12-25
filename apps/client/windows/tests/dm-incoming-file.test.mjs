@@ -15,6 +15,7 @@ import fileManifest from '../electron/friends-file-manifest.cjs';
 import fileCrypto from '../electron/friends-file-crypto.cjs';
 import receivedStore from '../electron/friends-received-file-store.cjs';
 import state from '../electron/dm-transactional-state.cjs';
+import previewTransfer from '../electron/friends-own-preview-transfer.cjs';
 
 const { createDMIncomingFileReceiver, readStoredDMIncomingFile, readStoredDMIncomingFileGroup,
   readStoredDMIncomingFilePresentation, readPendingDMIncomingFileTransfer } = incomingFile;
@@ -25,6 +26,7 @@ const { buildFriendsFileManifest, friendsFileAAD } = fileManifest;
 const { sealFriendsFile } = fileCrypto;
 const { persistReceivedFriendsFile, saveReceivedFriendsFile } = receivedStore;
 const { DMTransactionalState } = state;
+const { captureVerifiedOwnPreviewTransfer } = previewTransfer;
 const id = digit => digit.repeat(64);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const address = { senderProfileId: id('a'), senderDeviceId: id('b'), recipientProfileId: id('c'),
@@ -195,12 +197,22 @@ async function qualifiedPreviewAndReopen(t, native) {
     { ...query, deviceId: address.recipientDeviceId }));
   assert.equal(addressed?.hasThumbnail, true);
   assert.ok(addressed.thumbnail);
+  const previewEpisode = id('4');
+  const captured = await f.tx(tx => captureVerifiedOwnPreviewTransfer(tx,
+    { ...query, episodeId: previewEpisode, deviceId: address.recipientDeviceId, requireCurrent: () => live }));
+  assert.equal(captured?.sourcePacketDigest, digest(packet));
+  assert.equal(captured?.preview.digest, digest(jpeg));
+  assert.equal(captured?.manifestDigest, dmFileManifestDigest(photo));
+  assert.equal(await f.tx(tx => captureVerifiedOwnPreviewTransfer(tx,
+    { ...query, episodeId: previewEpisode, deviceId: id('9'), requireCurrent: () => live })), null);
   const otherDevice = await f.tx(tx => readStoredDMIncomingFilePresentation(tx,
     { ...query, deviceId: id('9') }));
   assert.equal(otherDevice?.hasThumbnail, false);
   assert.equal(otherDevice?.thumbnail, undefined);
   assert.deepEqual(f.counts(), { decryptions: 2, receipts: 0, persists: 0 });
   live = false;
+  assert.equal(await f.tx(tx => captureVerifiedOwnPreviewTransfer(tx,
+    { ...query, episodeId: previewEpisode, deviceId: address.recipientDeviceId, requireCurrent: () => live })), null);
   assert.deepEqual(await resumed.finish(), { pending: true, duplicate: true });
   assert.equal((await f.tx(tx => readPendingDMIncomingFileTransfer(tx, { ...query, deviceId: address.recipientDeviceId }))).packetDigest, digest(packet));
   f.setDownloadPolicy(() => true);

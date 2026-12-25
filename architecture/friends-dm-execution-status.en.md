@@ -2,6 +2,8 @@
 
 Updated: 25 December 2026. Working branch `rename-me-before-pr`. This is a handoff pointer. Requirements come from `plans/friends-dm/PAWTALK-DM-SPEC.md`, owner decisions, and the current branch source. The detailed local ledger is `plans/friends-dm/execution-now.ru.md` (`plans/` is excluded from Git). The [requirements table](friends-dm-requirements.tsv) has stale status fields and is not yet a completion counter.
 
+Current block: [Client CI 51729293360](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51729293360) at `30fa2fda` failed installed v5 thumbnail acceptance on Windows 2022/2025. The fix is under [CI 51734733596](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51734733596) at `4e1f1551`; its result is not yet known. The newer local package `2b227a42` reserves gallery membership before an original arrives, and the next candidate captures a verified stored v5 record. These are preparation for own-device transfer, not working stock sync. See the [exact gate](friends-dm-ear10-own-preview-gate.en.md).
+
 | Block | Current state |
 | --- | --- |
 | Core DM on installed components | [Manager CI 51714806864](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51714806864) at `e0f221b5` passed: Manager → Go Relay → two installed Friends Clients, friendship, E2EE text, device receipt, encrypted attachment, history, delivery after Client and Server restarts, Host F refresh, and operator assignment. The cause of an earlier intermittent response-publication failure remains unproven. |

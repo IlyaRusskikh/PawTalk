@@ -10,6 +10,7 @@ const { projectArchivedFriendsGallery, projectFriendsGalleryDescriptor } =
 const { maxDMFilePreviewJPEGBytes, maxDMFilePreviewEdge } = require('./dm-file-preview-envelope.cjs');
 const { maxFileBytes } = require('./friends-file-crypto.cjs');
 const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
+const { readStoredDMIncomingFilePresentation } = require('./dm-incoming-file.cjs');
 
 const maxPages = 32;
 const maxPageBytes = 1536;
@@ -74,6 +75,23 @@ function createOwnPreviewTransfer({ profileId, peerId, episodeId, direction, mes
     manifestDigest: dmFileManifestDigest(checked), sourcePacketDigest, preview,
     ...(gallery && { group: projectFriendsGalleryDescriptor(gallery), gallery }) },
   { peerId, episodeId, direction, messageId });
+}
+
+// Capture only an addressed v5 JPEG already committed with the authenticated
+// incoming file locator. A transport provider must still verify the separate
+// preview consent and current friendship before using the returned record.
+async function captureVerifiedOwnPreviewTransfer(tx, { profileId, peerId, episodeId, messageId,
+  deviceId, requireCurrent, timeMs = null } = {}) {
+  if (![profileId, peerId, episodeId, messageId, deviceId].every(id) || profileId === peerId ||
+      typeof requireCurrent !== 'function' || typeof tx?.readIncomingFileLocator !== 'function') throw invalid();
+  if (requireCurrent() !== true) return null;
+  const presentation = await readStoredDMIncomingFilePresentation(tx, { profileId, peerId, messageId, deviceId });
+  if (requireCurrent() !== true || !presentation?.thumbnail) return null;
+  const { address, manifest, preview, packetDigest } = presentation.thumbnail;
+  if (address.senderProfileId !== peerId || address.recipientProfileId !== profileId ||
+      address.recipientDeviceId !== deviceId || manifest.file.originDeviceId !== address.senderDeviceId) throw invalid();
+  return createOwnPreviewTransfer({ profileId, peerId, episodeId, direction: 'incoming', messageId,
+    manifest, preview, sourcePacketDigest: packetDigest, group: presentation.group, timeMs });
 }
 
 function readOwnPreviewTransfer(value, expected = {}) {
@@ -176,5 +194,5 @@ function assembleOwnPreviewTransfer(pages, expected) {
   } finally { bytes.fill(0); for (const piece of pieces) piece.fill(0); }
 }
 
-module.exports = { createOwnPreviewTransfer, readOwnPreviewTransfer, encodeOwnPreviewTransfer,
+module.exports = { createOwnPreviewTransfer, captureVerifiedOwnPreviewTransfer, readOwnPreviewTransfer, encodeOwnPreviewTransfer,
   ownPreviewPage, splitOwnPreviewTransfer, assembleOwnPreviewTransfer, maxPages, maxPageBytes };
