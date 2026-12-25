@@ -185,6 +185,7 @@ if (added.error) throw added.error;
 assert.equal(added.status, 0, `Could not establish disposable stock Relay route: ${added.stderr}`);
 let renderedConversationUIQualified = false;
 let pendingPreviewIPCQualified = false;
+let pendingPreviewUIQualified = false;
 try {
   const hostsFile = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'drivers', 'etc', 'hosts');
   const originalHosts = await readFile(hostsFile);
@@ -220,8 +221,11 @@ try {
       'Installed stock Relay did not render the authenticated text in Friends');
     assert.equal(report.pendingPreviewIPCQualified, true,
       'Installed stock Relay did not expose an addressed JPEG before the original download');
+    assert.equal(report.pendingPreviewUIQualified, true,
+      'Installed stock Relay did not render the addressed JPEG before the original download');
     renderedConversationUIQualified = true;
     pendingPreviewIPCQualified = true;
+    pendingPreviewUIQualified = true;
   } finally {
     await writeFile(hostsFile, originalHosts);
   }
@@ -235,6 +239,6 @@ console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_NATIVE_PASS',
   installerSha256, installed, updateDowngradeQualified: false, stockFriendsUIQualified: false,
   stockFriendsMainQualified: true, installedProfilesQualified: 2, renderedProfileUIQualified: true,
   renderedConversationUIQualified,
-  pendingPreviewIPCQualified,
+  pendingPreviewIPCQualified, pendingPreviewUIQualified,
   relayE2EQualified: true, sourceStageQualified: sourceStage,
   relaySyntheticPublicAliasOnly: true, relayInternetReachabilityQualified: false }));

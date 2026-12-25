@@ -917,6 +917,21 @@ try {
     page?.status === 'ready' && page.items?.some(item => item.messageId === attachmentMessage.messageId &&
       item.attachment?.name === attachmentName && item.attachment.mediaType === 'image/png'),
   'installed authenticated attachment notification', 90_000);
+  const peerId = sender.identity.profileId;
+  const peerRow = `Array.from(document.querySelectorAll('.friends-directory-conversation')).find(row => {
+    const label = row.getAttribute('aria-label');
+    return label === ${JSON.stringify(peerId)} || label?.endsWith(${JSON.stringify(', ' + peerId)});
+  })`;
+  async function openRenderedConversation(description) {
+    await receiver.focus(description);
+    await receiver.evaluate('document.querySelector(".member-home")?.click(); true');
+    await eventually(() => receiver.evaluate('Boolean(document.querySelector(".friends-nav-friends"))'),
+      Boolean, 'installed Friends navigation', 30_000);
+    await receiver.evaluate('document.querySelector(".friends-nav-friends").click(); true');
+    await eventually(() => receiver.evaluate(`Boolean(${peerRow})`), Boolean,
+      'installed received conversation row', 30_000);
+    await receiver.evaluate(`(${peerRow}).click(); true`);
+  }
   if (!managed) {
     // The source-qualified stock profile and this disposable Relay both opt in
     // to addressed v5 previews. Verify the pending JPEG before any original
@@ -941,6 +956,10 @@ try {
     assert.equal(thumbnail.mediaType, 'image/jpeg');
     assert.ok(thumbnail.bytes.length > 3 && thumbnail.bytes.length <= 12_288);
     assert.deepEqual(thumbnail.bytes.slice(0, 3), [0xff, 0xd8, 0xff]);
+    await openRenderedConversation('rendered pending attachment thumbnail');
+    await eventually(() => receiver.evaluate(`Boolean(document.querySelector(
+      '.friends-conversations-messages [id$="incoming:${attachmentMessage.messageId}"] .friends-attachment-thumbnail')?.naturalWidth)`),
+    Boolean, 'installed JPEG thumbnail rendered before original download', 30_000);
     assert.equal(await readOriginalFetchCount(), 0, 'pending thumbnail fetched the encrypted original');
   }
   if (managed) {
@@ -994,19 +1013,7 @@ try {
   assert.deepEqual(reopenedPreview.bytes, selectedFile.bytes, 'protected attachment bytes changed after restart');
   // The protected inbox assertion above proves receipt, but the installed
   // renderer must also expose that same text through the ordinary Paw route.
-  await receiver.focus('rendered received text');
-  await receiver.evaluate('document.querySelector(".member-home")?.click(); true');
-  await eventually(() => receiver.evaluate('Boolean(document.querySelector(".friends-nav-friends"))'),
-    Boolean, 'installed Friends navigation after reopen', 30_000);
-  await receiver.evaluate('document.querySelector(".friends-nav-friends").click(); true');
-  const peerId = sender.identity.profileId;
-  const peerRow = `Array.from(document.querySelectorAll('.friends-directory-conversation')).find(row => {
-    const label = row.getAttribute('aria-label');
-    return label === ${JSON.stringify(peerId)} || label?.endsWith(${JSON.stringify(', ' + peerId)});
-  })`;
-  await eventually(() => receiver.evaluate(`Boolean(${peerRow})`), Boolean,
-    'installed received conversation row', 30_000);
-  await receiver.evaluate(`(${peerRow}).click(); true`);
+  await openRenderedConversation('rendered received text');
   await eventually(() => receiver.evaluate(`Array.from(document.querySelectorAll(
     '.friends-conversations-messages .member-message-text')).some(row =>
       row.textContent?.trim() === ${JSON.stringify(message)})`), Boolean,
@@ -1088,7 +1095,7 @@ try {
     profiles: clients.map(client => client.identity.profileId), relayId: input.relayId, syntheticPublicAlias: true,
     internetReachabilityQualified: false, messageId: sent.messageId, receiptQualified: true,
     attachmentQualified: true, attachmentReopenQualified: true,
-    pendingPreviewIPCQualified: !managed,
+    pendingPreviewIPCQualified: !managed, pendingPreviewUIQualified: !managed,
     renderedConversationUIQualified: true, postReopenDeliveryQualified: true,
     managedRelayRestartQualified: managed, managedRelayQualified: managed }));
 } finally {
