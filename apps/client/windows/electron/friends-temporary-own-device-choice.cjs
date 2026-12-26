@@ -61,9 +61,9 @@ function readApproval(input, digest) {
   const { rosterHead, permissionRevisions, permissionExpiresAtMs } = input ?? {};
   if (input?.digest !== digest || !hex(rosterHead) || !Array.isArray(permissionRevisions) || permissionRevisions.length !== 2 ||
       ![permissionRevisions[0], permissionRevisions[1]].every(counter) || !timestamp(permissionExpiresAtMs)) return null;
-  if (input.category !== undefined && input.category !== 'friendship') return null;
+  if (input.category !== undefined && !['nickname', 'friendship'].includes(input.category)) return null;
   return Object.freeze({ digest, rosterHead, permissionRevisions: Object.freeze([...permissionRevisions]), permissionExpiresAtMs,
-    ...(input.category === 'friendship' && { category: 'friendship' }) });
+    ...(input.category !== undefined && { category: input.category }) });
 }
 
 function sameApproval(left, right) {
@@ -164,7 +164,9 @@ function beginTemporaryOwnDeviceChoice(input, { expectedRevision, digest, approv
   if (evidence !== null && !approval) return null;
   return change(scoped(input), expectedRevision, (current, selected) => {
     if (current.digest !== digest) return { status: 'waiting', digest, approval };
-    if (!selected || current.status === 'closed' || (current.approval && approval && !sameApproval(current.approval, approval))) return null;
+    if (!selected || current.status === 'closed') return null;
+    if (current.approval && approval && !sameApproval(current.approval, approval))
+      return { status: 'waiting', digest, approval };
     return current.approval || !approval ? current : { status: 'waiting', digest, approval };
   }, true);
 }

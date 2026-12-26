@@ -418,7 +418,8 @@ async function exerciseTemporaryOwnDevice({ api, writer, replica, mainDevice, ow
       transport: { route: { ...route, ...fields.route }, preKeyScope: { authorityId: room.authorityId } },
       permission: { rosterHead: party.rosterHead, routeRevision: fields.routeRevision ?? 1, expiresAtMs, peerSignalProof: peer.proof },
       clock, requireCurrent: () => true, withCurrent: work => work(() => true),
-      decisionOwnerDeviceId: mainDevice.deviceId, friendshipCategoryApproved: true, nicknameCategoryApproved: true });
+      decisionOwnerDeviceId: mainDevice.deviceId, approvalDigest: fields.approvalDigest ?? id('e'),
+      friendshipCategoryApproved: fields.category === 'friendship', nicknameCategoryApproved: fields.category !== 'friendship' });
     assert.ok(capability);
     return capability;
   };
@@ -443,11 +444,11 @@ async function exerciseTemporaryOwnDevice({ api, writer, replica, mainDevice, ow
     expiresAtMs: expiresAtMs - 1000 };
   assert.deepEqual(await sender.stageNickname(nickname), { status: 'unavailable' });
   const bundle = await provisionOwnDeviceBundle({ api, replica, clock });
-  function mailbox(context) {
+  function mailbox(context, offered = bundle) {
     const messages = localMailbox(context);
     messages.acceptAck();
     const send = { ...messages.forSender, submit: (packet, guard) => messages.forSender.submit({ ...packet, ciphertext: Buffer.from(packet.ciphertext) }, guard),
-      async claimSignalPreKey(_attempt, { withSend }) { await withSend(() => {}); return { bundle, expiresAtMs }; } };
+      async claimSignalPreKey(_attempt, { withSend }) { await withSend(() => {}); return { bundle: offered, expiresAtMs }; } };
     return { messages, send, receive: messages.forRecipient };
   }
   const forward = mailbox(writerSend.context);
@@ -455,6 +456,12 @@ async function exerciseTemporaryOwnDevice({ api, writer, replica, mainDevice, ow
   assert.deepEqual(await initiator.stage({ transport: forward.send, expiresAtMs: nickname.expiresAtMs }), { status: 'staged' });
   assert.deepEqual(await initiator.sendPending({ transport: forward.send }), { status: 'retry' });
   assert.deepEqual(await initiator.sendPending({ transport: forward.send }), { status: 'relay-accepted' });
+  const mismatched = { category: 'friendship' };
+  const wrongReceive = makeCapability(replica, writer, mainDevice, 'recipient', mismatched);
+  const wrongSend = makeCapability(replica, writer, mainDevice, 'sender', mismatched);
+  assert.deepEqual(await bootstrap(replica, wrongReceive, wrongSend).receive({
+    reference: forward.messages.reference(), transport: forward.receive }), { status: 'retry' },
+  'an authenticated peer choosing another category cannot confirm the Signal transcript');
   assert.deepEqual(await responder.receive({ reference: forward.messages.reference(), transport: forward.receive }), { status: 'confirmation-staged' });
   assert.deepEqual(await responder.sendPending({ transport: reverse.send }), { status: 'retry' });
   assert.deepEqual(await responder.sendPending({ transport: reverse.send }), { status: 'relay-accepted' });
@@ -463,9 +470,10 @@ async function exerciseTemporaryOwnDevice({ api, writer, replica, mainDevice, ow
   const signalBinding = createDMSignalBinding({ api, local: writer.local, peer: { ...replica.local, publicKey: peerKey } });
   await writer.storage.transaction(async tx => {
     assert.equal(await signalBinding(tx).hasCurrentSession(), false, 'public ratchet unaffected');
-    assert.equal(await signalBinding(ownDeviceSignalState(tx, writerSend.context)).hasCurrentSession(), true);
-    assert.equal(await signalBinding(ownDeviceSignalState(tx, successorSend.context)).hasCurrentSession(), false);
-    assert.equal(await signalBinding(ownDeviceSignalState(tx, renewedSend.context)).hasCurrentSession(), false);
+    const binding = readOwnDeviceSyncAuthority(writerSend).consentBinding;
+    assert.equal(await signalBinding(ownDeviceSignalState(tx, writerSend.context, binding)).hasCurrentSession(), true);
+    assert.equal(await signalBinding(ownDeviceSignalState(tx, successorSend.context, binding)).hasCurrentSession(), false);
+    assert.equal(await signalBinding(ownDeviceSignalState(tx, renewedSend.context, binding)).hasCurrentSession(), false);
   });
   assert.deepEqual(await bootstrap(writer, successorSend, successorReceive).status(), { status: 'none' });
   assert.deepEqual(await bootstrap(writer, renewedSend, renewedReceive).status(), { status: 'none' });
@@ -475,9 +483,26 @@ async function exerciseTemporaryOwnDevice({ api, writer, replica, mainDevice, ow
   assert.equal(forward.messages.submits.at(-1)[0], api.CiphertextMessageType.Whisper);
   assert.deepEqual(await receiver.receive({ reference: forward.messages.reference(), transport: forward.receive }), { status: 'applied', acknowledged: true });
   assert.deepEqual(await receiver.readNickname(), { status: 'ready', nickname: nickname.nickname, revision: 1 });
-  await exerciseTemporaryRelationship({ api, writer, replica, root, profile, clock, sender: writerSend, receiver: replicaReceive,
-    send: forward.send, receive: forward.receive, pending: async () => (await forward.receive.pending(null)).items });
-  await exerciseTemporaryClosure({ api, writer, replica, profile, clock, sender: writerSend, receiver: replicaReceive, room });
+  const friendship = { category: 'friendship' };
+  const friendSender = makeCapability(writer, replica, ownDevice, 'sender', friendship);
+  const friendWriterReceive = makeCapability(writer, replica, ownDevice, 'recipient', friendship);
+  const friendReplicaSend = makeCapability(replica, writer, mainDevice, 'sender', friendship);
+  const friendRecipient = makeCapability(replica, writer, mainDevice, 'recipient', friendship);
+  const friendInitiator = bootstrap(writer, friendSender, friendWriterReceive);
+  const friendResponder = bootstrap(replica, friendRecipient, friendReplicaSend);
+  const friendBundle = await provisionOwnDeviceBundle({ api, replica, clock });
+  const friendForward = mailbox(friendSender.context, friendBundle);
+  const friendReverse = mailbox(friendReplicaSend.context, friendBundle);
+  assert.deepEqual(await friendInitiator.stage({ transport: friendForward.send, expiresAtMs: nickname.expiresAtMs }), { status: 'staged' });
+  assert.deepEqual(await friendInitiator.sendPending({ transport: friendForward.send }), { status: 'retry' });
+  assert.deepEqual(await friendInitiator.sendPending({ transport: friendForward.send }), { status: 'relay-accepted' });
+  assert.deepEqual(await friendResponder.receive({ reference: friendForward.messages.reference(), transport: friendForward.receive }), { status: 'confirmation-staged' });
+  assert.deepEqual(await friendResponder.sendPending({ transport: friendReverse.send }), { status: 'retry' });
+  assert.deepEqual(await friendResponder.sendPending({ transport: friendReverse.send }), { status: 'relay-accepted' });
+  assert.deepEqual(await friendInitiator.receive({ reference: friendReverse.messages.reference(), transport: friendReverse.receive }), { status: 'confirmed' });
+  await exerciseTemporaryRelationship({ api, writer, replica, root, profile, clock, sender: friendSender, receiver: friendRecipient,
+    send: friendForward.send, receive: friendForward.receive, pending: async () => (await friendForward.receive.pending(null)).items });
+  await exerciseTemporaryClosure({ api, writer, replica, profile, clock, sender: friendSender, receiver: friendRecipient, room });
   await writer.storage.close();
   writer.storage = writer.open('open');
   assert.equal((await bootstrap(writer, writerSend, writerReceive).status()).status, 'ready');
@@ -672,10 +697,9 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
       await delay(100, undefined, { signal });
     } while (requireCurrent() && clock() < wait);
     assert.deepEqual(phases, [['active', 'ready'], ['active', 'ready']], 'both actual native workers must finish the room-scoped Signal bootstrap');
-    for (const runtime of runtimes.values()) await runtime.stop();
-    console.log('PASS both exact native supervisors establish separate Signal state through the real volatile Go Relay');
+    console.log('PASS both exact native supervisors establish nickname Signal state through the real volatile Go Relay');
 
-    async function openSync(party, role) {
+    async function openSync(party, role, category = 'nickname') {
       const selected = await readTemporaryOwnDeviceSelection(choiceScope(party));
       const scoped = { ...choiceScope(party), temporaryRoom: selected.temporaryRoom };
       const approval = await acquireTemporaryOwnDeviceApproval(scoped, { expectedRevision: selected.choice.revision, clock });
@@ -687,20 +711,48 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
       closers.push(room.release);
       const capability = await room.acquireCapability(role, { approval, api, signal });
       assert.ok(capability);
+      assert.equal(approval.category, category);
       assert.deepEqual(capability.context.temporaryRoom, { relayId, generationId });
       const mailbox = await openOwnDeviceRelayMailbox({ capability, signal });
       closers.push(mailbox.close);
-      assert.throws(() => createDMOwnDeviceSync({ api, storage: party.storage, capability, clock }),
-        /Invalid protected/, 'friendship consent cannot authorize nickname data');
-      return { mailbox, capability };
+      return { mailbox, capability, ...(category === 'nickname' && {
+        sync: createDMOwnDeviceSync({ api, storage: party.storage, capability, clock }) }) };
     }
     const sender = await openSync(writer, 'sender');
     const receiver = await openSync(replica, 'recipient');
-    assert.deepEqual((await receiver.mailbox.pending()).items, []);
-    console.log('PASS native friendship category does not authorize nickname or history transfer');
+    const publication = { operationId: randomBytes(16).toString('hex'), expectedRevision: 0, nickname: 'Confirmed temporary nickname',
+      expiresAtMs: Math.min(clock() + 15_000, sender.mailbox.context.expiresAtMs) };
+    assert.deepEqual(await sender.sync.stageNickname(publication), { status: 'staged', revision: 1 });
+    assert.deepEqual(await sender.sync.sendPending({ transport: sender.mailbox, signal }), { status: 'relay-accepted', revision: 1 });
+    const listing = await receiver.mailbox.pending();
+    assert.equal(listing.items.length, 1);
+    assert.deepEqual(await receiver.sync.receive({ reference: listing.items[0], transport: receiver.mailbox, signal }),
+      { status: 'applied', acknowledged: true });
+    assert.deepEqual(await receiver.sync.readNickname(), { status: 'ready', nickname: publication.nickname, revision: 1 });
+    console.log('PASS native encrypted nickname crosses real pinned temporary Go Relay with exact acknowledgement');
+    sender.mailbox.close();
+    receiver.mailbox.close();
+    assert.deepEqual(await action(writer, 'approve-friendship'), { status: 'waiting' });
+    assert.deepEqual(await action(replica, 'approve-friendship'), { status: 'approved' });
+    const friendshipWait = clock() + 38_000;
+    do {
+      phases = [];
+      for (const party of [writer, replica]) {
+        const selected = await readTemporaryOwnDeviceSelection(choiceScope(party));
+        phases.push([selected?.choice.status, selected?.choice.approval?.category,
+          selected && runtimes.get(party).status({ ...choiceScope(party), revision: selected.choice.revision,
+            temporaryRoom: selected.temporaryRoom })]);
+      }
+      if (phases.every(([choice, category, phase]) => choice === 'active' && category === 'friendship' && phase === 'ready')) break;
+      await delay(100, undefined, { signal });
+    } while (requireCurrent() && clock() < friendshipWait);
+    assert.deepEqual(phases, [['active', 'friendship', 'ready'], ['active', 'friendship', 'ready']]);
+    for (const runtime of runtimes.values()) await runtime.stop();
+    const friendSender = await openSync(writer, 'sender', 'friendship');
+    const friendReceiver = await openSync(replica, 'recipient', 'friendship');
     for (const crossed of [false, true]) {
-      await exerciseTemporaryRelationship({ api, writer, replica, root, profile, clock, sender: sender.capability, receiver: receiver.capability,
-        send: sender.mailbox, receive: receiver.mailbox, pending: async () => (await receiver.mailbox.pending()).items, crossed,
+      await exerciseTemporaryRelationship({ api, writer, replica, root, profile, clock, sender: friendSender.capability, receiver: friendReceiver.capability,
+        send: friendSender.mailbox, receive: friendReceiver.mailbox, pending: async () => (await friendReceiver.mailbox.pending()).items, crossed,
         review: crossed ? undefined : async peerId => {
           const call = (name, ...args) => panel.webContents.executeJavaScript(`window.desktop.${name}(${args.map(arg => JSON.stringify(arg)).join(',')})`);
           const sourceDeviceId = writer.local.deviceId;
@@ -714,10 +766,11 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     }
     console.log('PASS native signed relationship evidence is staged over the real pinned Relay, and blocked proof is withheld');
     assert.deepEqual(await action(writer, 'revoke'), { status: 'closed' });
-    assert.deepEqual(await sender.sync.stageNickname({ ...publication, operationId: randomBytes(16).toString('hex'), expectedRevision: 1 }),
-      { status: 'unavailable' });
-    await assert.rejects(receiver.mailbox.pending(), { code: 'DM_RELAY_MAILBOX_DENIED' });
-    assert.deepEqual(decisions, [[writer.local.deviceId, 'approve'], [replica.local.deviceId, 'approve'], [writer.local.deviceId, 'revoke']]);
+    assert.equal(readOwnDeviceSyncAuthority(friendSender.capability).current(), false);
+    await assert.rejects(friendReceiver.mailbox.pending(), { code: 'DM_RELAY_MAILBOX_DENIED' });
+    assert.deepEqual(decisions, [[writer.local.deviceId, 'approve'], [replica.local.deviceId, 'approve'],
+      [writer.local.deviceId, 'approve-friendship'], [replica.local.deviceId, 'approve-friendship'],
+      [writer.local.deviceId, 'revoke']]);
     console.log('PASS explicit protected preload revoke closes both local sender and real remote recipient');
   } finally {
     controller.abort();

@@ -126,6 +126,32 @@ test('a later offer and local revoke immediately retire older capability leases'
     { ...closed, revision: 5, revocationPending: false });
 });
 
+test('one opaque offer needs a fresh bilateral category choice and retires the prior lease', async t => {
+  const f = fixture(t);
+  const { scope } = f;
+  const nickname = { ...first, category: 'nickname' };
+  const friendship = { ...first, category: 'friendship' };
+  await begin(scope, { expectedRevision: 0, digest: first.digest, approval: nickname });
+  await settle(scope, { expectedRevision: 1, result: result('active', nickname) });
+  const prior = await acquire(scope, options(2));
+  assert.equal(prior.category, 'nickname');
+  assert.equal(await settle(scope, { expectedRevision: 2, result: result('active', friendship) }), null);
+  assert.deepEqual(await begin(scope, { expectedRevision: 2, digest: first.digest, approval: friendship }),
+    { revision: 3, ...result('waiting', friendship) });
+  assert.equal(prior.signal.aborted, true);
+  assert.equal(await acquire(scope, options(3)), null);
+  await f.reopen();
+  assert.deepEqual((await selection(scope)).choice.approval, friendship);
+  const active = await settle(scope, { expectedRevision: 3, result: result('active', friendship) });
+  assert.equal(active.approval.category, 'friendship');
+  const current = await acquire(scope, options(4));
+  assert.equal(current.category, 'friendship');
+  assert.equal(await begin(scope, { expectedRevision: 3, digest: first.digest, approval: nickname }), null);
+  await close(scope, { expectedRevision: 4, digest: first.digest });
+  assert.equal(current.signal.aborted, true);
+  assert.equal(await acquire(scope, options(5)), null);
+});
+
 test('switching rooms across separate protected-store scopes atomically invalidates the old room', async t => {
   const f = fixture(t);
   const { scope } = f;

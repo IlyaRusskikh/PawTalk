@@ -67,7 +67,8 @@ function registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain, authorized, capture
             if (choice.status === 'active') status = 'approved';
             if (choice.status === 'waiting') status = 'waiting';
           }
-          rows.push({ deviceId, name: await info.nameFor(deviceId), status });
+          rows.push({ deviceId, name: await info.nameFor(deviceId), status,
+            category: choice?.approval?.category ?? null });
         }
         return scope.requireCurrent() ? rows : null;
       });
@@ -106,16 +107,18 @@ function registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain, authorized, capture
     if (!scope.requireCurrent() || scope.profileId !== profileId || scope.localDeviceId !== deviceId) return unavailable;
     const savedScope = { ...baseScope(scope, peerDeviceId), temporaryRoom: room };
     const input = controlInput(scope, room.serverId, peerDeviceId, room, rosterHead);
-    return action === 'approve' ? approve(scope, savedScope, input, choice, offer) : revoke(scope, savedScope, input, choice);
+    return action === 'approve' || action === 'approve-friendship'
+      ? approve(scope, savedScope, input, choice, offer, action === 'approve' ? 'nickname' : 'friendship')
+      : revoke(scope, savedScope, input, choice);
   }
 
-  async function approve(scope, savedScope, input, choice, offer) {
+  async function approve(scope, savedScope, input, choice, offer, category) {
     let waiting;
     const result = await control(scope).confirmPrepared(input, offer, async approval => {
       waiting = await beginTemporaryOwnDeviceChoice(savedScope, { expectedRevision: choice.revision, digest: approval.digest, approval });
       if (waiting) onChanged?.(savedScope.peerDeviceId);
       return Boolean(waiting);
-    });
+    }, category);
     if (!waiting || !scope.requireCurrent()) return unavailable;
     if (!result) return { status: 'waiting' };
     const settled = await settleTemporaryOwnDeviceChoice(savedScope, { expectedRevision: waiting.revision, result });
@@ -138,7 +141,8 @@ function registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain, authorized, capture
 
   ipcMain.handle('friends-temporary-own-device-sync-change', async (event, serverId, peerDeviceId, action, ...extra) => {
     authorized(event);
-    if (applying || extra.length || !hex(serverId, 32) || !hex(peerDeviceId, 64) || !['approve', 'revoke'].includes(action)) {
+    if (applying || extra.length || !hex(serverId, 32) || !hex(peerDeviceId, 64) ||
+        !['approve', 'approve-friendship', 'revoke'].includes(action)) {
       return unavailable;
     }
     applying = true;

@@ -332,7 +332,7 @@ async function withStagedRoom({ storage, capability, localRoot, signal, requireC
   if (!staging) return null;
   try {
     return await authority.withCurrent(() => storage.transaction(async tx => {
-      if (!current() || !await permitsEstablishedOwnDeviceSync(tx, context, authority.publicKey)) return null;
+      if (!current() || !await permitsEstablishedOwnDeviceSync(tx, context, authority.publicKey, authority.consentBinding)) return null;
       return work(tx, { storage, localProfileId, localRoot, context: staging, nowMs: observedAt }, current, expires => {
         deadline = Math.min(deadline, expires);
       });

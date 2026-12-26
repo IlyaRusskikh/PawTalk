@@ -89,7 +89,8 @@ function createNativeTemporaryOwnDeviceConsentControl({ identity, devices, roste
     });
   }
 
-  async function confirmPrepared(input, prepared, remember) {
+  async function confirmPrepared(input, prepared, remember, category = 'nickname') {
+    if (!['nickname', 'friendship'].includes(category)) return null;
     if (typeof devices?.signTemporaryOwnDeviceConsent !== 'function' || typeof remember !== 'function') return null;
     return withControl(input, async ({ scope, current, withAuthority, exchange, readTime, signal, expiresAtMs, limitDeadline }) => {
       const offer = readTemporaryOwnDeviceConsentOffer(prepared, { expected: scope, nowMs: readTime() });
@@ -97,7 +98,7 @@ function createNativeTemporaryOwnDeviceConsentControl({ identity, devices, roste
       limitDeadline(offer.challengeExpiresAtMs);
       const { digest, permissionExpiresAtMs } = offer;
       const approval = Object.freeze({ digest, rosterHead: offer.rosterHead, permissionRevisions: offer.permissionRevisions,
-        permissionExpiresAtMs, category: 'friendship' });
+        permissionExpiresAtMs, category });
       if (await remember(approval) !== true || !current()) return null;
       const signature = await devices.signTemporaryOwnDeviceConsent({ offer, expected: scope, clock: readTime, withCurrent: withAuthority, signal });
       const body = readTemporaryOwnDeviceConsentConfirm({ peerDeviceId: scope.peerDeviceId, digest, signature });

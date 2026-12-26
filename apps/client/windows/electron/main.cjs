@@ -740,11 +740,13 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     identity, devices: relayDevice, rosters: rosterReader, membership: membershipClient, deviceNames: credentials,
     onChanged(peerDeviceId) { ownDeviceRelay?.wake(peerDeviceId); },
     async confirmChoice({ action, deviceId, name }) {
-      const approve = action === 'approve';
+      const approve = action !== 'revoke';
       const title = t(approve ? 'Подтвердить синхронизацию в комнате' : 'Остановить синхронизацию в комнате');
       const result = await dialog.showMessageBox(win, {
         type: 'question', title, message: t(approve
-          ? 'Разрешить перенос доказательств дружбы и её закрытия с этим устройством до закрытия комнаты? История и другие категории требуют отдельного согласия.'
+          ? action === 'approve-friendship'
+            ? 'Разрешить перенос доказательств дружбы и её закрытия с этим устройством до закрытия комнаты? История и псевдоним требуют отдельного согласия.'
+            : 'Разрешить перенос псевдонима с этим устройством до закрытия комнаты? Дружба, история и другие категории требуют отдельного согласия.'
           : 'Закрыть синхронизацию с этим устройством в этой комнате?'),
         detail: [name, t('ID устройства') + ' ' + deviceId].filter(Boolean).join('\n'),
         buttons: [t('Отмена'), title], cancelId: 0, defaultId: 0, noLink: true,

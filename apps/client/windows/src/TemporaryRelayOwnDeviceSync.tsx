@@ -9,7 +9,7 @@ type Contacts = Awaited<ReturnType<NonNullable<Desktop['listTemporaryFriendsRela
 type Contact = Extract<Contacts, { status: 'ready' }>['contacts'][number];
 type Renewals = Awaited<ReturnType<NonNullable<Desktop['listTemporaryFriendsDeliveryRenewals']>>>;
 type Renewal = Extract<Renewals, { status: 'ready' }>['routes'][number];
-type Action = 'approve' | 'revoke';
+type Action = 'approve' | 'approve-friendship' | 'revoke';
 
 const deviceStatuses = {
   off: 'Подключение не разрешено.',
@@ -234,12 +234,16 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
         ? peer.name : `${peer.name || t('Устройство')} (${peer.deviceId.slice(-8)})`;
       return <li key={peer.deviceId}>
         <p><bdi>{label}</bdi></p>
-        <p role="status">{t(deviceStatuses[peer.status])}</p>
+        <p role="status">{t(deviceStatuses[peer.status])} {peer.category && t(peer.category === 'nickname'
+          ? 'Категория: псевдоним.' : 'Категория: дружба и блокировки.')}</p>
         <div className="modal-actions">
-          {peer.status === 'off' ? <Button type="button" disabled={busy}
-            aria-label={t('Разрешить синхронизацию с устройством {0}', label)} onClick={() => changeAccess(peer, 'approve')}>
-            {t('Разрешить синхронизацию')}
-          </Button> : <Button type="button" variant="danger" disabled={busy}
+          {peer.status !== 'closing' && peer.status !== 'waiting' && <>
+            {peer.category !== 'nickname' && <Button type="button" disabled={busy}
+              onClick={() => changeAccess(peer, 'approve')}>{t('Разрешить перенос псевдонима')}</Button>}
+            {peer.category !== 'friendship' && <Button type="button" disabled={busy}
+              onClick={() => changeAccess(peer, 'approve-friendship')}>{t('Разрешить перенос дружбы')}</Button>}
+          </>}
+          {peer.status !== 'off' && <Button type="button" variant="danger" disabled={busy}
             aria-label={t('Отозвать доступ к синхронизации для устройства {0}', label)} onClick={() => changeAccess(peer, 'revoke')}>
             {peer.status === 'closing' ? t('Повторить отзыв доступа') : t('Отозвать доступ к синхронизации')}
           </Button>}

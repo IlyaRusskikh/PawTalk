@@ -6,6 +6,8 @@ const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
 const { createFriendsSignalPreKeyBundle } = require('./friends-signal-prekey-bundle.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
+const { createHash } = require('node:crypto');
+const { signatureFrame } = require('../../../../shared/framing.mjs');
 
 const authorities = new WeakMap();
 const temporaryContexts = new WeakSet();
@@ -111,12 +113,14 @@ function readOwnDeviceSyncAuthority(capability) { return authorities.get(capabil
 // directional permission lookup. Only the authority retains the LAN transport.
 function issueTemporaryOwnDeviceSyncCapability({ profileId, deviceId, peerDevice, role, transport, permission,
   requireCurrent, withCurrent, api, clock, decisionOwnerDeviceId, friendshipCategoryApproved = false,
-  nicknameCategoryApproved = false }) {
+  nicknameCategoryApproved = false, approvalDigest }) {
   const { relayId, generationId } = transport.route;
   const { rosterHead, routeRevision, expiresAtMs } = permission;
   if (![profileId, deviceId, peerDevice?.deviceId, rosterHead, relayId, generationId].every(isId) ||
       !['sender', 'recipient'].includes(role) || peerDevice.deviceId === deviceId || peerDevice.rosterHead !== rosterHead ||
-      (friendshipCategoryApproved && (![deviceId, peerDevice.deviceId].includes(decisionOwnerDeviceId) || !isId(decisionOwnerDeviceId))) ||
+      (friendshipCategoryApproved && !isId(decisionOwnerDeviceId)) ||
+      (friendshipCategoryApproved && nicknameCategoryApproved) ||
+      ((friendshipCategoryApproved || nicknameCategoryApproved) && !isId(approvalDigest)) ||
       !positive(routeRevision) || !positive(expiresAtMs) || expiresAtMs > peerDevice.expiresAtMs) return null;
   let observedAt = 0;
   function current() {
@@ -139,8 +143,11 @@ function issueTemporaryOwnDeviceSyncCapability({ profileId, deviceId, peerDevice
   // Prove the actual HTTP handoff runs inside this capability's existing
   // approval/roster gates without trying to acquire them again.
   const handoff = new AsyncLocalStorage();
+  const consentBinding = isId(approvalDigest) && (friendshipCategoryApproved || nicknameCategoryApproved)
+    ? createHash('sha256').update(signatureFrame('pawtalk-own-device-e2ee-category-v1',
+      friendshipCategoryApproved ? 'friendship' : 'nickname', approvalDigest)).digest('hex') : null;
   authorities.set(capability, Object.freeze({ peerDeviceId: device.deviceId, publicKey: peer.publicKey, current,
-    decisionOwnerDeviceId, friendshipCategoryApproved, nicknameCategoryApproved,
+    decisionOwnerDeviceId, friendshipCategoryApproved, nicknameCategoryApproved, consentBinding,
     temporaryTransport: transport,
     holdsCurrent: () => handoff.getStore()?.() === true,
     verifyPreKey(proof) {

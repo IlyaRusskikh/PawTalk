@@ -194,7 +194,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       [history, sharedPin, sharedUnpin, presenceChange, relationship].filter(value => value !== undefined).length > 1) throw invalid();
   const { context, role, deviceId } = capability;
   const { profileId, senderDeviceId, recipientDeviceId } = context;
-  const temporary = temporaryOwnDeviceStateBinding(context);
+  const temporary = temporaryOwnDeviceStateBinding(context, authority.consentBinding);
+  if (context.temporaryRoom && !temporary) throw invalid();
   if (temporary && (history !== undefined || sharedPin !== undefined || sharedUnpin !== undefined || presenceChange !== undefined)) throw invalid();
   if (temporary && relationship === undefined && authority.nicknameCategoryApproved !== true) throw invalid();
   const notifyClosure = relationship != null && Object.hasOwn(relationship, 'onRelationshipClosed');
@@ -344,7 +345,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       let held;
       return source.transaction(async tx => {
         const observedAt = current(deadline, onExpiry);
-        if (!await permitsEstablishedOwnDeviceSync(tx, context, authority.publicKey)) throw new ScopeLost();
+        if (!await permitsEstablishedOwnDeviceSync(tx, context, authority.publicKey, authority.consentBinding)) throw new ScopeLost();
         if (pin && !await pin.permits(tx, observedAt)) throw new ScopeLost();
         if (unpin && !await unpin.permits(tx, observedAt)) throw new ScopeLost();
         held = tx;
@@ -359,7 +360,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   async function crypto(tx) {
     const registrationId = await readDMLocalSignalRegistration(tx, local);
     return createDMSignalBinding({ api, local: { ...local, registrationId },
-      peer: { profileId, deviceId: authority.peerDeviceId, publicKey: authority.publicKey } })(ownDeviceSignalState(tx, context));
+      peer: { profileId, deviceId: authority.peerDeviceId, publicKey: authority.publicKey } })(ownDeviceSignalState(tx, context, authority.consentBinding));
   }
 
   const delivery = storage.delivery(tx => {

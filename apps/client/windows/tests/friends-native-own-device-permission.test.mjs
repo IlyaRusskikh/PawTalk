@@ -361,12 +361,14 @@ test('room controls require a native confirmation, save before handoff and cance
         assert.equal(scope.peerDeviceId, peerId);
         return approval;
       },
-      async confirmPrepared(_scope, offer, remember) {
+      async confirmPrepared(_scope, offer, remember, category) {
         assert.deepEqual(offer, approval);
-        assert.equal(await remember(approval), true);
-        assert.deepEqual((await selection()).choice.approval, approval);
+        assert.equal(category, 'nickname');
+        const selected = { ...approval, category };
+        assert.equal(await remember(selected), true);
+        assert.deepEqual((await selection()).choice.approval, selected);
         submissions++;
-        return { status: 'waiting', digest: approval.digest, approval };
+        return { status: 'waiting', digest: approval.digest, approval: selected };
       },
       async revoke(scope) {
         const { choice } = await selection();

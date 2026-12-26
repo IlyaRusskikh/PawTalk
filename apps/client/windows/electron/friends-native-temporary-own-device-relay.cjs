@@ -82,8 +82,8 @@ async function acquireNativeTemporaryOwnDeviceRelay({ peerDeviceId, ...options }
     const transport = Object.freeze({ route: lease.route, preKeyScope, devices: approvedDevices, openTLS: lease.openTLS, signal: activeSignal, clock });
     return issueTemporaryOwnDeviceSyncCapability({ profileId, deviceId, peerDevice: lease.ownDevicePeer,
       role, transport, permission, requireCurrent: current, withCurrent, api, clock,
-      decisionOwnerDeviceId, friendshipCategoryApproved: approval.category === 'friendship' &&
-        [deviceId, peerDeviceId].includes(decisionOwnerDeviceId) });
+      decisionOwnerDeviceId, friendshipCategoryApproved: approval.category === 'friendship',
+      nicknameCategoryApproved: approval.category === 'nickname', approvalDigest: approval.digest });
   }
 
   return Object.freeze({ profileId, deviceId, peerDeviceId, peerDeviceKey: lease.ownDevicePeer.deviceKey,

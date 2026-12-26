@@ -21,30 +21,32 @@ function exact(value, fields) {
     fields.every(field => Object.hasOwn(value, field));
 }
 
-function contextHash(context) {
+function contextHash(context, consentBinding) {
   const { profileId, senderDeviceId, recipientDeviceId, rosterHead, route, temporaryRoom, routeRevision, expiresAtMs } = context;
-  if (temporaryRoom) return digest(JSON.stringify(['pawtalk-own-device-temporary-bootstrap-v1', profileId, senderDeviceId, recipientDeviceId,
-    rosterHead, temporaryRoom.relayId, temporaryRoom.generationId, routeRevision, expiresAtMs]));
+  if (temporaryRoom) return isId(consentBinding) ? digest(JSON.stringify(['pawtalk-own-device-temporary-bootstrap-v2',
+    profileId, senderDeviceId, recipientDeviceId, rosterHead, temporaryRoom.relayId, temporaryRoom.generationId,
+    routeRevision, expiresAtMs, consentBinding])) : null;
   return digest(JSON.stringify([profileId, senderDeviceId, recipientDeviceId, rosterHead, route.relayId, route.generationId,
     route.origin, route.tlsFingerprint, routeRevision, expiresAtMs]));
 }
 
-function temporaryOwnDeviceStateBinding({ temporaryRoom, rosterHead, routeRevision, expiresAtMs }) {
+function temporaryOwnDeviceStateBinding({ temporaryRoom, rosterHead, routeRevision, expiresAtMs }, consentBinding) {
   if (!temporaryRoom) return null;
   const { relayId, generationId } = temporaryRoom;
-  return digest(JSON.stringify(['pawtalk-own-device-temporary-local-state-v1', relayId, generationId, rosterHead, routeRevision, expiresAtMs]));
+  return isId(consentBinding) ? digest(JSON.stringify(['pawtalk-own-device-temporary-local-state-v2', relayId,
+    generationId, rosterHead, routeRevision, expiresAtMs, consentBinding])) : null;
 }
 
-function pairKey(context) {
+function pairKey(context, consentBinding) {
   const { profileId, senderDeviceId, recipientDeviceId } = context;
-  const temporary = temporaryOwnDeviceStateBinding(context);
+  const temporary = temporaryOwnDeviceStateBinding(context, consentBinding);
   return [profileId, ...[senderDeviceId, recipientDeviceId].sort(), ...(temporary ? [temporary] : [])].join('.');
 }
 
 // Separate only the Signal ratchet. The protected identity and the one-time
 // EC/PQ prekey consumption remain shared and transactional across routes.
-function ownDeviceSignalState(tx, context) {
-  const scope = temporaryOwnDeviceStateBinding(context);
+function ownDeviceSignalState(tx, context, consentBinding) {
+  const scope = temporaryOwnDeviceStateBinding(context, consentBinding);
   if (!scope) return tx;
   function access(method, namespace, key, ...args) {
     return namespace === 'session' ? tx[method]('own-device-temp-signal-session', `${scope}.${key}`, ...args)
@@ -115,10 +117,10 @@ async function writeBootstrap(tx, key, row) {
 // Installed sessions established before the optional bootstrap engine still
 // use their existing Signal Whisper requirement. A started bootstrap owns
 // the pair's session until its direction-bound confirmation is complete.
-async function permitsEstablishedOwnDeviceSync(tx, context, peerPublicKey) {
-  const row = await readBootstrap(tx, pairKey(context));
+async function permitsEstablishedOwnDeviceSync(tx, context, peerPublicKey, consentBinding) {
+  const row = await readBootstrap(tx, pairKey(context, consentBinding));
   if (context.temporaryRoom) {
-    const binding = contextHash(context);
+    const binding = contextHash(context, consentBinding);
     return Boolean(row?.ready && (row.forward === binding || row.reverse === binding) && row.peerSignalKey === digest(peerPublicKey.serialize()));
   }
   return row === null || (row.ready && row.peerSignalKey === digest(peerPublicKey.serialize()));
@@ -129,7 +131,10 @@ function sameBootstrapRoute(left, right) {
     // The temporary owner issues and retires the two directional revisions
     // atomically. Both parties must derive the same local ratchet scope.
     return !!left.temporaryRoom && !!right.temporaryRoom &&
-      temporaryOwnDeviceStateBinding(left) === temporaryOwnDeviceStateBinding(right);
+      left.temporaryRoom.relayId === right.temporaryRoom.relayId &&
+      left.temporaryRoom.generationId === right.temporaryRoom.generationId &&
+      left.rosterHead === right.rosterHead && left.routeRevision === right.routeRevision &&
+      left.expiresAtMs === right.expiresAtMs;
   }
   return ['relayId', 'generationId', 'origin', 'tlsFingerprint'].every(field => left.route[field] === right.route[field]);
 }
@@ -169,10 +174,12 @@ function createDMOwnDeviceBootstrap({ api, storage, forward, reverse, clock = Da
       left.rosterHead !== right.rosterHead || left.senderDeviceId >= left.recipientDeviceId ||
       left.senderDeviceId !== right.recipientDeviceId ||
       left.recipientDeviceId !== right.senderDeviceId || !sameBootstrapRoute(left, right) || !a.publicKey.equals(b.publicKey)) throw invalid();
+  const consentBinding = left.temporaryRoom ? a.consentBinding : null;
+  if (left.temporaryRoom && (!isId(consentBinding) || b.consentBinding !== consentBinding)) throw invalid();
   const initiator = forward.role === 'sender';
-  const key = pairKey(left);
-  const f = contextHash(left);
-  const r = contextHash(right);
+  const key = pairKey(left, consentBinding);
+  const f = contextHash(left, consentBinding);
+  const r = contextHash(right, consentBinding);
   const peerSignalKey = digest(a.publicKey.serialize());
   const maximumExpiry = Math.min(left.expiresAtMs, right.expiresAtMs);
   const local = { profileId: left.profileId, deviceId: forward.deviceId };
@@ -248,7 +255,7 @@ function createDMOwnDeviceBootstrap({ api, storage, forward, reverse, clock = Da
   async function binding(tx) {
     const registrationId = await readDMLocalSignalRegistration(tx, local);
     return createDMSignalBinding({ api, local: { ...local, registrationId },
-      peer: { profileId: local.profileId, deviceId: a.peerDeviceId, publicKey: a.publicKey } })(ownDeviceSignalState(tx, left));
+      peer: { profileId: local.profileId, deviceId: a.peerDeviceId, publicKey: a.publicKey } })(ownDeviceSignalState(tx, left, consentBinding));
   }
 
   async function stage({ transport, expiresAtMs, signal } = {}) {
