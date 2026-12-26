@@ -1,0 +1,211 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"database/sql"
+	"errors"
+	"strconv"
+	"time"
+
+	"pawtalk/server/internal/access"
+	"pawtalk/server/internal/relaypolicy"
+)
+
+var errRelayCommonCommunityDenied = errors.New("common Community disclosure denied")
+
+// The floor must come from an authority outside the restored Community database.
+// A database-local policy head alone cannot detect a rollback after restore.
+type relayCommunityPolicyFloor struct {
+	ServerID, CutoverDigest string
+	Revision                int64
+	Digest                  string
+}
+
+type relayCommunityDisclosureParty struct {
+	FriendsProfileID, FriendsDeviceID, FriendsRosterHead, GrantID string
+	CommunityProfileID, CommunityDeviceID                     string
+	Signature                                                string
+}
+
+// The two signatures approve one exact audience and pair. A Relay grant is only
+// a prerequisite for this proof; it never authorizes disclosure by itself.
+type relayCommonCommunityRequest struct {
+	ServerID, CutoverDigest, RelayID, GenerationID string
+	PolicyRevision                                 int64
+	PolicyDigest, Nonce                            string
+	ExpiresAtMS                                    int64
+	First, Second                                  relayCommunityDisclosureParty
+}
+
+type relayCommonCommunityProof struct {
+	ServerID, CutoverDigest string
+	PolicyRevision          int64
+	PolicyDigest            string
+	ExpiresAtMS             int64
+}
+
+// A missing independent policy witness closes the disclosure path. The Host
+// observation and the Community policy witness have different jobs: the former
+// fences Relay operations, while the latter detects Community rollback.
+func (gate *relayAuthorityGate) commonCommunityProof(ctx context.Context,
+	witness func(context.Context) (relayCommunityPolicyFloor, error), request relayCommonCommunityRequest,
+) (relayCommonCommunityProof, error) {
+	denied := relayCommonCommunityProof{}
+	if gate == nil || gate.runtime == nil || gate.clock == nil || witness == nil {
+		return denied, errRelayCommonCommunityDenied
+	}
+	held, observation, release, err := gate.holdCurrent(ctx)
+	if err != nil {
+		return denied, errRelayCommonCommunityDenied
+	}
+	defer release()
+	floor, err := witness(held)
+	if err != nil {
+		return denied, errRelayCommonCommunityDenied
+	}
+	var proof relayCommonCommunityProof
+	err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
+		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
+			return err
+		}
+		proof, err = gate.runtime.store.verifyRelayCommonCommunity(ctx, tx, gate.authority.scope, gate.clock(), floor, request)
+		if err != nil {
+			return err
+		}
+		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
+	})
+	if err != nil || held.Err() != nil || gate.clock().UnixMilli() >= proof.ExpiresAtMS {
+		return denied, errRelayCommonCommunityDenied
+	}
+	return proof, nil
+}
+
+func (request relayCommonCommunityRequest) frame() ([]byte, error) {
+	return signatureFrame("pawtalk-common-community-disclosure-v1",
+		request.ServerID, request.CutoverDigest, request.RelayID, request.GenerationID,
+		strconv.FormatInt(request.PolicyRevision, 10), request.PolicyDigest, request.Nonce,
+		strconv.FormatInt(request.ExpiresAtMS, 10),
+		request.First.FriendsProfileID, request.First.FriendsDeviceID, request.First.FriendsRosterHead, request.First.GrantID,
+		request.First.CommunityProfileID, request.First.CommunityDeviceID,
+		request.Second.FriendsProfileID, request.Second.FriendsDeviceID, request.Second.FriendsRosterHead, request.Second.GrantID,
+		request.Second.CommunityProfileID, request.Second.CommunityDeviceID)
+}
+
+// verifyRelayCommonCommunity runs under the existing Host-gated authority
+// transaction. The caller must obtain floor independently of the SQLite backup
+// and verifyHost in the same transaction before handing any result to a client.
+func (store *membershipStore) verifyRelayCommonCommunity(ctx context.Context, tx *sql.Tx,
+	scope relaypolicy.FriendCodeScope, now time.Time, floor relayCommunityPolicyFloor,
+	request relayCommonCommunityRequest,
+) (relayCommonCommunityProof, error) {
+	denied := relayCommonCommunityProof{}
+	if store == nil || tx == nil || floor.Revision < 1 || request.PolicyRevision < floor.Revision ||
+		!validHexID(request.ServerID, 32) || !validHexID(request.CutoverDigest, 64) ||
+		!validHexID(request.RelayID, 64) || !validHexID(request.GenerationID, 64) ||
+		!validHexID(request.PolicyDigest, 64) || !validHexID(floor.Digest, 64) ||
+		!validHexID(request.Nonce, 64) || request.ExpiresAtMS <= now.UnixMilli() ||
+		request.ExpiresAtMS > now.Add(time.Minute).UnixMilli() ||
+		floor.ServerID != request.ServerID || floor.CutoverDigest != request.CutoverDigest ||
+		scope.RelayID != request.RelayID || scope.GenerationID != request.GenerationID ||
+		request.First.FriendsProfileID >= request.Second.FriendsProfileID {
+		return denied, errRelayCommonCommunityDenied
+	}
+	for _, party := range [2]relayCommunityDisclosureParty{request.First, request.Second} {
+		for _, id := range []string{party.FriendsProfileID, party.FriendsDeviceID, party.FriendsRosterHead,
+			party.CommunityProfileID, party.CommunityDeviceID} {
+			if !validHexID(id, 64) {
+				return denied, errRelayCommonCommunityDenied
+			}
+		}
+		if len(party.GrantID) == 0 || len(party.GrantID) > 128 || len(party.Signature) != 86 {
+			return denied, errRelayCommonCommunityDenied
+		}
+	}
+	if request.First.CommunityProfileID == request.Second.CommunityProfileID ||
+		request.First.CommunityDeviceID == request.Second.CommunityDeviceID ||
+		store.protectedBinding == "" {
+		return denied, errRelayCommonCommunityDenied
+	}
+	var serverID string
+	if tx.QueryRowContext(ctx, `SELECT server_id FROM main.server_state WHERE id=1`).Scan(&serverID) != nil ||
+		serverID != request.ServerID {
+		return denied, errRelayCommonCommunityDenied
+	}
+	var schema int
+	if tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&schema) != nil {
+		return denied, errRelayCommonCommunityDenied
+	}
+	cutover, err := store.readProtectedRelayCutover(ctx, tx, schema, serverID)
+	if err != nil || cutover != request.CutoverDigest {
+		return denied, errRelayCommonCommunityDenied
+	}
+	head, err := access.ReadPolicyHead(ctx, tx, nil)
+	if err != nil || head.Draft.Revision != request.PolicyRevision ||
+		head.Digest != request.PolicyDigest {
+		return denied, errRelayCommonCommunityDenied
+	}
+	var pinned string
+	if tx.QueryRowContext(ctx, `SELECT digest FROM main.protected_policy_proofs WHERE revision=?`, floor.Revision).Scan(&pinned) != nil ||
+		pinned != floor.Digest {
+		return denied, errRelayCommonCommunityDenied
+	}
+	frame, err := request.frame()
+	if err != nil {
+		return denied, errRelayCommonCommunityDenied
+	}
+	deadline := request.ExpiresAtMS
+	for _, party := range [2]relayCommunityDisclosureParty{request.First, request.Second} {
+		roster, err := loadRelayRoster(ctx, tx, scope, party.FriendsProfileID)
+		if err != nil || roster.quarantined || roster.head != party.FriendsRosterHead ||
+			roster.proof.Record.ExpiresMS <= now.UnixMilli() {
+			return denied, errRelayCommonCommunityDenied
+		}
+		deadline = min(deadline, roster.proof.Record.ExpiresMS)
+		found := false
+		for _, device := range roster.proof.Record.Devices {
+			if device.DeviceID == party.FriendsDeviceID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return denied, errRelayCommonCommunityDenied
+		}
+		var profileID string
+		var count int
+		err := tx.QueryRowContext(ctx, `SELECT m.community_profile_id, count(*)
+			FROM main.relay_admission_grants g JOIN main.relay_community_memberships m
+			ON m.incarnation=g.membership_incarnation
+			WHERE g.grant_id=? AND g.profile_id=? AND g.source=? AND g.revoked_at_ms IS NULL
+			AND g.expires_at_ms>? AND m.community_api=3 AND m.ended_at_ms IS NULL
+			GROUP BY m.community_profile_id`, party.GrantID, party.FriendsProfileID,
+			relaypolicy.MembershipGrant, now.UnixMilli()).Scan(&profileID, &count)
+		if err != nil || count != 1 || profileID != party.CommunityProfileID {
+			return denied, errRelayCommonCommunityDenied
+		}
+		grantExpiry, err := relaypolicy.ActiveGrantExpiry(ctx, tx, now.UnixMilli(), party.FriendsProfileID, party.GrantID)
+		if err != nil || grantExpiry <= now.UnixMilli() {
+			return denied, errRelayCommonCommunityDenied
+		}
+		deadline = min(deadline, grantExpiry)
+		identity, _, err := store.resolveRuntimeDevice(ctx, tx, party.CommunityDeviceID)
+		if err != nil || identity.ProfileID != party.CommunityProfileID || identity.EffectiveProfileID != party.CommunityProfileID {
+			return denied, errRelayCommonCommunityDenied
+		}
+		principal, err := verifiedProtectedPrincipal(ctx, tx, identity, true)
+		if err != nil {
+			return denied, errRelayCommonCommunityDenied
+		}
+		if _, err := access.ReadPolicyHead(ctx, tx, &principal); err != nil {
+			return denied, errRelayCommonCommunityDenied
+		}
+		_, key, err := protectedSigner(ctx, tx, party.CommunityDeviceID)
+		signature, signatureErr := decodeFixed(party.Signature, ed25519.SignatureSize)
+		if err != nil || signatureErr != nil || !ed25519.Verify(key, frame, signature) {
+			return denied, errRelayCommonCommunityDenied
+		}
+	}
+	return relayCommonCommunityProof{ServerID: serverID, CutoverDigest: cutover,
+		PolicyRevision: head.Draft.Revision, PolicyDigest: request.PolicyDigest, ExpiresAtMS: deadline}, nil
+}
