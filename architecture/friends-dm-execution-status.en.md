@@ -12,6 +12,8 @@ DM-04: only the isolated RAM-only `TypingLane` prototype (`38ebc9fe`) is integra
 
 DM-05: the owner reaffirmed EAR-16: Windows Hello, including the system PIN, without a separate PawTalk PIN. Fix `913a2b50` preserves native failure reasons through the UI and keeps manual lock available when Hello is unavailable. Synthetic checks pass; MSVC/WinSDK native build and installed-Client verification remain open. The ordinary installer keeps the feature disabled.
 
+DM-06: the internal В38 proof was integrated (`ff95c109`, `3e4a6ef3`, `dc0032ee`). Targeted Go tests, full Server `go test ./... -timeout 15m`, and Server vet passed. The proof is not connected to a production endpoint and denies without an independent freshness source; friendship-episode provenance and platform scenarios remain unverified. В38 remains open.
+
 | Block | Current state |
 | --- | --- |
 | Core DM on installed components | [Manager CI 51714806864](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51714806864) at `e0f221b5` passed: Manager → Go Relay → two installed Friends Clients, friendship, E2EE text, device receipt, encrypted attachment, history, delivery after Client and Server restarts, Host F refresh, and operator assignment. The cause of an earlier intermittent response-publication failure remains unproven. |
