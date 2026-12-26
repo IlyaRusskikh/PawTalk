@@ -2,6 +2,8 @@
 
 Base `ca0642c1`. **Remote withdrawal is mandatory but cannot be enabled under the current protocol.** This changes no production Client/Relay transport, v1 mailbox, or UI. `apps/client/windows/tests/friends-dm10-preaccept-qualification.test.mjs` models public rules, the full visible episode, and necessary authorization/delivery invariants. Its random ciphertext is not Signal or a network test.
 
+**Integration decision after qualification:** the owner delegated the choice of direction; a genuine user action to shorten a pending request's expiry was selected. The sender can choose an earlier deadline visible to the recipient before a decision; name, avatar and card contents stay unchanged. Revision neither extends the request nor creates a new invitation, and is never sent automatically as cover traffic. Revision and withdrawal must share public admission conditions, endpoint, credential, rate limits, packet shape and responses. Server-visible TTL must not disclose the shortened deadline. This authorizes design and implementation, **not a privacy pass or activation of remote withdrawal**. The full transcript still needs checking, including device reactions, errors, episode closure and near-expiry cases.
+
 ## Genuine events before acceptance
 
 | Event | Utility | Same sender to same recipient device after the original request? |
@@ -31,7 +33,7 @@ The last row is conditional. Revision must be independently available without a 
 
 ## Exact later integration contract, after DM-01
 
-1. Decide whether a meaningful request revision belongs in v1, such as a signed monotonic shortening of the expiry that changes recipient display and decision. Bind original request ID/digest, revision, new expiry and recipient. Do not extend expiry or mint a new invitation. Public rules must allow revision in exactly the state where withdrawal is allowed, without a visible prerequisite. Without this product decision, privacy fails.
+1. Implement the approved user action that monotonically shortens expiry and changes recipient display and decision. Bind original request ID/digest, revision, new expiry and recipient. Do not extend expiry or mint a new invitation. Public rules must allow revision in exactly the state where withdrawal is allowed, without a visible prerequisite. Even with this decision, the privacy gate stays closed until end-to-end verification.
 2. Issue a repeatable random capability only to the exact sender and each addressed device, bound to episode/roster/generation, current grants and verified contact policy. Check Host projection, revocation, both parties' blocks, quota and deadlines before reservation, after writer waits and before delivery. Revocation stops new events but cannot retract delivered bytes. This is never general DM permission.
 3. Use one endpoint and envelope for request/revision/withdraw, no public kind or ordinal, and indistinguishable errors/receipts. Use independent random event IDs. Exact retry retains ciphertext, ID, TTL and address; changed bytes conflict. Qualify equal padding/buckets and Signal class on real libsignal. No compulsory second packet.
 4. Validate E2EE kind, signature and state in the recipient's protected transaction. Only original request, bounded revision and withdrawal are admissible. Reject text, attachments, typing, presence and controls lacking pair consent. Unknown, expired, substituted and replayed events create no visible request. Withdrawal-before-request staging survives restart; acceptance dominates withdrawal. Replay horizon and garbage collection remain unproven.
@@ -46,4 +48,4 @@ The last row is conditional. Revision must be independently available without a 
 | Dedicated episode lane plus same revision | Higher: independent queue, HTTP, recovery and maintenance in addition to the same proofs | Does not itself fix semantic inference |
 | Local cancellation before packet preparation | Already available | Fails mandatory remote withdrawal |
 
-Open questions: whether expiry revision is a genuine first-release feature; races with already delivered, expired or accepted requests; proof of the historic device set and irreversible no-accept; actual equal Signal frame distribution; Host authority migration and bounded tombstone retention. Do not activate the old withdraw-only path.
+Open questions: races with already delivered, expired or accepted requests; equal admissibility of revision and withdrawal near expiry and quota limits; proof of the historic device set and irreversible no-accept; actual equal Signal frame distribution; Host authority migration and bounded tombstone retention. Do not activate the old withdraw-only path.
