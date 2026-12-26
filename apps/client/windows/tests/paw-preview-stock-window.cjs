@@ -57,7 +57,13 @@ async function main() {
   const key = Buffer.from(seed.storageKey, 'base64url');
   try {
     assert.equal(key.length, 32);
-    const native = require(path.resolve(process.env.PAWTALK_TEST_DM_STORAGE_NATIVE));
+    const fixtureNativePath = path.resolve(process.env.PAWTALK_TEST_DM_STORAGE_NATIVE);
+    const stockNativePath = path.join(__dirname, '../native/dm-storage/build/Release/pawtalk_dm_storage.node');
+    assert.ok(existsSync(stockNativePath), 'Stock Paw development Client lacks its native SQLCipher module');
+    assert.equal(createHash('sha256').update(readFileSync(stockNativePath)).digest('hex'),
+      createHash('sha256').update(readFileSync(fixtureNativePath)).digest('hex'),
+      'Stock Paw and the fixture must load the same native SQLCipher bytes');
+    const native = require(fixtureNativePath);
     const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
     const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
     const copied = new DMTransactionalState(native.open(path.join(home, 'messenger', ownProfileId, 'messenger.db'), key, 'open'), ownProfileId);
