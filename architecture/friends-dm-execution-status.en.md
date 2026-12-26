@@ -8,12 +8,12 @@ Current block: [Client CI 51740678923](https://github.com/IlyaRusskikh/PawTalk/a
 | --- | --- |
 | Core DM on installed components | [Manager CI 51714806864](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51714806864) at `e0f221b5` passed: Manager → Go Relay → two installed Friends Clients, friendship, E2EE text, device receipt, encrypted attachment, history, delivery after Client and Server restarts, Host F refresh, and operator assignment. The cause of an earlier intermittent response-publication failure remains unproven. |
 | Ordinary Windows installer | [Client CI 51711985304](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51711985304) passed source-built Signal, SQLCipher/OpenSSL, installed QA Client, and packaging of qualified but dormant native assets in the ordinary installer. The separate [EAR-14 CI 51724311868](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51724311868) passed installed QA upgrade/downgrade with legacy Friends, Community and new direct-DPAPI preservation. Stock Friends activation and external-network operation remain unqualified. |
-| Additional scenarios | Addressed v5 preview before original download is implemented and passed a separate native scenario; own-device preview transfer remains open. Stock own-device sync, polls/checklists, typing, and Windows Hello still need separate activation and acceptance. Remote request withdrawal remains disabled by owner decision pending a privacy solution. |
-| Final acceptance | Failure recovery, external-network operation, full UX review, and independent security review remain. Release is outside the current stage by owner decision. |
+| Additional scenarios | Addressed v5 preview before original download is implemented and passed a separate native scenario; own-device preview transfer remains open. Stock own-device sync, polls/checklists, typing, and Windows Hello still need separate activation and acceptance. The owner approved one designated friendship/block author with explicit authority transfer. Remote request withdrawal is now required in the first release but remains off until its privacy gate passes. |
+| Final acceptance | Failure recovery, external-network operation, full UX review, and independent security review remain. The owner wants the first release with all approved capabilities before New Year; publication remains a separate decision after mandatory gates. |
 
 ## Current queue
 
-Items DM-01–DM-09, dependencies, affected files and closure gates are in the [single plan](friends-dm-delivery-plan.en.md). The chronology below preserves earlier candidates' results and is not the task queue; the detailed local ledger is `plans/friends-dm/execution-now.ru.md`.
+Items DM-00–DM-10, parallel lanes, dependencies, affected files and closure gates are in the [single plan](friends-dm-delivery-plan.en.md). The chronology below preserves earlier candidates' results and is not the task queue; the detailed local ledger is `plans/friends-dm/execution-now.ru.md`.
 
 ## Verified
 
