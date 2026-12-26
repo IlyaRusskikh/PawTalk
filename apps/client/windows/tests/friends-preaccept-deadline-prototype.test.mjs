@@ -40,6 +40,10 @@ test('signatures bind sender, request, recipient, revision and earlier expiry', 
   }
   assert.equal(prepareDeadlineRevision({ request, senderRoot, revision: 1, issuedAtMs: 200, expiresAtMs: 1000 }), null);
   assert.equal(prepareDeadlineRevision({ request, senderRoot, revision: 1, issuedAtMs: 200, expiresAtMs: 200 }), null);
+  assert.equal(prepareDeadlineRevision({ request: { ...request, issuedAtMs: undefined }, senderRoot,
+    revision: 1, issuedAtMs: 200, expiresAtMs: 700 }), null);
+  assert.equal(prepareDeadlineRevision({ request: { ...request, expiresAtMs: 100 }, senderRoot,
+    revision: 1, issuedAtMs: 200, expiresAtMs: 700 }), null);
 });
 
 test('late delivery, expiry edge, replay, block and acceptance fail closed', () => {

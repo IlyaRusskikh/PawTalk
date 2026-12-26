@@ -23,6 +23,8 @@ function prepareDeadlineRevision({ request, senderRoot, issuedAtMs, revision, ex
   if (!request || !hex(request.requestId) || !hex(request.requestDigest) || !hex(request.senderProfileId) ||
       !hex(request.recipientProfileId) || senderRoot !== request.senderRoot ||
       friendsProfileIdForRoot(senderRoot) !== request.senderProfileId ||
+      !tick(request.issuedAtMs) || !tick(request.expiresAtMs) ||
+      request.expiresAtMs <= request.issuedAtMs ||
       !tick(issuedAtMs) || !tick(revision) || !tick(expiresAtMs) ||
       issuedAtMs < request.issuedAtMs || issuedAtMs >= request.expiresAtMs ||
       expiresAtMs <= issuedAtMs || expiresAtMs >= request.expiresAtMs) return null;
@@ -42,6 +44,7 @@ function verifyDeadlineRevision({ request, proof, pinnedSenderRoot, nowMs }) {
       proof.senderRoot !== request.senderRoot || proof.senderRoot !== pinnedSenderRoot ||
       friendsProfileIdForRoot(proof.senderRoot) !== proof.senderProfileId ||
       !tick(proof.issuedAtMs) || !tick(proof.revision) || !tick(proof.expiresAtMs) ||
+      request.expiresAtMs <= request.issuedAtMs ||
       proof.issuedAtMs < request.issuedAtMs || proof.issuedAtMs > nowMs ||
       proof.issuedAtMs >= request.expiresAtMs || nowMs >= request.expiresAtMs ||
       proof.expiresAtMs <= proof.issuedAtMs || proof.expiresAtMs >= request.expiresAtMs ||
