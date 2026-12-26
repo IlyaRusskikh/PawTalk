@@ -65,6 +65,35 @@ func stockInstalledRelayCertificate(t *testing.T) tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
 }
 
+func prepareStockInstalledRelayBroker(t *testing.T, ctx context.Context, mailbox *relayDeviceMailbox) {
+	t.Helper()
+	// The combined fixture wraps the real broker for packet inspection in other
+	// tests. The installed run must expose the production broker itself to the
+	// HTTP handler so its validated persistent storage class is announced.
+	combined := prepareNativeCombinedFirstContactBroker(t, ctx, mailbox)
+	mailbox.broker = combined.(*relayNativeCombinedFirstContactBroker).embeddedRelayBroker
+}
+
+func TestStockInstalledRelayAuthenticatesPersistentStorage(t *testing.T) {
+	ctx := t.Context()
+	scope, _ := testEmbeddedRelayBrokerConfig(t, "b")
+	publisher, terms, _, fixture := newDirectConsentSessionTestFixture(t, scope)
+	limits := relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 512,
+		MaxReservations: 4, MaxRetainedReservations: 8}
+	mailbox := relayDeviceMailbox{gate: publisher.gate, maxTTL: time.Minute,
+		authorize: authorizeStoredRelayDirectRoute, limits: limits,
+		friendRequests: &relayFriendRequestPolicy{limits: limits}}
+	prepareStockInstalledRelayBroker(t, ctx, &mailbox)
+	peer := startRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))(ctx)
+	device := terms.pair().first
+	base := &managedAttachmentTestFixture{relaySessionTestFixture: fixture.relaySessionTestFixture}
+	headers := signInRelayAttachmentHTTPTestPeer(t, ctx, peer, base, device.ProfileID, device.DeviceID,
+		relayDirectSend, directConsentTestDeviceKey(t, device.DeviceID), "")
+	if got := headers.Values(relayMailboxStorageHeader); len(got) != 1 || got[0] != "persistent" {
+		t.Fatalf("authenticated stock Relay storage announcement = %q, want [persistent]", got)
+	}
+}
+
 func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("CI") != "true" ||
 		os.Getenv("PAWTALK_FRIENDS_STOCK_QA") != "qualified-native-candidate" ||
@@ -146,13 +175,16 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 				// production consent policy is exercised by its own tests.
 				maxPairs: 8, challengeTTL: 15 * time.Second, maxLease: 15 * time.Minute, policy: strings.Repeat("a", 64)}},
 	}
-	prepareNativeCombinedFirstContactBroker(t, ctx, &mailbox)
+	prepareStockInstalledRelayBroker(t, ctx, &mailbox)
 	if !mailbox.fileGalleryCapabilityHTTPEnabled() || !mailbox.filePreviewCapabilityHTTPEnabled() || !mailbox.attachmentStorageReady() {
 		t.Fatal("installed QA Relay lacks its required encrypted attachment gallery and addressed preview")
 	}
 	var originalFetches atomic.Int64
-	protected := protectedStandaloneHTTPHandler(community, config{}, nil,
-		newRelayMailboxHTTPHandler(mailbox, 8).(*relayMailboxHTTPHandler))
+	mailboxHTTP := newRelayMailboxHTTPHandler(mailbox, 8).(*relayMailboxHTTPHandler)
+	if mailboxHTTP.storageClass != "persistent" {
+		t.Fatalf("installed QA Relay did not authenticate persistent mailbox storage: %q", mailboxHTTP.storageClass)
+	}
+	protected := protectedStandaloneHTTPHandler(community, config{}, nil, mailboxHTTP)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Test-only observation of the exact mailbox request. Keep the bounded
 		// body intact for the real handler and leave streaming uploads untouched.
