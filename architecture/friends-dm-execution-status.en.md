@@ -6,6 +6,8 @@ Current block: [Client CI 51740678923](https://github.com/IlyaRusskikh/PawTalk/a
 
 DM-02 is integrated on the working branch: separate local `nickname` and `friendship` consent, an E2EE category binding to the opaque offer, and a designated-roster-author check. The legacy temporary sibling fixture now uses the required binding. Full `npm test` passed on the integrated tree (2205 passes, 59 skips) with an explicit Python path; Go HTTPS consent, `go vet ./...` and the Client build passed. The full Go suite passed in a separate review worktree. Native tests with two Electron/SQLCipher profiles and a real pinned Go Relay passed nickname transfer, friendship evidence, revoke and permanent shared-unpin. Installed Client and the complete DM-02 failure matrix remain unqualified, so this block remains open.
 
+DM-04: only the isolated RAM-only `TypingLane` prototype (`38ebc9fe`) is integrated. Its targeted Go package and `go vet ./...` passed. The [review](friends-dm04-typing.en.md) found a blocker: the existing Signal binding and protected writer do not yet prove mutual session establishment, recipient progress, or safe release of the lost-pulse budget. HTTPS and the provider are not wired; production typing remains off. Native two-Client and failure-path acceptance are still open.
+
 | Block | Current state |
 | --- | --- |
 | Core DM on installed components | [Manager CI 51714806864](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51714806864) at `e0f221b5` passed: Manager → Go Relay → two installed Friends Clients, friendship, E2EE text, device receipt, encrypted attachment, history, delivery after Client and Server restarts, Host F refresh, and operator assignment. The cause of an earlier intermittent response-publication failure remains unproven. |
