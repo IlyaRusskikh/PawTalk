@@ -43,6 +43,32 @@ func TestCommonCommunityDisclosureRequiresIndependentFreshnessAndTwoExactConsent
 	}
 	request.First.Signature = b64.EncodeToString(ed25519.Sign(fixture.communityKey.device, frame))
 	request.Second.Signature = request.First.Signature
+	digest, err := request.digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := request.First, request.Second
+	first.Signature, second.Signature = "", ""
+	bound := relayCommonCommunityProof{ServerID: request.ServerID, CutoverDigest: request.CutoverDigest,
+		PolicyRevision: request.PolicyRevision, PolicyDigest: request.PolicyDigest,
+		RequestDigest: digest, Nonce: request.Nonce,
+		First: first, Second: second, ExpiresAtMS: request.ExpiresAtMS}
+	if !bound.matchesRequest(request) {
+		t.Fatal("exact request did not match its proof")
+	}
+	for _, mutation := range []func(*relayCommonCommunityRequest){
+		func(value *relayCommonCommunityRequest) { value.Nonce = strings.Repeat("d", 64) },
+		func(value *relayCommonCommunityRequest) { value.Second.FriendsProfileID = strings.Repeat("e", 64) },
+		func(value *relayCommonCommunityRequest) { value.Second.GrantID = "other" },
+		func(value *relayCommonCommunityRequest) { value.Second.Signature = strings.Repeat("a", 86) },
+		func(value *relayCommonCommunityRequest) { value.PolicyDigest = strings.Repeat("f", 64) },
+	} {
+		changed := request
+		mutation(&changed)
+		if bound.matchesRequest(changed) {
+			t.Fatal("proof matched another pair, nonce, grant or policy")
+		}
+	}
 	if !ed25519.Verify(fixture.communityKey.device.Public().(ed25519.PublicKey), frame,
 		mustDecodeRelayCommonCommunitySignature(t, request.First.Signature)) {
 		t.Fatal("fixture signature was not valid for exact consent")
@@ -85,7 +111,7 @@ func TestCommonCommunityDisclosureRequiresIndependentFreshnessAndTwoExactConsent
 	changed.Second.Signature = ""
 	deny("missing second signature", floor, changed)
 	changed = request
-	changed.RelayGeneration = strings.Repeat("7", 64)
+	changed.GenerationID = strings.Repeat("7", 64)
 	deny("other Relay generation", floor, changed)
 	if proof, err := fixture.gate.commonCommunityProof(ctx, nil, request); proof != (relayCommonCommunityProof{}) ||
 		!errors.Is(err, errRelayCommonCommunityDenied) {

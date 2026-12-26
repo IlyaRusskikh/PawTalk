@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"strconv"
 	"time"
@@ -42,7 +44,24 @@ type relayCommonCommunityProof struct {
 	ServerID, CutoverDigest string
 	PolicyRevision          int64
 	PolicyDigest            string
+	RequestDigest           string
+	Nonce                   string
+	First, Second           relayCommunityDisclosureParty
 	ExpiresAtMS             int64
+}
+
+// Consumers compare the complete request before using the disclosed identity.
+func (proof relayCommonCommunityProof) matchesRequest(request relayCommonCommunityRequest) bool {
+	digest, err := request.digest()
+	if err != nil {
+		return false
+	}
+	first, second := request.First, request.Second
+	first.Signature, second.Signature = "", ""
+	return proof.ServerID == request.ServerID && proof.CutoverDigest == request.CutoverDigest &&
+		proof.PolicyRevision == request.PolicyRevision && proof.PolicyDigest == request.PolicyDigest &&
+		proof.Nonce == request.Nonce && proof.RequestDigest == digest &&
+		proof.First == first && proof.Second == second && proof.ExpiresAtMS <= request.ExpiresAtMS
 }
 
 // A missing independent policy witness closes the disclosure path. The Host
@@ -90,6 +109,20 @@ func (request relayCommonCommunityRequest) frame() ([]byte, error) {
 		request.First.CommunityProfileID, request.First.CommunityDeviceID,
 		request.Second.FriendsProfileID, request.Second.FriendsDeviceID, request.Second.FriendsRosterHead, request.Second.GrantID,
 		request.Second.CommunityProfileID, request.Second.CommunityDeviceID)
+}
+
+func (request relayCommonCommunityRequest) digest() (string, error) {
+	frame, err := request.frame()
+	if err != nil {
+		return "", err
+	}
+	bound, err := signatureFrame("pawtalk-common-community-proof-request-v1", string(frame),
+		request.First.Signature, request.Second.Signature)
+	if err != nil {
+		return "", err
+	}
+	hash := sha256.Sum256(bound)
+	return hex.EncodeToString(hash[:]), nil
 }
 
 // verifyRelayCommonCommunity runs under the existing Host-gated authority
@@ -174,7 +207,7 @@ func (store *membershipStore) verifyRelayCommonCommunity(ctx context.Context, tx
 		}
 		var profileID string
 		var count int
-		err := tx.QueryRowContext(ctx, `SELECT m.community_profile_id, count(*)
+		err = tx.QueryRowContext(ctx, `SELECT m.community_profile_id, count(*)
 			FROM main.relay_admission_grants g JOIN main.relay_community_memberships m
 			ON m.incarnation=g.membership_incarnation
 			WHERE g.grant_id=? AND g.profile_id=? AND g.source=? AND g.revoked_at_ms IS NULL
@@ -206,6 +239,14 @@ func (store *membershipStore) verifyRelayCommonCommunity(ctx context.Context, tx
 			return denied, errRelayCommonCommunityDenied
 		}
 	}
+	digest, err := request.digest()
+	if err != nil {
+		return denied, errRelayCommonCommunityDenied
+	}
+	first, second := request.First, request.Second
+	first.Signature, second.Signature = "", ""
 	return relayCommonCommunityProof{ServerID: serverID, CutoverDigest: cutover,
-		PolicyRevision: head.Draft.Revision, PolicyDigest: request.PolicyDigest, ExpiresAtMS: deadline}, nil
+		PolicyRevision: head.Draft.Revision, PolicyDigest: request.PolicyDigest,
+		RequestDigest: digest, Nonce: request.Nonce,
+		First: first, Second: second, ExpiresAtMS: deadline}, nil
 }
