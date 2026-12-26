@@ -15,6 +15,17 @@ using winrt::Windows::Security::Credentials::UI::UserConsentVerifier;
 using winrt::Windows::Security::Credentials::UI::UserConsentVerifierAvailability;
 std::atomic<bool> verificationInFlight{false};
 
+const char* availabilityStatus(UserConsentVerifierAvailability value) {
+  switch (value) {
+    case UserConsentVerifierAvailability::Available: return "available";
+    case UserConsentVerifierAvailability::DeviceNotPresent: return "device-missing";
+    case UserConsentVerifierAvailability::NotConfiguredForUser: return "not-configured";
+    case UserConsentVerifierAvailability::DisabledByPolicy: return "policy-denied";
+    case UserConsentVerifierAvailability::DeviceBusy: return "busy";
+    default: return "error";
+  }
+}
+
 bool supportedBuild() {
   using RtlGetVersionFn = LONG (WINAPI *)(PRTL_OSVERSIONINFOW);
   const auto ntdll = GetModuleHandleW(L"ntdll.dll");
@@ -50,7 +61,8 @@ class HelloWork final : public Napi::AsyncWorker {
       if (!supportedBuild()) return;
       winrt::init_apartment(winrt::apartment_type::multi_threaded);
       struct Apartment { ~Apartment() { winrt::uninit_apartment(); } } apartment;
-      if (UserConsentVerifier::CheckAvailabilityAsync().get() != UserConsentVerifierAvailability::Available) return;
+      const auto available = availabilityStatus(UserConsentVerifier::CheckAvailabilityAsync().get());
+      if (std::strcmp(available, "available") != 0) { status_ = available; return; }
       if (!verify_) { status_ = "available"; return; }
       if (!ownWindow(hwnd_)) return;
       // The message is fixed here, never supplied by renderer or IPC input.
@@ -62,11 +74,15 @@ class HelloWork final : public Napi::AsyncWorker {
       switch (operation.get()) {
         case UserConsentVerificationResult::Verified: status_ = "verified"; break;
         case UserConsentVerificationResult::Canceled: status_ = "cancelled"; break;
-        case UserConsentVerificationResult::DeviceNotPresent: status_ = "unavailable"; break;
-        default: status_ = "unavailable"; break;
+        case UserConsentVerificationResult::DeviceNotPresent: status_ = "device-missing"; break;
+        case UserConsentVerificationResult::NotConfiguredForUser: status_ = "not-configured"; break;
+        case UserConsentVerificationResult::DisabledByPolicy: status_ = "policy-denied"; break;
+        case UserConsentVerificationResult::DeviceBusy: status_ = "busy"; break;
+        case UserConsentVerificationResult::RetriesExhausted: status_ = "retries-exhausted"; break;
+        default: status_ = "error"; break;
       }
     } catch (...) {
-      status_ = "unavailable";
+      status_ = "error";
     }
   }
 
@@ -81,7 +97,7 @@ class HelloWork final : public Napi::AsyncWorker {
 
   void OnError(const Napi::Error&) override {
     if (verify_) verificationInFlight.store(false);
-    deferred_.Resolve(Napi::String::New(Env(), "unavailable"));
+    deferred_.Resolve(Napi::String::New(Env(), "error"));
   }
 
  private:

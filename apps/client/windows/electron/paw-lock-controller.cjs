@@ -112,7 +112,8 @@ function createPawLockController({ adapter, clock = Date.now, idleSeconds, syste
     pending = request;
     let result;
     try {
-      if (await adapter.availability() !== 'available') result = 'unavailable';
+      const available = await adapter.availability();
+      if (available !== 'available') result = available;
       else if (pending !== request || !current() || !focused()) result = 'stale';
       else {
         confirmSystem();
@@ -131,7 +132,8 @@ function createPawLockController({ adapter, clock = Date.now, idleSeconds, syste
     if (pending !== request || epoch !== request.epoch || !current()) return 'stale';
     try { confirmSystem(); } catch { return 'stale'; }
     pending = null;
-    if (result !== 'verified') return result === 'cancelled' ? 'cancelled' : result === 'unavailable' ? 'unavailable' : 'error';
+    if (result !== 'verified') return ['cancelled', 'unavailable', 'device-missing', 'not-configured',
+      'policy-denied', 'busy', 'retries-exhausted'].includes(result) ? result : 'error';
     // The system dialog may temporarily take focus. Never grant access while
     // unfocused; the caller can retry an explicit user action after focus returns.
     if (!focused()) return 'focus-required';

@@ -56,12 +56,20 @@ test('missing addon, malformed handle and unexpected statuses fail closed', asyn
   const window = { isDestroyed: () => false, isVisible: () => true, isMinimized: () => false,
     isFocused: () => true, getNativeWindowHandle: () => handleValue };
   const bridge = createPawLockNativeAdapter({ native, getWindow: () => window, windowId: 'window' });
-  assert.equal(await bridge.availability(), 'unavailable');
+  assert.equal(await bridge.availability(), 'error');
   assert.equal(await bridge.verify({ windowId: 'window', message: 'Confirm access to Paw' }), 'unavailable');
   handleValue = handle;
+  assert.equal(await bridge.verify({ windowId: 'window', message: 'Confirm access to Paw' }), 'error');
+  result = 'unavailable';
+  assert.equal(await bridge.availability(), 'unavailable', 'unsupported Windows remains distinct from API failure');
   assert.equal(await bridge.verify({ windowId: 'window', message: 'Confirm access to Paw' }), 'unavailable');
   result = 'cancelled';
   assert.equal(await bridge.verify({ windowId: 'window', message: 'Confirm access to Paw' }), 'cancelled');
+  for (const reason of ['device-missing', 'not-configured', 'policy-denied', 'busy', 'retries-exhausted']) {
+    result = reason;
+    assert.equal(await bridge.verify({ windowId: 'window', message: 'Confirm access to Paw' }), reason);
+    assert.equal(await bridge.availability(), reason === 'retries-exhausted' ? 'error' : reason);
+  }
 });
 
 test('a late native success cannot authorize a replaced window', async () => {

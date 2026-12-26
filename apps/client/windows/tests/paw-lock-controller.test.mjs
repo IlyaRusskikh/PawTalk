@@ -227,3 +227,19 @@ test('cancellation and unavailable adapter cannot enable or unlock', async () =>
   assert.equal(await f.lock.verify({ ...scope, purpose: 'unlock', focused: f.focused }), 'unavailable');
   assert.equal(f.lock.status().access, false);
 });
+
+test('Windows Hello rejection reasons remain distinct and never grant access', async () => {
+  const f = fixture();
+  f.lock.select({ ...scope, savedSetting: 'on' });
+  for (const reason of ['device-missing', 'not-configured', 'policy-denied', 'busy', 'error']) {
+    f.setAvailability(reason);
+    assert.equal(await f.lock.verify({ ...scope, purpose: 'unlock', focused: f.focused }), reason);
+    assert.equal(f.lock.status().access, false);
+  }
+  f.setAvailability('available');
+  for (const reason of ['device-missing', 'not-configured', 'policy-denied', 'busy', 'retries-exhausted']) {
+    f.setResponse(reason);
+    assert.equal(await f.lock.verify({ ...scope, purpose: 'unlock', focused: f.focused }), reason);
+    assert.equal(f.lock.status().access, false);
+  }
+});

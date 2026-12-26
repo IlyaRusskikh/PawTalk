@@ -27,6 +27,12 @@ policy denial, no enrollment, busy device, API failure and missing native module
 must remain distinct failures. Main must reject unsupported Windows builds and
 must not load a test adapter in production.
 
+The native adapter now reports `device-missing`, `not-configured`,
+`policy-denied`, `busy`, `retries-exhausted`, `cancelled`, and `error` separately.
+Main preserves these bounded results without granting access; a missing module
+or unsupported build remains `unavailable`. The renderer localizes actionable
+failures. Source and synthetic checks do not replace installed interactive QA.
+
 Main must own one active request per window and retain the request ID, profile,
 window, Windows session, purpose and access generation. An OS lock, suspend,
 session change, profile switch, window destruction or newer generation revokes

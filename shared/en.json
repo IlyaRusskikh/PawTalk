@@ -2503,5 +2503,10 @@
   "Отменить запрос": "Cancel request",
   "Оставить запрос": "Keep request",
   "Подтвердить возврат": "Confirm moving to draft",
-  "Если сообщение ещё не подготовлено для устройств, оно будет удалено из очереди, а текст сохранён в черновике. Если отправка уже началась, действие не выполнится.": "If the message has not been prepared for any device, it will leave the queue and its text will be saved as a draft. If sending has already started, the action will not run."
+  "Если сообщение ещё не подготовлено для устройств, оно будет удалено из очереди, а текст сохранён в черновике. Если отправка уже началась, действие не выполнится.": "If the message has not been prepared for any device, it will leave the queue and its text will be saved as a draft. If sending has already started, the action will not run.",
+  "Устройство Windows Hello не обнаружено.": "No Windows Hello device was found.",
+  "Настройте Windows Hello для этой учётной записи.": "Set up Windows Hello for this Windows account.",
+  "Проверка Windows Hello запрещена политикой Windows.": "Windows policy prevents Windows Hello verification.",
+  "Windows Hello занят. Повторите попытку.": "Windows Hello is busy. Try again.",
+  "Лимит попыток Windows Hello исчерпан. Повторите позже.": "The Windows Hello attempt limit was reached. Try again later."
 }

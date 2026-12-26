@@ -10,8 +10,8 @@ const addonPath = path.resolve(process.env.PAWTALK_EAR16_HELLO_NATIVE ||
   path.join(__dirname, '../native/build/Release/pawtalk_hello.node'));
 const hello = require(addonPath);
 
-test('Windows Hello availability reports only available or unavailable', async () => {
-  assert.match(await hello.availability(), /^(available|unavailable)$/);
+test('Windows Hello availability reports its exact platform state', async () => {
+  assert.match(await hello.availability(), /^(available|unavailable|device-missing|not-configured|policy-denied|busy|error)$/);
 });
 
 test('invalid and foreign HWND inputs fail closed without opening Hello', async () => {

@@ -279,6 +279,8 @@ type FriendsDirectoryPage = { status: 'ready'; rows: FriendsDirectoryRow[]; next
 type FriendsStorageInitialization = { status: 'initialized' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsBadgeCounts = { unreadMessages: number; incomingRequests: number };
 type FriendsSystemAccess = 'available' | 'locked' | 'paw-locked' | 'paw-recovery' | 'unavailable';
+type PawLockFailure = 'cancelled' | 'unavailable' | 'stale' | 'focus-required' | 'error' |
+  'device-missing' | 'not-configured' | 'policy-denied' | 'busy' | 'retries-exhausted';
 interface HostCheckResult {
   state: 'internet' | 'unconfirmed' | 'error' | 'cancelled'; tcp: [boolean, boolean]; udp: boolean;
   reason?: 'no-interface' | 'no-public-ip' | 'ports-in-use' | 'check-failed' | 'checker-unavailable';
@@ -408,12 +410,12 @@ interface Window {
       preview: FriendsNotificationPreferences['preview'], mute: FriendsNotificationMute):
       Promise<FriendsNotificationPreferencesResult<'updated'>>;
     getFriendsSystemAccess?(): Promise<FriendsSystemAccess>;
-    unlockPaw?(): Promise<'verified' | 'cancelled' | 'unavailable' | 'stale' | 'focus-required' | 'error'>;
-    repairPawLock?(): Promise<'repaired' | 'cancelled' | 'unavailable' | 'stale' | 'focus-required' | 'error'>;
+    unlockPaw?(): Promise<'verified' | PawLockFailure>;
+    repairPawLock?(): Promise<'repaired' | PawLockFailure>;
     getPawLockSettings?(): Promise<{ state: 'on' | 'off'; idleMinutes: 1 | 5 | 15 | 30 | null;
-      availability: 'available' | 'unavailable' }>;
+      availability: 'available' | 'unavailable' | 'device-missing' | 'not-configured' | 'policy-denied' | 'busy' }>;
     changePawLockSettings?(request: { enabled: boolean; idleMinutes: 1 | 5 | 15 | 30 | null }):
-      Promise<'saved' | 'cancelled' | 'unavailable' | 'stale' | 'focus-required' | 'error'>;
+      Promise<'saved' | PawLockFailure>;
     lockPaw?(): Promise<boolean>;
     openPawWindowsSignInSettings?(): Promise<boolean>;
     onFriendsSystemAccessChanged?(callback: (access: FriendsSystemAccess) => void): () => void;

@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { t } from './i18n';
 import { Button } from './ui/Button';
+import { pawLockFailure } from './pawLockFailure';
 
 type Interval = 1 | 5 | 15 | 30 | null;
-type Configuration = { state: 'on' | 'off'; idleMinutes: Interval; availability: 'available' | 'unavailable' };
+type Configuration = { state: 'on' | 'off'; idleMinutes: Interval;
+  availability: 'available' | 'unavailable' | 'device-missing' | 'not-configured' | 'policy-denied' | 'busy' };
 export type PawLockSettingsAccess = {
   get: () => Promise<Configuration>;
   change: (request: { enabled: boolean; idleMinutes: Interval }) => Promise<string>;
@@ -48,6 +50,8 @@ export function PawLockSettings({ get, change, lock, openSignIn }: PawLockSettin
         setConfiguration({ ...configuration, state: enabled ? 'on' : 'off', idleMinutes: interval });
       } else if (result === 'cancelled') setMessage('Проверка отменена. Настройка не изменена.');
       else if (result === 'focus-required') setMessage('Вернитесь в окно PawTalk и повторите действие.');
+      else if (['device-missing', 'not-configured', 'policy-denied', 'busy', 'retries-exhausted'].includes(result))
+        setMessage(pawLockFailure(result));
       else setMessage('Не удалось подтвердить изменение. Настройка не изменена.');
     } catch { if (active.current) setMessage('Не удалось изменить настройку блокировки Paw.'); }
     finally { if (active.current) setBusy(false); }
@@ -74,13 +78,16 @@ export function PawLockSettings({ get, change, lock, openSignIn }: PawLockSettin
           <Button type="button" disabled={busy} onClick={() => void apply(true)}>{t('Включить блокировку Paw')}</Button> : <>
             <Button type="button" disabled={busy || interval === configuration.idleMinutes}
               onClick={() => void apply(true)}>{t('Сохранить время блокировки')}</Button>
-            <Button type="button" disabled={busy} onClick={() => void lock().catch(() => setMessage('Не удалось заблокировать Paw.'))}>{t('Заблокировать Paw сейчас')}</Button>
             <Button type="button" disabled={busy} onClick={() => void apply(false)}>{t('Выключить блокировку Paw')}</Button>
           </>}
       </> : <>
-        <p>{t('Windows Hello недоступен. Настройте способ входа Windows или восстановите клиент.')}</p>
+        <p>{configuration.availability === 'unavailable'
+          ? t('Windows Hello недоступен. Настройте способ входа Windows или восстановите клиент.')
+          : pawLockFailure(configuration.availability)}</p>
         <Button type="button" onClick={() => void openSignIn().catch(() => setMessage('Не удалось открыть параметры Windows.'))}>{t('Открыть параметры входа Windows')}</Button>
       </>}
+      {configuration.state === 'on' &&
+        <Button type="button" disabled={busy} onClick={() => void lock().catch(() => setMessage('Не удалось заблокировать Paw.'))}>{t('Заблокировать Paw сейчас')}</Button>}
     </>}
     {message && <p className="text-error" role="alert">{t(message)}</p>}
   </section>;

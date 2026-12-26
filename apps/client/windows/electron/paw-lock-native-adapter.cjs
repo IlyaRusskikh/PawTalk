@@ -11,11 +11,14 @@ function createPawLockNativeAdapter({ native, getWindow, windowId }) {
     throw new TypeError('A native Paw window is required');
   }
   const validNative = native && typeof native.availability === 'function' && typeof native.verify === 'function';
+  const unavailableReasons = new Set(['unavailable', 'device-missing', 'not-configured', 'policy-denied', 'busy', 'error']);
   return Object.freeze({
     async availability() {
       if (!validNative) return 'unavailable';
-      try { return await native.availability() === 'available' ? 'available' : 'unavailable'; }
-      catch { return 'unavailable'; }
+      try {
+        const result = await native.availability();
+        return result === 'available' || unavailableReasons.has(result) ? result : 'error';
+      } catch { return 'error'; }
     },
     async verify(input) {
       if (!validNative || input?.windowId !== windowId || input?.message !== 'Confirm access to Paw' ||
@@ -31,8 +34,9 @@ function createPawLockNativeAdapter({ native, getWindow, windowId }) {
       try {
         const result = await native.verify(handle);
         if (getWindow() !== boundWindow || boundWindow.isDestroyed()) return 'unavailable';
-        return result === 'verified' || result === 'cancelled' ? result : 'unavailable';
-      } catch { return 'unavailable'; }
+        return result === 'verified' || result === 'cancelled' || result === 'retries-exhausted' ||
+          unavailableReasons.has(result) ? result : 'error';
+      } catch { return 'error'; }
     },
   });
 }

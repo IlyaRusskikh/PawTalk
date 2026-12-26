@@ -109,7 +109,11 @@ function createPawLockAccess({ systemAccess, lock, migration, settings, scope, f
     const selected = policy;
     if (!['on', 'off'].includes(selected.state) || !selected.profileId) throw new Error('PAW_LOCK_PROFILE_UNAVAILABLE');
     let availability = 'unavailable';
-    try { availability = await lock.availability() === 'available' ? 'available' : 'unavailable'; }
+    try {
+      const current = await lock.availability();
+      availability = ['available', 'device-missing', 'not-configured', 'policy-denied', 'busy'].includes(current)
+        ? current : 'unavailable';
+    }
     catch { /* Missing Hello remains unavailable. */ }
     confirm();
     return Object.freeze({ state: selected.state, idleMinutes: selected.idleMinutes, availability });

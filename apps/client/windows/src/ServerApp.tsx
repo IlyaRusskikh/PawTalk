@@ -4,6 +4,7 @@ import { HomeScreen } from './HomeScreen';
 import { FriendsProfile, getFriendsProfileAccess, type FriendsPage } from './FriendsProfile';
 import { useFriendsBadges } from './useFriendsBadges';
 import { useFriendsSystemAccess } from './useFriendsSystemAccess';
+import { pawLockFailure } from './pawLockFailure';
 import {ServerAvatarDialog, type AvatarServer} from './ServerAvatarDialog';
 import { AvatarStrip } from './ui/AvatarStrip';
 import { useReorderDrag, setTransparentDragImage } from './ui/useReorderDrag';
@@ -1759,11 +1760,8 @@ export function ServerApp() {
             if (result !== 'verified' && result !== 'stale') setPawUnlockFailure(result);
           }, () => setPawUnlockFailure('error')).finally(() => setPawUnlockPending(false));
         }}>{t('Разблокировать Paw')}</Button>}
-        {pawUnlockFailure && <p role="alert">{t(pawUnlockFailure === 'cancelled'
-          ? 'Проверка отменена. Paw остаётся заблокированным.' : pawUnlockFailure === 'focus-required'
-            ? 'Вернитесь в окно PawTalk и повторите разблокирование.' :
-              'Windows Hello сейчас недоступен. Проверьте параметры входа Windows или восстановите клиент.')}</p>}
-        {(pawUnlockFailure === 'unavailable' || pawUnlockFailure === 'error') && window.desktop?.openPawWindowsSignInSettings &&
+        {pawUnlockFailure && <p role="alert">{pawLockFailure(pawUnlockFailure)}</p>}
+        {['unavailable', 'device-missing', 'not-configured'].includes(pawUnlockFailure ?? '') && window.desktop?.openPawWindowsSignInSettings &&
           <Button type="button" onClick={() => void window.desktop?.openPawWindowsSignInSettings?.()}>{t('Открыть параметры входа Windows')}</Button>}
       </>}
       {friendsSystemAccess === 'paw-recovery' && <>
@@ -1776,11 +1774,8 @@ export function ServerApp() {
             if (result !== 'repaired' && result !== 'stale') setPawUnlockFailure(result);
           }, () => setPawUnlockFailure('error')).finally(() => setPawUnlockPending(false));
         }}>{t('Восстановить блокировку Paw')}</Button>}
-        {pawUnlockFailure && <p role="alert">{t(pawUnlockFailure === 'cancelled'
-          ? 'Проверка отменена. Paw остаётся заблокированным.' : pawUnlockFailure === 'focus-required'
-            ? 'Вернитесь в окно PawTalk и повторите разблокирование.' :
-              'Windows Hello сейчас недоступен. Проверьте параметры входа Windows или восстановите клиент.')}</p>}
-        {(pawUnlockFailure === 'unavailable' || pawUnlockFailure === 'error') && window.desktop?.openPawWindowsSignInSettings &&
+        {pawUnlockFailure && <p role="alert">{pawLockFailure(pawUnlockFailure)}</p>}
+        {['unavailable', 'device-missing', 'not-configured'].includes(pawUnlockFailure ?? '') && window.desktop?.openPawWindowsSignInSettings &&
           <Button type="button" onClick={() => void window.desktop?.openPawWindowsSignInSettings?.()}>{t('Открыть параметры входа Windows')}</Button>}
       </>}
       {friendsSystemAccess === 'unavailable' && <p>{t('Не удалось подтвердить доступ к личному пространству.')}</p>}
