@@ -196,6 +196,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   const { profileId, senderDeviceId, recipientDeviceId } = context;
   const temporary = temporaryOwnDeviceStateBinding(context);
   if (temporary && (history !== undefined || sharedPin !== undefined || sharedUnpin !== undefined || presenceChange !== undefined)) throw invalid();
+  if (temporary && relationship === undefined && authority.nicknameCategoryApproved !== true) throw invalid();
   const notifyClosure = relationship != null && Object.hasOwn(relationship, 'onRelationshipClosed');
   const discoverRelationship = relationship !== undefined && role === 'recipient' &&
     exact(relationship, ['localRoot', 'requireCurrent', ...(notifyClosure ? ['onRelationshipClosed'] : [])]);
@@ -213,6 +214,11 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       !isId(relationship.peerId) || relationship.peerId === profileId || friendsProfileIdForRoot(relationship.peerRoot) !== relationship.peerId ||
       (relationship.verifyRoute !== undefined && typeof relationship.verifyRoute !== 'function'))))) throw invalid();
   const relationshipScope = relationship && Object.freeze({ ...relationship });
+  // A room permission opens the encrypted channel. Only the current signed
+  // roster writer may originate friendship decisions; the peer accepts only
+  // that writer's packets. A writer handoff changes the roster checkpoint.
+  if (relationshipScope && (!authority.friendshipCategoryApproved ||
+      authority.decisionOwnerDeviceId !== context.senderDeviceId)) throw invalid();
   const relationshipPairStore = relationshipScope && new FriendsPairStore({ storage, localProfileId: profileId });
   const presence = presenceChange !== undefined;
   const presenceRequest = presenceChange?.kind === 'request';

@@ -110,11 +110,13 @@ function readOwnDeviceSyncAuthority(capability) { return authorities.get(capabil
 // Internal mint used by the admitted temporary-room provider after an exact
 // directional permission lookup. Only the authority retains the LAN transport.
 function issueTemporaryOwnDeviceSyncCapability({ profileId, deviceId, peerDevice, role, transport, permission,
-  requireCurrent, withCurrent, api, clock }) {
+  requireCurrent, withCurrent, api, clock, decisionOwnerDeviceId, friendshipCategoryApproved = false,
+  nicknameCategoryApproved = false }) {
   const { relayId, generationId } = transport.route;
   const { rosterHead, routeRevision, expiresAtMs } = permission;
   if (![profileId, deviceId, peerDevice?.deviceId, rosterHead, relayId, generationId].every(isId) ||
       !['sender', 'recipient'].includes(role) || peerDevice.deviceId === deviceId || peerDevice.rosterHead !== rosterHead ||
+      (friendshipCategoryApproved && (![deviceId, peerDevice.deviceId].includes(decisionOwnerDeviceId) || !isId(decisionOwnerDeviceId))) ||
       !positive(routeRevision) || !positive(expiresAtMs) || expiresAtMs > peerDevice.expiresAtMs) return null;
   let observedAt = 0;
   function current() {
@@ -138,6 +140,7 @@ function issueTemporaryOwnDeviceSyncCapability({ profileId, deviceId, peerDevice
   // approval/roster gates without trying to acquire them again.
   const handoff = new AsyncLocalStorage();
   authorities.set(capability, Object.freeze({ peerDeviceId: device.deviceId, publicKey: peer.publicKey, current,
+    decisionOwnerDeviceId, friendshipCategoryApproved, nicknameCategoryApproved,
     temporaryTransport: transport,
     holdsCurrent: () => handoff.getStore()?.() === true,
     verifyPreKey(proof) {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
 import { dispatchFriendsOwnRelationship } from '../electron/friends-own-relationship-dispatch.cjs';
+import { createDMOwnDeviceSync } from '../electron/dm-own-device-sync.cjs';
 import { issueTemporaryOwnDeviceSyncCapability } from '../electron/friends-own-device-sync-authority.cjs';
 import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
 import { signFriendsSignalIdentityProof } from '../electron/friends-signal-identity.cjs';
@@ -15,7 +16,7 @@ function identity() {
   return { privateKey, deviceKey, deviceId: createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex') };
 }
 
-function fixture() {
+function fixture({ category = true, owner = 'peer' } = {}) {
   const localRoot = identity().deviceKey;
   const profileId = friendsProfileIdForRoot(localRoot);
   const local = identity();
@@ -31,7 +32,8 @@ function fixture() {
   const capability = role => issueTemporaryOwnDeviceSyncCapability({ api, profileId, deviceId: local.deviceId, role,
     peerDevice: { ...peer, rosterHead, expiresAtMs }, transport: { route: room, preKeyScope: { authorityId: room.authorityId } },
     clock: () => now, requireCurrent,
-    permission: { rosterHead, routeRevision: 1, expiresAtMs, peerSignalProof }, withCurrent: work => work(requireCurrent) });
+    permission: { rosterHead, routeRevision: 1, expiresAtMs, peerSignalProof }, withCurrent: work => work(requireCurrent),
+    decisionOwnerDeviceId: owner === 'peer' ? peer.deviceId : local.deviceId, friendshipCategoryApproved: category });
   const sender = capability('sender');
   const recipient = capability('recipient');
   assert.ok(sender && recipient);
@@ -41,6 +43,24 @@ function fixture() {
   return { controller, options: { api, storage, localRoot, sender, recipient, room, requireCurrent,
     signal: controller.signal, progress: {}, clock: () => now, packetTTL: 5_000 } };
 }
+
+test('relationship transfer requires the exact friendship category and current roster writer', async () => {
+  for (const options of [{ category: false }, { owner: 'local' }]) {
+    const { options: scope } = fixture(options);
+    assert.throws(() => createDMOwnDeviceSync({ api: scope.api, storage: scope.storage,
+      capability: scope.recipient, clock: scope.clock,
+      relationship: { localRoot: scope.localRoot, requireCurrent: scope.requireCurrent } }), /Invalid protected/);
+    let opened = false;
+    await dispatchFriendsOwnRelationship({ ...scope, openTransport: async () => { opened = true; return null; } });
+    assert.equal(opened, false);
+  }
+  const { options: scope } = fixture({ owner: 'local' });
+  assert.throws(() => createDMOwnDeviceSync({ api: scope.api, storage: scope.storage,
+    capability: scope.sender, clock: scope.clock }), /Invalid protected/);
+  let opened = false;
+  await dispatchFriendsOwnRelationship({ ...scope, openTransport: async () => { opened = true; return null; } });
+  assert.equal(opened, false, 'writer does not consume a packet attributed to the other device');
+});
 
 test('relationship dispatch only polls the approved direction and resets cursor on a new authenticated mailbox', async () => {
   const { options } = fixture();

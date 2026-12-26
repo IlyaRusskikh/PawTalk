@@ -744,7 +744,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
       const title = t(approve ? 'Подтвердить синхронизацию в комнате' : 'Остановить синхронизацию в комнате');
       const result = await dialog.showMessageBox(win, {
         type: 'question', title, message: t(approve
-          ? 'Разрешить защищённую синхронизацию с этим устройством до закрытия комнаты?'
+          ? 'Разрешить перенос доказательств дружбы и её закрытия с этим устройством до закрытия комнаты? История и другие категории требуют отдельного согласия.'
           : 'Закрыть синхронизацию с этим устройством в этой комнате?'),
         detail: [name, t('ID устройства') + ' ' + deviceId].filter(Boolean).join('\n'),
         buttons: [t('Отмена'), title], cancelId: 0, defaultId: 0, noLink: true,

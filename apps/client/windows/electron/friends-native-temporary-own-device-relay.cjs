@@ -3,14 +3,32 @@
 const { queryOwnDeviceRelayPermission } = require('./dm-own-device-relay-mailbox.cjs');
 const { acquireTemporaryRoomRoute } = require('./friends-local-relay-route.cjs');
 const { issueTemporaryOwnDeviceSyncCapability } = require('./friends-own-device-sync-authority.cjs');
+const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 
 async function acquireNativeTemporaryOwnDeviceRelay({ peerDeviceId, ...options } = {}) {
-  const { serverId, profileId, deviceId, expected, expectedRosterHead, clock = Date.now } = options;
+  const { serverId, profileId, deviceId, expected, expectedRosterHead, identity, rosters, clock = Date.now } = options;
   if (!expected || !expectedRosterHead || !peerDeviceId) return null;
   const lease = await acquireTemporaryRoomRoute({ ...options, localOnly: false, ownDevicePeerId: peerDeviceId });
   if (!lease) return null;
   const { authorityId, expiresAtMs, rosterHead, requireCurrent, withAuthority, release, signal } = lease;
   const { relayId, generationId } = lease.route;
+  let root;
+  let proof;
+  try {
+    root = await identity.get();
+    proof = root?.profileId === profileId && await rosters.readStoredProof({
+      localProfileId: profileId, pinnedRoot: root.profileKey, nowMs: clock() });
+  } catch {
+    release();
+    return null;
+  }
+  const decisionOwnerDeviceId = proof?.approval?.writerDevice;
+  const owner = readSignedRosterDevice({ pinnedRoot: root?.profileKey, proof,
+    deviceId: decisionOwnerDeviceId, nowMs: clock() });
+  if (!owner || owner.rosterHead !== rosterHead || proof.approval.writerKey !== owner.deviceKey) {
+    release();
+    return null;
+  }
   const temporaryRoom = Object.freeze({ serverId, authorityId, relayId, generationId });
   const authority = Object.freeze({ current: requireCurrent, withCurrent: withAuthority });
   const devices = Object.freeze({ signRelayOwnDeviceChallenge: lease.signOwnDeviceChallenge });
@@ -63,7 +81,9 @@ async function acquireNativeTemporaryOwnDeviceRelay({ peerDeviceId, ...options }
       temporaryRoom: Object.freeze({ endpointId: lease.endpointId, relayId, generationId }) });
     const transport = Object.freeze({ route: lease.route, preKeyScope, devices: approvedDevices, openTLS: lease.openTLS, signal: activeSignal, clock });
     return issueTemporaryOwnDeviceSyncCapability({ profileId, deviceId, peerDevice: lease.ownDevicePeer,
-      role, transport, permission, requireCurrent: current, withCurrent, api, clock });
+      role, transport, permission, requireCurrent: current, withCurrent, api, clock,
+      decisionOwnerDeviceId, friendshipCategoryApproved: approval.category === 'friendship' &&
+        [deviceId, peerDeviceId].includes(decisionOwnerDeviceId) });
   }
 
   return Object.freeze({ profileId, deviceId, peerDeviceId, peerDeviceKey: lease.ownDevicePeer.deviceKey,

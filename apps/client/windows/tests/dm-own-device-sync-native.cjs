@@ -417,7 +417,8 @@ async function exerciseTemporaryOwnDevice({ api, writer, replica, mainDevice, ow
       peerDevice: { deviceId: peerDevice.deviceId, deviceKey: peerDevice.deviceKey, rosterHead: party.rosterHead, expiresAtMs },
       transport: { route: { ...route, ...fields.route }, preKeyScope: { authorityId: room.authorityId } },
       permission: { rosterHead: party.rosterHead, routeRevision: fields.routeRevision ?? 1, expiresAtMs, peerSignalProof: peer.proof },
-      clock, requireCurrent: () => true, withCurrent: work => work(() => true) });
+      clock, requireCurrent: () => true, withCurrent: work => work(() => true),
+      decisionOwnerDeviceId: mainDevice.deviceId, friendshipCategoryApproved: true, nicknameCategoryApproved: true });
     assert.ok(capability);
     return capability;
   };
@@ -689,20 +690,14 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
       assert.deepEqual(capability.context.temporaryRoom, { relayId, generationId });
       const mailbox = await openOwnDeviceRelayMailbox({ capability, signal });
       closers.push(mailbox.close);
-      return { mailbox, capability, sync: createDMOwnDeviceSync({ api, storage: party.storage, capability, clock }) };
+      assert.throws(() => createDMOwnDeviceSync({ api, storage: party.storage, capability, clock }),
+        /Invalid protected/, 'friendship consent cannot authorize nickname data');
+      return { mailbox, capability };
     }
     const sender = await openSync(writer, 'sender');
     const receiver = await openSync(replica, 'recipient');
-    const publication = { operationId: randomBytes(16).toString('hex'), expectedRevision: 0, nickname: 'Confirmed temporary nickname',
-      expiresAtMs: Math.min(clock() + 15_000, sender.mailbox.context.expiresAtMs) };
-    assert.deepEqual(await sender.sync.stageNickname(publication), { status: 'staged', revision: 1 });
-    assert.deepEqual(await sender.sync.sendPending({ transport: sender.mailbox, signal }), { status: 'relay-accepted', revision: 1 });
-    const listing = await receiver.mailbox.pending();
-    assert.equal(listing.items.length, 1);
-    assert.deepEqual(await receiver.sync.receive({ reference: listing.items[0], transport: receiver.mailbox, signal }),
-      { status: 'applied', acknowledged: true });
-    assert.deepEqual(await receiver.sync.readNickname(), { status: 'ready', nickname: publication.nickname, revision: 1 });
-    console.log('PASS native encrypted nickname crosses real pinned temporary Go Relay with exact acknowledgement');
+    assert.deepEqual((await receiver.mailbox.pending()).items, []);
+    console.log('PASS native friendship category does not authorize nickname or history transfer');
     for (const crossed of [false, true]) {
       await exerciseTemporaryRelationship({ api, writer, replica, root, profile, clock, sender: sender.capability, receiver: receiver.capability,
         send: sender.mailbox, receive: receiver.mailbox, pending: async () => (await receiver.mailbox.pending()).items, crossed,

@@ -61,7 +61,9 @@ function readApproval(input, digest) {
   const { rosterHead, permissionRevisions, permissionExpiresAtMs } = input ?? {};
   if (input?.digest !== digest || !hex(rosterHead) || !Array.isArray(permissionRevisions) || permissionRevisions.length !== 2 ||
       ![permissionRevisions[0], permissionRevisions[1]].every(counter) || !timestamp(permissionExpiresAtMs)) return null;
-  return Object.freeze({ digest, rosterHead, permissionRevisions: Object.freeze([...permissionRevisions]), permissionExpiresAtMs });
+  if (input.category !== undefined && input.category !== 'friendship') return null;
+  return Object.freeze({ digest, rosterHead, permissionRevisions: Object.freeze([...permissionRevisions]), permissionExpiresAtMs,
+    ...(input.category === 'friendship' && { category: 'friendship' }) });
 }
 
 function sameApproval(left, right) {

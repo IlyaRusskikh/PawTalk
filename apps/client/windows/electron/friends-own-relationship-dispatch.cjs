@@ -30,6 +30,11 @@ async function dispatchFriendsOwnRelationship({ api, storage, localRoot, sender,
   if (!current()) return;
   const { context, deviceId } = sender;
   const { profileId } = context;
+  const canSend = outbound.friendshipCategoryApproved === true && outbound.decisionOwnerDeviceId === deviceId;
+  const canReceive = inbound.friendshipCategoryApproved === true &&
+    inbound.decisionOwnerDeviceId === recipient.context.senderDeviceId;
+  if (!canSend && !canReceive) return;
+  if (canSend) {
   const closures = await outbound.withCurrent(() => storage.transaction(tx => current()
     ? listOutboundFriendsClosuresFromTransaction(tx, { localProfileId: profileId, temporaryRoom: room, nowMs: clock() }) : []));
   const closing = (closures ?? []).map(closure => ({ closure, key: [closure.peerProfileId, closure.episodeId, closure.action].join('.') }))
@@ -85,6 +90,8 @@ async function dispatchFriendsOwnRelationship({ api, storage, localRoot, sender,
     await sendPlan(engine, await engine.planRelationship({ expiresAtMs }), engine.stageRelationship);
   }
 
+  }
+  if (!canReceive) return;
   if (!current()) return;
   const transport = await openTransport(recipient);
   if (!transport || !current()) return;

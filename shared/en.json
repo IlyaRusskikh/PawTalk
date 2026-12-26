@@ -1152,6 +1152,7 @@
   "Подтвердить синхронизацию в комнате": "Approve sync in this room",
   "Остановить синхронизацию в комнате": "Stop sync in this room",
   "Разрешить защищённую синхронизацию с этим устройством до закрытия комнаты?": "Allow encrypted sync with this device until the room closes?",
+  "Разрешить перенос доказательств дружбы и её закрытия с этим устройством до закрытия комнаты? История и другие категории требуют отдельного согласия.": "Allow transfer of friendship and closure evidence with this device until the room closes? History and other categories require separate consent.",
   "Закрыть синхронизацию с этим устройством в этой комнате?": "Stop syncing with this device in this room?",
   "ID устройства-получателя": "Recipient device ID",
   "Текущая ревизия реестра": "Current roster revision",

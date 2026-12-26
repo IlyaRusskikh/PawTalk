@@ -1387,7 +1387,7 @@ test('native temporary own-device control binds the retained room and releases m
     return true;
   };
   const approval = { digest: returnedOffer.digest, rosterHead, permissionRevisions: returnedOffer.permissionRevisions,
-    permissionExpiresAtMs: returnedOffer.permissionExpiresAtMs };
+    permissionExpiresAtMs: returnedOffer.permissionExpiresAtMs, category: 'friendship' };
   for (const status of ['waiting', 'active']) {
     confirmStatus = status;
     assert.deepEqual(await control.confirm(action, approve), { status, digest: returnedOffer.digest, approval });

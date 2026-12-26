@@ -96,7 +96,8 @@ function createNativeTemporaryOwnDeviceConsentControl({ identity, devices, roste
       if (!current() || !offer || offer.permissionExpiresAtMs > expiresAtMs) return null;
       limitDeadline(offer.challengeExpiresAtMs);
       const { digest, permissionExpiresAtMs } = offer;
-      const approval = Object.freeze({ digest, rosterHead: offer.rosterHead, permissionRevisions: offer.permissionRevisions, permissionExpiresAtMs });
+      const approval = Object.freeze({ digest, rosterHead: offer.rosterHead, permissionRevisions: offer.permissionRevisions,
+        permissionExpiresAtMs, category: 'friendship' });
       if (await remember(approval) !== true || !current()) return null;
       const signature = await devices.signTemporaryOwnDeviceConsent({ offer, expected: scope, clock: readTime, withCurrent: withAuthority, signal });
       const body = readTemporaryOwnDeviceConsentConfirm({ peerDeviceId: scope.peerDeviceId, digest, signature });
