@@ -2982,18 +2982,20 @@ for (const mode of ['unseen roster', 'stale roster', 'device absent from stale r
   const capability = issueTemporaryOwnDeviceSyncCapability({ profileId: own.profileId, deviceId: own.deviceId, role: 'recipient', api, clock,
     peerDevice: { deviceId: sourceDeviceId, deviceKey: sourceKey, rosterHead: ownHead, expiresAtMs: at + 5000 },
     transport: { route }, permission: { rosterHead: ownHead, routeRevision: 2, expiresAtMs: at + 5000, peerSignalProof: sourceSignal },
-    requireCurrent: () => !signal.aborted, withCurrent: work => work(() => !signal.aborted) });
+    requireCurrent: () => !signal.aborted, withCurrent: work => work(() => !signal.aborted),
+    decisionOwnerDeviceId: sourceDeviceId, friendshipCategoryApproved: true, approvalDigest: hexId('0') });
   assert.ok(capability);
   const ctx = capability.context;
   const hash = value => createHash('sha256').update(value).digest('hex');
-  const forward = hash(JSON.stringify(['pawtalk-own-device-temporary-bootstrap-v1', own.profileId, sourceDeviceId, own.deviceId,
-    ownHead, room.relayId, room.generationId, ctx.routeRevision, ctx.expiresAtMs]));
+  const consentBinding = readOwnDeviceSyncAuthority(capability).consentBinding;
+  const forward = hash(JSON.stringify(['pawtalk-own-device-temporary-bootstrap-v2', own.profileId, sourceDeviceId, own.deviceId,
+    ownHead, room.relayId, room.generationId, ctx.routeRevision, ctx.expiresAtMs, consentBinding]));
   const fixtureReply = Buffer.from([1, 2]);
   const bootstrap = { version: 1, forward, reverse: hexId('f'), peerSignalKey: hash(Buffer.from(sourceSignal.signalPublicKey, 'base64url')),
     initiator: false, expiresAtMs: at + 4000, permissionExpiresAtMs: ctx.expiresAtMs, attemptId: null,
     first: { envelopeId: hexId('3'), digest: hexId('4') }, reply: { envelopeId: hexId('5'), digest: hash(fixtureReply),
       ciphertext: fixtureReply.toString('base64'), accepted: true }, ready: true };
-  const stateKey = [own.profileId, ...[sourceDeviceId, own.deviceId].sort(), temporaryOwnDeviceStateBinding(ctx)].join('.');
+  const stateKey = [own.profileId, ...[sourceDeviceId, own.deviceId].sort(), temporaryOwnDeviceStateBinding(ctx, consentBinding)].join('.');
   await storage.transaction(async tx => {
     await tx.putState('own-device-signal-bootstrap', stateKey, Buffer.from(JSON.stringify(bootstrap)));
     assert.deepEqual(await stageFriendsRelationshipEvidenceFromTransaction(tx, { storage, localProfileId: own.profileId,
