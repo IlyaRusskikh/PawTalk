@@ -83,7 +83,7 @@ async function acquireNativeTemporaryOwnDeviceRelay({ peerDeviceId, ...options }
     return issueTemporaryOwnDeviceSyncCapability({ profileId, deviceId, peerDevice: lease.ownDevicePeer,
       role, transport, permission, requireCurrent: current, withCurrent, api, clock,
       decisionOwnerDeviceId, friendshipCategoryApproved: approval.category === 'friendship',
-      nicknameCategoryApproved: approval.category === 'nickname', approvalDigest: approval.digest });
+      nicknameCategoryApproved: approval.category === 'nickname', category: approval.category, approvalDigest: approval.digest });
   }
 
   return Object.freeze({ profileId, deviceId, peerDeviceId, peerDeviceKey: lease.ownDevicePeer.deviceKey,

@@ -2,6 +2,7 @@
 
 const { openRelayMailbox, readAuthenticatedDirectMailboxRoute, readAuthenticatedDirectMailboxStorage } = require('./dm-relay-mailbox.cjs');
 const { acquireTemporaryRoomRoute } = require('./friends-local-relay-route.cjs');
+const { isOwnDeviceCategory } = require('./friends-own-device-categories.cjs');
 const { readTemporaryOwnDeviceConsentOffer, readTemporaryOwnDeviceConsentPrepare, readTemporaryOwnDeviceConsentConfirm,
   readTemporaryOwnDeviceConsentRevoke } = require('./friends-temporary-own-device-consent.cjs');
 
@@ -90,7 +91,7 @@ function createNativeTemporaryOwnDeviceConsentControl({ identity, devices, roste
   }
 
   async function confirmPrepared(input, prepared, remember, category = 'nickname') {
-    if (!['nickname', 'friendship'].includes(category)) return null;
+    if (!isOwnDeviceCategory(category)) return null;
     if (typeof devices?.signTemporaryOwnDeviceConsent !== 'function' || typeof remember !== 'function') return null;
     return withControl(input, async ({ scope, current, withAuthority, exchange, readTime, signal, expiresAtMs, limitDeadline }) => {
       const offer = readTemporaryOwnDeviceConsentOffer(prepared, { expected: scope, nowMs: readTime() });

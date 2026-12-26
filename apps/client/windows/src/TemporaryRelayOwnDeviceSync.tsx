@@ -9,7 +9,7 @@ type Contacts = Awaited<ReturnType<NonNullable<Desktop['listTemporaryFriendsRela
 type Contact = Extract<Contacts, { status: 'ready' }>['contacts'][number];
 type Renewals = Awaited<ReturnType<NonNullable<Desktop['listTemporaryFriendsDeliveryRenewals']>>>;
 type Renewal = Extract<Renewals, { status: 'ready' }>['routes'][number];
-type Action = 'approve' | 'approve-friendship' | 'revoke';
+type Action = 'approve' | 'approve-friendship' | 'approve-text-history' | 'approve-thumbnail' | 'revoke';
 
 const deviceStatuses = {
   off: 'Подключение не разрешено.',
@@ -235,13 +235,19 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
       return <li key={peer.deviceId}>
         <p><bdi>{label}</bdi></p>
         <p role="status">{t(deviceStatuses[peer.status])} {peer.category && t(peer.category === 'nickname'
-          ? 'Категория: псевдоним.' : 'Категория: дружба и блокировки.')}</p>
+          ? 'Категория: псевдоним.' : peer.category === 'friendship' ? 'Категория: дружба и блокировки.'
+            : peer.category === 'text-history' ? 'Категория: текстовая история.'
+              : peer.category === 'thumbnail' ? 'Категория: миниатюры.' : 'Категория: отдельные данные.')}</p>
         <div className="modal-actions">
           {peer.status !== 'closing' && peer.status !== 'waiting' && <>
             {peer.category !== 'nickname' && <Button type="button" disabled={busy}
               onClick={() => changeAccess(peer, 'approve')}>{t('Разрешить перенос псевдонима')}</Button>}
             {peer.category !== 'friendship' && <Button type="button" disabled={busy}
               onClick={() => changeAccess(peer, 'approve-friendship')}>{t('Разрешить перенос дружбы')}</Button>}
+            {peer.category !== 'text-history' && <Button type="button" disabled={busy}
+              onClick={() => changeAccess(peer, 'approve-text-history')}>{t('Разрешить перенос текстовой истории')}</Button>}
+            {peer.category !== 'thumbnail' && <Button type="button" disabled={busy}
+              onClick={() => changeAccess(peer, 'approve-thumbnail')}>{t('Разрешить перенос миниатюр')}</Button>}
           </>}
           {peer.status !== 'off' && <Button type="button" variant="danger" disabled={busy}
             aria-label={t('Отозвать доступ к синхронизации для устройства {0}', label)} onClick={() => changeAccess(peer, 'revoke')}>

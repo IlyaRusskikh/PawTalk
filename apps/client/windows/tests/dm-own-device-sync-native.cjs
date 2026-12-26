@@ -418,8 +418,9 @@ async function exerciseTemporaryOwnDevice({ api, writer, replica, mainDevice, ow
       transport: { route: { ...route, ...fields.route }, preKeyScope: { authorityId: room.authorityId } },
       permission: { rosterHead: party.rosterHead, routeRevision: fields.routeRevision ?? 1, expiresAtMs, peerSignalProof: peer.proof },
       clock, requireCurrent: () => true, withCurrent: work => work(() => true),
-      decisionOwnerDeviceId: mainDevice.deviceId, approvalDigest: fields.approvalDigest ?? id('e'),
-      friendshipCategoryApproved: fields.category === 'friendship', nicknameCategoryApproved: fields.category !== 'friendship' });
+      decisionOwnerDeviceId: mainDevice.deviceId, approvalDigest: fields.approvalDigest ?? 'e'.repeat(64),
+      category: fields.category ?? 'nickname', friendshipCategoryApproved: fields.category === 'friendship',
+      nicknameCategoryApproved: fields.category === undefined || fields.category === 'nickname' });
     assert.ok(capability);
     return capability;
   };
@@ -427,6 +428,21 @@ async function exerciseTemporaryOwnDevice({ api, writer, replica, mainDevice, ow
   const writerReceive = makeCapability(writer, replica, ownDevice, 'recipient');
   const replicaSend = makeCapability(replica, writer, mainDevice, 'sender');
   const replicaReceive = makeCapability(replica, writer, mainDevice, 'recipient');
+  const textSend = makeCapability(writer, replica, ownDevice, 'sender', { category: 'text-history' });
+  const textReceive = makeCapability(writer, replica, ownDevice, 'recipient', { category: 'text-history' });
+  const historyScope = { peerId: id(), episodeId: id(), transferId: randomBytes(16).toString('hex'),
+    requireCurrent: () => true, reviewedText: { snapshotDigest: id(), rowCount: 1, expiresAtMs,
+      selectedKeys: ['incoming.' + id()] } };
+  assert.throws(() => createDMOwnDeviceSync({ api, storage: writer.storage, capability: writerSend, clock,
+    history: historyScope }), /Invalid protected own-device sync record/);
+  assert.throws(() => createDMOwnDeviceSync({ api, storage: writer.storage, capability: textSend, clock,
+    history: { ...historyScope, episodeId: undefined } }), /Invalid protected own-device sync record/);
+  const textSync = createDMOwnDeviceSync({ api, storage: writer.storage, capability: textSend, clock, history: historyScope });
+  assert.equal(typeof textSync.stageHistoryText, 'function');
+  assert.throws(() => createDMOwnDeviceBootstrap({ api, storage: writer.storage, forward: textSend,
+    reverse: writerReceive, clock }), /Invalid protected own-device Signal bootstrap/);
+  assert.equal(typeof createDMOwnDeviceBootstrap({ api, storage: writer.storage, forward: textSend,
+    reverse: textReceive, clock }).stage, 'function');
   const nextScope = { route: { generationId: id() } };
   const successorSend = makeCapability(writer, replica, ownDevice, 'sender', nextScope);
   const successorReceive = makeCapability(writer, replica, ownDevice, 'recipient', nextScope);
@@ -732,6 +748,158 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     console.log('PASS native encrypted nickname crosses real pinned temporary Go Relay with exact acknowledgement');
     sender.mailbox.close();
     receiver.mailbox.close();
+    assert.deepEqual(await action(writer, 'approve-text-history'), { status: 'waiting' });
+    assert.deepEqual(await action(replica, 'approve-text-history'), { status: 'approved' });
+    const textWait = clock() + 38_000;
+    do {
+      phases = [];
+      for (const party of [writer, replica]) {
+        const selected = await readTemporaryOwnDeviceSelection(choiceScope(party));
+        phases.push([selected?.choice.status, selected?.choice.approval?.category,
+          selected && runtimes.get(party).status({ ...choiceScope(party), revision: selected.choice.revision,
+            temporaryRoom: selected.temporaryRoom })]);
+      }
+      if (phases.every(([choice, category, phase]) => choice === 'active' && category === 'text-history' && phase === 'ready')) break;
+      await delay(100, undefined, { signal });
+    } while (requireCurrent() && clock() < textWait);
+    assert.deepEqual(phases, [['active', 'text-history', 'ready'], ['active', 'text-history', 'ready']]);
+    const textSender = await openSync(writer, 'sender', 'text-history');
+    const textReceiver = await openSync(replica, 'recipient', 'text-history');
+    const historyPeer = id();
+    const historyMessage = id();
+    const episodeId = id();
+    const transferId = randomBytes(16).toString('hex');
+    await writer.storage.transaction(tx => tx.saveIncoming({ senderProfileId: historyPeer, senderDeviceId: id(),
+      recipientProfileId: profile.profileId, recipientDeviceId: writer.local.deviceId, envelopeId: id() },
+    { messageId: historyMessage, text: 'Selected text history', digest: id(), receipt: Buffer.of(1) }));
+    const historyExpiresAtMs = Math.min(clock() + 15_000, textSender.capability.context.expiresAtMs);
+    const review = await captureFriendsHistoryTextReview({ storage: writer.storage, profileId: profile.profileId,
+      peerId: historyPeer, expiresAtMs: historyExpiresAtMs, requireCurrent, clock });
+    assert.equal(review.status, 'ready');
+    let historyAuthorized = true;
+    const historyOptions = { peerId: historyPeer, episodeId, transferId, requireCurrent: scope =>
+      historyAuthorized && requireCurrent() && scope.episodeId === episodeId && scope.peerId === historyPeer };
+    const historySender = createDMOwnDeviceSync({ api, storage: writer.storage, capability: textSender.capability,
+      history: { ...historyOptions, reviewedText: { ...review.review, selectedKeys: review.selectedKeys } }, clock });
+    const historyReceiver = createDMOwnDeviceSync({ api, storage: replica.storage, capability: textReceiver.capability,
+      history: { ...historyOptions, reviewedText: review.review }, clock });
+    assert.throws(() => createDMOwnDeviceSync({ api, storage: writer.storage, capability: textSender.capability,
+      history: { ...historyOptions, episodeId: undefined, reviewedText: { ...review.review, selectedKeys: review.selectedKeys } }, clock }));
+    const textPublication = { operationId: randomBytes(16).toString('hex'), expectedRevision: 0, expiresAtMs: historyExpiresAtMs };
+    assert.deepEqual(await historySender.stageHistoryText(textPublication), { status: 'staged', revision: 1 });
+    assert.deepEqual(await historySender.sendPending({ transport: textSender.mailbox, signal }),
+      { status: 'relay-accepted', revision: 1 });
+    const historyPending = (await textReceiver.mailbox.pending()).items;
+    assert.equal(historyPending.length, 1);
+    assert.deepEqual(await historyReceiver.receive({ reference: historyPending[0], transport: textReceiver.mailbox, signal }),
+      { status: 'applied', acknowledged: true });
+    assert.deepEqual(await historyReceiver.receive({ reference: historyPending[0], transport: textReceiver.mailbox, signal }),
+      { status: 'duplicate', acknowledged: true });
+    const imported = await replica.storage.transaction(tx => tx.readConversationTimeline({ profileId: profile.profileId,
+      peerId: historyPeer, nowMs: clock(), limit: 25, localOnly: true }));
+    assert.deepEqual(imported.items.map(row => [row.messageId, row.historyImported, row.sequence]),
+      [[historyMessage, true, null]]);
+    historyAuthorized = false;
+    assert.deepEqual(await historySender.sendPending({ transport: textSender.mailbox, signal }), { status: 'unavailable' });
+    textSender.mailbox.close();
+    textReceiver.mailbox.close();
+    console.log('PASS native text category crosses pinned Go Relay with exact episode and no new delivery sequence');
+    assert.deepEqual(await action(writer, 'approve-thumbnail'), { status: 'waiting' });
+    assert.deepEqual(await action(replica, 'approve-thumbnail'), { status: 'approved' });
+    const previewWait = clock() + 38_000;
+    do {
+      phases = [];
+      for (const party of [writer, replica]) {
+        const selected = await readTemporaryOwnDeviceSelection(choiceScope(party));
+        phases.push([selected?.choice.status, selected?.choice.approval?.category,
+          selected && runtimes.get(party).status({ ...choiceScope(party), revision: selected.choice.revision,
+            temporaryRoom: selected.temporaryRoom })]);
+      }
+      if (phases.every(([choice, category, phase]) => choice === 'active' && category === 'thumbnail' && phase === 'ready')) break;
+      await delay(100, undefined, { signal });
+    } while (requireCurrent() && clock() < previewWait);
+    assert.deepEqual(phases, [['active', 'thumbnail', 'ready'], ['active', 'thumbnail', 'ready']]);
+    const previewSender = await openSync(writer, 'sender', 'thumbnail');
+    const previewReceiver = await openSync(replica, 'recipient', 'thumbnail');
+    const { jpeg } = await import('./fixtures/dm-attachment-preview.mjs');
+    const previewPeer = id();
+    const previewMessageId = id();
+    const previewAddress = { senderProfileId: previewPeer, senderDeviceId: id(),
+      recipientProfileId: profile.profileId, recipientDeviceId: writer.local.deviceId, envelopeId: id() };
+    const previewContext = { fileId: id(), messageId: previewMessageId, originProfileId: previewPeer,
+      originDeviceId: previewAddress.senderDeviceId, originAuthorization: id(), peerProfileId: profile.profileId,
+      plaintextBytes: jpeg.length, kind: 'image', mediaType: 'image/jpeg', originalName: 'preview.jpg' };
+    const previewSourceFile = path.join(directory, 'preview-source.jpg');
+    const previewSealedFile = path.join(directory, 'preview-sealed.bin');
+    await writeFile(previewSourceFile, jpeg);
+    const previewInput = await open(previewSourceFile, 'r');
+    const previewOutput = await open(previewSealedFile, 'wx');
+    let previewManifest;
+    try {
+      const sealed = await sealFriendsFile(previewInput, previewOutput,
+        { plaintextBytes: jpeg.length, aad: friendsFileAAD(previewContext) });
+      previewManifest = buildFriendsFileManifest(previewContext, sealed);
+      sealed.key.fill(0);
+    } finally { await previewOutput.close(); await previewInput.close(); }
+    const previewReference = { relayId: id(), generationId: id(), objectId: id(),
+      routeRevision: 7, expiresAtMs: clock() + 30_000 };
+    const previewRecipientAuthorization = id();
+    const previewOriginal = encodeDMFileEnvelope(previewAddress, previewManifest,
+      { recipientAuthorization: previewRecipientAuthorization, reference: previewReference });
+    const previewEnvelope = encodeDMFilePreviewEnvelope(previewAddress, previewOriginal,
+      { originAuthorization: previewContext.originAuthorization,
+        recipientAuthorization: previewRecipientAuthorization, reference: previewReference }, jpeg);
+    const previewRecord = Buffer.from(JSON.stringify({ version: 2, packetDigest: sha(previewEnvelope),
+      envelope: previewEnvelope.toString('base64url'), receipt: null }));
+    await writer.storage.transaction(async tx => {
+      await tx.reserveIncomingFile(previewAddress, { messageId: previewMessageId,
+        manifestDigest: dmFileManifestDigest(previewManifest), record: previewRecord });
+      await tx.publishIncomingFileHistory(previewAddress, { messageId: previewMessageId,
+        manifestDigest: dmFileManifestDigest(previewManifest), metadata: projectFileManifest(previewManifest) });
+    });
+    const previewEpisode = id();
+    const previewTransferId = randomBytes(16).toString('hex');
+    const previewOptions = { peerId: previewPeer, episodeId: previewEpisode, transferId: previewTransferId,
+      messageId: previewMessageId, requireCurrent: scope => requireCurrent() &&
+        scope.peerId === previewPeer && scope.episodeId === previewEpisode };
+    assert.throws(() => createDMOwnDeviceSync({ api, storage: writer.storage,
+      capability: textSender.capability, preview: previewOptions, clock }),
+    /Invalid protected own-device sync record/);
+    const ownPreviewSender = createDMOwnDeviceSync({ api, storage: writer.storage,
+      capability: previewSender.capability, preview: previewOptions, clock });
+    const ownPreviewReceiver = createDMOwnDeviceSync({ api, storage: replica.storage,
+      capability: previewReceiver.capability, preview: previewOptions, clock });
+    const ownPreviewExpiry = Math.min(clock() + 25_000, previewSender.capability.context.expiresAtMs);
+    let completedReference;
+    for (let revision = 0; revision < 32; revision++) {
+      const staged = await ownPreviewSender.stageThumbnail({ operationId: randomBytes(16).toString('hex'),
+        expectedRevision: revision, expiresAtMs: ownPreviewExpiry });
+      assert.deepEqual(staged, { status: 'staged', revision: revision + 1 });
+      assert.deepEqual(await ownPreviewSender.sendPending({ transport: previewSender.mailbox, signal }),
+        { status: 'relay-accepted', revision: revision + 1 });
+      const pending = (await previewReceiver.mailbox.pending()).items;
+      assert.equal(pending.length, 1);
+      const received = await ownPreviewReceiver.receive({ reference: pending[0], transport: previewReceiver.mailbox, signal });
+      assert.equal(received.acknowledged, true);
+      if (received.status === 'applied') { completedReference = pending[0]; break; }
+      assert.equal(received.status, 'page-staged');
+      if (revision === 31) assert.fail('preview exceeded page budget');
+    }
+    const importedPreview = await replica.storage.transaction(tx => tx.readImportedFriendsHistoryPreview(
+      { profileId: profile.profileId, peerId: previewPeer, messageId: previewMessageId, direction: 'incoming' }));
+    assert.equal(importedPreview?.preview.digest, sha(jpeg));
+    assert.deepEqual(await ownPreviewReceiver.receive({ reference: completedReference,
+      transport: previewReceiver.mailbox, signal }), { status: 'duplicate', acknowledged: true });
+    assert.equal(await replica.storage.transaction(tx => tx.readImportedFriendsHistoryAttachment(
+      { profileId: profile.profileId, peerId: previewPeer, messageId: previewMessageId, direction: 'incoming' })), null);
+    await replica.storage.close();
+    replica.storage = replica.open('open');
+    assert.equal((await replica.storage.transaction(tx => tx.readImportedFriendsHistoryPreview(
+      { profileId: profile.profileId, peerId: previewPeer, messageId: previewMessageId, direction: 'incoming' })))?.preview.digest,
+    sha(jpeg));
+    previewSender.mailbox.close();
+    previewReceiver.mailbox.close();
+    console.log('PASS native preview category transfers JPEG without downloading the original');
     assert.deepEqual(await action(writer, 'approve-friendship'), { status: 'waiting' });
     assert.deepEqual(await action(replica, 'approve-friendship'), { status: 'approved' });
     const friendshipWait = clock() + 38_000;
@@ -769,6 +937,8 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     assert.equal(readOwnDeviceSyncAuthority(friendSender.capability).current(), false);
     await assert.rejects(friendReceiver.mailbox.pending(), { code: 'DM_RELAY_MAILBOX_DENIED' });
     assert.deepEqual(decisions, [[writer.local.deviceId, 'approve'], [replica.local.deviceId, 'approve'],
+      [writer.local.deviceId, 'approve-text-history'], [replica.local.deviceId, 'approve-text-history'],
+      [writer.local.deviceId, 'approve-thumbnail'], [replica.local.deviceId, 'approve-thumbnail'],
       [writer.local.deviceId, 'approve-friendship'], [replica.local.deviceId, 'approve-friendship'],
       [writer.local.deviceId, 'revoke']]);
     console.log('PASS explicit protected preload revoke closes both local sender and real remote recipient');

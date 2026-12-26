@@ -364,9 +364,9 @@ interface Window {
     revokeTemporaryFriendsInvite?(serverId: string, codeId: string): Promise<
       { status: 'revoked' | 'cancelled' | 'locked' | 'unavailable' | 'indeterminate' }>;
     listTemporaryFriendsOwnDeviceSync?(serverId: string): Promise<
-      { status: 'ready'; devices: { deviceId: string; name: string | null; status: 'off' | 'waiting' | 'approved' | 'closing'; category: 'nickname' | 'friendship' | null }[] } |
+      { status: 'ready'; devices: { deviceId: string; name: string | null; status: 'off' | 'waiting' | 'approved' | 'closing'; category: 'nickname' | 'friendship' | 'text-history' | 'thumbnail' | 'poll' | 'checklist' | null }[] } |
       { status: 'unavailable' | 'locked' }>;
-    changeTemporaryFriendsOwnDeviceSync?(serverId: string, peerDeviceId: string, action: 'approve' | 'approve-friendship' | 'revoke'): Promise<
+    changeTemporaryFriendsOwnDeviceSync?(serverId: string, peerDeviceId: string, action: 'approve' | 'approve-friendship' | 'approve-text-history' | 'approve-thumbnail' | 'revoke'): Promise<
       { status: 'waiting' | 'approved' | 'closing' | 'closed' | 'unavailable' | 'locked' | 'cancelled' }>;
     listTemporaryFriendsRelationships?(serverId: string): Promise<
       { status: 'ready'; contacts: { peerId: string; sourceDeviceId: string }[] } | { status: 'unavailable' }>;

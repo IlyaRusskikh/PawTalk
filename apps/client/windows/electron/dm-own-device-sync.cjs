@@ -27,6 +27,8 @@ const { isFriendsOwnPresencePolicy } = require('./presence/friends-own-presence-
 const { createPresencePublisherHandoff, AwaitingPublisherPage } = require('./presence/friends-presence-publisher-handoff.cjs');
 const { captureArchivedFriendsAttachment, readArchivedFriendsAttachment, decodeArchiveChunk, chunkLength } =
   require('./friends-history-attachment-transfer.cjs');
+const { captureVerifiedOwnPreviewTransfer, readOwnPreviewTransfer, ownPreviewPage, splitOwnPreviewTransfer } =
+  require('./friends-own-preview-transfer.cjs');
 
 const sent = 'own-device-profile-outbox';
 const received = 'own-device-profile-inbox';
@@ -188,16 +190,18 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   const authority = readOwnDeviceSyncAuthority(capability);
   if (!authority || typeof storage?.transaction !== 'function' || typeof storage.delivery !== 'function' ||
       !Number.isInteger(api?.CiphertextMessageType?.Whisper) || typeof clock !== 'function' ||
-      // The separate EAR-10 preview category has no signed issuer or closure
-      // freshness source. An explicit request must never fall into nickname sync.
-      preview !== undefined ||
-      [history, sharedPin, sharedUnpin, presenceChange, relationship].filter(value => value !== undefined).length > 1) throw invalid();
+      [history, sharedPin, sharedUnpin, presenceChange, relationship, preview].filter(value => value !== undefined).length > 1) throw invalid();
   const { context, role, deviceId } = capability;
   const { profileId, senderDeviceId, recipientDeviceId } = context;
   const temporary = temporaryOwnDeviceStateBinding(context, authority.consentBinding);
   if (context.temporaryRoom && !temporary) throw invalid();
-  if (temporary && (history !== undefined || sharedPin !== undefined || sharedUnpin !== undefined || presenceChange !== undefined)) throw invalid();
-  if (temporary && relationship === undefined && authority.nicknameCategoryApproved !== true) throw invalid();
+  if (temporary && (sharedPin !== undefined || sharedUnpin !== undefined || presenceChange !== undefined)) throw invalid();
+  if (temporary && relationship === undefined && history === undefined && preview === undefined && authority.nicknameCategoryApproved !== true) throw invalid();
+  if (temporary && history !== undefined && authority.category !== 'text-history') throw invalid();
+  if (preview !== undefined && (!temporary || authority.category !== 'thumbnail' ||
+      !exact(preview, ['peerId', 'episodeId', 'transferId', 'messageId', 'requireCurrent']) ||
+      ![preview.peerId, preview.episodeId, preview.messageId].every(isId) || preview.peerId === profileId ||
+      !isOperation(preview.transferId) || typeof preview.requireCurrent !== 'function')) throw invalid();
   const notifyClosure = relationship != null && Object.hasOwn(relationship, 'onRelationshipClosed');
   const discoverRelationship = relationship !== undefined && role === 'recipient' &&
     exact(relationship, ['localRoot', 'requireCurrent', ...(notifyClosure ? ['onRelationshipClosed'] : [])]);
@@ -244,9 +248,11 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   const unpin = sharedUnpin !== undefined && createOwnSharedUnpinTransfer({ storage, context, role, deviceId, options: sharedUnpin, clock });
   const groupedArchive = history != null && Object.hasOwn(history, 'permitsGalleryArchive');
   const reviewedHistory = history != null && Object.hasOwn(history, 'reviewedText');
-  if (history !== undefined && (!exact(history, ['peerId', 'transferId', 'requireCurrent', ...(history?.attachment ? ['attachment'] : []),
+  if (history !== undefined && (!exact(history, ['peerId', 'transferId', 'requireCurrent', ...(history?.episodeId ? ['episodeId'] : []),
+    ...(history?.attachment ? ['attachment'] : []),
     ...(groupedArchive ? ['permitsGalleryArchive'] : []), ...(reviewedHistory ? ['reviewedText'] : [])]) ||
       !isId(history.peerId) || history.peerId === profileId || !isOperation(history.transferId) ||
+      (temporary && (!isId(history.episodeId) || !reviewedHistory || history.attachment)) ||
       typeof history.requireCurrent !== 'function' ||
       (groupedArchive && (!history.attachment || typeof history.permitsGalleryArchive !== 'function')))) throw invalid();
   const requested = history?.attachment;
@@ -259,16 +265,26 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   const attachmentScope = requested && Object.freeze({ direction: requested.direction, messageId: requested.messageId,
     ...(groupedArchive && { gallery: true }) });
   const attachmentDirectory = requested?.directory;
-  const historyScope = history && Object.freeze({ profileId, senderDeviceId, recipientDeviceId,
+  const transferScope = history ?? preview;
+  const historyScope = transferScope && Object.freeze({ profileId, senderDeviceId, recipientDeviceId,
     rosterHead: context.rosterHead, route: context.route, routeRevision: context.routeRevision, expiresAtMs: context.expiresAtMs,
-    role, peerId: history.peerId, transferId: history.transferId, ...(attachmentScope && { attachment: attachmentScope }),
+    role, peerId: transferScope.peerId, transferId: transferScope.transferId,
+    ...(transferScope.episodeId && { episodeId: transferScope.episodeId }),
+    ...(preview && { previewMessageId: preview.messageId }),
+    ...(attachmentScope && { attachment: attachmentScope }),
     ...(approvedText && { reviewedText: approvedText.review }) });
-  const verifyHistory = scope => history.requireCurrent(scope) === true &&
+  const verifyHistory = scope => transferScope.requireCurrent(scope) === true &&
     (!groupedArchive || history.permitsGalleryArchive(scope) === true);
   const local = { profileId, deviceId };
-  const baseKey = unpin ? unpin.key : pin ? pin.key : [profileId, senderDeviceId, recipientDeviceId, ...(historyScope ? [historyScope.peerId, historyScope.transferId] : []),
+  const legacyBaseKey = unpin ? unpin.key : pin ? pin.key : [profileId, senderDeviceId, recipientDeviceId, ...(historyScope ? [historyScope.peerId, historyScope.transferId] : []),
+    ...(historyScope?.episodeId ? [historyScope.episodeId] : []),
+    ...(preview ? [preview.messageId, 'preview'] : []),
     ...(attachmentScope ? [attachmentScope.direction, attachmentScope.messageId] : []),
     ...(groupedArchive ? ['gallery'] : []), ...(temporary ? [temporary] : [])].join('.');
+  // The added episode/category terms can exceed the protected writer's 400-byte
+  // state-key limit. Keep legacy keys stable and hash only new scoped transfers.
+  const baseKey = historyScope?.episodeId
+    ? digest(signatureFrame('pawtalk-own-device-scoped-state-key-v1', legacyBaseKey)) : legacyBaseKey;
   const closureBinding = ({ peerProfileId, episodeId, action }) =>
     digest(signatureFrame('pawtalk-friends-own-relationship-closure-v1', contextDigest(context), peerProfileId, episodeId, action));
   const key = outboundClosure ? `${baseKey}.${closureBinding(outboundClosure)}`
@@ -288,6 +304,9 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   const relationshipBinding = peerId => digest(signatureFrame('pawtalk-friends-own-relationship-v1', contextDigest(context), peerId));
   const binding = discoverRelationship ? digest(signatureFrame('pawtalk-friends-own-relationship-seen-v1', contextDigest(context)))
     : outboundClosure ? closureBinding(outboundClosure) : relationshipScope ? relationshipBinding(relationshipScope.peerId)
+    : historyScope?.episodeId ? digest(signatureFrame('pawtalk-friends-own-history-episode-v1', contextDigest(context),
+      authority.consentBinding, historyScope.peerId, historyScope.episodeId, historyScope.transferId,
+      preview?.messageId ?? 'text'))
     : presence ? digest(signatureFrame('pawtalk-friends-own-presence-queue-v1', contextDigest(context),
     presenceChange.kind, publisher ? '' : ownPresenceAuthorizationDigest(presencePolicy.authorization)))
     : unpin ? digest(signatureFrame('pawtalk-friends-own-unpin-binding-v1', contextDigest(context), unpin.approvalDigest)) : contextDigest(context);
@@ -379,6 +398,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   function historyPacket(envelopeId, expiresAtMs, revision, pageCount, snapshotDigest, rows) {
     if (!positive(revision) || !positive(pageCount) || revision > pageCount || pageCount > maxHistoryPages || !isId(snapshotDigest)) throw invalid();
     const { transferId, peerId } = historyScope;
+    if (preview) return ownPreviewPage({ binding, envelopeId, expiresAtMs, revision, pageCount,
+      snapshotDigest, transferId, peerId, episodeId: preview.episodeId }, rows);
     if (!attachmentScope) {
       return friendsHistoryTextPacket({ binding, envelopeId, expiresAtMs, revision, pageCount, snapshotDigest, transferId, peerId }, rows);
     }
@@ -396,7 +417,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > maxHistoryPlaintextBytes) throw invalid();
     const parsed = JSON.parse(bytes.toString('utf8'));
     const expected = historyPacket(envelopeId, expiresAtMs, parsed?.revision, parsed?.pageCount, parsed?.snapshotDigest,
-      attachmentScope ? parsed?.chunk : parsed?.rows);
+      preview ? parsed?.fragment : attachmentScope ? parsed?.chunk : parsed?.rows);
     if (!matchesApprovedText(expected.snapshotDigest, expiresAtMs) ||
         (approvedText && (expected.pageCount > approvedText.review.rowCount || expected.rows.length > approvedText.review.rowCount))) throw invalid();
     const canonical = Buffer.from(JSON.stringify(expected));
@@ -409,7 +430,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   }
 
   async function readHistorySelection(tx, previous) {
-    if (attachmentScope) return null;
+    if (attachmentScope || preview) return null;
     return readState(tx, historySelection, key, row => {
       if (!previous || !exact(row, ['version', 'binding', 'expiresAtMs', 'snapshotDigest', 'keys']) || row.version !== 1 ||
           row.binding !== binding || row.binding !== previous.binding || row.expiresAtMs !== previous.expiresAtMs ||
@@ -421,6 +442,13 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
 
   async function captureHistory(tx, deadline, previous) {
     const live = () => current(deadline);
+    if (preview) {
+      const record = await captureVerifiedOwnPreviewTransfer(tx, { profileId, peerId: preview.peerId,
+        episodeId: preview.episodeId, messageId: preview.messageId, deviceId, requireCurrent: () => Boolean(live()) });
+      if (!record) return null;
+      const pages = splitOwnPreviewTransfer(record, deadline);
+      return { pages: pages.fragments, snapshotDigest: pages.snapshotDigest };
+    }
     if (attachmentScope) {
       const attachment = await captureArchivedFriendsAttachment(tx, { profileId, peerId: historyScope.peerId, ...attachmentScope },
         attachmentDirectory, live(), () => Boolean(live()));
@@ -463,8 +491,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       throw invalid();
     }
     const pageKey = revision => key + '.' + revision;
-    const readPage = attachmentScope ? decodeArchiveChunk : readFriendsHistoryTransferRows;
-    const payload = attachmentScope ? body.chunk : body.rows;
+    const readPage = attachmentScope || preview ? decodeArchiveChunk : readFriendsHistoryTransferRows;
+    const payload = preview ? body.fragment : attachmentScope ? body.chunk : body.rows;
     if (body.revision < body.pageCount) {
       if (await readState(tx, historyPages, pageKey(body.revision), readPage) !== null) throw invalid();
       await writeState(tx, historyPages, pageKey(body.revision), payload);
@@ -477,6 +505,23 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       pages.push(rows);
     }
     pages.push(payload);
+    if (preview) {
+      const chunks = pages.map(fragment => Buffer.from(fragment, 'base64url'));
+      const encoded = Buffer.concat(chunks);
+      try {
+        if (encoded.length > maxHistoryPages * 640 || digest(encoded) !== body.snapshotDigest) throw invalid();
+        const record = readOwnPreviewTransfer(JSON.parse(encoded.toString('utf8')),
+          { profileId, peerId: preview.peerId, episodeId: preview.episodeId, direction: 'incoming', messageId: preview.messageId });
+        const canonical = Buffer.from(JSON.stringify(record));
+        try { if (!encoded.equals(canonical)) throw invalid(); }
+        finally { canonical.fill(0); }
+        await tx.importFriendsHistoryPreview({ profileId, peerId: preview.peerId, episodeId: preview.episodeId,
+          direction: 'incoming', messageId: preview.messageId, transfer: record,
+          requireCurrent: () => Boolean(current(body.expiresAtMs)) });
+        for (let revision = 1; revision < body.revision; revision++) await tx.removeState(historyPages, pageKey(revision));
+        return 'applied';
+      } finally { encoded.fill(0); for (const chunk of chunks) chunk.fill(0); }
+    }
     if (attachmentScope) {
       const serialized = pages.join('');
       const encoded = Buffer.from(serialized, 'base64url');
@@ -1137,7 +1182,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   if (discoverRelationship) return Object.freeze({ receive });
   if (outboundClosure) return Object.freeze({ planClosure, stageClosure, sendPending });
   if (relationshipScope) return Object.freeze({ planRelationship, stageRelationship, sendPending, receive, readRelationshipSubmission: readSubmission });
-  return historyScope ? Object.freeze({ [attachmentScope ? 'stageHistoryAttachment' : 'stageHistoryText']: stageHistory,
+  return historyScope ? Object.freeze({ [preview ? 'stageThumbnail' : attachmentScope ? 'stageHistoryAttachment' : 'stageHistoryText']: stageHistory,
     sendPending, receive, readHistoryProgress })
     : Object.freeze({ stageNickname, sendPending, receive, readNickname });
 }

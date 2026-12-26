@@ -107,8 +107,10 @@ function registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain, authorized, capture
     if (!scope.requireCurrent() || scope.profileId !== profileId || scope.localDeviceId !== deviceId) return unavailable;
     const savedScope = { ...baseScope(scope, peerDeviceId), temporaryRoom: room };
     const input = controlInput(scope, room.serverId, peerDeviceId, room, rosterHead);
-    return action === 'approve' || action === 'approve-friendship'
-      ? approve(scope, savedScope, input, choice, offer, action === 'approve' ? 'nickname' : 'friendship')
+    return action === 'approve' || action === 'approve-friendship' || action === 'approve-text-history' || action === 'approve-thumbnail'
+      ? approve(scope, savedScope, input, choice, offer,
+        action === 'approve' ? 'nickname' : action === 'approve-friendship' ? 'friendship'
+          : action === 'approve-text-history' ? 'text-history' : 'thumbnail')
       : revoke(scope, savedScope, input, choice);
   }
 
@@ -142,7 +144,7 @@ function registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain, authorized, capture
   ipcMain.handle('friends-temporary-own-device-sync-change', async (event, serverId, peerDeviceId, action, ...extra) => {
     authorized(event);
     if (applying || extra.length || !hex(serverId, 32) || !hex(peerDeviceId, 64) ||
-        !['approve', 'approve-friendship', 'revoke'].includes(action)) {
+        !['approve', 'approve-friendship', 'approve-text-history', 'approve-thumbnail', 'revoke'].includes(action)) {
       return unavailable;
     }
     applying = true;

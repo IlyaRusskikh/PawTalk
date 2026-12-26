@@ -2,6 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { friendsProtectedStoreIdentity } = require('./friends-protected-store-identity.cjs');
+const { isOwnDeviceCategory } = require('./friends-own-device-categories.cjs');
 
 const space = 'own-device-temporary-choice';
 const selectionSpace = 'own-device-temporary-selection';
@@ -61,7 +62,7 @@ function readApproval(input, digest) {
   const { rosterHead, permissionRevisions, permissionExpiresAtMs } = input ?? {};
   if (input?.digest !== digest || !hex(rosterHead) || !Array.isArray(permissionRevisions) || permissionRevisions.length !== 2 ||
       ![permissionRevisions[0], permissionRevisions[1]].every(counter) || !timestamp(permissionExpiresAtMs)) return null;
-  if (input.category !== undefined && !['nickname', 'friendship'].includes(input.category)) return null;
+  if (input.category !== undefined && !isOwnDeviceCategory(input.category)) return null;
   return Object.freeze({ digest, rosterHead, permissionRevisions: Object.freeze([...permissionRevisions]), permissionExpiresAtMs,
     ...(input.category !== undefined && { category: input.category }) });
 }
