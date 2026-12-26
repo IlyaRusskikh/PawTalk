@@ -1020,8 +1020,19 @@ contextBridge.exposeInMainWorld('previewFixture', {
     let stockProof;
     if (qualifyStockWindows) {
       const qualified = recipients.find(peer => peer.name === 'qualified');
+      async function assertStockSourceFriendship() {
+        for (const [party, other] of [[sender, qualified], [qualified, sender]]) {
+          const stored = await new FriendsPairStore({ storage: party.storage, localProfileId: party.local.profileId })
+            .readPair(party.local.profileId, other.local.profileId);
+          assert.equal(stored.pair?.friendSinceMs > 0 && stored.pair?.blocked === false, true,
+            'Stock snapshot source SQLCipher lacks the exact confirmed friendship');
+          console.error('PREVIEW_STOCK_SOURCE_PAIR ' + JSON.stringify({ role: party.name,
+            peerId: other.local.profileId, friendSinceMs: stored.pair.friendSinceMs, revision: stored.pair.revision }));
+        }
+      }
       const first = alternateCopies.find(copy => copy.address.recipientDeviceId === qualified.local.deviceId && copy.group.index === 1);
       assert.ok(first && first.member.manifest.file.kind === 'video' && first.packet.preview === true);
+      await assertStockSourceFriendship();
       await Promise.all([sender.storage.close(), qualified.storage.close()]);
       const cleanup = { verified: false };
       try { await verifyStockWindows(input, sender, qualified, first, stockPreviewDigest, cleanup); }
@@ -1065,6 +1076,7 @@ contextBridge.exposeInMainWorld('previewFixture', {
       assert.equal(presentation.thumbnail.manifest.file.kind, 'video');
       stockCopy.member = { manifest: presentation.thumbnail.manifest, original: members[1].original };
       const jpegDigest = hash(Buffer.from(pending.preview.bytes, 'base64'));
+      await assertStockSourceFriendship();
       await qualified.storage.close();
       const previewCleanup = { verified: false };
       try { await verifyStockWindows(input, sender, qualified, stockCopy, jpegDigest, previewCleanup, true); }

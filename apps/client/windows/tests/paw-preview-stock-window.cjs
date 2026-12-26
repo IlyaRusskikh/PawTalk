@@ -57,6 +57,19 @@ async function main() {
   const key = Buffer.from(seed.storageKey, 'base64url');
   try {
     assert.equal(key.length, 32);
+    const native = require(path.resolve(process.env.PAWTALK_TEST_DM_STORAGE_NATIVE));
+    const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
+    const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
+    const copied = new DMTransactionalState(native.open(path.join(home, 'messenger', ownProfileId, 'messenger.db'), key, 'open'), ownProfileId);
+    try {
+      const stored = await new FriendsPairStore({ storage: copied, localProfileId: ownProfileId })
+        .readPair(ownProfileId, peerProfileId);
+      console.error('PREVIEW_STOCK_COPIED_PAIR ' + JSON.stringify({ role, peerId: peerProfileId,
+        friendSinceMs: stored.pair?.friendSinceMs ?? null, blocked: stored.pair?.blocked ?? null,
+        revision: stored.pair?.revision ?? null }));
+      assert.ok(stored.pair?.friendSinceMs > 0 && stored.pair?.blocked === false,
+        'Copied stock SQLCipher lacks the exact confirmed friendship');
+    } finally { await copied.close(); }
     await credentials.save('pawtalk:friends:root:v1', root.toString('base64url'));
     await credentials.save('pawtalk:friends:device:v1:' + ownProfileId,
       JSON.stringify({ version: 1, profileId: ownProfileId, privateKey: device.toString('base64url') }));
@@ -128,7 +141,14 @@ async function main() {
       const view = await run('({text:document.querySelector(".friends-workspace")?.innerText.slice(0,500),' +
         'peer:document.querySelector(".friends-conversations-peer")?.textContent,' +
         'rows:[...document.querySelectorAll(".friends-directory-conversation")].map(el=>el.getAttribute("aria-label"))})');
-      throw new Error(label + ' ' + JSON.stringify(view));
+      const ipc = await run(`(async () => {
+        const safe = async action => { try { return await action(); } catch (error) { return { error: String(error) }; } };
+        return { access: await safe(() => window.desktop.getFriendsSystemAccess()),
+          contacts: await safe(() => window.desktop.listFriendsContacts()),
+          conversations: await safe(() => window.desktop.listFriendsConversations()),
+          relationship: await safe(() => window.desktop.getFriendsRelationship(${JSON.stringify(peerProfileId)})) };
+      })()`);
+      throw new Error(label + ' ' + JSON.stringify({ view, ipc }));
     }
     const select = selector => 'document.querySelector(' + JSON.stringify(selector) + ')';
     await until('document.hasFocus() && !document.hidden', 'Stock Paw did not gain foreground');
