@@ -37,10 +37,10 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	claim := access.InviteRedeem{InviteID: invite.ID, OperationID: strings.Repeat("b", 32), Nickname: "Guest",
-		InvitePublicKey: b64.EncodeToString(capability.Public().(ed25519.PublicKey)),
+		InvitePublicKey:  b64.EncodeToString(capability.Public().(ed25519.PublicKey)),
 		ProfilePublicKey: b64.EncodeToString(guestKey.root.Public().(ed25519.PublicKey)),
-		DevicePublicKey: b64.EncodeToString(guestKey.device.Public().(ed25519.PublicKey)),
-		AgreementKey: testRecipientKey(t, 72)}
+		DevicePublicKey:  b64.EncodeToString(guestKey.device.Public().(ed25519.PublicKey)),
+		AgreementKey:     testRecipientKey(t, 72)}
 	claimFrame, err := protectedInviteRedemptionFrame(fixture.runtime.serverID, fixture.runtime.cutoverDigest, claim)
 	if err != nil {
 		t.Fatal(err)
@@ -64,6 +64,7 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 	var request relayCommonCommunityRequest
 	request.ServerID, request.CutoverDigest = fixture.runtime.serverID, fixture.runtime.cutoverDigest
 	request.RelayID, request.GenerationID = fixture.scope.RelayID, fixture.scope.GenerationID
+	request.FriendshipEpisode = strings.Repeat("d", 64)
 	request.PolicyRevision, request.PolicyDigest = current.Draft.Revision, current.Digest
 	request.Nonce, request.ExpiresAtMS = strings.Repeat("c", 64), fixture.clock.Add(time.Minute).UnixMilli()
 	parties := [2]*relayCommunityDisclosureParty{&request.First, &request.Second}
@@ -76,13 +77,15 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 		roster := signTestRelayRoster(t, friends[i].root, friends[i].device, verifiedRelayRoster{}, fixture.clock)
 		verified := verifiedTestRelayRoster(t, roster)
 		decision, err := observeRelayRoster(ctx, tx, fixture.scope, verified.profileID, fixture.clock, 15*time.Minute, 4, roster,
-			func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope, string, time.Time) error { return nil })
+			func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope, string, time.Time) error {
+				return nil
+			})
 		if err != nil || decision != relayRosterAccepted {
 			t.Fatalf("publish roster %d: %v, %v", i, decision, err)
 		}
 		*party = relayCommunityDisclosureParty{FriendsProfileID: verified.profileID,
 			FriendsDeviceID: roster.Approval.WriterDevice, FriendsRosterHead: verified.head,
-			GrantID: "common-community-" + string(rune('a'+i)),
+			GrantID:            "common-community-" + string(rune('a'+i)),
 			CommunityProfileID: profiles[i], CommunityDeviceID: devices[i]}
 	}
 	if request.First.FriendsProfileID > request.Second.FriendsProfileID {
@@ -122,6 +125,12 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 	stale := floor
 	stale.Revision++
 	deny("policy rollback", request, stale)
+	changed := request
+	changed.FriendshipEpisode = strings.Repeat("e", 64)
+	deny("different friendship episode", changed, floor)
+	changed = request
+	changed.Nonce = strings.Repeat("f", 64)
+	deny("different nonce", changed, floor)
 	for _, signer := range friends {
 		if publicKeyID(signer.root.Public().(ed25519.PublicKey)) != request.Second.FriendsProfileID {
 			continue
@@ -134,7 +143,9 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 			verifiedTestRelayRoster(t, prior.proof), fixture.clock)
 		decision, err := observeRelayRoster(ctx, tx, fixture.scope, request.Second.FriendsProfileID,
 			fixture.clock, 15*time.Minute, 4, updated,
-			func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope, string, time.Time) error { return nil })
+			func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope, string, time.Time) error {
+				return nil
+			})
 		if err != nil || decision != relayRosterAccepted {
 			t.Fatalf("roster change: %v, %v", decision, err)
 		}
@@ -155,6 +166,19 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 	}
 	deny("roster quarantine", request, floor)
 	if _, err := tx.ExecContext(ctx, `UPDATE relay_session_rosters SET quarantined=0 WHERE profile_id=?`, request.Second.FriendsProfileID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT common_community_ban`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := relaypolicy.SetProfileBan(ctx, tx, fixture.clock, request.Second.FriendsProfileID, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	deny("Relay profile ban", request, floor)
+	if _, err := tx.ExecContext(ctx, `ROLLBACK TO common_community_ban`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `RELEASE common_community_ban`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE relay_admission_grants SET revoked_at_ms=? WHERE grant_id=?`, fixture.clock.UnixMilli(), request.Second.GrantID); err != nil {

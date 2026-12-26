@@ -28,14 +28,15 @@ func TestCommonCommunityDisclosureRequiresIndependentFreshnessAndTwoExactConsent
 	request := relayCommonCommunityRequest{
 		ServerID: fixture.runtime.serverID, CutoverDigest: fixture.runtime.cutoverDigest,
 		RelayID: fixture.scope.RelayID, GenerationID: fixture.scope.GenerationID,
-		PolicyRevision: head.Draft.Revision, PolicyDigest: head.Digest, Nonce: strings.Repeat("a", 64),
+		FriendshipEpisode: strings.Repeat("d", 64),
+		PolicyRevision:    head.Draft.Revision, PolicyDigest: head.Digest, Nonce: strings.Repeat("a", 64),
 		ExpiresAtMS: fixture.clock.Add(time.Minute).UnixMilli(),
 		First: relayCommunityDisclosureParty{FriendsProfileID: firstProfile, FriendsDeviceID: strings.Repeat("3", 64),
 			FriendsRosterHead: strings.Repeat("8", 64),
-			GrantID: "first", CommunityProfileID: fixture.member.ProfileID, CommunityDeviceID: fixture.member.DeviceID},
+			GrantID:           "first", CommunityProfileID: fixture.member.ProfileID, CommunityDeviceID: fixture.member.DeviceID},
 		Second: relayCommunityDisclosureParty{FriendsProfileID: secondProfile, FriendsDeviceID: strings.Repeat("4", 64),
 			FriendsRosterHead: strings.Repeat("9", 64),
-			GrantID: "second", CommunityProfileID: strings.Repeat("5", 64), CommunityDeviceID: strings.Repeat("6", 64)},
+			GrantID:           "second", CommunityProfileID: strings.Repeat("5", 64), CommunityDeviceID: strings.Repeat("6", 64)},
 	}
 	frame, err := request.frame()
 	if err != nil {
@@ -51,13 +52,14 @@ func TestCommonCommunityDisclosureRequiresIndependentFreshnessAndTwoExactConsent
 	first.Signature, second.Signature = "", ""
 	bound := relayCommonCommunityProof{ServerID: request.ServerID, CutoverDigest: request.CutoverDigest,
 		PolicyRevision: request.PolicyRevision, PolicyDigest: request.PolicyDigest,
-		RequestDigest: digest, Nonce: request.Nonce,
+		RequestDigest: digest, Nonce: request.Nonce, FriendshipEpisode: request.FriendshipEpisode,
 		First: first, Second: second, ExpiresAtMS: request.ExpiresAtMS}
 	if !bound.matchesRequest(request) {
 		t.Fatal("exact request did not match its proof")
 	}
 	for _, mutation := range []func(*relayCommonCommunityRequest){
 		func(value *relayCommonCommunityRequest) { value.Nonce = strings.Repeat("d", 64) },
+		func(value *relayCommonCommunityRequest) { value.FriendshipEpisode = strings.Repeat("e", 64) },
 		func(value *relayCommonCommunityRequest) { value.Second.FriendsProfileID = strings.Repeat("e", 64) },
 		func(value *relayCommonCommunityRequest) { value.Second.GrantID = "other" },
 		func(value *relayCommonCommunityRequest) { value.Second.Signature = strings.Repeat("a", 86) },
