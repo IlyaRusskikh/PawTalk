@@ -91,7 +91,7 @@ The В numbers are stable identifiers for approved requirements. The original op
 - **В70.** The code recovers the identity. Recover history and friends from a trusted device or encrypted backup.
 - **В71 Б.** Support import and export of a local encrypted backup. Defer automatic server archives. Import excludes live session state and preserves device and grant revocations.
 - **В72 Б.** Encrypt the local database and protect its key in the OS keystore. Cover history, outbox, attachments, thumbnails, search index, ratchet state, temporary files and backups. Keep plaintext out of renderer storage and logs. Unlocked or compromised devices can read data.
-- **В73 Б.** Offer an optional PawTalk lock with PIN or OS biometrics, off by default. Keep the PIN separate from the database key. Verify actual platform support, make capability claims accordingly, and refer blockers to the owner.
+- **В73 Б.** Offer an optional PawTalk lock through Windows Hello, off by default: the OS-configured system PIN, biometrics, or another supported OS method. EAR-16, reaffirmed by the owner, excludes a separate PawTalk PIN; the system PIN is not a database key. Verify actual platform support and make capability claims accordingly.
 - **В74 Б.** Losing all devices and recovery material requires a new identity and adding friends again. Root compromise requires explicit identity replacement and re-establishing trust.
 
 ## E. Quotas, delivery and synchronization (В75–В94)

@@ -141,7 +141,7 @@ export function ServerApp() {
   const [friendsRailDirectoryHost, setFriendsRailDirectoryHost] = useState<HTMLDivElement | null>(null);
   const { access: friendsSystemAccess, retry: retryFriendsAccess, unlock: unlockPaw,
     repair: repairPawLock } = useFriendsSystemAccess();
-  const [pawUnlockFailure, setPawUnlockFailure] = useState<'cancelled' | 'unavailable' | 'focus-required' | 'error'>();
+  const [pawUnlockFailure, setPawUnlockFailure] = useState<PawLockFailure>();
   const [pawUnlockPending, setPawUnlockPending] = useState(false);
   useEffect(() => {
     if (friendsSystemAccess !== 'paw-locked' && friendsSystemAccess !== 'paw-recovery') {
