@@ -1,6 +1,6 @@
 # PawTalk Friends / DM Relay — согласованная спецификация
 
-Статус: продуктовые решения владельца согласованы (В1–В155, с последующими уточнениями); реализации и доказательств готовности пока нет. Репозиторий: https://github.com/IlyaRusskikh/PawTalk. Рабочее имя сети: PawTalk Relay Network (PRN), не обязательный бренд UI. Исторический источник: [FUTURE-IDEAS.md от 15 ноября 2026](https://github.com/IlyaRusskikh/PawTalk/blob/a1e1688cec443363825ba0988951d545fcf380ce/docs/FUTURE-IDEAS.md), идеи 001–002. IDEA-003 и исследовательское усиление ключа серверными секретами не реализуются в этой задаче; восстановить их как backlog, не как shipped features.
+Статус: продуктовые решения владельца согласованы (В1–В155, с последующими уточнениями); реализация продолжается, её текущую приёмку показывает [план завершения](friends-dm-delivery-plan.ru.md). Репозиторий: https://github.com/IlyaRusskikh/PawTalk. Рабочее имя сети: PawTalk Relay Network (PRN), не обязательный бренд UI. Исторический источник: [FUTURE-IDEAS.md от 15 ноября 2026](https://github.com/IlyaRusskikh/PawTalk/blob/a1e1688cec443363825ba0988951d545fcf380ce/docs/FUTURE-IDEAS.md), идеи 001–002. IDEA-003 и исследовательское усиление ключа серверными секретами не реализуются в этой задаче; восстановить их как backlog, не как shipped features.
 
 [English](friends-dm-spec.en.md) · [Журнал реализации](friends-dm-implementation.ru.md) · [Исторический backlog](../docs/future-ideas.ru.md)
 

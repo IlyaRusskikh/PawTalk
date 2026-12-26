@@ -2,7 +2,7 @@
 
 [Русский — canonical specification](friends-dm-spec.ru.md) · [Implementation ledger](friends-dm-implementation.en.md) · [Historical backlog](../docs/future-ideas.en.md)
 
-The owner approved product requirements В1–В155, including the later clarifications. Implementation and readiness evidence are pending. The working name PawTalk Relay Network (PRN) is optional in the UI. The historical starting point is ideas 001–002 in the November 15, 2026 snapshot. Keep IDEA-003 and the IDEA-002 research on strengthening keys with server secrets in the backlog. [PawTalk repository](https://github.com/IlyaRusskikh/PawTalk) · [Historical FUTURE-IDEAS.md](https://github.com/IlyaRusskikh/PawTalk/blob/a1e1688cec443363825ba0988951d545fcf380ce/docs/FUTURE-IDEAS.md)
+The owner approved product requirements В1–В155, including later clarifications. Implementation continues; the [delivery plan](friends-dm-delivery-plan.en.md) tracks current acceptance. The working name PawTalk Relay Network (PRN) is optional in the UI. The historical starting point is ideas 001–002 in the November 15, 2026 snapshot. Keep IDEA-003 and the IDEA-002 research on strengthening keys with server secrets in the backlog. [PawTalk repository](https://github.com/IlyaRusskikh/PawTalk) · [Historical FUTURE-IDEAS.md](https://github.com/IlyaRusskikh/PawTalk/blob/a1e1688cec443363825ba0988951d545fcf380ce/docs/FUTURE-IDEAS.md)
 
 ## How to use this specification
 

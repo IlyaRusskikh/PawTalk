@@ -1,8 +1,8 @@
 # Friends and DM Relay: implementation status
 
-Updated: 25 December 2026. Working branch `rename-me-before-pr`. This is a handoff pointer. Requirements come from `plans/friends-dm/PAWTALK-DM-SPEC.md`, owner decisions, and the current branch source. The detailed local ledger is `plans/friends-dm/execution-now.ru.md` (`plans/` is excluded from Git). The [requirements table](friends-dm-requirements.tsv) has stale status fields and is not yet a completion counter.
+Updated: 25 December 2026. Working branch `rename-me-before-pr`. The [single queue for new chats](friends-dm-delivery-plan.en.md) defines the next blocks and their acceptance gates. Requirements come from `plans/friends-dm/PAWTALK-DM-SPEC.md`, owner decisions, and the current branch source. The detailed local ledger is `plans/friends-dm/execution-now.ru.md` (`plans/` is excluded from Git). The [requirements table](friends-dm-requirements.tsv) has stale status fields and is not yet a completion counter.
 
-Current block: [Client CI 51734733596](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51734733596) at `4e1f1551` reached installed text and attachment delivery, but Windows 2022 and 2025 did not show a v5 thumbnail before original download: sender negotiation remained off (`staged=false`, `negotiated=false`). Commit `c5aa9a45` separates protected background thumbnail receipt from foreground display; the ordinary installer selects an active Friends profile only with the exact source-qualified native stage. Local checks passed with 2195 tests, 59 skips, and no failures; [Client CI 51740678923](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51740678923) is checking that commit on Windows 2022/2025. The following commit `cfbf9575` adds a separate installed Go Relay check for the ordinary active Client: friendship, E2EE text, receipt, file, and v5 thumbnail before original download. Its CI has not started yet; the earlier run cannot qualify this change. Own-device preview transfer is prepared but stock sync remains disabled. See the [exact gate](friends-dm-ear10-own-preview-gate.en.md).
+Current block: [Client CI 51740678923](https://github.com/IlyaRusskikh/PawTalk/actions/runs/51740678923) at `c5aa9a45` failed on Windows 2022/2025: installed text and file arrived, but the v5 thumbnail did not appear before original download. Background receipt did not close the gate; diagnostics show failed capability publication, including `DM_RELAY_MAILBOX_DENIED` in one run. The cause is under review, including the test Relay storage-class header. Commit `cfbf9575` adds a separate installed Go Relay check for the ordinary active Client; CI has not run on it yet. Own-device preview transfer is prepared but stock sync remains disabled. See the [exact gate](friends-dm-ear10-own-preview-gate.en.md).
 
 | Block | Current state |
 | --- | --- |
@@ -13,12 +13,7 @@ Current block: [Client CI 51734733596](https://github.com/IlyaRusskikh/PawTalk/a
 
 ## Current queue
 
-1. Move the ordinary Windows installer from packaged but dormant Friends components to qualified stock activation. Verify the installed ordinary Client, exact native receipts, and Community regressions. The separate QA update/downgrade passed; it does not establish production activation.
-2. Finish the approved own-device scenarios with separate consent and freshness for shared unpin, polls/checklists, and preview transfer. Positive sync remains disabled until completeness of friendship-closure authors can be proved; the choice of completeness authority still needs an owner decision in this chat.
-3. Qualify the separate live typing and Windows Hello prerequisites, then verify both in the installed Client. Do not bypass their cryptographic or platform gates.
-4. Verify an external route, power-loss recovery, full UX, and independent security on the final tree. Group hosted CI after related local blocks; PR, merge, and release remain separate owner decisions.
-
-The summary and queue above describe the current candidate. The chronology below preserves earlier candidates' results and is not the task queue; the detailed local ledger is `plans/friends-dm/execution-now.ru.md`.
+Items DM-01–DM-09, dependencies, affected files and closure gates are in the [single plan](friends-dm-delivery-plan.en.md). The chronology below preserves earlier candidates' results and is not the task queue; the detailed local ledger is `plans/friends-dm/execution-now.ru.md`.
 
 ## Verified
 
