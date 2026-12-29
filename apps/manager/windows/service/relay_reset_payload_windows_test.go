@@ -80,6 +80,29 @@ func TestWindowsRelayRetirementReconcilesTwoNamespacesAfterNativeRenameFailure(t
 					t.Fatalf("exact retirement reconciliation changed the receipt: %q, %v", repeated, err)
 				}
 			}
+			// A later new-generation namespace is never mistaken for old payload
+			// on a committed reset retry. The private supervisor must refuse to
+			// repeat retirement until it can separately qualify this state.
+			for _, slot := range lease.slots {
+				parent := fixture.room
+				if slot.parent == lease.control {
+					parent = fixture.control
+				}
+				next := filepath.Join(parent, slot.next)
+				fixtureWindowsRelayPlanWrite(t, filepath.Join(next, "new-ciphertext"), []byte("new generation"))
+				if repeated, err := lease.retire(ctx); repeated != "" || err == nil {
+					t.Fatalf("new-generation namespace was accepted as an exact retry: %q, %v", repeated, err)
+				}
+				if bytes, err := os.ReadFile(filepath.Join(next, "new-ciphertext")); err != nil || string(bytes) != "new generation" {
+					t.Fatalf("retry changed new-generation bytes: %v", err)
+				}
+				if err := os.Remove(filepath.Join(next, "new-ciphertext")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(next); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if detached {
 				marker := filepath.Join(fixture.control, fixture.scope.Volume+".relay-restore.json")
 				exact, err := os.ReadFile(marker)

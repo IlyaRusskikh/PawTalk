@@ -223,7 +223,9 @@ func (owner *windowsRelayResidentOwner) drivePreparedProtectedReset(ctx context.
 		if err != nil {
 			return errWindowsRelayProtectedReset
 		}
-		if verifyRetirement()!=nil {return errWindowsRelayProtectedReset}
+		if verifyRetirement() != nil {
+			return errWindowsRelayProtectedReset
+		}
 		retirement.close()
 		_, _, _, phase, err = qualifyWindowsRelayProtectedResetResumeHeld(operationCtx, lease, owner.root,
 			fence, ownerSID.User.Sid, runtimeID)
