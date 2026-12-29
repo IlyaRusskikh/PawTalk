@@ -61,8 +61,9 @@ type OpaqueFriendRecord struct {
 	Acknowledged                                             bool
 }
 
-// InstallOpaqueFriendPrototypeSchema is called only by isolated QA. A future
-// production migration must own compatibility, host authority and cleanup.
+// InstallOpaqueFriendPrototypeSchema is called by isolated QA and the stopped
+// migration verifier. Runtime issuance remains disabled until Host v4 launch,
+// reset and restore are qualified.
 func InstallOpaqueFriendPrototypeSchema(ctx context.Context, tx *sql.Tx) error {
 	if tx == nil {
 		return ErrOpaqueFriendDenied
@@ -95,6 +96,34 @@ func InstallOpaqueFriendPrototypeSchema(ctx context.Context, tx *sql.Tx) error {
 			WHERE broker_sequence>0 AND acknowledged=0;
 	`)
 	return err
+}
+
+func requireOpaqueFriendLedgerSchema(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `SELECT name,type,strict FROM pragma_table_list
+		WHERE schema='main' AND name IN ('relay_friend_opaque_capabilities','relay_friend_opaque_events')`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	seen := make(map[string]bool, 2)
+	for rows.Next() {
+		var name, kind string
+		var strict bool
+		if err := rows.Scan(&name, &kind, &strict); err != nil {
+			return err
+		}
+		if kind != "table" || !strict {
+			return ErrUnsupportedSchema
+		}
+		seen[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !seen["relay_friend_opaque_capabilities"] || !seen["relay_friend_opaque_events"] {
+		return ErrUnsupportedSchema
+	}
+	return nil
 }
 
 func validOpaqueFriendLimits(limits OpaqueFriendLimits) bool {

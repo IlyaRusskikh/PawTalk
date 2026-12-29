@@ -1507,9 +1507,12 @@ class RelayRecoveryAuthority:
         """
         from .relay_deny_policy import RelayDenyPolicy, _MAX_ROWS
         from .relay_deny_policy_bootstrap import read_key
+        from .release import RELAY_PREACCEPT_PROTOCOL, has_relay_preaccept_evidence
 
         self._require_admin()
-        if floor['minimumProtocol'] != RELAY_DENY_POLICY_PROTOCOL:
+        if (floor['minimumProtocol'] not in (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL)
+                or floor['minimumProtocol'] == RELAY_PREACCEPT_PROTOCOL
+                and not has_relay_preaccept_evidence(self.directory)):
             raise ValueError('Unsupported Relay deny policy startup protocol')
         project, relay_id, generation = (binding[field] for field in ('project', 'relayId', 'generation'))
         if state.get('project') != project:

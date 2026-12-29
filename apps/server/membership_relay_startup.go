@@ -54,7 +54,14 @@ func verifyRelayStartupAuthority(ctx context.Context, store *membershipStore, bi
 
 func startupRelayAuthority(store *membershipStore, binding relayHostBinding) relayAuthorityDatabase {
 	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
-	return relayAuthorityDatabase{db: store.db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
+	authority := relayAuthorityDatabase{db: store.db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
+	// This choice is only a local projection hint. The authenticated Host
+	// capability must still match the resulting exact head before Relay opens.
+	var schema int
+	if err := store.db.QueryRow(`SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&schema); err == nil && schema == 2 {
+		authority.protocol = 4
+	}
+	return authority
 }
 
 type relayDenyPolicyRuntimeTransport interface {

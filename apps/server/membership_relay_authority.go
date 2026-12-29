@@ -15,14 +15,16 @@ import (
 var errRelayServerAuthorityMismatch = errors.New("relay Server authority checkpoint does not match")
 
 type relayAuthorityDatabase struct {
-	db      *sql.DB
-	scope   relaypolicy.FriendCodeScope
-	maxRows int
+	db       *sql.DB
+	scope    relaypolicy.FriendCodeScope
+	maxRows  int
+	protocol int // zero preserves the qualified v3 projection
 }
 
 func (authority relayAuthorityDatabase) valid() bool {
 	return authority.db != nil && validHexID(authority.scope.RelayID, 64) &&
-		validHexID(authority.scope.GenerationID, 64) && authority.maxRows > 0 && int64(authority.maxRows) <= relayHostSafeInteger
+		validHexID(authority.scope.GenerationID, 64) && authority.maxRows > 0 && int64(authority.maxRows) <= relayHostSafeInteger &&
+		(authority.protocol == 0 || authority.protocol == 3 || authority.protocol == 4)
 }
 
 type relayAuthorityRows struct {
@@ -274,7 +276,11 @@ func relayOptionalAuthorityTables(ctx context.Context, tx *sql.Tx) (map[string]b
 }
 
 func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx *sql.Tx) (string, error) {
-	return authority.authorityDigestForProtocol(ctx, tx, 3)
+	protocol := authority.protocol
+	if protocol == 0 {
+		protocol = 3
+	}
+	return authority.authorityDigestForProtocol(ctx, tx, protocol)
 }
 
 // The v4 projection is reserved for a future exact Host floor transition.

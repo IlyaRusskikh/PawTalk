@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
@@ -39,5 +41,62 @@ func TestRelayPreacceptStoppedPlanMatchesSchemaMigrationWithoutWriting(t *testin
 	defer check.Rollback()
 	if opaque, err := relayOpaqueAuthorityTables(t.Context(), check); err != nil || opaque {
 		t.Fatalf("read-only plan created preaccept tables: %v, %v", opaque, err)
+	}
+}
+
+func TestRelayPreacceptV4AuthorityPlansAndCommitsExactSuccessor(t *testing.T) {
+	fixture := newRelayRosterTestFixture(t)
+	v3 := relayAuthorityDatabase{db: fixture.store.db, scope: fixture.scope, maxRows: 128}
+	prior := testRelayAuthorityGenesis(t, fixture, v3)
+	migration := strings.Repeat("b", 64)
+	tx := fixture.tx(t)
+	planned, err := v3.planRelayPreacceptMigration(t.Context(), tx, prior, migration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := relaypolicy.InstallOpaqueFriendPrototypeSchema(t.Context(), tx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(t.Context(), `UPDATE main.relay_policy_schema SET version=2 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	if digest, err := v3.authorityDigestForProtocol(t.Context(), tx, 4); err != nil || digest != planned.Digest {
+		t.Fatalf("migration successor mismatch: %q, %v", digest, err)
+	}
+	if _, err := tx.ExecContext(t.Context(), `UPDATE main.relay_server_authority SET revision=?,operation=?,digest=? WHERE id=1`,
+		planned.Revision, planned.Operation, planned.Digest); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	expectRelayAuthorityCurrent(t, fixture, v3, relayHostAuthorityHead{}, errRelayServerAuthorityMismatch)
+	v4 := relayAuthorityDatabase{db: fixture.store.db, scope: fixture.scope, maxRows: 128, protocol: 4}
+	expectRelayAuthorityCurrent(t, fixture, v4, planned, nil)
+	binding := relayHostBinding{Project: "pawtalk-000000000001", RelayID: fixture.scope.RelayID,
+		Generation: fixture.scope.GenerationID, RuntimeID: strings.Repeat("d", 32)}
+	if selected := startupRelayAuthority(fixture.store, binding); selected.protocol != 4 {
+		t.Fatalf("startup selected protocol %d for the committed v4 ledger", selected.protocol)
+	}
+	mutation := func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO main.relay_friend_opaque_capabilities
+			(relay_id,generation_id,secret_digest,sender_id,sender_device_id,sender_grant_id,
+			 recipient_id,recipient_device_id,recipient_grant_id,issued_at_ms,expires_at_ms)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?)`, fixture.scope.RelayID, fixture.scope.GenerationID,
+			make([]byte, 32), "sender", "sender-device", "sender-grant", "recipient", "recipient-device",
+			"recipient-grant", int64(1000), int64(2000))
+		return err
+	}
+	next, err := v4.plan(t.Context(), planned, strings.Repeat("c", 64), mutation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectRelayAuthorityCurrent(t, fixture, v4, planned, nil)
+	if err := v4.commitPrepared(t.Context(), planned, next, mutation); err != nil {
+		t.Fatal(err)
+	}
+	expectRelayAuthorityCurrent(t, fixture, v4, next, nil)
+	if err := v4.commitPrepared(t.Context(), planned, next, mutation); !errors.Is(err, errRelayServerAuthorityMismatch) {
+		t.Fatalf("v4 successor committed twice: %v", err)
 	}
 }

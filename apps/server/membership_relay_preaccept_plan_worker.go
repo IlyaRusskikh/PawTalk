@@ -118,7 +118,10 @@ func runRelayPreacceptPlanWorker(ctx context.Context, dataDir string, input io.R
 	}
 	defer tx.Rollback()
 	successor, err := authority.planRelayPreacceptMigration(ctx, tx, request.Head, request.Operation)
-	if err != nil || tx.Commit() != nil || ctx.Err() != nil {
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil || ctx.Err() != nil {
 		return errRelayServerAuthorityMismatch
 	}
 	response := relayPreacceptPlanFrame{Version: 1, Binding: request.Binding, Head: request.Head,
@@ -134,6 +137,6 @@ func runRelayPreacceptPlanWorker(ctx context.Context, dataDir string, input io.R
 	if err != nil || len(encoded)+1 > relayPreacceptPlanFrameLimit {
 		return errRelayServerAuthorityMismatch
 	}
-	_, err = output.Write(append(encoded, '\n'))
+	_, err = io.Copy(output, bytes.NewReader(append(encoded, '\n')))
 	return err
 }

@@ -3,12 +3,15 @@
 from pathlib import Path
 from contextlib import nullcontext
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
-from pawtalk_manager import config, controller, relay_preaccept_plan, release
+from pawtalk_manager import (config, controller, relay_deny_policy, relay_deny_policy_bootstrap,
+                             relay_preaccept_plan, release)
 from pawtalk_manager.controller import _relay_host_mac
 
 
@@ -96,6 +99,56 @@ class PreacceptStoppedHostTests(unittest.TestCase):
         with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {}}):
             with self.assertRaisesRegex(ValueError, 'protocol floor'):
                 self.manager.plan_relay_preaccept_migration('a' * 64)
+
+    def test_v4_host_startup_proves_retained_policy_but_launch_stays_closed(self):
+        key = bytes.fromhex('01' + '00' * 31)
+        floor = release.read_relay_recovery_floor(self.directory)
+        floor['minimumProtocol'] = 4
+        (self.directory / release.RELAY_PREACCEPT_MARKER).write_bytes(b'partial v4 activation fence')
+        config.save(self.manager.relay_recovery.path, floor)
+        binding = {'project': self.project, 'relayId': self.relay_id, 'generation': self.generation}
+        protected = {'generation': self.generation, 'head': self.head, 'pending': None}
+        policy = SimpleNamespace(_read=lambda: protected,
+                                 _require_confirmed_anchor=lambda generation, head: self.assertEqual(
+                                     (generation, head), (self.generation, self.head)))
+        with (patch.object(relay_deny_policy_bootstrap, 'read_key', return_value=key),
+              patch.object(relay_deny_policy, 'RelayDenyPolicy', return_value=policy)):
+            self.assertEqual(self.manager.relay_recovery.require_deny_policy_startup(
+                self.installed, binding, floor), self.head)
+        with self.assertRaisesRegex(ValueError, 'startup is not qualified'):
+            release.require_compatible_relay_server(self.directory, self.installed, windows=False)
+
+    def test_v4_host_transition_keeps_exact_pending_head(self):
+        floor = release.read_relay_recovery_floor(self.directory)
+        floor['minimumProtocol'] = 4
+        (self.directory / release.RELAY_PREACCEPT_MARKER).write_bytes(b'v4 migration fence')
+        config.save(self.manager.relay_recovery.path, floor)
+        successor = {'revision': 8, 'operation': 'a' * 64, 'digest': 'b' * 64}
+        policy_digest = 'c' * 64
+        state = {'project': self.project, 'relayId': self.relay_id, 'generation': self.generation,
+                 'head': self.head, 'pending': None}
+        def prepare(generation, prior, next_head, digest, *, change=None):
+            self.assertEqual((generation, prior, next_head, digest, change),
+                             (self.generation, self.head, successor, policy_digest, None))
+            state['pending'] = {'generation': generation, 'head': next_head,
+                                'policyDigest': digest, 'change': change}
+        policy = SimpleNamespace(prepare=prepare, _read=lambda: state,
+                                 reconcile_committed=lambda generation, head: state.update(head=head, pending=None))
+        request = {'action': 'prepare', 'predecessor': self.head, 'successor': successor,
+                   'policyDigest': policy_digest, 'change': None}
+        recovery = self.manager.relay_recovery
+        recovery._deny_policy_transition_runtime(policy, request, bytes.fromhex('01' + '00' * 31),
+                                                  ('bound',), self.project, self.relay_id, self.generation,
+                                                  time.monotonic() + 5, None)
+        prepared = release.read_relay_recovery_floor(self.directory)
+        self.assertEqual(prepared['authority']['pending'], successor)
+        request['action'] = 'finalize'
+        recovery._deny_policy_transition_runtime(policy, request, bytes.fromhex('01' + '00' * 31),
+                                                  ('bound',), self.project, self.relay_id, self.generation,
+                                                  time.monotonic() + 5, None)
+        completed = release.read_relay_recovery_floor(self.directory)
+        self.assertEqual(completed['authority']['committed'], successor)
+        self.assertIsNone(completed['authority']['pending'])
 
 
 if __name__ == '__main__':

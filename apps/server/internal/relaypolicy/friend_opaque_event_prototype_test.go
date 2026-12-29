@@ -11,6 +11,30 @@ import (
 	"time"
 )
 
+func TestRelayPolicySchemaTwoRequiresBothStrictPreacceptTables(t *testing.T) {
+	db := newGrantTestDB(t)
+	tx, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := InstallOpaqueFriendPrototypeSchema(t.Context(), tx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(t.Context(), `UPDATE main.relay_policy_schema SET version=2 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureSchema(t.Context(), tx); err != nil {
+		t.Fatalf("current Server rejected qualified schema 2: %v", err)
+	}
+	if _, err := tx.ExecContext(t.Context(), `DROP TABLE main.relay_friend_opaque_events`); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureSchema(t.Context(), tx); !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("partial schema 2 accepted: %v", err)
+	}
+}
+
 func opaquePrototypeFixture(t *testing.T) (*sql.DB, time.Time, FriendCodeScope, OpaqueFriendLimits, OpaqueFriendEnvelope) {
 	t.Helper()
 	db, now := newGrantTestDB(t), grantTime()

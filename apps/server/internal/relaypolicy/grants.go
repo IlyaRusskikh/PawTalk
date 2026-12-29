@@ -69,15 +69,20 @@ func EnsureSchema(ctx context.Context, tx *sql.Tx) error {
 	) STRICT`); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO relay_policy_schema (id, version) VALUES (1, ?)", relaySchemaVersion); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO main.relay_policy_schema (id, version) VALUES (1, ?)", relaySchemaVersion); err != nil {
 		return err
 	}
 	var version int
-	if err := tx.QueryRowContext(ctx, "SELECT version FROM relay_policy_schema WHERE id = 1").Scan(&version); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT version FROM main.relay_policy_schema WHERE id = 1").Scan(&version); err != nil {
 		return err
 	}
-	if version != relaySchemaVersion {
+	if version != relaySchemaVersion && version != 2 {
 		return ErrUnsupportedSchema
+	}
+	if version == 2 {
+		if err := requireOpaqueFriendLedgerSchema(ctx, tx); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, grantsSchema); err != nil {
 		return err

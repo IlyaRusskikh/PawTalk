@@ -76,8 +76,13 @@ func TestRelayPreacceptStoppedWorkerProvesPlanWithoutChangingRoom(t *testing.T) 
 	}
 	request.Operation = strings.Repeat("d", 64)
 	request.Head.Digest = strings.Repeat("f", 64)
+	validWrongHead, err := relayHostMAC(key, append([]string{relayPreacceptPlanRequestDomain}, relayPreacceptPlanFields(request)...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.MAC = hex.EncodeToString(validWrongHead)
 	if output, err := call(request); err == nil || len(output) != 0 {
-		t.Fatal("altered predecessor reused a signed stopped plan")
+		t.Fatal("signed stale predecessor produced a stopped plan")
 	}
 	db, err := openMembershipReadOnly(filepath.Join(room, membershipDatabaseFile))
 	if err != nil {
