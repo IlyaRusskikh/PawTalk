@@ -804,6 +804,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   if (nativeSignal?.ownDeviceSync) registerTemporaryFriendsOwnDeviceSyncIPC({
     ipcMain, authorized, captureDocument: captureCurrentDocument, captureForeground, withSelectionAccess: withRelaySelection,
     identity, devices: relayDevice, rosters: rosterReader, membership: membershipClient, deviceNames: credentials,
+    listOriginals: direct?.interactiveOutbox?.listLocalAuthoredSourcesFromTransaction,
     onChanged(peerDeviceId) { ownDeviceRelay?.wake(peerDeviceId); },
     async confirmTransfer({ role, peerId, peerDeviceId, episodeId, rowCount, category, messageId }) {
       const thumbnail = category === 'thumbnail';

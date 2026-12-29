@@ -53,7 +53,8 @@ function exactJob(jobs, wanted) {
 function matchesOriginalSource(source, wanted, deviceId) {
   return !!wanted && source?.deviceId === deviceId && source.originAuthorization === wanted.originAuthorization &&
     source.definitionDigest === wanted.definitionDigest && source.eventDigest === wanted.bodyDigest &&
-    source.pairRevision === wanted.pairRevision && source.friendSinceMs === wanted.friendSinceMs &&
+    Number.isSafeInteger(source.pairRevision) && source.pairRevision > 0 &&
+    source.pairRevision <= wanted.pairRevision && source.friendSinceMs === wanted.friendSinceMs &&
     JSON.stringify(source.scope) === JSON.stringify(wanted.scope) &&
     JSON.stringify(source.body) === JSON.stringify(wanted.body);
 }

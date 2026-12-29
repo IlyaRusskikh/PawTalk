@@ -58,7 +58,7 @@ function memoryConnection(rows) {
   };
 }
 
-async function fixture(t, { native, caps = limits, queueOwnOriginal, ordinaryPriority } = {}) {
+async function fixture(t, { native, caps = limits, queueOwnOriginal, ordinaryPriority, allowDefinitionV2 = false } = {}) {
   const directory = native && await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-interactive-outbox-'));
   const database = directory && path.join(directory, 'outbox.db');
   const key = Buffer.alloc(32, 53);
@@ -101,7 +101,10 @@ async function fixture(t, { native, caps = limits, queueOwnOriginal, ordinaryPri
   const outbox = createDMInteractiveOutbox({ storage, profileId, deviceId, limits: caps, now: () => time,
     ...(ordinaryPriority && { ordinaryPriority }),
     ...(queueOwnOriginal && { queueOwnOriginal }),
-    requireCurrent: () => current, authorizePeer: ({ address: target }) => authorizedDevice(target),
+    requireCurrent: () => current, authorizePeer: ({ address: target }) => {
+      const authority = authorizedDevice(target);
+      return authority && { ...authority, allowDefinitionV2 };
+    },
     resolveObject: ({ objectId }) => objectId === scope.objectId ? { scope, kind: 'poll', options, closeDeviceRef } : null });
   t.after(async () => {
     await raw.close();
@@ -315,6 +318,35 @@ test('SQLCipher full sibling queue rolls back original peer event and ciphertext
 
 test('native SQLCipher retains the original authoring source across reopen', { skip: !nativePath },
   t => verifyAuthoredSource(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+test('SQLCipher discovers saved originals after later category consent', { skip: !nativePath }, async t => {
+  const f = await fixture(t, { native: createRequire(import.meta.url)(path.resolve(nativePath)), allowDefinitionV2: true });
+  const defined = { ...body(), definition: { title: 'Original poll',
+    labels: [{ optionId: 'x', label: 'X' }, { optionId: 'y', label: 'Y' }], showInterim: false } };
+  assert.deepEqual(await f.stage(defined), { status: 'staged', historyChanged: true });
+  const list = category => f.raw(tx => f.outbox.listLocalAuthoredSourcesFromTransaction(tx, { peerId, category }));
+  const [source] = await list('poll');
+  assert.equal(source.body.event.id, root.id);
+  assert.equal((await list('poll')).length, 1);
+  assert.deepEqual(await list('checklist'), []);
+  const secondEvent = vote(id(101), 'x', [root.id]);
+  assert.deepEqual(await f.stage(body(secondEvent, 2, root.id),
+    { ...address, envelopeId: id(102) }), { status: 'staged', historyChanged: true });
+  assert.deepEqual((await list('poll')).map(item => item.body.event.id), [root.id, secondEvent.id]);
+  await assert.rejects(f.raw(tx => f.outbox.listLocalAuthoredSourcesFromTransaction(tx,
+    { peerId, category: 'poll', limit: 1 })), { code: 'DM_OWN_INTERACTIVE_BACKFILL_CAPACITY' });
+  assert.deepEqual(await f.outbox.stageCreate({ targetDeviceIds: [address.recipientDeviceId], peerId,
+    creation: { kind: 'checklist', title: 'Original checklist', items: ['One'] },
+    operationId: 'a'.repeat(32), expiresAtMs: 200, expectedPairRevision: 1,
+    requireCurrent: () => true }), { status: 'staged', historyChanged: true });
+  assert.equal((await list('checklist')).length, 1);
+  await f.reopen();
+  assert.equal((await list('poll'))[0].eventDigest, source.eventDigest);
+  assert.equal((await list('poll')).length, 2);
+  assert.equal((await list('checklist')).length, 1);
+  await f.block();
+  assert.deepEqual(await list('poll'), []);
+});
 
 test('damaged or missing original authoring source cannot be reconstructed from a projection', async t => {
   const f = await fixture(t);

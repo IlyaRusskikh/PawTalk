@@ -29,6 +29,8 @@ test('author handoff requires the exact at-origin body, device, episode epoch an
     body: { event: { id: id('9'), type: 'poll.create' }, writerSequence: 1 } };
   const wanted = { ...source, bodyDigest: source.eventDigest };
   assert.equal(matchesOwnInteractiveOriginalSource(source, wanted, source.deviceId), true);
+  assert.equal(matchesOwnInteractiveOriginalSource({ ...source, pairRevision: 6 }, wanted, source.deviceId), true,
+    'an original from the same accepted episode can precede the current review revision');
   for (const [field, changed] of [['originAuthorization', id('a')], ['definitionDigest', id('b')],
     ['eventDigest', id('c')], ['pairRevision', 8], ['friendSinceMs', 101],
     ['scope', { ...source.scope, objectId: id('d') }],

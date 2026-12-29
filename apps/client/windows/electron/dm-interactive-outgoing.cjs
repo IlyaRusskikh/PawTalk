@@ -6,7 +6,7 @@ const { copyDMAddress } = require('./dm-message-delivery.cjs');
 const { encodeDMInteractiveEnvelope, decodeDMInteractiveEnvelope, interactiveDeviceRef } = require('./dm-interactive-envelope.cjs');
 const { checkDMInteractiveObject, hasDMInteractiveWriterFork } = require('./dm-interactive-receive.cjs');
 const { admitFriendsInteractiveDefinition, resolveAdmittedFriendsInteractiveObject,
-  resolveFriendsInteractiveAction } = require('./friends-interactive-history.cjs');
+  resolveFriendsInteractiveAction, readFriendsLocalInteractiveEventsFromTimeline } = require('./friends-interactive-history.cjs');
 const { createFriendsInteractiveJournal } = require('./friends-interactive-journal.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
@@ -23,6 +23,8 @@ const isId = value => typeof value === 'string' && /^[0-9a-f]{64}(?![\s\S])/.tes
 const isQueueEntry = value => typeof value === 'string' && /^[0-9a-f]{192}(?![\s\S])/.test(value);
 const positive = number => Number.isSafeInteger(number) && number > 0;
 const invalid = () => Object.assign(new Error('Invalid protected Friends interactive outbox'), { code: 'DM_INTERACTIVE_OUTBOX_INVALID' });
+const backfillCapacity = () => Object.assign(new Error('Interactive original backfill exceeds the reviewed limit'),
+  { code: 'DM_OWN_INTERACTIVE_BACKFILL_CAPACITY' });
 const digest = value => createHash('sha256').update(value).digest('hex');
 const queueEntry = address => address.recipientProfileId + address.recipientDeviceId + address.envelopeId;
 const exact = (value, fields) => value !== null && typeof value === 'object' && !Array.isArray(value) &&
@@ -274,6 +276,49 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
       definitionDigest: source.definitionDigest, eventDigest: source.eventDigest };
   }
 
+  async function listLocalAuthoredSourcesFromTransaction(tx, { peerId, category, limit = 32 } = {}) {
+    if (!isId(peerId) || peerId === profileId || !['poll', 'checklist'].includes(category) ||
+        !Number.isSafeInteger(limit) || limit < 1 || limit > 32 ||
+        typeof tx.readConversationTimeline !== 'function' ||
+        typeof tx.readConversationTimelineHead !== 'function') throw invalid();
+    const sources = [];
+    // Use the ordinary local timeline index. Chronological/imported history
+    // scans the whole archive for each page and cannot prove a bounded backfill.
+    const { head } = await tx.readConversationTimelineHead({ profileId, peerId });
+    if (!Number.isSafeInteger(head) || head < 0 || head >= Number.MAX_SAFE_INTEGER) throw invalid();
+    if (head === 0) return sources;
+    let cursor = { phase: 'timeline', before: String(head + 1).padStart(16, '0') };
+    let rows = 0;
+    for (let pageNumber = 0; pageNumber < 400; pageNumber++) {
+      const current = clock()();
+      const page = await tx.readConversationTimeline({ profileId, peerId, cursor, limit: 25,
+        nowMs: current, localOnly: true });
+      if (page === null) return sources;
+      if (!Array.isArray(page.items) || page.items.length > 25) throw invalid();
+      rows += page.items.length;
+      if (rows > 10_000) throw backfillCapacity();
+      for (const row of page.items) {
+        if (row.direction !== 'outgoing') continue;
+        const history = await readFriendsLocalInteractiveEventsFromTimeline(tx,
+          { profileId, peerId, row, limits: journalLimits, requireCurrent });
+        if (history?.category !== category) continue;
+        for (const event of history.events) {
+          const source = await readLocalAuthoredSource(tx,
+            { peerId, objectId: history.scope.objectId, eventId: event.id });
+          if (!source) continue;
+          if (sources.length >= limit) throw backfillCapacity();
+          sources.push(source);
+        }
+      }
+      if (page.nextCursor === null) return sources;
+      // The remaining legacy/recent phase contains incoming history only.
+      if (page.nextCursor.phase === 'legacy' || page.nextCursor.phase === 'recent') return sources;
+      if (JSON.stringify(page.nextCursor) === JSON.stringify(cursor)) throw invalid();
+      cursor = page.nextCursor;
+    }
+    throw backfillCapacity();
+  }
+
   async function stageInTransaction({ tx, address, bodyInput, expiresAtMs, revision, target, check, action = false }) {
     const { allowDefinitionV2, ...authorization } = target;
     const requiresDefinitionV2 = action || Object.hasOwn(bodyInput ?? {}, 'definition');
@@ -512,6 +557,7 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
   }
 
   return Object.freeze({ stage, stageAction, stageCreate, readPrepared, readLocalAuthoredSource,
+    listLocalAuthoredSourcesFromTransaction,
     list, hasPendingFromTransaction });
 }
 

@@ -113,6 +113,14 @@ function createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, with
       .readLocalAuthoredSource(tx, { peerId, objectId, eventId });
   }
 
+  function listLocalAuthoredSourcesFromTransaction(tx, { storage, profileId, deviceId,
+    peerId, category, requireCurrent }) {
+    if (typeof requireCurrent !== 'function' || requireCurrent() !== true ||
+        typeof storage?.transaction !== 'function' || ![profileId, deviceId, peerId].every(isId)) return null;
+    return outbox(storage, profileId, deviceId, requireCurrent, () => null)
+      .listLocalAuthoredSourcesFromTransaction(tx, { peerId, category });
+  }
+
   function withTargetSet({ storage, profileId, peerId, pairRevision, friendSinceMs, signal, requireCurrent }, work) {
     return withRecipients({ storage, profileId, peerId, expectedPairRevision: pairRevision, friendSinceMs, signal, requireCurrent },
       async recipients => {
@@ -303,7 +311,7 @@ function createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, with
   }
 
   return Object.freeze({ getDeviceId, openOutbox, resolveActionTargets, resolveRoute,
-    readLocalAuthoredSourceFromTransaction, pageLimit });
+    readLocalAuthoredSourceFromTransaction, listLocalAuthoredSourcesFromTransaction, pageLimit });
 }
 
 module.exports = { createNativeFriendsInteractiveOutbox };

@@ -9,18 +9,22 @@ const { captureVerifiedOwnPreviewTransfer } = require('./friends-own-preview-tra
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
 const { enqueueOwnTransferJobFromTransaction } = require('./friends-own-transfer-jobs.cjs');
+const { enqueueOwnInteractiveAuthorJobFromTransaction, listOwnInteractiveAuthorJobsFromTransaction,
+  ownInteractiveAuthorOperationId } = require('./friends-own-interactive-author-jobs.cjs');
 const { readOwnDeviceRelayRoster } = require('./friends-own-device-relay-choice.cjs');
 const { readTemporaryOwnDeviceChoice, beginTemporaryOwnDeviceChoice, settleTemporaryOwnDeviceChoice,
   closeTemporaryOwnDeviceChoice, readTemporaryOwnDeviceSelection, acquireTemporaryOwnDeviceApproval,
-  acknowledgeTemporaryOwnDeviceRevocation } =
+  acknowledgeTemporaryOwnDeviceRevocation, readTemporaryOwnDeviceSelectionFromTransaction } =
   require('./friends-temporary-own-device-choice.cjs');
 
 const unavailable = Object.freeze({ status: 'unavailable' });
 const locked = Object.freeze({ status: 'locked' });
+const backfillFailure = code => Object.assign(new Error('Interactive original backfill unavailable'), { code });
 const hex = (value, size) => typeof value === 'string' && value.length === size && !/[^0-9a-f]/.test(value);
 
 function registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain, authorized, captureDocument, captureForeground,
   withSelectionAccess, identity, devices, rosters, membership, deviceNames, confirmChoice, confirmTransfer, onChanged,
+  listOriginals,
   clock = Date.now, acquireRoom = acquireTemporaryRoomRoute, createControl = createNativeTemporaryOwnDeviceConsentControl }) {
   let applying = false;
   const deps = { identity, devices, rosters, membership, clock };
@@ -237,11 +241,67 @@ function registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain, authorized, capture
         category: prepared.category, consentDigest: lease.digest, rosterHead: lease.rosterHead,
         relayId: lease.temporaryRoom.relayId, generationId: lease.temporaryRoom.generationId,
         expiresAtMs: lease.permissionExpiresAtMs };
-      const job = await lease.withCurrent(() => scope.storage.transaction(tx => current()
-        ? enqueueOwnTransferJobFromTransaction(tx, { storage: scope.storage, approval, role, peerId, expectedEpisodeId: episodeId,
-          nowMs: clock(), expiresAtMs: prepared.expiresAtMs,
+      const interactive = prepared.category === 'poll' || prepared.category === 'checklist';
+      const nowMs = clock();
+      const job = await lease.withCurrent(() => scope.storage.transaction(async tx => {
+        if (!current()) return null;
+        const job = await enqueueOwnTransferJobFromTransaction(tx, { storage: scope.storage, approval, role, peerId, expectedEpisodeId: episodeId,
+          nowMs, expiresAtMs: prepared.expiresAtMs,
           ...(prepared.messageId && { messageId: prepared.messageId }),
-          ...(reviewed && { reviewedText: { ...reviewed.review, selectedKeys: reviewed.selectedKeys } }) }) : null));
+          ...(reviewed && { reviewedText: { ...reviewed.review, selectedKeys: reviewed.selectedKeys } }) });
+        if (!job || !interactive || role !== 'sender') return job;
+        if (typeof listOriginals !== 'function') throw backfillFailure('DM_OWN_INTERACTIVE_BACKFILL_UNAVAILABLE');
+        const requireConsent = async currentTx => {
+          const selected = await readTemporaryOwnDeviceSelectionFromTransaction(currentTx,
+            { profileId: approval.profileId, deviceId: approval.deviceId, peerDeviceId: approval.peerDeviceId });
+          return selected?.choice.status === 'active' && selected.choice.digest === approval.consentDigest &&
+            selected.choice.approval?.category === approval.category &&
+            selected.choice.approval.rosterHead === approval.rosterHead &&
+            selected.choice.approval.permissionExpiresAtMs === approval.expiresAtMs &&
+            selected.temporaryRoom.relayId === approval.relayId &&
+            selected.temporaryRoom.generationId === approval.generationId && current();
+        };
+        if (!await requireConsent(tx)) throw backfillFailure('DM_OWN_INTERACTIVE_BACKFILL_UNAVAILABLE');
+        let sources;
+        try {
+          sources = await listOriginals(tx, { storage: scope.storage, profileId: scope.profileId,
+            deviceId: scope.localDeviceId, peerId, category: prepared.category, requireCurrent: current });
+        } catch (error) {
+          if (error?.code === 'FRIENDS_INTERACTIVE_CAPACITY') {
+            throw backfillFailure('DM_OWN_INTERACTIVE_BACKFILL_CAPACITY');
+          }
+          throw error;
+        }
+        if (!Array.isArray(sources)) throw backfillFailure('DM_OWN_INTERACTIVE_BACKFILL_UNAVAILABLE');
+        const existing = await listOwnInteractiveAuthorJobsFromTransaction(tx,
+          { profileId: scope.profileId, deviceId: scope.localDeviceId, nowMs });
+        let newCount = 0;
+        for (const source of sources) {
+          if (source.friendSinceMs !== job.friendSinceMs || source.pairRevision > job.pairRevision ||
+              source.scope?.peerId !== peerId || source.body?.event?.actorProfileId !== scope.profileId) {
+            throw backfillFailure('DM_OWN_INTERACTIVE_BACKFILL_UNAVAILABLE');
+          }
+          const operationId = ownInteractiveAuthorOperationId(approval, peerId, episodeId, source.body.event.id);
+          const prior = existing.find(item => item.operationId === operationId);
+          if (prior) {
+            if (prior.bodyDigest !== source.eventDigest || prior.episodeId !== episodeId ||
+                JSON.stringify(prior.approval) !== JSON.stringify(approval)) {
+              throw backfillFailure('DM_OWN_INTERACTIVE_BACKFILL_UNAVAILABLE');
+            }
+          } else newCount++;
+        }
+        if (existing.length + newCount > 32) throw backfillFailure('DM_OWN_INTERACTIVE_BACKFILL_CAPACITY');
+        for (const source of sources) {
+          const operationId = ownInteractiveAuthorOperationId(approval, peerId, episodeId, source.body.event.id);
+          if (existing.some(item => item.operationId === operationId)) continue;
+          const queued = await enqueueOwnInteractiveAuthorJobFromTransaction(tx, { storage: scope.storage, approval,
+            scope: source.scope, body: source.body, episodeId, originAuthorization: source.originAuthorization,
+            definitionDigest: source.definitionDigest, pairRevision: job.pairRevision,
+            friendSinceMs: job.friendSinceMs, nowMs, requireConsent });
+          if (!queued) throw backfillFailure('DM_OWN_INTERACTIVE_BACKFILL_UNAVAILABLE');
+        }
+        return job;
+      }));
       if (!current() || job?.episodeId !== episodeId) return unavailable;
       onChanged?.(peerDeviceId);
       return { status: 'queued' };
@@ -312,7 +372,11 @@ function registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain, authorized, capture
       document();
       foreground();
       return result ?? unavailable;
-    } catch { return locked; }
+    } catch (error) {
+      if (error?.code === 'DM_OWN_INTERACTIVE_BACKFILL_CAPACITY') return { status: 'capacity-exceeded' };
+      if (error?.code === 'DM_OWN_INTERACTIVE_BACKFILL_UNAVAILABLE') return unavailable;
+      return locked;
+    }
     finally { applying = false; }
   });
 

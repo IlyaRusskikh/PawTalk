@@ -162,6 +162,14 @@ function createFriendsInteractiveJournal({ profileId, limits: rawLimits, require
     return { ...projection, items: orderFriendsChecklistItems(scope.rootEventId, current.events, projection.items) };
   }
 
+  async function readAuthenticatedEvents(tx, requestedScope) {
+    const scope = boundScope(requestedScope, profileId);
+    await requireOwner(tx, scope);
+    const current = await load(tx, scope);
+    if (current?.capacityIncomplete) throw capacity();
+    return current?.events ?? null;
+  }
+
   async function append(tx, requestedScope, evidence) {
     const scope = boundScope(requestedScope, profileId);
     await requireOwner(tx, scope);
@@ -198,7 +206,7 @@ function createFriendsInteractiveJournal({ profileId, limits: rawLimits, require
     return { status: 'appended', projection: exposedProjection(next) };
   }
 
-  return Object.freeze({ append, read });
+  return Object.freeze({ append, read, readAuthenticatedEvents });
 }
 
 module.exports = { createFriendsInteractiveJournal, validateFriendsInteractiveJournalLimits };

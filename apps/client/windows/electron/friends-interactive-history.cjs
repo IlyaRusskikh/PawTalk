@@ -191,6 +191,21 @@ async function readVisibleDefinition(tx, { profileId, peerId, row, check }) {
   return record.definition.title === row.text ? record : null;
 }
 
+async function readFriendsLocalInteractiveEventsFromTimeline(tx, { profileId, peerId, row, limits, requireCurrent }) {
+  if (typeof requireCurrent !== 'function') throw invalid();
+  const check = () => { if (requireCurrent() !== true) throw invalid(); };
+  const record = await readVisibleDefinition(tx, { profileId, peerId, row, check });
+  if (!record || record.scope.authorProfileId !== profileId) return null;
+  const category = record.root.type === 'poll.create' ? 'poll'
+    : record.root.type === 'checklist.create' ? 'checklist' : null;
+  if (!category) throw invalid();
+  const journal = createFriendsInteractiveJournal({ profileId, limits, requireCurrent,
+    verifyEvent() { throw invalid(); } });
+  const events = await journal.readAuthenticatedEvents(tx, record.scope);
+  check();
+  return events ? { scope: record.scope, category, events } : null;
+}
+
 // Input row is the already-authorized directional timeline row in this same
 // transaction. A deleted row is never materialized from a surviving journal.
 async function readFriendsInteractiveHistorySnapshot(tx, { profileId, peerId, row, limits, requireCurrent, localDeviceId }) {
@@ -262,4 +277,5 @@ async function resolveFriendsInteractiveAction(tx, { profileId, peerId, messageI
 }
 
 module.exports = { admitFriendsInteractiveDefinition, resolveAdmittedFriendsInteractiveObject, digestDMInteractiveDefinition,
-  hasDMInteractiveWriterFork, readFriendsInteractiveHistorySnapshot, resolveFriendsInteractiveAction };
+  hasDMInteractiveWriterFork, readFriendsInteractiveHistorySnapshot, resolveFriendsInteractiveAction,
+  readFriendsLocalInteractiveEventsFromTimeline };

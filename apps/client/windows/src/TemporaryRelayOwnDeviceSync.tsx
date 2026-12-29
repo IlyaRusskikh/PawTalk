@@ -49,7 +49,7 @@ const renewalMessages = {
 function roomUI(mounted: boolean) {
   return { mounted, opened: false, renewalsOpened: false, pending: false, refresh: false, epoch: 0,
     renewalOutcome: undefined as keyof typeof renewalMessages | undefined,
-    transferOutcome: undefined as 'queued' | 'unavailable' | 'locked' | 'cancelled' | undefined };
+    transferOutcome: undefined as 'queued' | 'capacity-exceeded' | 'unavailable' | 'locked' | 'cancelled' | undefined };
 }
 
 function foreground() {
@@ -82,7 +82,7 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
   const [previewRows, setPreviewRows] = useState<Extract<Awaited<ReturnType<NonNullable<Desktop['readFriendsHistory']>>>, { status: 'ready' }>['items']>();
   const [previewCursor, setPreviewCursor] = useState<string | null>(null);
   const [previewUnavailable, setPreviewUnavailable] = useState(false);
-  const [transferNotice, setTransferNotice] = useState<'queued' | 'unavailable' | 'locked' | 'cancelled'>();
+  const [transferNotice, setTransferNotice] = useState<'queued' | 'capacity-exceeded' | 'unavailable' | 'locked' | 'cancelled'>();
   const [busy, setBusy] = useState(false);
   const active = useRef(roomUI(false));
 
@@ -385,7 +385,9 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
     {announce && <p role="status">{t(actionMessages[message.status])}</p>}
     {transferNotice && <p role="status">{t(transferNotice === 'queued'
       ? 'Перенос этого диалога поставлен в очередь.' : transferNotice === 'cancelled'
-        ? 'Действие отменено.' : 'Не удалось поставить перенос в очередь. Обновите список.')}</p>}
+        ? 'Действие отменено.' : transferNotice === 'capacity-exceeded'
+          ? 'В этом диалоге слишком много исходных событий для одного переноса. Очередь не изменена.'
+          : 'Не удалось поставить перенос в очередь. Обновите список.')}</p>}
     {!!peers.length && <ul className="form-fields">{peers.map(peer => {
       const label = peer.name && peers.filter(other => other.name === peer.name).length === 1
         ? peer.name : `${peer.name || t('Устройство')} (${peer.deviceId.slice(-8)})`;
@@ -439,7 +441,7 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
                 <Button type="button" disabled={busy} onClick={() => queueTextTransfer(peer, friend, 'recipient')}>
                   {t('Принять текст этого диалога')}</Button>
               </div> : transferCategory === 'poll' || transferCategory === 'checklist' ? <div className="form-fields">
-                <p>{t('Переносится только новое оригинальное событие устройства-автора при действующем согласии. Старые события без исходного авторского пути остаются нерешёнными.')}</p>
+                <p>{t('Переносятся только исходные события устройства-автора при действующем согласии. Сохранённые исходные события можно перенести после включения синхронизации; события без исходной авторской записи остаются нерешёнными.')}</p>
                 <div className="modal-actions">
                   <Button type="button" disabled={busy} onClick={() => queueInteractiveTransfer(peer, friend, 'sender')}>
                     {t('Передавать оригинальные события этого диалога')}</Button>

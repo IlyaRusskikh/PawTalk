@@ -385,7 +385,8 @@ interface Window {
     queueTemporaryFriendsOwnDeviceThumbnailTransfer?(serverId: string, peerDeviceId: string, peerId: string,
       role: 'sender' | 'recipient', messageId?: string | null): Promise<{ status: 'queued' | 'unavailable' | 'locked' | 'cancelled' }>;
     queueTemporaryFriendsOwnDeviceInteractiveTransfer?(serverId: string, peerDeviceId: string, peerId: string,
-      role: 'sender' | 'recipient', category: 'poll' | 'checklist'): Promise<{ status: 'queued' | 'unavailable' | 'locked' | 'cancelled' }>;
+      role: 'sender' | 'recipient', category: 'poll' | 'checklist'): Promise<
+        { status: 'queued' | 'capacity-exceeded' | 'unavailable' | 'locked' | 'cancelled' }>;
     checkTemporaryFriendsOwnDeviceThumbnailSource?(serverId: string, peerDeviceId: string, peerId: string,
       messageId: string): Promise<{ status: 'ready' | 'none' | 'unavailable' | 'locked' }>;
     listTemporaryFriendsRelationships?(serverId: string): Promise<

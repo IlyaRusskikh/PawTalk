@@ -14,11 +14,11 @@ const { CredentialStore } = require('../electron/credentials.cjs');
 const { openOwnDeviceRelayMailbox } = require('../electron/dm-own-device-relay-mailbox.cjs');
 const { createDMOwnDeviceSync } = require('../electron/dm-own-device-sync.cjs');
 const { captureFriendsHistoryTextReview } = require('../electron/friends-history-transfer.cjs');
-const { enqueueOwnInteractiveAuthorJobFromTransaction } = require('../electron/friends-own-interactive-author-jobs.cjs');
+const { listOwnInteractiveAuthorJobsFromTransaction, queueCurrentOwnInteractiveAuthorEventFromTransaction } =
+  require('../electron/friends-own-interactive-author-jobs.cjs');
+const { createDMInteractiveOutbox } = require('../electron/dm-interactive-outgoing.cjs');
 const { dispatchFriendsOwnTransfer, readOwnInteractiveCompletionFromTransaction } =
   require('../electron/friends-own-transfer-dispatch.cjs');
-const { digestDMInteractiveDefinition } = require('../electron/friends-interactive-history.cjs');
-const { interactiveDeviceRef } = require('../electron/dm-interactive-envelope.cjs');
 const { lifecycleContextDigest } = require('../electron/friends-lifecycle-freshness.cjs');
 const { enqueueOwnTransferJobFromTransaction, listCurrentOwnTransferJobsFromTransaction,
   readAcceptedOwnTransferOfferFromTransaction } =
@@ -652,7 +652,7 @@ async function exerciseTemporaryClosure({ api, writer, replica, profile, clock, 
 // Test-only original author source and freshness replies. Transport, protected
 // jobs, Signal state, Relay and importer are the ordinary production path.
 async function exerciseLiveOriginalAuthor({ api, writer, replica, root, profile, clock, signal,
-  choiceScope, forward, reverse, requireCurrent }) {
+  choiceScope, forward, reverse, requireCurrent, queueInteractive, originals }) {
   const peer = identity();
   const peerId = friendsProfileIdForRoot(peer.deviceKey);
   const issuedAtMs = clock() - 3_000;
@@ -687,29 +687,33 @@ async function exerciseLiveOriginalAuthor({ api, writer, replica, root, profile,
       generationId: forward.sender.capability.context.temporaryRoom.generationId,
       expiresAtMs: choice.permissionExpiresAtMs });
   }
-  const expiresAtMs = Math.min(clock() + 30_000,
-    approvals.get(writer).expiresAtMs - 1, approvals.get(replica).expiresAtMs - 1);
-  for (const [party, role] of [[writer, 'sender'], [replica, 'recipient']]) {
-    const job = await party.storage.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
-      { storage: party.storage, approval: approvals.get(party), role, peerId, expectedEpisodeId: episodeId,
-        nowMs: clock(), expiresAtMs }));
-    assert.equal(job?.role, role);
-  }
   const originAuthorization = id();
-  const scope = { profileId: profile.profileId, peerId, objectId: id(), rootMessageId: id(),
-    rootEventId: id(), authorProfileId: profile.profileId };
-  const options = [id(), id()];
-  const closeDeviceRef = interactiveDeviceRef(writer.local.deviceId, originAuthorization);
-  const event = { id: scope.rootEventId, parents: [], actorProfileId: profile.profileId,
-    type: 'poll.create', options, closeDeviceRef };
-  const body = { objectId: scope.objectId, rootMessageId: scope.rootMessageId,
-    rootEventId: scope.rootEventId, authorProfileId: profile.profileId, writerSequence: 1,
-    previousWriterEventId: null, event, definition: { title: 'Pinned original poll',
-      labels: [{ optionId: options[0], label: 'A' }, { optionId: options[1], label: 'B' }], showInterim: false } };
-  const job = await writer.storage.transaction(tx => enqueueOwnInteractiveAuthorJobFromTransaction(tx,
-    { storage: writer.storage, approval: approvals.get(writer), scope, body, episodeId,
-      originAuthorization, definitionDigest: digestDMInteractiveDefinition({ kind: 'poll', options, closeDeviceRef }),
-      pairRevision: 1, friendSinceMs: acceptedAtMs, nowMs: clock(), requireConsent: async () => true }));
+  const peerDeviceId = id();
+  const authoredStorage = writer.storage.delivery(() => ({ encryptMessage: async () => Buffer.from([2, 1, 3]) }));
+  const authored = createDMInteractiveOutbox({ storage: authoredStorage, profileId: profile.profileId,
+    deviceId: writer.local.deviceId, now: clock, requireCurrent, limits: {
+      maxPayloadBytes: 4096, maxPendingEnvelopes: 16,
+      journal: { maxEventBytes: 2048, maxEvents: 64, maxJournalBytes: 8192 } },
+    authorizePeer: ({ address }) => address.recipientProfileId === peerId && address.recipientDeviceId === peerDeviceId
+      ? { originAuthorization, recipientAuthorization: id(), allowDefinitionV2: true } : null,
+    resolveObject: () => null,
+    queueOwnOriginal: (tx, original) => queueCurrentOwnInteractiveAuthorEventFromTransaction(tx,
+      { storage: writer.storage, profileId: profile.profileId, deviceId: writer.local.deviceId,
+        original, nowMs: clock() }) });
+  originals.set(writer, authored);
+  assert.deepEqual(await authored.stageCreate({ targetDeviceIds: [peerDeviceId], peerId,
+    creation: { kind: 'poll', title: 'Pinned original poll', options: ['A', 'B'], showInterim: false },
+    operationId: randomBytes(16).toString('hex'), expiresAtMs: clock() + 20_000,
+    expectedPairRevision: 1, requireCurrent }), { status: 'staged', historyChanged: true });
+  const [source] = await writer.storage.transaction(tx => authored.listLocalAuthoredSourcesFromTransaction(tx,
+    { peerId, category: 'poll' }));
+  assert.ok(source, 'the at-origin source remains in the native protected store');
+  const { scope, body } = source;
+  const event = body.event;
+  assert.deepEqual(await queueInteractive(writer, peerId, 'sender', 'poll'), { status: 'queued' });
+  assert.deepEqual(await queueInteractive(replica, peerId, 'recipient', 'poll'), { status: 'queued' });
+  const job = (await writer.storage.transaction(tx => listOwnInteractiveAuthorJobsFromTransaction(tx,
+    { profileId: profile.profileId, deviceId: writer.local.deviceId, nowMs: clock() })))[0];
   assert.equal(job?.body.event.id, event.id);
   const syntheticFreshness = input => {
     assert.match(lifecycleContextDigest(input), /^[a-f0-9]{64}$/);
@@ -721,15 +725,13 @@ async function exerciseLiveOriginalAuthor({ api, writer, replica, root, profile,
       syntheticFreshness(input);
       return () => requireCurrent();
     }, requestFreshness: async input => syntheticFreshness(input),
-    readOriginal: async (_tx, input) => {
+    readOriginal: async (tx, input) => {
       assert.equal(input.profileId, profile.profileId);
       assert.equal(input.deviceId, writer.local.deviceId);
       assert.equal(input.peerId, peerId);
       assert.equal(input.objectId, scope.objectId);
       assert.equal(input.eventId, event.id);
-      return { scope, body, deviceId: writer.local.deviceId, originAuthorization,
-        definitionDigest: job.definitionDigest, eventDigest: job.bodyDigest,
-        pairRevision: 1, friendSinceMs: acceptedAtMs };
+      return authored.readLocalAuthoredSource(tx, { peerId, objectId: scope.objectId, eventId: event.id });
     },
     limits: { maxEventBytes: 2048, maxEvents: 64, maxJournalBytes: 8192 } };
   const progress = new Map([[writer, {}], [replica, {}]]);
@@ -804,6 +806,7 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     preload: path.resolve(__dirname, '../electron/preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false,
   } });
   const closers = [];
+  const originals = new Map();
   try {
     const branded = await probeTemporaryRoomEnrollment({ origin, tlsFingerprint, signal, requireCurrent, openTLS });
     assert.ok(branded, 'the real pinned room advertised temporary enrollment');
@@ -820,6 +823,7 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     let active = writer;
     const decisions = [];
     registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain, identity, membership,
+      listOriginals: (tx, input) => originals.get(active)?.listLocalAuthoredSourcesFromTransaction(tx, input),
       devices: { get: (...args) => active.devices.get(...args), signRelayChallenge: input => active.devices.signRelayChallenge(input),
         signRelayOwnDeviceChallenge: input => active.devices.signRelayOwnDeviceChallenge(input),
         signTemporaryOwnDeviceConsent: input => active.devices.signTemporaryOwnDeviceConsent(input) },
@@ -873,6 +877,11 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
       active = party;
       const args = [serverId, other(party).local.deviceId, kind].map(value => JSON.stringify(value));
       return panel.webContents.executeJavaScript(`window.desktop.changeTemporaryFriendsOwnDeviceSync(${args.join(',')})`);
+    };
+    const queueInteractive = async (party, peerId, role, category) => {
+      active = party;
+      const args = [serverId, other(party).local.deviceId, peerId, role, category].map(JSON.stringify);
+      return panel.webContents.executeJavaScript(`window.desktop.queueTemporaryFriendsOwnDeviceInteractiveTransfer(${args.join(',')})`);
     };
     assert.deepEqual(await action(writer, 'approve'), { status: 'waiting' });
     assert.equal((await readTemporaryOwnDeviceSelection(choiceScope(writer))).choice.status, 'waiting');
@@ -1420,7 +1429,7 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
       if (process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_AUTHOR === '1') {
         await exerciseLiveOriginalAuthor({ api, writer, replica, root, profile, clock, signal, choiceScope,
           forward: { sender: eventSender, recipient: ackReceiver },
-          reverse: { sender: ackSender, recipient: eventReceiver }, requireCurrent });
+          reverse: { sender: ackSender, recipient: eventReceiver }, requireCurrent, queueInteractive, originals });
       }
       eventSender.mailbox.close();
       eventReceiver.mailbox.close();
