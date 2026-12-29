@@ -62,8 +62,8 @@ test('v2 decision floor survives the request row and fences legacy resolution an
   assert.equal(first.decision, 'pending');
   assert.equal(first.nextState.requests[0].decisionFloor, 'decision-epoch-v2');
   const restored = JSON.parse(JSON.stringify(first.nextState));
-  expectDenied(apply(restored, { ...v2, request: { ...v2.request, version: 1,
-    decisionFloor: undefined, recipientDeviceId: undefined } }), 'conflicting-request');
+  const { version, decisionFloor, recipientDeviceId, ...legacyRequest } = v2.request;
+  expectDenied(apply(restored, { ...v2, request: legacyRequest }), 'conflicting-request');
   expectDenied(apply(restored, resolve('accept', local, v2)), 'decision-authority-unverified');
   expectDenied(apply(restored, request(local, '8')), 'decision-authority-unverified');
 });
