@@ -128,6 +128,43 @@ func TestLinuxCapacityTypingRequiresExactHostOperatorPlan(t *testing.T) {
 	}
 }
 
+func TestLinuxCapacityPreacceptSelectionStaysClosedInStockMailbox(t *testing.T) {
+	scope, launch := testLinuxCapacityOperatorLaunch(t)
+	cap := relayCapacityOperatorCapabilities{checkpointBinding: strings.Repeat("c", 64),
+		requirePaused: func(relayHostBinding) error { return nil }}
+	legacy, err := relayCapacityOperatorPolicy(scope, launch, cap)
+	if err != nil || legacy.preaccept != nil {
+		t.Fatalf("legacy plan acquired preaccept: %+v %v", legacy.preaccept, err)
+	}
+	launch.plan["preaccept"] = map[string]any{"maxCapabilities": "2", "maxRetainedEvents": "4",
+		"maxEventsPerCapability": "2", "maxEnvelopeBytes": "1024",
+		"maxReservedBytes": "2048", "maxTTLms": "60000"}
+	proof := &relayCapacityProofContent{record: map[string]any{"minimumRelayCapacityProtocol": "2"}, limits: launch.limits}
+	if !launch.matchesHost(proof, launch.plan) {
+		t.Fatal("exact Host preaccept plan rejected")
+	}
+	policy, err := relayCapacityOperatorPolicy(scope, launch, cap)
+	if err != nil || policy.preaccept == nil || policy.preaccept.MaxCapabilities != 2 ||
+		policy.preaccept.MaxLifetime != time.Minute {
+		t.Fatalf("signed preaccept limits not selected: %+v %v", policy.preaccept, err)
+	}
+	// This choice alone cannot open the endpoint before v4 payload recovery,
+	// all-device evidence and the full privacy transcript qualify.
+	if (relayDeviceMailbox{}).qualifiedOpaqueFriendCapacity() {
+		t.Fatal("Host plan alone opened the stock preaccept mailbox")
+	}
+	foreign := make(map[string]any, len(launch.plan))
+	for key, value := range launch.plan {
+		foreign[key] = value
+	}
+	foreign["preaccept"] = map[string]any{"maxCapabilities": "3", "maxRetainedEvents": "4",
+		"maxEventsPerCapability": "2", "maxEnvelopeBytes": "1024",
+		"maxReservedBytes": "2048", "maxTTLms": "60000"}
+	if launch.matchesHost(proof, foreign) {
+		t.Fatal("different Host preaccept budget accepted")
+	}
+}
+
 func TestLinuxCapacityInvitationHonorsTightSignedBounds(t *testing.T) {
 	scope, launch := testLinuxCapacityOperatorLaunch(t)
 	plan := launch.plan

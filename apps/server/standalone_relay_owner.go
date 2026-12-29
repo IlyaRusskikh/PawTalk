@@ -28,6 +28,7 @@ type standaloneRelayPolicy struct {
 	maxTTL              time.Duration
 	maxInFlight         int
 	friendRequest       *relayFriendRequestPolicy
+	preaccept           *relaypolicy.OpaqueFriendLimits // signed operator selection; stock route remains closed
 	signalPreKeys       *relaySignalPreKeyPolicy
 	attachments         *standaloneRelayAttachmentPolicy
 	checkpoint          *relayCheckpointWirePolicy

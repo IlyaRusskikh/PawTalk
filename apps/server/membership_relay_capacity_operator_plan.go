@@ -25,9 +25,14 @@ var relayCapacityOperatorSections = map[string][]string{
 	"grantInactivity":   {"idleMs", "drainMs", "trackGrantActivity"},
 }
 
+var relayCapacityPreacceptFields = []string{"maxCapabilities", "maxRetainedEvents", "maxEventsPerCapability", "maxEnvelopeBytes", "maxReservedBytes", "maxTTLms"}
+
 // An explicit preview leaf selects the next exact operator-plan shape inside
 // the authenticated Host P v2 record. Existing plans retain their old meaning.
 func relayCapacityOperatorPlanDomain(plan map[string]any) string {
+	if _, present := plan["preaccept"]; present {
+		return "pawtalk/relay-capacity/operator-plan/v4"
+	}
 	if _, present := plan["typing"]; present {
 		return "pawtalk/relay-capacity/operator-plan/v3"
 	}
@@ -50,8 +55,12 @@ func validateRelayCapacityOperatorPlan(plan, limits map[string]any) error {
 		return errRelayCapacityRecord
 	}
 	typing, hasTyping := plan["typing"]
+	preaccept, hasPreaccept := plan["preaccept"]
 	fields := len(relayCapacityOperatorSections) + 1
 	if hasTyping {
+		fields++
+	}
+	if hasPreaccept {
 		fields++
 	}
 	if len(plan) != fields ||
@@ -80,6 +89,29 @@ func validateRelayCapacityOperatorPlan(plan, limits map[string]any) error {
 		maximum, _ := strconv.ParseUint(relayCapacityString(limits, "maxConnections"), 10, 64)
 		if !(enabled == "0" && w == 0 && c == 0 ||
 			enabled == "1" && w >= 1 && w <= 1024 && c > w && c <= 1025 && c <= maximum) {
+			return errRelayCapacityRecord
+		}
+	}
+	if hasPreaccept {
+		budget, ok := preaccept.(map[string]any)
+		if !ok || !relayCapacityFields(budget, relayCapacityPreacceptFields) {
+			return errRelayCapacityRecord
+		}
+		for _, field := range relayCapacityPreacceptFields {
+			if !relayCapacityDecimal(relayCapacityString(budget, field), true) {
+				return errRelayCapacityRecord
+			}
+		}
+		p := func(field string) uint64 { return relayCapacityPlanNumber(plan, "preaccept", field) }
+		l := func(field string) uint64 {
+			v, _ := strconv.ParseUint(relayCapacityString(limits, field), 10, 64)
+			return v
+		}
+		if p("maxCapabilities") > 100000 || p("maxRetainedEvents") > 100000 ||
+			p("maxEventsPerCapability") > p("maxRetainedEvents") ||
+			p("maxEnvelopeBytes") > 256*1024 || p("maxReservedBytes") < p("maxEnvelopeBytes") ||
+			p("maxReservedBytes") > l("maxQueuedBytes") || p("maxTTLms") > l("messageTTLMs") ||
+			p("maxTTLms") > uint64((30*24*time.Hour)/time.Millisecond) {
 			return errRelayCapacityRecord
 		}
 	}

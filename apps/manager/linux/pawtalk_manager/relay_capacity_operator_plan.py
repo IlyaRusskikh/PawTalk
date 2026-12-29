@@ -7,11 +7,14 @@ from .relay_capacity_records import (CapacityRecordError, canonical_bytes, decim
 PLAN_DOMAIN = 'pawtalk/relay-capacity/operator-plan/v1'
 PREVIEW_PLAN_DOMAIN = 'pawtalk/relay-capacity/operator-plan/v2'
 TYPING_PLAN_DOMAIN = 'pawtalk/relay-capacity/operator-plan/v3'
+PREACCEPT_PLAN_DOMAIN = 'pawtalk/relay-capacity/operator-plan/v4'
 BROKER_BUDGET_DOMAIN = 'pawtalk/relay-capacity/broker-budget/v1'
 PLAN_FIELDS = {'admission', 'sessions', 'attachments', 'friendRequest', 'signalPreKeys',
                'directConsent', 'rosterPublication', 'enrollment', 'checkpoint',
                'pressure', 'intakeControl', 'grantInactivity', 'brokerBudgetDigest'}
 TYPING_FIELDS = {'typingEnabled', 'maxWaiters', 'maxConnections'}
+PREACCEPT_FIELDS = {'maxCapabilities', 'maxRetainedEvents', 'maxEventsPerCapability',
+                    'maxEnvelopeBytes', 'maxReservedBytes', 'maxTTLms'}
 SECTIONS = {
     'admission': {'reservedMembers', 'activePerProfile', 'activePerIssuer',
                   'storedRecords', 'grantMaxLifetimeMs'},
@@ -47,7 +50,8 @@ MAX_DURATION_MS = (2**63 - 1) // 1_000_000
 
 def validate_operator_plan(plan, limits):
     validate_limits(limits)
-    if type(plan) is not dict or plan.keys() != (PLAN_FIELDS | {'typing'} if 'typing' in plan else PLAN_FIELDS):
+    optional = {'typing', 'preaccept'} & plan.keys() if type(plan) is dict else set()
+    if type(plan) is not dict or plan.keys() != PLAN_FIELDS | optional:
         raise CapacityRecordError('Incomplete v2 operator plan')
     result = {'brokerBudgetDigest': hex_id(plan['brokerBudgetDigest'])}
     if 'typing' in plan:
@@ -62,6 +66,19 @@ def validate_operator_plan(plan, limits):
                  waiters + 1 <= connections <= min(1025, int(limits['maxConnections'])))):
             raise CapacityRecordError('Invalid Host typing budget')
         result['typing'] = dict(typing)
+    if 'preaccept' in plan:
+        preaccept = plan['preaccept']
+        if type(preaccept) is not dict or preaccept.keys() != PREACCEPT_FIELDS:
+            raise CapacityRecordError('Incomplete Host preaccept budget')
+        values = {name: decimal(value, positive=True) for name, value in preaccept.items()}
+        if (values['maxCapabilities'] > 100000 or values['maxRetainedEvents'] > 100000 or
+                values['maxEventsPerCapability'] > values['maxRetainedEvents'] or
+                values['maxEnvelopeBytes'] > 256 * 1024 or
+                values['maxReservedBytes'] < values['maxEnvelopeBytes'] or
+                values['maxReservedBytes'] > int(limits['maxQueuedBytes']) or
+                values['maxTTLms'] > min(MAX_RETENTION_MS, int(limits['messageTTLMs']))):
+            raise CapacityRecordError('Invalid Host preaccept budget')
+        result['preaccept'] = dict(preaccept)
     for section, fields in SECTIONS.items():
         values = plan[section]
         if section == 'directConsent' and type(values) is dict and 'filePreviewCapability' in values:
@@ -137,7 +154,8 @@ def validate_operator_plan(plan, limits):
 
 def operator_plan_digest(plan, limits):
     validate_operator_plan(plan, limits)
-    domain = (TYPING_PLAN_DOMAIN if 'typing' in plan else
+    domain = (PREACCEPT_PLAN_DOMAIN if 'preaccept' in plan else
+              TYPING_PLAN_DOMAIN if 'typing' in plan else
               PREVIEW_PLAN_DOMAIN if 'filePreviewCapability' in plan['directConsent'] else PLAN_DOMAIN)
     return digest(domain, canonical_bytes(plan))
 

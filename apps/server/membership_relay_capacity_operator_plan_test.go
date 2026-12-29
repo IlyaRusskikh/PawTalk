@@ -92,6 +92,45 @@ func TestRelayCapacityTypingPlanRequiresSeparateDigestAndBudget(t *testing.T) {
 	}
 }
 
+func TestRelayCapacityPreacceptPlanRequiresExplicitBoundedLeaf(t *testing.T) {
+	plan, limits := testRelayCapacityOperatorPlan()
+	if got := relayCapacityOperatorPlanDomain(plan); got != "pawtalk/relay-capacity/operator-plan/v1" {
+		t.Fatalf("legacy domain changed: %s", got)
+	}
+	valid := map[string]any{"maxCapabilities": "2", "maxRetainedEvents": "4",
+		"maxEventsPerCapability": "2", "maxEnvelopeBytes": "1024",
+		"maxReservedBytes": "2048", "maxTTLms": "60000"}
+	plan["preaccept"] = valid
+	if err := validateRelayCapacityOperatorPlan(plan, limits); err != nil ||
+		relayCapacityOperatorPlanDomain(plan) != "pawtalk/relay-capacity/operator-plan/v4" {
+		t.Fatalf("explicit preaccept plan rejected: %v", err)
+	}
+	plan["typing"] = map[string]any{"typingEnabled": "1", "maxWaiters": "2", "maxConnections": "3"}
+	if err := validateRelayCapacityOperatorPlan(plan, limits); err != nil {
+		t.Fatalf("combined typing/preaccept plan rejected: %v", err)
+	}
+	delete(plan, "typing")
+	for field, bad := range map[string]string{
+		"maxCapabilities": "0", "maxRetainedEvents": "100001",
+		"maxEventsPerCapability": "5", "maxEnvelopeBytes": "262145",
+		"maxReservedBytes": "10001", "maxTTLms": "120001",
+	} {
+		copy := make(map[string]any, len(valid))
+		for key, value := range valid {
+			copy[key] = value
+		}
+		copy[field] = bad
+		plan["preaccept"] = copy
+		if validateRelayCapacityOperatorPlan(plan, limits) == nil {
+			t.Fatalf("unbounded preaccept %s=%s accepted", field, bad)
+		}
+	}
+	plan["preaccept"] = map[string]any{"maxCapabilities": "2"}
+	if validateRelayCapacityOperatorPlan(plan, limits) == nil {
+		t.Fatal("partial preaccept leaf accepted")
+	}
+}
+
 func TestRelayCapacityPreviewRequiresExplicitSignedPlanLeaf(t *testing.T) {
 	plan, limits := testRelayCapacityOperatorPlan()
 	if got := relayCapacityOperatorPlanDomain(plan); got != "pawtalk/relay-capacity/operator-plan/v1" {

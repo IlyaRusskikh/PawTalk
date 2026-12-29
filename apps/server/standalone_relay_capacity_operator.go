@@ -67,6 +67,15 @@ func relayCapacityOperatorPolicy(scope relaypolicy.FriendCodeScope, launch *rela
 		MaxRetainedReservations: n("friendRequest", "maxRetainedReservations")}, maxTTL: time.Duration(n("friendRequest", "maxTTLms")) * time.Millisecond,
 		resolutions: flag("friendRequest", "resolutions"), issuance: &relaypolicy.FriendCodeLimits{MaxStoredCodes: int(n("friendRequest", "maxStoredCodes")),
 			MaxUsesPerCode: int(n("friendRequest", "maxUsesPerCode")), MaxLifetime: time.Duration(n("friendRequest", "codeMaxLifetimeMs")) * time.Millisecond}}
+	var preaccept *relaypolicy.OpaqueFriendLimits
+	if _, present := p["preaccept"]; present {
+		preaccept = &relaypolicy.OpaqueFriendLimits{MaxCapabilities: n("preaccept", "maxCapabilities"),
+			MaxRetainedEvents:      n("preaccept", "maxRetainedEvents"),
+			MaxEventsPerCapability: n("preaccept", "maxEventsPerCapability"),
+			MaxEnvelopeBytes:       n("preaccept", "maxEnvelopeBytes"),
+			MaxReservedBytes:       n("preaccept", "maxReservedBytes"),
+			MaxLifetime:            time.Duration(n("preaccept", "maxTTLms")) * time.Millisecond}
+	}
 	consent := &standaloneRelayDirectConsentPolicy{maxOffers: int(n("directConsent", "maxOffers")),
 		limits: relayDirectConsentLimits{maxPairs: int(n("directConsent", "maxPairs")), challengeTTL: time.Duration(n("directConsent", "challengeTTLms")) * time.Millisecond,
 			maxLease: time.Duration(n("directConsent", "maxLeaseMs")) * time.Millisecond, policy: relayCapacityString(p["directConsent"].(map[string]any), "policyDigest")},
@@ -86,7 +95,7 @@ func relayCapacityOperatorPolicy(scope relaypolicy.FriendCodeScope, launch *rela
 			claim relaySessionClaim, required relayRequestScope, now time.Time) (relaySessionAuthority, error) {
 			return selected(ctx, tx, scope, claim, required, relaySessionGrantSelection{}, now)
 		},
-		friendRequest: friend, signalPreKeys: &relaySignalPreKeyPolicy{maxTotal: int(n("signalPreKeys", "maxTotal")), maxPerDevice: int(n("signalPreKeys", "maxPerDevice"))},
+		friendRequest: friend, preaccept: preaccept, signalPreKeys: &relaySignalPreKeyPolicy{maxTotal: int(n("signalPreKeys", "maxTotal")), maxPerDevice: int(n("signalPreKeys", "maxPerDevice"))},
 		directConsent: consent, rosterPublication: &relayRosterPublicationPolicy{maxWindow: time.Duration(n("rosterPublication", "maxWindowMs")) * time.Millisecond,
 			maxStoredProfiles: int(n("rosterPublication", "maxStoredProfiles"))},
 		enrollment: &relayEnrollmentHTTPPolicy{intentTTL: time.Duration(n("enrollment", "intentTTLms")) * time.Millisecond,

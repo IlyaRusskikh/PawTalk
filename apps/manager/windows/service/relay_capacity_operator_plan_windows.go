@@ -25,6 +25,9 @@ var windowsRelayCapacityPlanSections = map[string][]string{
 }
 
 func windowsRelayCapacityOperatorPlanDomain(plan map[string]any) string {
+	if _, present := plan["preaccept"]; present {
+		return "pawtalk/relay-capacity/operator-plan/v4"
+	}
 	if _, present := plan["typing"]; present {
 		return "pawtalk/relay-capacity/operator-plan/v3"
 	}
@@ -37,8 +40,12 @@ func windowsRelayCapacityOperatorPlanDomain(plan map[string]any) string {
 
 func windowsRelayCapacityValidateOperatorPlan(plan map[string]any, limits map[string]uint64) error {
 	typing, hasTyping := plan["typing"]
+	preaccept, hasPreaccept := plan["preaccept"]
 	fields := len(windowsRelayCapacityPlanSections) + 1
 	if hasTyping {
+		fields++
+	}
+	if hasPreaccept {
 		fields++
 	}
 	if len(plan) != fields ||
@@ -57,6 +64,28 @@ func windowsRelayCapacityValidateOperatorPlan(plan map[string]any, limits map[st
 			!(enabled == "0" && waiters == 0 && connections == 0 ||
 				enabled == "1" && waiters >= 1 && waiters <= 1024 &&
 					connections > waiters && connections <= 1025 && connections <= limits["maxConnections"]) {
+			return errWindowsRelayCapacityPolicyRecord
+		}
+	}
+	if hasPreaccept {
+		budget, ok := preaccept.(map[string]any)
+		fields := []string{"maxCapabilities", "maxRetainedEvents", "maxEventsPerCapability", "maxEnvelopeBytes", "maxReservedBytes", "maxTTLms"}
+		if !ok || !windowsRelayCapacityExactFields(budget, fields) {
+			return errWindowsRelayCapacityPolicyRecord
+		}
+		values := make(map[string]uint64, len(fields))
+		for _, field := range fields {
+			value, ok := windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(budget, field), true)
+			if !ok {
+				return errWindowsRelayCapacityPolicyRecord
+			}
+			values[field] = value
+		}
+		if values["maxCapabilities"] > 100000 || values["maxRetainedEvents"] > 100000 ||
+			values["maxEventsPerCapability"] > values["maxRetainedEvents"] ||
+			values["maxEnvelopeBytes"] > 256*1024 || values["maxReservedBytes"] < values["maxEnvelopeBytes"] ||
+			values["maxReservedBytes"] > limits["maxQueuedBytes"] ||
+			values["maxTTLms"] > limits["messageTTLMs"] || values["maxTTLms"] > 30*24*60*60*1000 {
 			return errWindowsRelayCapacityPolicyRecord
 		}
 	}

@@ -62,6 +62,30 @@ def plan(budgets=BUDGETS):
 
 
 class OperatorPlanTest(unittest.TestCase):
+    def test_preaccept_requires_separate_signed_bounded_operator_leaf(self):
+        legacy = plan()
+        old_digest = operator_plan_digest(legacy, LIMITS)
+        selected = copy.deepcopy(legacy)
+        selected['preaccept'] = {'maxCapabilities': '2', 'maxRetainedEvents': '4',
+                                 'maxEventsPerCapability': '2', 'maxEnvelopeBytes': '4096',
+                                 'maxReservedBytes': '8192', 'maxTTLms': '60000'}
+        self.assertNotEqual(operator_plan_digest(selected, LIMITS), old_digest)
+        self.assertEqual(validate_operator_plan(selected, LIMITS)['preaccept'], selected['preaccept'])
+        protected = make_policy(CONTEXT, LIMITS, '1', ZERO_DIGEST, '6' * 64,
+                                KEY, operator_plan=selected)
+        verify_policy(protected, KEY)
+        altered = copy.deepcopy(protected)
+        altered['operatorPlan']['preaccept']['maxReservedBytes'] = '8193'
+        with self.assertRaises(CapacityRecordError):
+            verify_policy(altered, KEY)
+        for field, invalid in {'maxCapabilities': '0', 'maxRetainedEvents': '100001',
+                               'maxEventsPerCapability': '5', 'maxEnvelopeBytes': '262145',
+                               'maxReservedBytes': '128000001', 'maxTTLms': '1209600001'}.items():
+            broken = copy.deepcopy(selected)
+            broken['preaccept'][field] = invalid
+            with self.assertRaises(CapacityRecordError):
+                validate_operator_plan(broken, LIMITS)
+
     def test_typing_plan_uses_separate_digest_and_bounded_host_budget(self):
         legacy = plan()
         old_digest = operator_plan_digest(legacy, LIMITS)

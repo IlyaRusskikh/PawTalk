@@ -46,6 +46,38 @@ func TestWindowsRelayTypingOperatorPlanV3IsSeparateAndBounded(t *testing.T) {
 	}
 }
 
+func TestWindowsRelayPreacceptOperatorPlanV4IsSeparateAndBounded(t *testing.T) {
+	var key [32]byte
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	policy, _, _ := testWindowsRelayCapacityV2Records(t, key, false)
+	plan := policy["operatorPlan"].(map[string]any)
+	limits, err := windowsRelayCapacityVerifyLimits(policy["limits"].(map[string]any))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan["preaccept"] = map[string]any{"maxCapabilities": "2", "maxRetainedEvents": "4",
+		"maxEventsPerCapability": "2", "maxEnvelopeBytes": "4096",
+		"maxReservedBytes": "8192", "maxTTLms": "60000"}
+	if windowsRelayCapacityValidateOperatorPlan(plan, limits) != nil ||
+		windowsRelayCapacityOperatorPlanDomain(plan) != "pawtalk/relay-capacity/operator-plan/v4" {
+		t.Fatal("valid preaccept plan rejected")
+	}
+	planRaw, _ := json.Marshal(plan)
+	policy["operatorPlanDigest"] = windowsRelayCapacityRecordDigest(windowsRelayCapacityOperatorPlanDomain(plan), planRaw)
+	payload, _ := windowsRelayCapacityRecordPayload(policy, "policyDigest", "policyMAC")
+	policy["policyDigest"] = windowsRelayCapacityRecordDigest("pawtalk/relay-capacity/policy/v2", payload)
+	policy["policyMAC"] = windowsRelayCapacityRecordMAC(key, "pawtalk/relay-capacity/policy/v2", payload)
+	if windowsRelayCapacityVerifyPolicy(policy, key) != nil {
+		t.Fatal("signed preaccept plan rejected")
+	}
+	plan["preaccept"].(map[string]any)["maxReservedBytes"] = "128000001"
+	if windowsRelayCapacityValidateOperatorPlan(plan, limits) == nil || windowsRelayCapacityVerifyPolicy(policy, key) == nil {
+		t.Fatal("unbounded or modified preaccept plan accepted")
+	}
+}
+
 func testWindowsRelayCapacityV2Records(t *testing.T, key [32]byte, crossLanguage bool) (map[string]any, map[string]any, map[string]any) {
 	t.Helper()
 	plan := map[string]any{
