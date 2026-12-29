@@ -27,7 +27,11 @@ function resolutionActor(request, kind) {
 }
 
 function validResolutionRequest(request) {
-  return request && isId(request.requestId) && isId(request.requestDigest) &&
+  // v2 decisions require the designated-device epoch and requester ACK contract.
+  // A root-only v1 resolution must never downgrade that floor at another entry.
+  return request && request.decisionFloor === undefined &&
+    (request.version === undefined || request.version === 1) &&
+    isId(request.requestId) && isId(request.requestDigest) &&
     isId(request.senderProfileId) && isId(request.recipientProfileId) &&
     request.senderProfileId !== request.recipientProfileId && requestWindow(request.issuedAtMs, request.expiresAtMs);
 }

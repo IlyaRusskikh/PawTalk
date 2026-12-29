@@ -649,6 +649,13 @@ test('signed resolution binds the request digest, actor, action and effective re
     { status: 'expired' });
   const withdrawal = signResolution(request, sender, nowMs, { kind: 'withdraw' });
   assert.equal((await verifyResolution(withdrawal, { pinnedActorRoot: sender.root })).event.kind, 'withdraw');
+  const v2 = { ...request, version: 2, decisionFloor: 'decision-epoch-v2',
+    recipientDeviceId: 'f'.repeat(64) };
+  assert.deepEqual(await verifyResolution(acceptance, { request: v2 }), { status: 'malformed' });
+  assert.deepEqual(await verifyResolution(withdrawal, { request: v2,
+    pinnedActorRoot: sender.root }), { status: 'malformed' });
+  assert.deepEqual(await verifyResolution(acceptance, { request: { ...request,
+    decisionFloor: 'decision-epoch-v2' } }), { status: 'malformed' });
 });
 
 
