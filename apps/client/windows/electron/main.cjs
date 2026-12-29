@@ -83,6 +83,8 @@ const { friendsStandbyProposalCapability, friendsStandbyTextCapability } = requi
 const { createFriendsBadgeMonitor, registerFriendsBadgeIPC } = require('./friends-badges.cjs');
 const { createFriendsWindowsNotifications } = require('./friends-windows-notifications.cjs');
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('./friends-history-service.cjs');
+const { createFriendsTypingConversationDriver } = require('./friends-typing-conversation-driver.cjs');
+const { registerFriendsTypingWindowBridge } = require('./friends-typing-window-bridge.cjs');
 const { createFriendsRelayDiagnostics, isFriendsRelaySelectionMissing } = require('./friends-relay-diagnostics.cjs');
 const { probeFriendsRelayCapabilities } = require('./friends-relay-capabilities.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
@@ -236,6 +238,9 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     lifecycleArchive: { archiveLifecycleRosterChainFromTransaction, confirmLifecycleRosterArchiveFromTransaction } });
   // Qualification only. No user or Relay input may enable predecessor writes.
   const enableReauthPredecessorCapture = false;
+  // Requires a qualified installed HTTPS mux and an ordinary-delivery idle
+  // contract covering messages, receipts and uploads. Both gates remain open.
+  const enableLiveTyping = false;
   // Qualification only. Enable after the combined native freshness and
   // application-completion route has passed its production gate.
   const enableOwnInteractiveAuthor = false;
@@ -244,6 +249,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   const direct = nativeSignal?.directTextTTL && createNativeFriendsDirectMessaging({
     api: nativeSignal.api, devices: relayDevice, consent, textTTL: nativeSignal.directTextTTL,
     lifecycleControl,
+    enableTypingControl: enableLiveTyping,
     enablePeerClosureControl,
     enableTemporaryPostAcceptCarrier: enableTemporaryFirstContact,
     requireCompleteTextRoster: nativeSignal.requireCompleteTextRoster,
@@ -532,6 +538,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     onActivityChanged: publishFriendsActivity,
   });
   stage.onAbort(() => badges.clear());
+  let typingBridge;
   const history = createFriendsHistoryService({
     readIdentity: () => identity.getMessagingIdentity(),
     enablePeerClosureControl,
@@ -540,6 +547,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     openStore: profileId => openStore(profileId, false),
     initializeStore: profileId => openStore(profileId, true),
     mayRead,
+    onTypingControl(notification) { typingBridge?.wake(notification); },
     onBadgeChanged() {
       badges.refresh();
       return toasts.refresh();
@@ -624,6 +632,14 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     },
   });
   stage.onAbort(() => history.close());
+  const typingReady = enableLiveTyping && Boolean(direct && nativeSignal?.api &&
+    typeof history.typingOrdinaryIdle === 'function');
+  const typingDriver = typingReady && createFriendsTypingConversationDriver({ api: nativeSignal.api,
+    direct, ordinaryIdle: () => history.typingOrdinaryIdle() === true });
+  typingBridge = registerFriendsTypingWindowBridge({ ipcMain, authorized, mayRead, contents,
+    history, openCurrent: typingDriver ? input => typingDriver.openCurrent(input) : async () => null,
+    enabled: Boolean(typingReady) });
+  stage.onAbort(() => typingBridge.dispose());
   let clearFirstContactPreview;
   let clearOwnInvitePreview;
   let clearTemporaryOwnInvites;
