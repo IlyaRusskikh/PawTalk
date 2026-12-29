@@ -133,9 +133,11 @@ async function prepareInitiation(input, local, intentId, nowMs) {
     const recordKey = outboxKey(base, intentId);
     const prior = await read(tx, outboxSpace, recordKey, base);
     if (prior) {
-      liveRecord(prior, nowMs, controlExpiresAtMs);
-      if (!await bindOrdinary(tx).hasCurrentSession()) throw new Error('Typing initiation session retired');
-      return prior;
+      try {
+        liveRecord(prior, nowMs, controlExpiresAtMs);
+        if (!await bindOrdinary(tx).hasCurrentSession()) throw new Error('Typing initiation session retired');
+        return prior;
+      } catch (error) { prior.ciphertext.fill(0); throw error; }
     }
     const sessionId = randomBytes(32).toString('hex');
     const scope = control.exactScope({ sessionId, ...base });
@@ -161,9 +163,12 @@ async function preparedInitiation(input, intentId, nowMs) {
   if (!hex.test(intentId)) throw new Error('Invalid typing initiation intent');
   current(requireCurrent);
   return storage.transaction(async tx => {
-    const prior = liveRecord(await read(tx, outboxSpace, outboxKey(base, intentId), base), nowMs, controlExpiresAtMs);
-    if (!await bindOrdinary(tx).hasCurrentSession()) throw new Error('Typing initiation session retired');
-    return prior;
+    const prior = await read(tx, outboxSpace, outboxKey(base, intentId), base);
+    try {
+      liveRecord(prior, nowMs, controlExpiresAtMs);
+      if (!await bindOrdinary(tx).hasCurrentSession()) throw new Error('Typing initiation session retired');
+      return prior;
+    } catch (error) { if (prior) prior.ciphertext.fill(0); throw error; }
   }, () => current(requireCurrent));
 }
 
@@ -182,11 +187,13 @@ async function acceptInitiation(input, incomingAddress, incomingCiphertext, enve
     const recordKey = inboxKey(base, exactAddress);
     const prior = await read(tx, inboxSpace, recordKey, base);
     if (prior) {
-      liveRecord(prior, nowMs, controlExpiresAtMs);
-      if (prior.packetDigest !== incoming || prior.expiresAtMs !== envelopeExpiresAtMs ||
-          !sameAddress(prior.address, exactAddress)) throw new Error('Conflicting typing initiation retry');
-      if (!await bindOrdinary(tx).hasCurrentSession()) throw new Error('Typing initiation session retired');
-      return prior;
+      try {
+        liveRecord(prior, nowMs, controlExpiresAtMs);
+        if (prior.packetDigest !== incoming || prior.expiresAtMs !== envelopeExpiresAtMs ||
+            !sameAddress(prior.address, exactAddress)) throw new Error('Conflicting typing initiation retry');
+        if (!await bindOrdinary(tx).hasCurrentSession()) throw new Error('Typing initiation session retired');
+        return prior;
+      } catch (error) { prior.ciphertext.fill(0); throw error; }
     }
     if (incomingCiphertext[0] !== types.Whisper) throw new Error('Typing initiation requires ordinary Whisper');
     const plaintext = await bindOrdinary(tx).decryptMessage(exactAddress, incomingCiphertext,
@@ -196,6 +203,9 @@ async function acceptInitiation(input, incomingAddress, incomingCiphertext, enve
     finally { plaintext.fill(0); }
     if (decoded.expiresAtMs !== envelopeExpiresAtMs || decoded.expiresAtMs <= nowMs) {
       throw new Error('Typing initiation envelope expiry changed');
+    }
+    if (!Number.isSafeInteger(nowMs + 60_000) || decoded.expiresAtMs > nowMs + 60_000) {
+      throw new Error('Typing initiation lifetime exceeded');
     }
     await tx.insertState(usedIDSpace, usedIDKey(base.recipientProfileId, base.recipientDeviceId, decoded.scope.sessionId),
       Buffer.from(key([decoded.scope.sessionId, decoded.scope.conversationId,

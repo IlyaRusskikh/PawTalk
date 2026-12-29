@@ -511,6 +511,16 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     assert.deepEqual((await typingTransport.receiveTypingInitiation({
       ...initiationTransport(bob, alice), reference: initiationReference,
       expiresAtMs: initiationQueued.expiresAtMs })).scope, scope);
+    const forgedExpiry = Date.now() + 120_000;
+    const forgedAddress = { ...forward, envelopeId: id('c') };
+    const forgedPlaintext = control.encodeInitiation({ ...scope, sessionId: id('c') }, forgedExpiry);
+    const forgedCiphertext = await alice.store.transaction(tx => ordinary(alice, bob)(tx)
+      .encryptMessage(forgedAddress, forgedPlaintext, { requireWhisper: true }));
+    forgedPlaintext.fill(0);
+    await assert.rejects(typingInitiation.acceptInitiation({ ...ordinaryInitiation(bob, alice),
+      controlExpiresAtMs: forgedExpiry + 1000 }, forgedAddress, forgedCiphertext,
+    forgedExpiry, Date.now()), /lifetime/);
+    forgedCiphertext.fill(0);
     await assert.rejects(typingInitiation.acceptInitiation(ordinaryInitiation(bob, alice),
       { ...forward, envelopeId: id('d') }, delayedOrdinaryForward, Date.now() + 1000,
       Date.now()), /initiation/);
@@ -626,6 +636,19 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     assert.deepEqual((await typingInitiation.preparedInitiation(ordinaryInitiation(alice, bob),
       intentId, Date.now())).ciphertext, initiation.ciphertext,
     'restart preserves exact first control ciphertext');
+    await assert.rejects(typingInitiation.preparedInitiation(ordinaryInitiation(alice, bob),
+      intentId, initiation.expiresAtMs), /expired/);
+    await assert.rejects(typingInitiation.prepareInitiation(ordinaryInitiation(alice, bob),
+      alice.identity, intentId, initiation.expiresAtMs), /expired/);
+    const retiredOrdinary = { ...ordinaryInitiation(alice, bob),
+      bindOrdinary: () => ({ hasCurrentSession: async () => false }) };
+    await assert.rejects(typingInitiation.preparedInitiation(retiredOrdinary,
+      intentId, Date.now()), /retired/);
+    await assert.rejects(typingInitiation.prepareInitiation(retiredOrdinary,
+      alice.identity, intentId, Date.now()), /retired/);
+    await assert.rejects(typingInitiation.acceptInitiation({ ...ordinaryInitiation(bob, alice),
+      bindOrdinary: () => ({ hasCurrentSession: async () => false }) }, initiation.address,
+    initiation.ciphertext, initiation.expiresAtMs, Date.now()), /retired/);
     assert.equal((await typingTransport.submitPreparedTypingControl({ ...transportInput(bob, alice),
       phase: 'offer' })).relaySubmitted, true);
     assert.equal(relay.queued(offerRecord.address, alice)?.ciphertext,
