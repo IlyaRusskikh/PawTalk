@@ -50,6 +50,35 @@ func TestCommunityDisclosurePreparedHeadBindsFullProjection(t *testing.T) {
 	if head, err := read(true); err != nil || head != genesis {
 		t.Fatalf("genesis: %+v %v", head, err)
 	}
+	observeTx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestDigest, nonce := strings.Repeat("d", 64), strings.Repeat("e", 64)
+	observed := false
+	observe := func(_ context.Context, head relayCommunityAuthorityHead, digest, proofNonce string) error {
+		observed = true
+		if head != genesis || digest != requestDigest || proofNonce != nonce {
+			t.Fatal("Host observation did not bind the exact held transaction")
+		}
+		return nil
+	}
+	if head, err := observeCommunityDisclosureHeld(ctx, observeTx, scope, requestDigest, nonce, observe); err != nil || head != genesis || !observed {
+		t.Fatalf("held observation: %+v %v", head, err)
+	}
+	observed = false
+	if _, err := observeCommunityDisclosureHeld(ctx, observeTx, scope, requestDigest, "bad", observe); err == nil || observed {
+		t.Fatal("malformed proof nonce reached Host")
+	}
+	if _, err := observeCommunityDisclosureHeld(ctx, observeTx, scope, requestDigest, nonce,
+		func(context.Context, relayCommunityAuthorityHead, string, string) error {
+			return errors.New("Host revoked")
+		}); err == nil {
+		t.Fatal("revoked Host anchor accepted")
+	}
+	if err := observeTx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
 	operation := strings.Repeat("b", 64)
 	mutated := false
 	mutate := func(ctx context.Context, tx *sql.Tx) error {
@@ -88,6 +117,16 @@ func TestCommunityDisclosurePreparedHeadBindsFullProjection(t *testing.T) {
 	}
 	if _, err := read(true); !errors.Is(err, errCommunityDisclosureHead) {
 		t.Fatal("an unobserved authority writer was accepted by the SQLite head")
+	}
+	rollbackTx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := observeCommunityDisclosureHeld(ctx, rollbackTx, scope, requestDigest, nonce, observe); !errors.Is(err, errCommunityDisclosureHead) {
+		t.Fatal("unverified projection reached Host observation")
+	}
+	if err := rollbackTx.Rollback(); err != nil {
+		t.Fatal(err)
 	}
 	if observed, err := read(false); err != nil || observed != next {
 		t.Fatalf("stored head changed: %+v %v", observed, err)

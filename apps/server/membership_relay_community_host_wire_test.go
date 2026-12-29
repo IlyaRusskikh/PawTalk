@@ -73,6 +73,21 @@ func TestCommunityDisclosureHostWireExactActionsAndMAC(t *testing.T) {
 			}
 		}
 	}
+	observeRequest := base
+	observeRequest.Action, observeRequest.Head = "observe", &prior
+	observeRequest.RequestDigest, observeRequest.ProofNonce = strings.Repeat("b", 64), strings.Repeat("c", 64)
+	for _, change := range []func(*relayCommunityHostRequest){
+		func(r *relayCommunityHostRequest) { r.Nonce = "bad" },
+		func(r *relayCommunityHostRequest) { r.ProofNonce = "bad" },
+		func(r *relayCommunityHostRequest) { r.ExpiresAtMS = r.IssuedAtMS },
+		func(r *relayCommunityHostRequest) { r.ExpiresAtMS = r.IssuedAtMS + relayHostObservationMaxMillis + 1 },
+	} {
+		invalid := observeRequest
+		change(&invalid)
+		if invalid.valid() {
+			t.Fatal("invalid nonce or TTL accepted")
+		}
+	}
 	for _, invalid := range []string{
 		`{"schema":2,"schema":2}`,
 		`{"schema":2,"action":"prepare","scope":{},"runtimeId":"x"}`,
