@@ -145,6 +145,7 @@ func runRelayWipeWorker(ctx context.Context, dataDir string, reader io.Reader, w
 }
 
 func wipeRelayLedger(ctx context.Context, authority relayAuthorityDatabase, input relayWipeInput) error {
+	invalidateCommunityDisclosure(authority.db)
 	tx, err := authority.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

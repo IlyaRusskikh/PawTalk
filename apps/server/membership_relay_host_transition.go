@@ -167,7 +167,7 @@ func (gate *relayAuthorityGate) observeCurrent(ctx context.Context) (relayHostAu
 }
 
 func (gate *relayAuthorityGate) authorityTransaction(ctx context.Context, work relayAuthorityMutation) error {
-	tx, err := gate.authority.db.BeginTx(ctx, nil)
+	tx, err := beginCommunityDisclosure(ctx, gate.authority.db)
 	if err != nil {
 		return err
 	}
@@ -175,7 +175,7 @@ func (gate *relayAuthorityGate) authorityTransaction(ctx context.Context, work r
 	if err := work(ctx, tx); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return commitCommunityDisclosure(ctx, gate.authority.db, tx)
 }
 
 // holdCurrent bounds the protected effect to the fresh host proof. The

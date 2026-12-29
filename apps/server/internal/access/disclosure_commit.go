@@ -49,6 +49,15 @@ func RegisterDisclosureCommitGuard(db *sql.DB, guard DisclosureCommitGuard) (fun
 	return func() { disclosureCommitGuards.CompareAndDelete(db, guard) }, nil
 }
 
+// InvalidateDisclosureGuard closes the auxiliary disclosure runtime before a
+// reset, restore or schema transition whose old Host scope cannot be carried
+// forward. It has no effect on ordinary Community availability.
+func InvalidateDisclosureGuard(db *sql.DB, reason error) {
+	if value, registered := disclosureCommitGuards.Load(db); registered {
+		value.(DisclosureCommitGuard).UnobservedCommit(reason)
+	}
+}
+
 func (s *Store) begin(ctx context.Context) (*sql.Tx, error) {
 	return BeginDisclosureGuarded(ctx, s.db)
 }

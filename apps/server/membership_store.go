@@ -60,6 +60,10 @@ func beginCommunityDisclosure(ctx context.Context, db *sql.DB) (*sql.Tx, error) 
 	return access.BeginDisclosureGuarded(ctx, db)
 }
 
+func invalidateCommunityDisclosure(db *sql.DB) {
+	access.InvalidateDisclosureGuard(db, errCommunityDisclosureHead)
+}
+
 // The protected runtime can use a separate view of the same SQL writer.
 // Keep its authority-changing transactions ordered with the same handoff.
 func (s *membershipStore) relayEffectFence() *sync.Mutex {

@@ -251,6 +251,10 @@ func (authority relayAuthorityDatabase) resetGenerationWithProjection(ctx contex
 	if planned != approved {
 		return errRelayServerAuthorityMismatch
 	}
+	// The old disclosure scope cannot authorize a new Relay generation.
+	// Close V38 before any reset write; Community and the Relay recovery
+	// procedure remain independently available.
+	invalidateCommunityDisclosure(authority.db)
 	tx, err := authority.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
