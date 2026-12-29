@@ -16,6 +16,7 @@ from .relay_community_disclosure_attestation import attestation_frame
 
 
 _ACTIONS = {
+    'activate': ('head',),
     'beginRuntime': ('head',),
     'observe': ('head', 'requestDigest', 'proofNonce'),
     'prepare': ('predecessor', 'nextSequence', 'operationId'),
@@ -111,7 +112,7 @@ def _request_fields(request, binding, secret, now_ms):
             or not 1 <= issued <= now_ms < expires <= 2**53 - 1 or expires - issued > 5000):
         raise ValueError('Expired Community disclosure Host request')
     extra = []
-    if action in ('beginRuntime', 'observe'):
+    if action in ('activate', 'beginRuntime', 'observe'):
         extra.extend(_head_fields(request['head']))
     if action == 'observe':
         if not _matches(request['requestDigest'], _HEX64) or not _matches(request['proofNonce'], _HEX64):
@@ -161,7 +162,11 @@ def handle_disclosure_runtime(directory, binding, request, secret, now_ms, verif
     def verified(head):
         require_live()
         return verify_projection(head, action) is True
-    if action == 'beginRuntime':
+    if action == 'activate':
+        if not verified(request['head']):
+            raise ValueError('Community disclosure genesis projection unverified')
+        authority.finish_initialization(runtime, request['head'], verified)
+    elif action == 'beginRuntime':
         if not verified(request['head']):
             raise ValueError('Community disclosure projection unverified')
         authority.begin_runtime(runtime, request['head'])

@@ -80,6 +80,37 @@ class CommunityDisclosureAuthorityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'verified recovery'):
             self.anchor.initialize(self.prior, lambda _: True)
 
+    def test_explicit_intent_fences_genesis_and_cannot_be_rearmed(self):
+        genesis = {'sequence': 1, 'operationId': 'a' * 64, 'authorityDigest': 'b' * 64}
+        self.anchor.arm_initialization(genesis['operationId'])
+        with self.assertRaisesRegex(ValueError, 'verified recovery'):
+            self.anchor.arm_initialization(genesis['operationId'])
+        with self.assertRaisesRegex(ValueError, 'missing or invalid'):
+            self.anchor.begin_runtime(self.runtime, genesis)
+        with self.assertRaisesRegex(ValueError, 'unverified'):
+            self.anchor.finish_initialization(self.runtime, genesis, lambda _: False)
+        self.assertFalse((self.root / FILE).exists())
+        with self.assertRaisesRegex(ValueError, 'verified recovery'):
+            self.anchor.finish_initialization(self.runtime, {**genesis, 'operationId': 'c' * 64}, lambda _: True)
+        checks = []
+        self.anchor.finish_initialization(self.runtime, genesis, lambda head: checks.append(head) or head == genesis)
+        self.assertEqual(checks, [genesis, genesis])
+        self.assertEqual(self.anchor.current(self.runtime), genesis)
+        with self.assertRaisesRegex(ValueError, 'verified recovery'):
+            self.anchor.begin_runtime('c' * 32, genesis)
+        with self.assertRaisesRegex(ValueError, 'verified recovery'):
+            self.anchor.finish_initialization(self.runtime, genesis, lambda _: True)
+
+    def test_crash_after_authority_before_marker_publish_stays_closed(self):
+        genesis = {'sequence': 1, 'operationId': 'a' * 64, 'authorityDigest': 'b' * 64}
+        self.anchor.arm_initialization(genesis['operationId'])
+        save(self.root / FILE, {'schema': 2, 'scope': self.anchor.scope, 'phase': 'clean',
+             'committed': genesis, 'pending': None, 'runtimeId': None})
+        with self.assertRaisesRegex(ValueError, 'missing or invalid'):
+            self.anchor.begin_runtime(self.runtime, genesis)
+        with self.assertRaisesRegex(ValueError, 'verified recovery'):
+            self.anchor.finish_initialization(self.runtime, genesis, lambda _: True)
+
     def test_old_policy_floor_cannot_become_authority(self):
         self.seed(schema=1)
         with self.assertRaisesRegex(ValueError, 'Invalid'):

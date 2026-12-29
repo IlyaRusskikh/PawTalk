@@ -93,6 +93,38 @@ func TestCommunityDisclosureRuntimeClientRejectsBadHostReply(t *testing.T) {
 	}
 }
 
+func TestCommunityDisclosureRuntimeClientActivationRequiresExactSignedHostReply(t *testing.T) {
+	scope := relayCommunityAuthorityScope{Project: "pawtalk-123456789abc", ServerID: strings.Repeat("1", 32),
+		CutoverDigest: strings.Repeat("2", 64), RelayID: strings.Repeat("3", 64), GenerationID: strings.Repeat("4", 64)}
+	head := relayCommunityAuthorityHead{Sequence: 1, OperationID: strings.Repeat("5", 64), AuthorityDigest: strings.Repeat("6", 64)}
+	var secret [32]byte
+	secret[0] = 9
+	client := communityDisclosureHostRuntimeClient{scope: scope, runtimeID: strings.Repeat("a", 32),
+		secret: secret, clock: time.Now}
+	client.exchange = func(_ context.Context, wire []byte) ([]byte, error) {
+		var envelope struct {
+			Operation string          `json:"operation"`
+			Request   json.RawMessage `json:"request"`
+		}
+		if json.Unmarshal(wire, &envelope) != nil || envelope.Operation != "community-disclosure" {
+			return nil, errors.New("wrong activation envelope")
+		}
+		request, err := decodeRelayCommunityHostRequest(envelope.Request)
+		if err != nil || request.Action != "activate" || request.Head == nil || *request.Head != head {
+			return nil, errors.New("wrong activation request")
+		}
+		mac, err := request.mac(secret, true)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(relayCommunityHostResponse{Schema: 2, Action: "activate",
+			Nonce: request.Nonce, MAC: hex.EncodeToString(mac)})
+	}
+	if err := client.activate(context.Background(), head); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCommunityDisclosureRuntimeClientRejectsExpiredTransitionReply(t *testing.T) {
 	scope := relayCommunityAuthorityScope{Project: "pawtalk-123456789abc", ServerID: strings.Repeat("1", 32),
 		CutoverDigest: strings.Repeat("2", 64), RelayID: strings.Repeat("3", 64), GenerationID: strings.Repeat("4", 64)}

@@ -46,7 +46,7 @@ class CommunityDisclosureRuntimeTests(unittest.TestCase):
         # Use the same length-framed fixture that the Server must reproduce.
         scope_fields = [self.scope[key] for key in ('project', 'serverId', 'cutoverDigest', 'relayId', 'generationId')]
         fields = (*scope_fields, request['runtimeId'], request['nonce'])
-        if action in ('beginRuntime', 'observe'):
+        if action in ('activate', 'beginRuntime', 'observe'):
             fields += (str(extra['head']['sequence']), extra['head']['operationId'], extra['head']['authorityDigest'])
         if action == 'observe':
             fields += (extra['requestDigest'], extra['proofNonce'])
@@ -96,6 +96,22 @@ class CommunityDisclosureRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not current'):
             self.exchange(self.request('observe', head=self.next,
                                        requestDigest='c' * 64, proofNonce='d' * 64))
+
+    def test_operator_armed_activation_binds_exact_runtime_and_genesis(self):
+        (self.root / FILE).unlink()
+        (self.root / ACTIVATED).unlink()
+        genesis = {'sequence': 1, 'operationId': 'c' * 64, 'authorityDigest': 'd' * 64}
+        from pawtalk_manager.relay_community_disclosure_authority import CommunityDisclosureAuthority
+        authority = CommunityDisclosureAuthority(self.root, *self.scope.values())
+        with self.assertRaisesRegex(ValueError, 'verified recovery'):
+            self.exchange(self.request('activate', head=genesis))
+        authority.arm_initialization(genesis['operationId'])
+        with self.assertRaisesRegex(ValueError, 'unverified'):
+            self.exchange(self.request('activate', head=genesis), lambda *_: False)
+        self.assertEqual(self.exchange(self.request('activate', head=genesis))['action'], 'activate')
+        self.assertEqual(authority.current(self.binding['runtimeId']), genesis)
+        with self.assertRaisesRegex(ValueError, 'verified recovery'):
+            self.exchange(self.request('activate', head=genesis))
 
     def test_mac_scope_and_action_cannot_be_replayed(self):
         request = self.request('beginRuntime', head=self.prior)

@@ -73,8 +73,12 @@ volume. Container identity, image, mount and process liveness are checked
 again after the worker replies. A separate bounded Server client now verifies
 the Host replies to begin/prepare/finalize/end. A guarded runtime helper holds
 the SQLite writer lock from projection check through Host begin and guard
-registration, then closes the Host under the same writer fence. It is not
-connected to the stock lifecycle yet. The Server still does not open a stock Host session or
+registration, then closes the Host under the same writer fence. The explicit
+Linux genesis path first durably arms a Host intent; the main Server writer
+registers its guard before committing the new head, and Host `activate`
+independently verifies that committed projection while binding the exact
+runtime. A crash or uncertain reply stays closed. This path is not connected
+to the stock launcher yet. The Server still does not open a stock Host session or
 populate the HTTP proof providers.
 Activation still requires the signed client artifact and freshness checks,
 complete writer and restore audits, installed Server and Manager tests, power

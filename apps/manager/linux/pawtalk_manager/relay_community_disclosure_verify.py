@@ -28,7 +28,7 @@ def _unique_pairs(pairs):
 def verify_live_projection(runtime, state, config, process, binding, scope, head, action):
     """Return literal True only while the same qualified room process is live."""
     scope, head = _scope(scope), _head(head)
-    if (action not in ('beginRuntime', 'observe', 'finalize', 'endRuntime')
+    if (action not in ('activate', 'beginRuntime', 'observe', 'finalize', 'endRuntime')
             or type(binding) is not dict or set(binding) !=
             {'project', 'relayId', 'generation', 'runtimeId'}
             or scope['project'] != binding['project'] or scope['relayId'] != binding['relayId']

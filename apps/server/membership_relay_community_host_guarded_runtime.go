@@ -55,6 +55,81 @@ func openCommunityDisclosureGuard(ctx context.Context, db *sql.DB, scope relayCo
 		unregister()
 		return nil, errors.Join(errCommunityDisclosureHead, err)
 	}
+	return closeCommunityDisclosureGuard(db, scope, client, guard, unregister), nil
+}
+
+// installCommunityDisclosureGenesisUnderGuard is run by the main Server
+// process only after an operator has armed the exact Host activation intent.
+// Registering on this live DB handle before commit closes the gap between the
+// first SQLite head and independent Host activation. A failed or ambiguous
+// Host activation leaves disclosure off and requires explicit recovery.
+func installCommunityDisclosureGenesisUnderGuard(ctx context.Context, db *sql.DB,
+	scope relayCommunityAuthorityScope, operationID string, client communityDisclosureHostRuntimeClient,
+) (func(context.Context) error, error) {
+	if db == nil || !scope.valid() || client.scope != scope ||
+		!validHexID(operationID, 64) || ctx.Err() != nil {
+		return nil, errCommunityDisclosureHead
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, errors.Join(errCommunityDisclosureHead, err)
+	}
+	defer tx.Rollback()
+	if err := ensureCommunityDisclosureHeadSchema(ctx, tx); err != nil {
+		return nil, errors.Join(errCommunityDisclosureHead, err)
+	}
+	digest, err := communityDisclosureAuthorityDigest(ctx, tx)
+	if err != nil {
+		return nil, errors.Join(errCommunityDisclosureHead, err)
+	}
+	head := relayCommunityAuthorityHead{Sequence: 1, OperationID: operationID, AuthorityDigest: digest}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO main.community_disclosure_authority
+		(id,project,server_id,cutover_digest,relay_id,generation_id,sequence,operation_id,authority_digest,mutation_serial)
+		VALUES(1,?,?,?,?,?,?,?,?,0)`, scope.Project, scope.ServerID, scope.CutoverDigest,
+		scope.RelayID, scope.GenerationID, head.Sequence, head.OperationID, head.AuthorityDigest); err != nil {
+		return nil, errors.Join(errCommunityDisclosureHead, err)
+	}
+	guard, err := newCommunityDisclosureLedgerGuard(scope, head, 0, client.prepare, client.finalize)
+	if err != nil {
+		return nil, err
+	}
+	unregister, err := access.RegisterDisclosureCommitGuard(db, guard)
+	if err != nil {
+		return nil, errors.Join(errCommunityDisclosureHead, err)
+	}
+	if err := tx.Commit(); err != nil {
+		guard.UnobservedCommit(err)
+		unregister()
+		return nil, errors.Join(errCommunityDisclosureHead, err)
+	}
+	if err := client.activate(ctx, head); err != nil {
+		guard.UnobservedCommit(err)
+		unregister()
+		return nil, errors.Join(errCommunityDisclosureHead, err)
+	}
+	confirmed, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		guard.UnobservedCommit(err)
+		unregister()
+		return nil, errors.Join(errCommunityDisclosureHead, err)
+	}
+	if err := guard.AtBegin(ctx, confirmed); err != nil {
+		_ = confirmed.Rollback()
+		unregister()
+		return nil, errors.Join(errCommunityDisclosureHead, err)
+	}
+	if err := confirmed.Rollback(); err != nil {
+		guard.UnobservedCommit(err)
+		unregister()
+		return nil, errors.Join(errCommunityDisclosureHead, err)
+	}
+	return closeCommunityDisclosureGuard(db, scope, client, guard, unregister), nil
+}
+
+func closeCommunityDisclosureGuard(db *sql.DB, scope relayCommunityAuthorityScope,
+	client communityDisclosureHostRuntimeClient, guard *communityDisclosureLedgerGuard,
+	unregister func(),
+) func(context.Context) error {
 	var once sync.Once
 	var closeErr error
 	return func(_ context.Context) error {
@@ -82,5 +157,5 @@ func openCommunityDisclosureGuard(ctx context.Context, db *sql.DB, scope relayCo
 			unregister()
 		})
 		return closeErr
-	}, nil
+	}
 }

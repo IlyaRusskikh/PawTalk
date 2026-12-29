@@ -96,3 +96,73 @@ func TestCommunityDisclosureGuardedRuntimeNeedsGenesis(t *testing.T) {
 		t.Fatalf("missing genesis reached Host: err=%v called=%v", err, called)
 	}
 }
+
+func TestCommunityDisclosureGenesisRegistersMainWriterBeforeHostActivation(t *testing.T) {
+	for _, deny := range []bool{false, true} {
+		t.Run(map[bool]string{false: "host-activates", true: "host-denies"}[deny], func(t *testing.T) {
+			fixture := newProtectedRelayEnrollmentTestFixture(t)
+			store := fixture.runtime.store
+			scope := relayCommunityAuthorityScope{Project: "pawtalk-012345abcdef", ServerID: fixture.runtime.serverID,
+				CutoverDigest: fixture.runtime.cutoverDigest, RelayID: fixture.scope.RelayID,
+				GenerationID: fixture.scope.GenerationID}
+			operationID := strings.Repeat("d", 64)
+			var secret [32]byte
+			secret[0] = 9
+			var actions []string
+			client := communityDisclosureHostRuntimeClient{scope: scope, runtimeID: strings.Repeat("b", 32),
+				secret: secret, clock: time.Now}
+			client.exchange = func(_ context.Context, wire []byte) ([]byte, error) {
+				var envelope struct {
+					Request relayCommunityHostRequest `json:"request"`
+				}
+				if json.Unmarshal(wire, &envelope) != nil {
+					return nil, errors.New("bad Host request")
+				}
+				request := envelope.Request
+				if request.Action == "activate" {
+					if request.Head == nil || request.Head.Sequence != 1 || request.Head.OperationID != operationID {
+						return nil, errors.New("wrong activation head")
+					}
+					read, err := store.db.BeginTx(t.Context(), nil)
+					if err != nil {
+						return nil, err
+					}
+					defer read.Rollback()
+					observed, err := readCommunityDisclosureHead(t.Context(), read, scope, true)
+					if err != nil || observed != *request.Head {
+						return nil, errors.New("unverified committed genesis")
+					}
+					if deny {
+						return nil, errors.New("Host activation withheld")
+					}
+				}
+				mac, err := request.mac(secret, true)
+				if err != nil {
+					return nil, err
+				}
+				actions = append(actions, request.Action)
+				return json.Marshal(relayCommunityHostResponse{Schema: 2, Action: request.Action,
+					Nonce: request.Nonce, MAC: hex.EncodeToString(mac)})
+			}
+			closeGuard, err := installCommunityDisclosureGenesisUnderGuard(t.Context(), store.db, scope, operationID, client)
+			if deny {
+				if err == nil || closeGuard != nil || len(actions) != 0 {
+					t.Fatalf("denied Host activation published runtime: close=%v err=%v actions=%v", closeGuard != nil, err, actions)
+				}
+				if _, err := installCommunityDisclosureGenesisUnderGuard(t.Context(), store.db, scope, operationID, client); err == nil {
+					t.Fatal("existing genesis was accepted again")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := closeGuard(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Join(actions, ",") != "activate,endRuntime" {
+				t.Fatalf("unexpected Host lifecycle: %v", actions)
+			}
+		})
+	}
+}

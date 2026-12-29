@@ -49,7 +49,7 @@ func (request relayCommunityHostRequest) valid() bool {
 		return false
 	}
 	switch request.Action {
-	case "beginRuntime":
+	case "activate", "beginRuntime":
 		return request.Head != nil && request.Head.valid() && request.Predecessor == nil &&
 			request.Committed == nil && request.Successor == nil && request.NextSequence == nil && request.OperationID == "" &&
 			request.RequestDigest == "" && request.ProofNonce == ""
@@ -96,7 +96,7 @@ func (request relayCommunityHostRequest) mac(secret [32]byte, response bool) ([]
 		fields = append(fields, strconv.FormatInt(head.Sequence, 10), head.OperationID, head.AuthorityDigest)
 	}
 	switch request.Action {
-	case "beginRuntime", "observe":
+	case "activate", "beginRuntime", "observe":
 		appendHead(request.Head)
 		if request.Action == "observe" {
 			fields = append(fields, request.RequestDigest, request.ProofNonce)
@@ -211,7 +211,7 @@ func decodeRelayCommunityHostRequest(raw []byte) (relayCommunityHostRequest, err
 	}
 	fields := append([]string(nil), base...)
 	switch action {
-	case "beginRuntime":
+	case "activate", "beginRuntime":
 		fields = append(fields, "head")
 	case "endRuntime":
 		fields = append(fields, "committed")

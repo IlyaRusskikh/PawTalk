@@ -64,6 +64,10 @@ func (client communityDisclosureHostRuntimeClient) begin(ctx context.Context, he
 	return client.call(ctx, "beginRuntime", &head, nil, nil, nil, nil, "")
 }
 
+func (client communityDisclosureHostRuntimeClient) activate(ctx context.Context, head relayCommunityAuthorityHead) error {
+	return client.call(ctx, "activate", &head, nil, nil, nil, nil, "")
+}
+
 func (client communityDisclosureHostRuntimeClient) prepare(ctx context.Context,
 	predecessor relayCommunityAuthorityHead, nextSequence int64, operationID string) error {
 	return client.call(ctx, "prepare", nil, nil, &predecessor, nil, &nextSequence, operationID)

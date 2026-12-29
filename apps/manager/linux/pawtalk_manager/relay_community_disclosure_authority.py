@@ -128,6 +128,67 @@ class CommunityDisclosureAuthority:
             save(self.path, {'schema': 2, 'scope': self.scope, 'phase': 'clean',
                              'committed': expected, 'pending': None, 'runtimeId': None})
 
+    def arm_initialization(self, operation_id):
+        """Durably arm one explicit activation before the live Server writes genesis.
+
+        The intent is irreversible through this API. A crash or failed proof
+        leaves disclosure closed until an operator performs verified recovery.
+        """
+        if WINDOWS or not _hex(operation_id):
+            raise ValueError('Invalid Community disclosure activation operation')
+        with lock(self.lock_file, timeout=5):
+            for path in (self.directory / ACTIVATED, self.path):
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    continue
+                raise ValueError('Community disclosure activation needs verified recovery')
+            marker = json.dumps({'schema': 2, 'scope': self.scope,
+                                 'operationId': operation_id}, sort_keys=True,
+                                separators=(',', ':')).encode('utf-8')
+            descriptor = os.open(self.directory / ACTIVATED,
+                                 os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                with os.fdopen(descriptor, 'wb') as stream:
+                    stream.write(marker)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            finally:
+                sync_directory(self.directory)
+
+    def finish_initialization(self, runtime_id, head, verify_projection):
+        """Publish a clean Host head only after exact independent verification.
+
+        The main Server writer guard must be registered before its genesis
+        commit, so any concurrent Community mutation closes this proof.
+        """
+        expected = _head(head)
+        if (WINDOWS or not _hex(runtime_id, _HEX32) or expected['sequence'] != 1
+                or not callable(verify_projection)
+                or verify_projection(expected) is not True):
+            raise ValueError('Community disclosure genesis projection unverified')
+        with lock(self.lock_file, timeout=5):
+            marker = _read_relay_record(self.directory / ACTIVATED, 1024,
+                                        'Community disclosure activation intent')
+            try:
+                self.path.lstat()
+            except FileNotFoundError:
+                record_exists = False
+            else:
+                record_exists = True
+            if (type(marker) is not dict or set(marker) != {'schema', 'scope', 'operationId'}
+                    or type(marker['schema']) is not int or marker['schema'] != 2
+                    or marker['scope'] != self.scope or marker['operationId'] != expected['operationId']
+                    or record_exists):
+                raise ValueError('Community disclosure genesis needs verified recovery')
+            if verify_projection(expected) is not True:
+                raise ValueError('Community disclosure genesis changed before Host commit')
+            # Keep the intent marker until the authority record is durable.
+            # A crash in either order cannot publish a trusted empty record.
+            save(self.path, {'schema': 2, 'scope': self.scope, 'phase': 'clean',
+                             'committed': expected, 'pending': None, 'runtimeId': runtime_id})
+            save(self.directory / ACTIVATED, {'schema': 1, 'scope': self.scope})
+
     def current(self, runtime_id):
         if not _hex(runtime_id, _HEX32):
             raise ValueError('Invalid Community disclosure runtime identity')

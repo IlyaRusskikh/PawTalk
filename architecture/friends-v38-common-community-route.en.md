@@ -20,15 +20,17 @@ alone does not establish friendship.
 The Client `friends-common-community-host-proof.cjs` module verifies the exact
 short-lived Host artifact signature against an independently pinned key and
 binds the full two-consent request to the reply, Relay generation and expiry. Its format matches the
-fixed Go Server and Linux Manager vector. It is not connected to the Community
-card yet and does not verify consent signatures, friendship or the current local episode.
-Stock key pinning and installed Client verification remain open.
+fixed Go Server and Linux Manager vector. The qualification path now verifies
+both Community-device signatures and the accepted friendship episode through
+trusted callbacks. Stock callback sources, the Community card, Host key pinning
+and installed Client verification remain open.
 
 The stock Relay has no Community-authority freshness Host witness installed, so
 the route fails closed. Linux Manager now has an irreversible first-activation
 marker and a read-only verifier call through the pinned Server process, image
-and volume. It is not yet attached to every Community authority mutation and
-does not create trusted genesis automatically. Copying `protected_policy`
+and volume. It has an explicit durable activation intent and a main-writer
+genesis helper, but the installed launcher does not yet invoke them or attach
+the guard to every Community authority mutation. Copying `protected_policy`
 once would not detect a later mutation and rollback. A matching policy head
 also cannot establish membership/admission freshness because those can change
 without a new policy revision. An authority change must close disclosure until
