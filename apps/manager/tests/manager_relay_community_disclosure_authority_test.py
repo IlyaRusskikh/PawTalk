@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager.config import save
-from pawtalk_manager.relay_community_disclosure_authority import CommunityDisclosureAuthority, FILE
+from pawtalk_manager.relay_community_disclosure_authority import CommunityDisclosureAuthority, FILE, ACTIVATED
 
 
 class CommunityDisclosureAuthorityTests(unittest.TestCase):
@@ -20,6 +20,8 @@ class CommunityDisclosureAuthorityTests(unittest.TestCase):
         self.next = {'sequence': 8, 'operationId': '9' * 64, 'authorityDigest': 'a' * 64}
 
     def seed(self, *, schema=2, phase='clean', pending=None, runtime=None):
+        save(self.root / ACTIVATED, {'schema': 1,
+             'scope': dict(zip(('project', 'serverId', 'cutoverDigest', 'relayId', 'generationId'), self.scope))})
         save(self.root / FILE, {'schema': schema,
              'scope': dict(zip(('project', 'serverId', 'cutoverDigest', 'relayId', 'generationId'), self.scope)),
              'phase': phase, 'committed': self.prior, 'pending': pending, 'runtimeId': runtime})
@@ -51,6 +53,33 @@ class CommunityDisclosureAuthorityTests(unittest.TestCase):
         self.anchor.end_runtime(self.runtime, self.next, lambda head: head == self.next)
         self.assertEqual(self.anchor.begin_runtime('c' * 32, self.next), self.next)
 
+    def test_genesis_requires_verified_projection_and_is_never_reinitialized(self):
+        with self.assertRaisesRegex(ValueError, 'required'):
+            self.anchor.initialize(self.prior, None)
+        with self.assertRaisesRegex(ValueError, 'unverified'):
+            self.anchor.initialize(self.prior, lambda _: False)
+        self.assertFalse((self.root / ACTIVATED).exists())
+        observations = []
+        self.anchor.initialize(self.prior, lambda head: observations.append(head) or head == self.prior)
+        self.assertEqual(observations, [self.prior, self.prior])
+        self.assertEqual(self.anchor.begin_runtime(self.runtime, self.prior), self.prior)
+        with self.assertRaisesRegex(ValueError, 'verified recovery'):
+            self.anchor.initialize(self.prior, lambda _: True)
+        (self.root / FILE).unlink()
+        with self.assertRaisesRegex(ValueError, 'verified recovery'):
+            self.anchor.initialize(self.prior, lambda _: True)
+        with self.assertRaisesRegex(ValueError, 'missing'):
+            self.anchor.begin_runtime('c' * 32, self.prior)
+
+    def test_failed_second_genesis_verification_retains_barrier(self):
+        checks = iter((True, False))
+        with self.assertRaisesRegex(ValueError, 'changed during activation'):
+            self.anchor.initialize(self.prior, lambda _: next(checks))
+        self.assertTrue((self.root / ACTIVATED).exists())
+        self.assertFalse((self.root / FILE).exists())
+        with self.assertRaisesRegex(ValueError, 'verified recovery'):
+            self.anchor.initialize(self.prior, lambda _: True)
+
     def test_old_policy_floor_cannot_become_authority(self):
         self.seed(schema=1)
         with self.assertRaisesRegex(ValueError, 'Invalid'):
@@ -58,7 +87,7 @@ class CommunityDisclosureAuthorityTests(unittest.TestCase):
         self.seed()
         old = CommunityDisclosureAuthority(self.root, self.scope[0], self.scope[1], self.scope[2],
                                            'f' * 64, self.scope[4])
-        with self.assertRaisesRegex(ValueError, 'Invalid'):
+        with self.assertRaisesRegex(ValueError, '[Ii]nvalid'):
             old.begin_runtime(self.runtime, self.prior)
 
     def test_prepared_predecessor_cannot_be_silently_reopened_after_crash(self):

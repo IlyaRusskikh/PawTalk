@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager.config import save
 from pawtalk_manager.controller import RelayRecoveryAuthority, _decode_relay_host_request
-from pawtalk_manager.relay_community_disclosure_authority import FILE
+from pawtalk_manager.relay_community_disclosure_authority import FILE, ACTIVATED
 from pawtalk_manager.relay_community_disclosure_runtime import (
     _mac, _observe_response_mac, _request_fields, _attestation_digest, handle_disclosure_runtime,
 )
@@ -33,6 +33,7 @@ class CommunityDisclosureRuntimeTests(unittest.TestCase):
         self.secret = bytes(range(1, 33))
         self.prior = {'sequence': 7, 'operationId': '7' * 64, 'authorityDigest': '8' * 64}
         self.next = {'sequence': 8, 'operationId': '9' * 64, 'authorityDigest': 'a' * 64}
+        save(self.root / ACTIVATED, {'schema': 1, 'scope': self.scope})
         save(self.root / FILE, {'schema': 2, 'scope': self.scope, 'phase': 'clean',
              'committed': self.prior, 'pending': None, 'runtimeId': None})
 

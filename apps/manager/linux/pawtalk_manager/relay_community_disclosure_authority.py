@@ -5,14 +5,18 @@ policy-only floor. No ordinary Manager startup installs or initializes it.
 The Server must close disclosure before any unobserved authority mutation.
 """
 
+import json
+import os
 import re
 from pathlib import Path
 
 from .config import lock, save
+from .platforms import WINDOWS, sync_directory
 from .release import _read_relay_record
 
 
 FILE = 'relay-community-disclosure-authority.json'
+ACTIVATED = 'relay-community-disclosure-activated.json'
 _HEX64 = re.compile(r'[a-f0-9]{64}\Z')
 _HEX32 = re.compile(r'[a-f0-9]{32}\Z')
 _PROJECT = re.compile(r'pawtalk-[a-f0-9]{12}\Z')
@@ -58,6 +62,12 @@ class CommunityDisclosureAuthority:
             raise ValueError('Invalid Community disclosure Host scope')
 
     def _read(self):
+        marker = _read_relay_record(self.directory / ACTIVATED, 1024,
+                                    'Community disclosure activation marker')
+        if (type(marker) is not dict or set(marker) != {'schema', 'scope'}
+                or type(marker['schema']) is not int or marker['schema'] != 1
+                or marker['scope'] != self.scope):
+            raise ValueError('Community disclosure activation marker is missing or invalid')
         record = _read_relay_record(self.path, 8192, 'Community disclosure Host authority')
         if record is None:
             raise ValueError('Community disclosure Host authority is missing')
@@ -79,6 +89,44 @@ class CommunityDisclosureAuthority:
         if runtime is not None and not _hex(runtime, _HEX32):
             raise ValueError('Invalid Community disclosure runtime identity')
         return record
+
+    def initialize(self, head, verify_projection):
+        """One-time Host activation after an independently verified stopped snapshot.
+
+        The caller must pin the live Server process and verify its exact SQLite
+        projection. This method never treats a Server-supplied head as proof.
+        A durable marker is written first: a crash before the authority record
+        leaves disclosure closed and cannot be retried as a fresh installation.
+        """
+        expected = _head(head)
+        if WINDOWS or not callable(verify_projection):
+            raise ValueError('Independent Community disclosure projection required')
+        with lock(self.lock_file, timeout=5):
+            for path in (self.directory / ACTIVATED, self.path):
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    continue
+                raise ValueError('Community disclosure activation needs verified recovery')
+            if verify_projection(expected) is not True:
+                raise ValueError('Community disclosure projection unverified')
+            marker = json.dumps({'schema': 1, 'scope': self.scope},
+                                sort_keys=True, separators=(',', ':')).encode('utf-8')
+            descriptor = os.open(self.directory / ACTIVATED,
+                                 os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                with os.fdopen(descriptor, 'wb') as stream:
+                    stream.write(marker)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            finally:
+                sync_directory(self.directory)
+            # Recheck after the irreversible marker. A changed snapshot must
+            # leave the marker without an authority record and require recovery.
+            if verify_projection(expected) is not True:
+                raise ValueError('Community disclosure projection changed during activation')
+            save(self.path, {'schema': 2, 'scope': self.scope, 'phase': 'clean',
+                             'committed': expected, 'pending': None, 'runtimeId': None})
 
     def current(self, runtime_id):
         if not _hex(runtime_id, _HEX32):
