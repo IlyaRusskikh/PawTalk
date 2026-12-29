@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Ref } from 'react';
 import { flushSync } from 'react-dom';
 import { FriendsConversations, type FriendsHistoryAccess } from './FriendsConversations';
+import { createFriendsTypingDesktopAccess } from './FriendsTypingDesktop';
+import type { FriendsTypingAccess } from './FriendsTyping';
 import { FriendsDirectory } from './FriendsDirectory';
 import { FriendsContactCardVerifier, FriendsOwnContactCard, type FriendsFirstContactAccess, type FriendsOwnInvitationAccess, type FriendsRelayChoiceAccess } from './FriendsContactCardDialog';
 import { FriendsRailHistorySearch } from './FriendsHistorySearch';
@@ -44,6 +46,7 @@ type FriendsProfileAccess = {
     apply(token: string): Promise<FriendsFirstDeviceSetupResult>;
   };
   history?: FriendsHistoryAccess;
+  typing?: FriendsTypingAccess;
   directory?: {
     contacts: NonNullable<NonNullable<Window['desktop']>['listFriendsContacts']>;
     requests: NonNullable<NonNullable<Window['desktop']>['listFriendsRequests']>;
@@ -164,6 +167,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           onChanged: onFriendsDirectoryChanged } : undefined,
       blocked: relationship && listFriendsBlocked && onFriendsHistoryCleared
         ? { ...relationship, list: listFriendsBlocked, onClear: onFriendsHistoryCleared } : undefined,
+      typing: createFriendsTypingDesktopAccess(window.desktop),
       history: listFriendsConversations && readFriendsHistory && onFriendsHistoryCleared
         ? { list: listFriendsConversations, read: readFriendsHistory, initialize: initializeFriendsStorage,
           open: openFriendsConversation, resume: resumeFriendsConversation, setAlias: setFriendsContactAlias,
@@ -211,7 +215,7 @@ type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error';
 export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | 'profile' | 'relay-nodes';
 
 export function FriendsProfile({ load, create, recovery, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, ownInvites, onPrivacyClear, relayChoices, relayNodes, firstContact, firstDevice,
-  probeRelayNode, relayDenylist, copyRelayReport, relayInvitation, relayCandidates, details, pawLock, deviceRoster, linkDevice, history, directory, blocked, page, headingRef, onCreated, onOpenFriends,
+  probeRelayNode, relayDenylist, copyRelayReport, relayInvitation, relayCandidates, details, pawLock, deviceRoster, linkDevice, history, typing, directory, blocked, page, headingRef, onCreated, onOpenFriends,
   onOpenRelayNodes, onLeaveRelayNodes, railSearchHost, railDirectoryHost, notificationTarget, onNotificationHandled }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
@@ -559,6 +563,7 @@ export function FriendsProfile({ load, create, recovery, copy, copyContactCard, 
       <FriendsBlocked key={state.profileId} {...blocked}/>}
     {state.status === 'ready' && !waitForConversation && page === 'friends' && (history
       ? <FriendsConversations key={state.profileId} {...history} markRead={persistReadMark ? markRead : undefined}
+        typing={typing ?? history.typing}
         acceptedPeer={acceptedPeer}
         notificationTarget={notificationTarget} onNotificationHandled={onNotificationHandled}
         openRelayNodes={relayNodes ? onOpenRelayNodes : undefined}

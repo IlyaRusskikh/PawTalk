@@ -288,6 +288,13 @@ interface HostCheckResult {
 }
 interface Window {
   desktop?: {
+    friendsTypingAvailable?: boolean;
+    openFriendsTypingWindow?(scope: { peerId: string; token: string }): Promise<string | null>;
+    requestFriendsTypingWindow?(sessionId: string, nonempty: boolean): Promise<boolean>;
+    publishFriendsTypingWindow?(sessionId: string): Promise<boolean>;
+    closeFriendsTypingWindow?(sessionId: string): Promise<boolean>;
+    onFriendsTypingWindowEvent?(callback: (event: { sessionId: string;
+      type: 'connected' | 'typing' | 'closed'; expiresAtMs?: number }) => void): () => void;
     membership?(action:string,input?:Record<string,unknown>):Promise<{value?:unknown;error?:{code:string;recoveryProfiles?:string[];retryAfter?:number}}>;
     getFriendsIdentity?(): Promise<PublicFriendsIdentity | null>;
     friendsIdentityRecovery?(...request: FriendsIdentityRecoveryRequest): Promise<FriendsIdentityRecoveryResult>;

@@ -1,4 +1,6 @@
 const { contextBridge, ipcRenderer } = require('electron');
+// The native live lane is not yet qualified on the installed Client/Relay.
+const friendsTypingAvailable = false;
 async function invokeHost(channel, ...args) {
   const result = await ipcRenderer.invoke(channel, ...args);
   if (result.error) throw new Error(result.error);
@@ -10,6 +12,14 @@ function listen(channel, callback) {
   return () => ipcRenderer.removeListener(channel, listener);
 }
 contextBridge.exposeInMainWorld('desktop', {
+  friendsTypingAvailable,
+  ...(friendsTypingAvailable && {
+    openFriendsTypingWindow: scope => ipcRenderer.invoke('friends-typing-window-open', scope),
+    requestFriendsTypingWindow: (sessionId, nonempty) => ipcRenderer.invoke('friends-typing-window-request', sessionId, nonempty),
+    publishFriendsTypingWindow: sessionId => ipcRenderer.invoke('friends-typing-window-publish', sessionId),
+    closeFriendsTypingWindow: sessionId => ipcRenderer.invoke('friends-typing-window-close', sessionId),
+    onFriendsTypingWindowEvent: callback => listen('friends-typing-window-event', callback),
+  }),
   membership: (action,input) => ipcRenderer.invoke('membership',action,input),
   getFriendsIdentity: () => ipcRenderer.invoke('friends-identity-get'),
   friendsIdentityRecovery: (...input) => ipcRenderer.invoke('friends-identity-recovery', ...input),

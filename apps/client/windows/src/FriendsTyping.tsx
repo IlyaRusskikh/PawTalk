@@ -16,6 +16,7 @@ type Event = { session: Session } & (
 export type FriendsTypingAccess = {
   enabled?: boolean;
   subscribe(scope: { peerId: string; token: string }, signal: AbortSignal, observe: (event: Event) => void): void;
+  request?(scope: { peerId: string; token: string }, signal: AbortSignal, nonempty: boolean): void;
 };
 
 export function useFriendsTyping(access: FriendsTypingAccess | undefined, peerId: string | undefined, token: string | undefined,
@@ -34,6 +35,7 @@ export function useFriendsTyping(access: FriendsTypingAccess | undefined, peerId
     let sendTimer: ReturnType<typeof setTimeout> | undefined;
     let receiveTimer: ReturnType<typeof setTimeout> | undefined;
     let lastSent = -Infinity;
+    let lastRequest = -Infinity;
     let expiresAt = 0;
     let busy = false;
     const foreground = () => !permanentlyCleared && !document.hidden && document.hasFocus();
@@ -92,9 +94,18 @@ export function useFriendsTyping(access: FriendsTypingAccess | undefined, peerId
     localInput.current = nonempty => {
       const target = connection;
       if (!nonempty) {
+        if (subscription && access.request) {
+          try { access.request({ peerId: identity.peerId, token: identity.token }, subscription.signal, false); }
+          catch { /* Optional typing is not a message. */ }
+        }
         clearTimeout(sendTimer);
         sendTimer = undefined;
         return;
+      }
+      if (subscription && access.request && foreground() && performance.now() - lastRequest >= publishIntervalMs) {
+        lastRequest = performance.now();
+        try { access.request({ peerId: identity.peerId, token: identity.token }, subscription.signal, true); }
+        catch { /* Optional typing is not a message. */ }
       }
       if (!target || !foreground() || sendTimer !== undefined || busy) return;
       sendTimer = setTimeout(async () => {
