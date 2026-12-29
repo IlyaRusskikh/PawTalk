@@ -71,6 +71,9 @@ class OperatorPlanTest(unittest.TestCase):
                                  'maxReservedBytes': '8192', 'maxTTLms': '60000'}
         self.assertNotEqual(operator_plan_digest(selected, LIMITS), old_digest)
         self.assertEqual(validate_operator_plan(selected, LIMITS)['preaccept'], selected['preaccept'])
+        combined = copy.deepcopy(selected)
+        combined['typing'] = {'typingEnabled': '1', 'maxWaiters': '2', 'maxConnections': '3'}
+        self.assertEqual(validate_operator_plan(combined, LIMITS)['preaccept'], selected['preaccept'])
         protected = make_policy(CONTEXT, LIMITS, '1', ZERO_DIGEST, '6' * 64,
                                 KEY, operator_plan=selected)
         verify_policy(protected, KEY)
