@@ -113,7 +113,7 @@ function createNativeFriendsRequestActions({ identity, devices, rosters, members
         if (JSON.stringify(candidate) !== encodedLocator || at === null ||
             !await store.transaction(tx => sameStoredLocator(tx, at)) || !current()) return null;
         return work(current);
-      }) : (_locator, work) => withPeer(() => work());
+      }) : (_locator, work) => withPeer(current => work(current));
       transferred = true;
       return { mailbox, expiresAtMs, requireCurrent: live, withCurrent, release,
         localRosterHead: lease.rosterHead, ...(temporaryRoom && { route, signal: relaySignal }) };
@@ -126,6 +126,7 @@ function createNativeFriendsRequestActions({ identity, devices, rosters, members
     // The local accept holds both verified device rosters and the exact
     // authenticated return mailbox lease while staging the first selection.
     return createFriendsRequestActions({ api, policy, maximumRequests, requireSelectedConsentRoute,
+      deviceIdentity: devices,
       allowInitialReturnSelection: requireSelectedConsentRoute, now: clock,
       async lifecycleOrigin(storage, localDeviceId, localRoot, expectedRosterHead, nowMs) {
         const proof = await rosters.readStoredProof({ localProfileId: input.profileId, pinnedRoot: localRoot, nowMs });
@@ -145,6 +146,7 @@ function createNativeFriendsRequestActions({ identity, devices, rosters, members
     resolveRequest: input => actions(input).resolveRequest(input),
     submitResolution: input => actions(input).submitResolution(input),
     receiveResolution: input => actions(input).receiveResolution(input),
+    receivePreacceptEvent: input => actions(input).receivePreacceptEvent(input),
     listPendingResolutions: input => actions(input).listPendingResolutions(input),
     async listIncomingResolutions(input) {
       const local = await readLocal(input);

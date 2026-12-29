@@ -11,6 +11,7 @@ import pairs from '../electron/friends-pair-store.cjs';
 import relationship from '../electron/friends-relationship-proof.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 import deviceIdentity from '../electron/friends-device-identity.cjs';
+import stockReceive from '../electron/friends-preaccept-stock-receive.cjs';
 
 const { commitPreacceptEventAndReceipt, readPreacceptDeadlineFromTransaction, plaintextBytes } = receiver;
 const { verifyPreacceptReceipt } = receipts;
@@ -20,6 +21,7 @@ const { FriendsPairStore } = pairs;
 const { saveFriendsRelationshipRequestFromTransaction } = relationship;
 const { DMTransactionalState } = transactional;
 const { FriendsDeviceIdentity, friendsDeviceCredentialSlot, encodeFriendsDeviceCredential } = deviceIdentity;
+const { receiveExactPreacceptEvent } = stockReceive;
 const at = 1_800_000_000_000;
 const id = character => character.repeat(64);
 
@@ -177,6 +179,116 @@ test('stock device signer commits a verified receipt through the real protected 
     assert.equal(result.proof.outcome, 'shortened');
     assert.equal(loads, 1);
     assert.equal(await f.db.transaction(tx => tx.getState('fixture-signal', 'session')).then(bytes => bytes[0]), 1);
+  } finally { f.db.close(); }
+});
+
+test('pinned preaccept worker republishes exact protected receipt after a lost response before ACK', async () => {
+  const f = await fixture();
+  try {
+    const eventId = id('8');
+    const pending = { senderId: f.scope.peerProfileId, senderDeviceId: f.scope.peerDeviceId,
+      requestId: f.scope.requestId, eventId, expiresAtMs: at + 60_000 };
+    const event = f.makeEvent(f.shorten, eventId);
+    const submitted = [];
+    let opens = 0;
+    let acknowledgements = 0;
+    let loseResponse = true;
+    const handoff = async guard => {
+      let started = false;
+      await guard.withSend(() => { started = true; });
+      assert.equal(started, true);
+    };
+    const mailbox = { supportsPreacceptEvents: true,
+      async fetchOpaqueFriendEvent(input, guard) {
+        assert.deepEqual(input, { senderId: pending.senderId, envelopeId: eventId });
+        await handoff(guard);
+        return { ciphertext: Buffer.from([2, 7]), expiresAtMs: pending.expiresAtMs };
+      },
+      async submitOpaqueFriendReceipt(packet, guard) {
+        await handoff(guard);
+        submitted.push({ ...packet, ciphertext: Buffer.from(packet.ciphertext) });
+        if (loseResponse) { loseResponse = false; throw new Error('lost response'); }
+        return '1';
+      },
+      async ackOpaqueFriendEvent(input, guard) {
+        await handoff(guard);
+        assert.equal(input.envelopeId, eventId);
+        acknowledgements++;
+      },
+    };
+    const input = { mailbox, pending, storage: f.db, scope: f.scope,
+      localRoot: f.localRoot, senderRoot: f.senderRoot,
+      devices: { async usePreacceptReceiptSigner({ work }) { return work({ localDeviceKey: f.localDeviceKey,
+        signReceipt: frame => sign(null, frame, f.device.privateKey).toString('base64url') }); } },
+      requireCurrent: () => true, withCurrent: work => work(() => true),
+      now: () => at + 2, openAndSeal: async ({ tx, plaintext }) => {
+        opens++;
+        await tx.putState('fixture-signal', 'session', Buffer.from([opens]));
+        await plaintext(Buffer.from(event));
+        return Buffer.concat([Buffer.of(2), Buffer.alloc(2100, 7)]);
+      },
+    };
+    await assert.rejects(receiveExactPreacceptEvent(input), /lost response/);
+    assert.equal(acknowledgements, 0);
+    const retry = await receiveExactPreacceptEvent(input);
+    assert.equal(retry.status, 'already-committed');
+    assert.equal(retry.receiptPublished, true);
+    assert.equal(acknowledgements, 1);
+    assert.equal(opens, 1);
+    assert.deepEqual(submitted[0], submitted[1]);
+  } finally { f.db.close(); }
+});
+
+test('preaccept worker rejects a different request binding before any Relay handoff', async () => {
+  const f = await fixture();
+  try {
+    let calls = 0;
+    const result = await receiveExactPreacceptEvent({
+      mailbox: { supportsPreacceptEvents: true,
+        fetchOpaqueFriendEvent() { calls++; }, submitOpaqueFriendReceipt() { calls++; },
+        ackOpaqueFriendEvent() { calls++; } },
+      pending: { senderId: f.scope.peerProfileId, senderDeviceId: f.scope.peerDeviceId,
+        requestId: id('0'), eventId: id('8'), expiresAtMs: at + 60_000 },
+      storage: f.db, scope: f.scope,
+      devices: { usePreacceptReceiptSigner() { calls++; } },
+      requireCurrent: () => true, withCurrent: work => work(() => true),
+    });
+    assert.deepEqual(result, { status: 'unavailable' });
+    assert.equal(calls, 0);
+  } finally { f.db.close(); }
+});
+
+test('preaccept worker never publishes or ACKs a forged event after protected rollback', async () => {
+  const f = await fixture();
+  try {
+    const eventId = id('8');
+    const forged = f.makeEvent({ ...f.shorten, signature: Buffer.alloc(64, 1).toString('base64url') }, eventId);
+    let submit = 0;
+    let ack = 0;
+    const handoff = guard => guard.withSend(() => {});
+    const result = receiveExactPreacceptEvent({
+      mailbox: { supportsPreacceptEvents: true,
+        async fetchOpaqueFriendEvent(_input, guard) {
+          await handoff(guard);
+          return { ciphertext: Buffer.from([2, 8]), expiresAtMs: at + 60_000 };
+        },
+        submitOpaqueFriendReceipt() { submit++; }, ackOpaqueFriendEvent() { ack++; } },
+      pending: { senderId: f.scope.peerProfileId, senderDeviceId: f.scope.peerDeviceId,
+        requestId: f.scope.requestId, eventId, expiresAtMs: at + 60_000 },
+      storage: f.db, scope: f.scope, localRoot: f.localRoot, senderRoot: f.senderRoot,
+      devices: { usePreacceptReceiptSigner({ work }) { return work({ localDeviceKey: f.localDeviceKey,
+        signReceipt: frame => sign(null, frame, f.device.privateKey).toString('base64url') }); } },
+      requireCurrent: () => true, withCurrent: work => work(() => true), now: () => at + 2,
+      openAndSeal: async ({ tx, plaintext }) => {
+        await tx.putState('fixture-signal', 'session', Buffer.from([1]));
+        await plaintext(Buffer.from(forged));
+        return Buffer.from([2, 9]);
+      },
+    });
+    await assert.rejects(result, /Invalid preaccept deadline proof/);
+    assert.equal(submit, 0);
+    assert.equal(ack, 0);
+    assert.equal(await f.db.transaction(tx => tx.getState('fixture-signal', 'session')), null);
   } finally { f.db.close(); }
 });
 

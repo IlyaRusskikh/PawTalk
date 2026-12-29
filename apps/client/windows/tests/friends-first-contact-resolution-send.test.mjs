@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import test from 'node:test';
 import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
 import acceptedConsent from '../electron/friends-accepted-consent.cjs';
@@ -34,6 +34,16 @@ const api = {
   CiphertextMessageType: { Whisper: 2, PreKey: 3 },
   PublicKey: { deserialize: bytes => ({ serialize: () => Buffer.from(bytes) }) },
 };
+
+async function storeShortenedDeadline(f, expiresAtMs, observedAtMs = now) {
+  const { localProfileId, peerProfileId, requestId } = f.locator;
+  const key = createHash('sha256').update('pawtalk-friends-preaccept-receive-state-v1\x00')
+    .update('deadline').update('\x00').update(JSON.stringify([localProfileId, peerProfileId, requestId]))
+    .digest('hex');
+  await f.storage.transaction(tx => tx.putState('friends-preaccept-deadline-v1', key,
+    Buffer.from(JSON.stringify({ version: 1, requestDigest: f.locator.requestDigest, revision: 1,
+      expiresAtMs, observedAtMs }))));
+}
 
 function profile(deviceNumber) {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -162,6 +172,30 @@ test('outgoing acceptance retains the exact signed relationship evidence in the 
   }));
   assert.deepEqual(evidence.requests, [{ request: f.requestProof, acceptance: f.signed() }]);
   assert.deepEqual(f.counts(), { signCount: 1, encryptCount: 1 });
+});
+
+test('a received shorter deadline closes stock acceptance before signing', async t => {
+  const f = await fixture(t, { retainRequest: true });
+  await storeShortenedDeadline(f, now + 10_000);
+  const result = await stageFirstContactResolution({ ...f.args, kind: 'accept', now: () => now + 10_000 });
+  assert.equal(result.status, 'authority-expired');
+  assert.deepEqual(f.counts(), { signCount: 0, encryptCount: 0 });
+  assert.equal((await f.readPair()).pair.friendSinceMs, null);
+});
+
+test('a shorter deadline arriving after signature is rechecked in the protected acceptance writer', async t => {
+  const f = await fixture(t, { retainRequest: true });
+  const issue = f.args.issueResolution;
+  const result = await stageFirstContactResolution({ ...f.args, kind: 'accept',
+    async issueResolution(input) {
+      const signed = await issue(input);
+      await storeShortenedDeadline(f, now - 1);
+      return signed;
+    },
+  });
+  assert.equal(result.status, 'pending-admission-required');
+  assert.deepEqual(f.counts(), { signCount: 1, encryptCount: 0 });
+  assert.equal((await f.readPair()).pair.friendSinceMs, null);
 });
 
 test('accepts or declines through the exact addressed Signal session and reuses the sealed result after reopen', async t => {

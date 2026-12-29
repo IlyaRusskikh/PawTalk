@@ -6,6 +6,7 @@ const { listPendingFriendResolutions } = require('./friends-proof-outbox.cjs');
 const { readStagedFirstContactResolution, stageFirstContactResolution } = require('./friends-first-contact-resolution-send.cjs');
 const { createFirstContactResolutionTransport } = require('./friends-first-contact-resolution-transport.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
+const { receiveExactPreacceptEvent } = require('./friends-preaccept-stock-receive.cjs');
 
 const isId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -19,7 +20,8 @@ function scopedRequest(input) {
 // Main supplies a verified local device and a current reverse route lease. The
 // protected return record only selects that route. It cannot authorize use.
 function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, acquireRoute, policy, maximumRequests,
-  requireSelectedConsentRoute = false, allowInitialReturnSelection = false, now = Date.now, lifecycleOrigin }) {
+  requireSelectedConsentRoute = false, allowInitialReturnSelection = false, now = Date.now, lifecycleOrigin,
+  deviceIdentity }) {
   if (!api || ![getLocalIdentity, issueResolution, acquireRoute, now].every(callback => typeof callback === 'function')) {
     throw new TypeError('Invalid Friends request action provider');
   }
@@ -130,6 +132,37 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
       createFirstContactResolutionTransport(context).receive({ peerProfileId, requestId, signal }));
   }
 
+  // Internal stock entry point. The caller must pass a page item returned by
+  // this same pinned mailbox; the protected receiver verifies the exact
+  // request, device, Signal event and local relationship before any ACK.
+  async function receivePreacceptEvent(input) {
+    if (!deviceIdentity || !input?.pending) return { status: 'unavailable' };
+    const outcome = await run(input, 'send', ({ locator, local, localRoot, mailbox, storage, withCurrent,
+      requireCurrent, signal }) => {
+      if (!mailbox.supportsPreacceptEvents || typeof api.PublicKey?.deserialize !== 'function') {
+        return { status: 'unavailable' };
+      }
+      const raw = Buffer.from(locator.peerSignalPublicKey, 'base64url');
+      let publicKey;
+      try { publicKey = api.PublicKey.deserialize(raw); }
+      catch { return { status: 'unavailable' }; }
+      try { if (!Buffer.from(publicKey.serialize()).equals(raw)) return { status: 'unavailable' }; }
+      catch { return { status: 'unavailable' }; }
+      const route = locator.temporaryRoom ?? locator.route;
+      const scope = { localProfileId: local.profileId, localDeviceId: local.deviceId,
+        peerProfileId: locator.peerProfileId, peerDeviceId: locator.peerDeviceId,
+        relayId: route.relayId, generationId: route.generationId, requestId: locator.requestId };
+      return receiveExactPreacceptEvent({ mailbox, pending: input.pending, storage, scope,
+        devices: deviceIdentity, api, local, peer: { profileId: locator.peerProfileId,
+          deviceId: locator.peerDeviceId, publicKey }, localRoot, senderRoot: locator.peerRoot,
+        policy, maximumRequests, signal, now,
+        withCurrent: work => withCurrent(locator, work),
+        requireCurrent: () => requireCurrent(locator),
+      });
+    });
+    return outcome ?? { status: 'unavailable' };
+  }
+
   async function listPendingResolutions({ store, profileId, signal, requireCurrent, cursor }) {
     const identity = await getLocalIdentity(profileId, signal);
     if (signal.aborted || !requireCurrent() || identity?.local?.profileId !== profileId ||
@@ -140,7 +173,8 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
       nowMs: now(), cursor, includeCrossed: requireSelectedConsentRoute });
   }
 
-  return Object.freeze({ resolveRequest, submitResolution, receiveResolution, listPendingResolutions });
+  return Object.freeze({ resolveRequest, submitResolution, receiveResolution,
+    receivePreacceptEvent, listPendingResolutions });
 }
 
 module.exports = { createFriendsRequestActions };

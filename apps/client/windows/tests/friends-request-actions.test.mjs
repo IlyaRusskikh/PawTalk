@@ -54,6 +54,13 @@ test('request actions reject stale scope and local sibling without contacting a 
   assert.equal(f.acquireRoute.mock.callCount(), 0);
 });
 
+test('preaccept stock entry remains closed without its qualified device signer', async t => {
+  const f = await fixture(t);
+  assert.deepEqual(await f.actions.receivePreacceptEvent({ ...f.input, pending: {} }),
+    { status: 'unavailable' });
+  assert.equal(f.acquireRoute.mock.callCount(), 0);
+});
+
 test('even an exact protected return locator cannot authorize an unauthenticated mailbox', async t => {
   const withCurrent = t.mock.fn(() => assert.fail('invalid mailbox tried to use a write lease'));
   const f = await fixture(t, { acquireRoute: locator => ({

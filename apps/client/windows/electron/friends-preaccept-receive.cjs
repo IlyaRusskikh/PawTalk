@@ -74,6 +74,15 @@ function readReceived(raw, scope, eventId) {
   return { ...record, packet: { ...packet, ciphertext } };
 }
 
+async function readCommittedPreacceptReceiptFromTransaction(tx, scope, eventId) {
+  if (!tx || typeof tx.getState !== 'function') throw new Error('Invalid protected preaccept receipt reader');
+  const record = readReceived(await tx.getState(receivedNamespace, receiveKey(scope, eventId)), scope, eventId);
+  if (!record) return null;
+  const index = readIndex(await tx.getState(receivedIndexNamespace, receivedIndexKey(scope)));
+  if (!index.includes(eventId)) throw new Error('Incomplete protected preaccept receive index');
+  return record.packet;
+}
+
 function readIndex(raw) {
   if (raw === null) return [];
   const record = readCanonical(raw, ['version', 'events'], 640);
@@ -307,4 +316,5 @@ async function commitPreacceptEventAndReceipt({ storage, scope, eventId, expires
 }
 
 module.exports = { createPreacceptSignalReceiver, commitPreacceptEventAndReceipt,
-  readPreacceptDeadlineFromTransaction, plaintextBytes, maxCiphertextBytes };
+  readPreacceptDeadlineFromTransaction, readCommittedPreacceptReceiptFromTransaction,
+  plaintextBytes, maxCiphertextBytes };

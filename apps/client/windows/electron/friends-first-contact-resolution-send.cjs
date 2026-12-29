@@ -9,6 +9,7 @@ const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { markFriendResolutionRelayAccepted, readOutgoingFriendPacketFromTransaction, stageCrossedFriendResolution, stageOutgoingFriendProof } =
   require('./friends-proof-outbox.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
+const { readPreacceptDeadlineFromTransaction } = require('./friends-preaccept-receive.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -46,7 +47,7 @@ async function stageFirstContactResolution({ storage, api, local, localRoot, pee
   const locator = await loadFirstContactReturn({ storage, ...slot, nowMs: started });
   if (!locator) return { status: 'route-unavailable' };
   const currentSlot = locatorScope(receiver, peerProfileId, requestId, locator.temporaryRoom);
-  const deadline = Math.min(locator.expiresAtMs, authorityExpiresAtMs);
+  let deadline = Math.min(locator.expiresAtMs, authorityExpiresAtMs);
   let observedAt = started;
   function readTime() {
     const at = now();
@@ -61,17 +62,41 @@ async function stageFirstContactResolution({ storage, api, local, localRoot, pee
   if (!live()) return { status: 'authority-expired' };
 
   const pairs = new FriendsPairStore({ storage, localProfileId: receiver.profileId });
-  const { snapshot, automatic } = await storage.transaction(async tx => {
+  const { snapshot, automatic, shortenedDeadline } = await storage.transaction(async tx => {
     const snapshot = await pairs.readPairFromTransaction(tx, receiver.profileId, peerProfileId);
     const automatic = crossed && await readCrossedConsent(tx, { pair: snapshot?.pair, locator, nowMs: readTime() });
-    return { snapshot, automatic };
+    const row = !crossed && snapshot?.pair.requests.find(item => item.requestId === requestId &&
+      item.requestDigest === locator.requestDigest && item.senderProfileId === peerProfileId &&
+      item.recipientProfileId === receiver.profileId);
+    const route = locator.temporaryRoom ?? locator.route;
+    const shortenedDeadline = row && await readPreacceptDeadlineFromTransaction(tx, {
+      localProfileId: receiver.profileId, localDeviceId: receiver.deviceId, peerProfileId,
+      peerDeviceId: locator.peerDeviceId, relayId: route.relayId,
+      generationId: route.generationId, requestId,
+    }, row);
+    return { snapshot, automatic, shortenedDeadline };
   });
+  if (shortenedDeadline) deadline = Math.min(deadline, shortenedDeadline.expiresAtMs);
   if (crossed ? !automatic : snapshot?.pair.revision !== expectedPairRevision) return { status: 'storage-conflict' };
   const request = snapshot.pair.requests.find(row => row.requestId === requestId && row.requestDigest === locator.requestDigest &&
     row.senderProfileId === peerProfileId && row.recipientProfileId === receiver.profileId &&
     row.status === (crossed ? 'accepted' : 'pending') &&
     row.expiresAtMs > observedAt);
   if (snapshot.peerRoot !== locator.peerRoot || snapshot.pair.blocked || !request) return { status: 'request-unavailable' };
+
+  async function readPendingDeadline(tx, pending) {
+    if (pending?.requestId !== requestId || pending.requestDigest !== locator.requestDigest ||
+        pending.senderProfileId !== peerProfileId || pending.recipientProfileId !== receiver.profileId ||
+        !await authorizePending(pending, tx)) return null;
+    const route = locator.temporaryRoom ?? locator.route;
+    const observed = await readPreacceptDeadlineFromTransaction(tx, {
+      localProfileId: receiver.profileId, localDeviceId: receiver.deviceId, peerProfileId,
+      peerDeviceId: locator.peerDeviceId, relayId: route.relayId,
+      generationId: route.generationId, requestId,
+    }, pending);
+    const until = Math.min(pending.expiresAtMs, observed?.expiresAtMs ?? pending.expiresAtMs);
+    return readTime() < until ? until : null;
+  }
 
   if (!live()) return { status: 'authority-expired' };
   const signed = await issueResolution({ expectedProfileId: receiver.profileId, request, kind, issuedAtMs: observedAt });
@@ -112,6 +137,7 @@ async function stageFirstContactResolution({ storage, api, local, localRoot, pee
   return stageOutgoingFriendProof({ storage, ...packet, expectedPairRevision, authorityExpiresAtMs: deadline, now: readTime,
     directConsentRoute, requireSelectedConsentRoute, allowInitialReturnSelection, localDeviceId: receiver.deviceId, temporaryRoom: locator.temporaryRoom,
     input: { ...packet.scope, localRoot, proof, policy, maximumRequests, authorizePending }, requireCurrent: live,
+    ...(kind === 'accept' && { readPendingDeadline }),
     sealPacket, recordLifecycleOrigin });
 }
 
