@@ -53,6 +53,8 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
     const presenceProgress = new Map();
     const relationshipProgress = new Map();
     const sharedUnpinProgress = new Map();
+    const freshnessEpoch = new Map();
+    const bumpFreshness = key => freshnessEpoch.set(key, (freshnessEpoch.get(key) ?? 0) + 1);
 
     async function closeWorker() {
       const previous = active;
@@ -187,7 +189,20 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
           }
           worker = await openWorker({ identity, devices, rosters, api, storage, clock,
             packetTTL: policy.packetTTL, preKeyTTL: policy.preKeyTTL, signal,
-            ...(policy.interactiveAuthor && { interactiveAuthor: policy.interactiveAuthor }),
+            ...(policy.interactiveAuthor && { interactiveAuthor: {
+              limits: policy.interactiveAuthor.limits,
+              authorizeEpisode: (tx, scope) => policy.interactiveAuthor.forStorage(storage).authorizeEpisode(tx, scope),
+              requestFreshness: policy.interactiveAuthor.requestFreshness,
+              // This lifetime belongs to the profile/route supervisor, not to
+              // one mailbox worker or packet attempt. Any room/choice change
+              // invalidates its mutation epoch before another challenge.
+              requestSignal: signal,
+              requestCurrent: (() => {
+                const epoch = freshnessEpoch.get(candidate.key) ?? 0;
+                return () => live() && !lifecycle.dirty && freshnessEpoch.get(candidate.key) === epoch &&
+                  clock() < roster.expiresAtMs && clock() < candidate.admission.expiresAtMs;
+              })(),
+            } }),
             selection: { profileId, deviceId: localDeviceId, peerDeviceId,
               requireCurrent: () => current() && approval.requireCurrent(),
               withCurrent: approved.withCurrent, temporary: { relayId, generationId, acquireCapability: capability,
@@ -252,6 +267,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
 
     lifecycle.retire = peerDeviceId => {
       const key = keyFor({ profileId, localDeviceId, peerDeviceId });
+      bumpFreshness(key);
       statuses.delete(key);
       presenceProgress.delete(key);
       relationshipProgress.delete(key);
@@ -263,6 +279,10 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
         lifecycle.dirty = false;
         const candidates = await sweep();
         if (!live()) break;
+        for (const candidate of candidates) {
+          const previous = statuses.get(candidate.key);
+          if (previous && !matches(previous, candidate)) bumpFreshness(candidate.key);
+        }
         const visible = new Set(candidates.map(candidate => candidate.key));
         for (const key of statuses.keys()) if (!visible.has(key)) statuses.delete(key);
         for (const key of presenceProgress.keys()) if (!visible.has(key)) presenceProgress.delete(key);

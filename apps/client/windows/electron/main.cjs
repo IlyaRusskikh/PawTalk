@@ -732,7 +732,13 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     captureForeground, identity, credentials, presencePolicy: presence?.profilePolicy });
   if (nativeSignal?.ownDeviceSync) ownDeviceRelay = createFriendsOwnDeviceRelayRuntime({
     withAccess: work => history.withOwnDeviceRelayAccess(profileId => relayDevice.get(profileId), work),
-    identity, devices: relayDevice, rosters: rosterReader, api: nativeSignal.api, policy: nativeSignal.ownDeviceSync, presence, mayRun: mayRead,
+    identity, devices: relayDevice, rosters: rosterReader, api: nativeSignal.api,
+    policy: { ...nativeSignal.ownDeviceSync,
+      ...(nativeInteractive && direct?.lifecycleFreshness && { interactiveAuthor: {
+        limits: nativeInteractive.limits.journal,
+        forStorage: storage => direct.lifecycleFreshness.forStorage(storage),
+        requestFreshness: input => direct.lifecycleFreshness.request(input),
+      } }) }, presence, mayRun: mayRead,
     temporaryOwnDevice: { membership: membershipClient, onRelationshipClosed: history.ownRelationshipClosed } });
   if (ownDeviceRelay) stage.onAbort(() => ownDeviceRelay.stop());
   if (nativeSignal?.ownDeviceSync) registerTemporaryFriendsOwnDeviceSyncIPC({

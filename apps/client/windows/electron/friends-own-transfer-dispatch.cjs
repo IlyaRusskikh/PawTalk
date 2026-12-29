@@ -10,6 +10,39 @@ const { listOwnInteractiveAuthorJobsFromTransaction } =
   require('./friends-own-interactive-author-jobs.cjs');
 const { createOwnInteractiveAuthorImporter } = require('./friends-own-interactive-author-import.cjs');
 
+const completionNamespace = 'own-interactive-completion';
+const completionKey = (approval, peerId, episodeId, transferId, eventId) => createHash('sha256')
+  .update(JSON.stringify(['pawtalk-own-interactive-completion-marker-v1', approval.profileId,
+    approval.deviceId, approval.peerDeviceId, approval.category, approval.consentDigest,
+    approval.rosterHead, approval.relayId, approval.generationId, peerId, episodeId, transferId, eventId]))
+  .digest('hex');
+
+async function readCompletion(tx, approval, peerId, episodeId, transferId, eventId) {
+  const raw = await tx.getState(completionNamespace, completionKey(approval, peerId, episodeId, transferId, eventId));
+  if (raw === null) return null;
+  try {
+    if (!Buffer.isBuffer(raw) || !raw.length || raw.length > 256) throw new Error('Invalid interactive completion marker');
+    const saved = JSON.parse(raw.toString('utf8'));
+    if (JSON.stringify(saved) !== raw.toString('utf8') ||
+        JSON.stringify(Object.keys(saved)) !== JSON.stringify(['version', 'snapshotDigest']) ||
+        saved.version !== 1 || !/^[a-f0-9]{64}$/.test(saved.snapshotDigest)) throw new Error('Invalid interactive completion marker');
+    return saved.snapshotDigest;
+  } finally { raw.fill(0); }
+}
+
+async function writeCompletion(tx, approval, peerId, episodeId, transferId, eventId, snapshotDigest) {
+  const prior = await readCompletion(tx, approval, peerId, episodeId, transferId, eventId);
+  if (prior !== null) {
+    if (prior !== snapshotDigest) throw new Error('Conflicting interactive completion marker');
+    return 'duplicate';
+  }
+  const bytes = Buffer.from(JSON.stringify({ version: 1, snapshotDigest }));
+  try { await tx.insertState(completionNamespace,
+    completionKey(approval, peerId, episodeId, transferId, eventId), bytes); }
+  finally { bytes.fill(0); }
+  return 'applied';
+}
+
 function exactJob(jobs, wanted) {
   return jobs.find(item => item.operationId === wanted.operationId && item.role === wanted.role &&
     item.peerId === wanted.peerId && item.episodeId === wanted.episodeId &&
@@ -21,21 +54,27 @@ const operationFor = (job, transferId, kind, revision) => createHash('sha256')
   .digest('hex').slice(0, 32);
 
 async function dispatchInteractive({ api, storage, sender, recipient, choice, openTransport,
-  requireCurrent, signal, progress, packetTTL, clock, authorizeEpisode, limits, approval }) {
+  requireCurrent, requestCurrent, requestSignal, signal, progress, packetTTL, clock, authorizeEpisode, requestFreshness, limits, approval }) {
   // The protected author job exists only on the exact original author device.
   // An offer advertises one event ID; the recipient never guesses an author
   // from a sibling's retelling or a locally reconstructed journal.
-  if (typeof authorizeEpisode !== 'function' || !limits || !Number.isSafeInteger(packetTTL) || packetTTL <= 0) return;
+  if (typeof authorizeEpisode !== 'function' || typeof requestCurrent !== 'function' || !limits ||
+      !(requestSignal instanceof AbortSignal) || !Number.isSafeInteger(packetTTL) || packetTTL <= 0) return;
   const context = sender.context;
   const current = () => !signal.aborted && requireCurrent() === true &&
     readOwnDeviceSyncAuthority(sender)?.current() && readOwnDeviceSyncAuthority(recipient)?.current();
   const route = { relayId: context.temporaryRoom.relayId, generationId: context.temporaryRoom.generationId };
-  const fenceFor = (role, transferId, held) => async tx => {
-    const fence = await authorizeEpisode(tx, { profileId: context.profileId, peerId: progress.peerId,
+  const freshnessScope = (role, transferId) => ({ profileId: context.profileId, peerId: progress.peerId,
       episodeId: progress.episodeId, category: choice.category, operationId: transferId,
       senderDeviceId: role === 'sender' ? context.senderDeviceId : context.recipientDeviceId,
       recipientDeviceId: role === 'sender' ? context.recipientDeviceId : context.senderDeviceId,
       route, nowMs: clock(), role });
+  const request = async (role, transferId) => {
+    if (typeof requestFreshness === 'function' && current() && requestCurrent()) await requestFreshness({ storage,
+      ...freshnessScope(role, transferId), signal: requestSignal, requireCurrent: requestCurrent });
+  };
+  const fenceFor = (role, transferId, held) => async tx => {
+    const fence = await authorizeEpisode(tx, freshnessScope(role, transferId));
     if (typeof fence !== 'function' || fence() !== true || !current()) return false;
     held.set(tx, fence);
     return true;
@@ -53,7 +92,10 @@ async function dispatchInteractive({ api, storage, sender, recipient, choice, op
       { profileId: context.profileId, deviceId: sender.deviceId, nowMs: clock() }));
     const pending = authored.filter(job => JSON.stringify(job.approval) === JSON.stringify(approval) &&
       job.peerId === sending.peerId && job.episodeId === sending.episodeId && job.pairRevision === sending.pairRevision &&
-      job.friendSinceMs === sending.friendSinceMs && !completed.has(job.operationId));
+      job.friendSinceMs === sending.friendSinceMs && !completed.has(job.operationId))
+      .sort((left, right) => left.createdAtMs - right.createdAtMs ||
+        left.body.writerSequence - right.body.writerSequence ||
+        left.operationId.localeCompare(right.operationId));
     if (pending.length && current()) {
       progress.peerId = sending.peerId;
       progress.episodeId = sending.episodeId;
@@ -65,6 +107,9 @@ async function dispatchInteractive({ api, storage, sender, recipient, choice, op
           item.operationId === wanted.operationId && JSON.stringify(item) === JSON.stringify(wanted));
       };
       let selected = pending[0];
+      // The exact offer ID is learned before the recipient can request its
+      // nonce-bound lifecycle challenge. The offer contains no original E;
+      // every page capture, retry, import and Relay handoff requires a fence.
       const offer = createDMOwnDeviceSync({ api, storage, capability: sender, clock,
         offer: { requireCurrent: current, capture: async (tx, _deadline, revision) =>
           await authorizeJob(tx, selected) ? ownTransferOfferFromJob(sending, revision, selected.body.event.id) : null } });
@@ -75,17 +120,29 @@ async function dispatchInteractive({ api, storage, sender, recipient, choice, op
       if (matching) selected = matching;
       const offerFor = revision => ownTransferOfferFromJob(sending, revision, selected.body.event.id);
       let reuse = !!matching && offered.accepted && offered.expiresAtMs > clock();
-      if (reuse) {
+      if (matching && offered.accepted) {
         const prior = offerFor(offered.revision);
+        await request('sender', prior.transferId);
+        const snapshotDigest = createHash('sha256').update(JSON.stringify(selected)).digest('hex');
         const held = new WeakMap();
         const authorizeFresh = fenceFor('sender', prior.transferId, held);
-        const interactive = createDMOwnDeviceSync({ api, storage, capability: sender, clock,
-          interactive: { peerId: sending.peerId, episodeId: sending.episodeId, transferId: prior.transferId,
-            eventId: selected.body.event.id, requireCurrent: current,
-            authorizeInTransaction: async tx => await authorizeJob(tx, selected) && authorizeFresh(tx),
-            check: checkFor(held), capture: async tx => await authorizeJob(tx, selected) ? selected : null } });
-        const state = await interactive.readHistoryProgress();
-        if (state.status === 'progress' && state.complete) {
+        const receipt = createDMOwnDeviceSync({ api, storage, capability: recipient, clock,
+          interactiveCompletion: { peerId: sending.peerId, episodeId: sending.episodeId,
+            transferId: prior.transferId, eventId: selected.body.event.id, snapshotDigest,
+            requireCurrent: current, authorizeInTransaction: async tx => await authorizeJob(tx, selected) && authorizeFresh(tx),
+            check: checkFor(held), apply: tx => writeCompletion(tx, approval, sending.peerId,
+              sending.episodeId, prior.transferId, selected.body.event.id, snapshotDigest) } });
+        const receiptTransport = await openTransport(recipient);
+        if (receiptTransport && current()) {
+          const response = await receiptTransport.pending(null, { signal });
+          for (const reference of response.items) {
+            if (!current()) return;
+            await receipt.receive({ reference, transport: receiptTransport, signal });
+          }
+        }
+        const confirmed = await storage.transaction(tx => readCompletion(tx, approval, sending.peerId,
+          sending.episodeId, prior.transferId, selected.body.event.id));
+        if (confirmed === snapshotDigest) {
           completed.add(selected.operationId);
           const next = pending.find(item => item.operationId !== selected.operationId);
           if (next) { selected = next; reuse = false; }
@@ -110,8 +167,9 @@ async function dispatchInteractive({ api, storage, sender, recipient, choice, op
           settled.bodyDigest !== createHash('sha256').update(JSON.stringify(offerFor(revision))).digest('hex') ||
           settled.expiresAtMs <= clock()) return;
       const held = new WeakMap();
-      const authorizeFresh = fenceFor('sender', transferId, held);
       const transferId = offerFor(revision).transferId;
+      await request('sender', transferId);
+      const authorizeFresh = fenceFor('sender', transferId, held);
       const interactive = createDMOwnDeviceSync({ api, storage, capability: sender, clock,
         interactive: { peerId: sending.peerId, episodeId: sending.episodeId, transferId,
           eventId: selected.body.event.id, requireCurrent: current,
@@ -152,6 +210,7 @@ async function dispatchInteractive({ api, storage, sender, recipient, choice, op
       { storage, approval, peerId: receiving.peerId, nowMs: clock() }));
     if (!accepted || !current()) continue;
     const eventId = accepted.eventId;
+    await request('recipient', accepted.transferId);
     const held = new WeakMap();
     const authorizeFresh = fenceFor('recipient', accepted.transferId, held);
     const authorize = async tx => {
@@ -170,6 +229,45 @@ async function dispatchInteractive({ api, storage, sender, recipient, choice, op
   }
   progress.receiveTransport = transport;
   progress.receiveCursor = nextCursor !== cursor ? nextCursor : null;
+  const accepted = await storage.transaction(tx => readAcceptedOwnTransferOfferFromTransaction(tx,
+    { storage, approval, peerId: receiving.peerId, nowMs: clock(), allowExpiredCompletion: true }));
+  if (!accepted || !current()) return;
+  const eventId = accepted.eventId;
+  await request('recipient', accepted.transferId);
+  const source = createDMOwnDeviceSync({ api, storage, capability: recipient, clock,
+    interactive: { peerId: receiving.peerId, episodeId: receiving.episodeId,
+      transferId: accepted.transferId, eventId, requireCurrent: current,
+      authorizeInTransaction: async () => false, check: () => false,
+      apply: async () => { throw new Error('Completion source does not receive events'); } } });
+  const complete = await storage.transaction(tx => source.readCompletedInteractiveInTransaction(tx));
+  if (!complete) return;
+  const held = new WeakMap();
+  const authorizeFresh = fenceFor('recipient', accepted.transferId, held);
+  const authorize = async tx => {
+    const active = await readAcceptedOwnTransferOfferFromTransaction(tx,
+      { storage, approval, peerId: receiving.peerId, nowMs: clock(), allowExpiredCompletion: true });
+    return active?.transferId === accepted.transferId && active.eventId === eventId &&
+      (await source.readCompletedInteractiveInTransaction(tx))?.snapshotDigest === complete.snapshotDigest &&
+      await authorizeFresh(tx);
+  };
+  const completion = createDMOwnDeviceSync({ api, storage, capability: sender, clock,
+    interactiveCompletion: { ...complete, requireCurrent: current, authorizeInTransaction: authorize,
+      check: checkFor(held), capture: async tx =>
+        (await source.readCompletedInteractiveInTransaction(tx))?.snapshotDigest === complete.snapshotDigest
+          ? { snapshotDigest: complete.snapshotDigest } : null } });
+  const state = await completion.readCompletionProgress();
+  if (state.status !== 'progress') return;
+  const deadline = Math.min(accepted.job.expiresAtMs, context.expiresAtMs, recipient.context.expiresAtMs,
+    clock() + Math.min(packetTTL, 20_000));
+  if (deadline <= clock()) return;
+  if ((state.revision === 0 || state.accepted && state.expiresAtMs <= clock()) && state.revision < 24) {
+    await completion.stageCompletion({ operationId: operationFor(accepted.job, accepted.transferId,
+      'completion', state.revision + 1), expectedRevision: state.revision, expiresAtMs: deadline });
+  }
+  if (current()) {
+    const reverse = await openTransport(sender);
+    if (reverse && current()) await completion.sendPending({ transport: reverse, signal });
+  }
 }
 
 // Limited direct path: one explicitly reviewed dialogue or addressed JPEG per
@@ -197,8 +295,10 @@ async function dispatchFriendsOwnTransfer({ api, storage, sender, recipient, cho
   if (!current()) return;
   if (choice.category === 'poll' || choice.category === 'checklist') {
     return dispatchInteractive({ api, storage, sender, recipient, choice, openTransport, requireCurrent,
+      requestCurrent: interactiveAuthor?.requestCurrent, requestSignal: interactiveAuthor?.requestSignal,
       signal, progress, packetTTL, clock, approval,
-      authorizeEpisode: interactiveAuthor?.authorizeEpisode, limits: interactiveAuthor?.limits });
+      authorizeEpisode: interactiveAuthor?.authorizeEpisode,
+      requestFreshness: interactiveAuthor?.requestFreshness, limits: interactiveAuthor?.limits });
   }
   const jobs = () => storage.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,
     { storage, approval, nowMs: clock() }));
@@ -308,4 +408,6 @@ async function dispatchFriendsOwnTransfer({ api, storage, sender, recipient, cho
 }
 
 module.exports = { dispatchFriendsOwnTransfer, dispatchFriendsOwnTextTransfer: dispatchFriendsOwnTransfer,
-  ownTransferOperationId: operationFor };
+  ownTransferOperationId: operationFor,
+  readOwnInteractiveCompletionFromTransaction: readCompletion,
+  writeOwnInteractiveCompletionFromTransaction: writeCompletion };

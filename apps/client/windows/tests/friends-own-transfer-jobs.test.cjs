@@ -119,9 +119,16 @@ test('poll and checklist offers bind category, dialogue, episode and original ev
       { storage: recipientStorage, approval: scoped, offer: { ...offer, episodeId: id('e') },
         expiresAtMs: 9000, revision: 1, nowMs: 3000 })), null);
     assert.equal(await recipientStorage.transaction(tx => acceptOwnTransferOfferFromTransaction(tx,
-      { storage: recipientStorage, approval: scoped, offer, expiresAtMs: 9000, revision: 1, nowMs: 3000 })), 'applied');
+      { storage: recipientStorage, approval: scoped, offer, expiresAtMs: 5000, revision: 1, nowMs: 3000 })), 'applied');
     assert.equal((await recipientStorage.transaction(tx => readAcceptedOwnTransferOfferFromTransaction(tx,
       { storage: recipientStorage, approval: scoped, peerId, nowMs: 3000 }))).transferId, offer.transferId);
+    await assert.rejects(recipientStorage.transaction(tx => readAcceptedOwnTransferOfferFromTransaction(tx,
+      { storage: recipientStorage, approval: scoped, peerId, nowMs: 6000 })),
+    { code: 'DM_OWN_TRANSFER_JOB_INVALID' });
+    assert.equal((await recipientStorage.transaction(tx => readAcceptedOwnTransferOfferFromTransaction(tx,
+      { storage: recipientStorage, approval: scoped, peerId, nowMs: 6000,
+        allowExpiredCompletion: true }))).eventId, offer.eventId,
+    'a durable application completion can follow packet expiry while the category job remains current');
   }
 });
 

@@ -134,6 +134,8 @@ function createOwnInteractiveAuthorImporter({ storage, profileId, limits, requir
         messageId: scope.rootMessageId, direction: 'outgoing' });
     }
     if (current() !== true) throw invalid();
+    // Applied means durable authenticated admission. A causal predecessor may
+    // still be pending in the journal; this is not a display-ready assertion.
     return result.status === 'replayed' ? 'duplicate' : 'applied';
   }
 

@@ -210,8 +210,10 @@ async function acceptOwnTransferOfferFromTransaction(tx, { storage, approval: in
   return 'applied';
 }
 
-async function readAcceptedOwnTransferOfferFromTransaction(tx, { storage, approval: input, peerId, nowMs }) {
+async function readAcceptedOwnTransferOfferFromTransaction(tx, { storage, approval: input, peerId, nowMs,
+  allowExpiredCompletion = false }) {
   const approval = readApproval(input);
+  if (typeof allowExpiredCompletion !== 'boolean' || allowExpiredCompletion && !interactive(approval.category)) throw invalid();
   const jobs = await listCurrentOwnTransferJobsFromTransaction(tx, { storage, approval, nowMs });
   const job = jobs.find(item => item.role === 'recipient' && item.peerId === peerId);
   if (!job) return null;
@@ -223,7 +225,8 @@ async function readAcceptedOwnTransferOfferFromTransaction(tx, { storage, approv
     const offer = readOffer(saved?.offer);
     if (!exact(saved, ['version', 'jobId', 'offer', 'expiresAtMs', 'revision']) || saved.version !== 1 ||
         !time(saved.revision) || saved.revision > 24 ||
-        saved.jobId !== job.operationId || saved.expiresAtMs > job.expiresAtMs || saved.expiresAtMs <= nowMs ||
+        saved.jobId !== job.operationId || saved.expiresAtMs > job.expiresAtMs ||
+        (!allowExpiredCompletion && saved.expiresAtMs <= nowMs) ||
         offer.category !== approval.category || offer.peerId !== job.peerId || offer.episodeId !== job.episodeId ||
         (approval.category === 'thumbnail' && job.messageId && offer.messageId !== job.messageId) ||
         !raw.equals(Buffer.from(JSON.stringify({ version: 1, jobId: job.operationId, offer,

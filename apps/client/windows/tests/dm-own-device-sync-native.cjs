@@ -1135,13 +1135,72 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
         } });
     }
     console.log('PASS native signed relationship evidence is staged over the real pinned Relay, and blocked proof is withheld');
+    let pollRevokeProbe;
+    if (process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_COMPLETION === '1') {
+      assert.deepEqual(await action(writer, 'approve-poll'), { status: 'waiting' });
+      assert.deepEqual(await action(replica, 'approve-poll'), { status: 'approved' });
+      const pollWait = clock() + 38_000;
+      do {
+        phases = [];
+        for (const party of [writer, replica]) {
+          const selected = await readTemporaryOwnDeviceSelection(choiceScope(party));
+          phases.push([selected?.choice.status, selected?.choice.approval?.category,
+            selected && runtimes.get(party).status({ ...choiceScope(party), revision: selected.choice.revision,
+              temporaryRoom: selected.temporaryRoom })]);
+        }
+        if (phases.every(([choice, category, phase]) => choice === 'active' && category === 'poll' && phase === 'ready')) break;
+        await delay(100, undefined, { signal });
+      } while (requireCurrent() && clock() < pollWait);
+      assert.deepEqual(phases, [['active', 'poll', 'ready'], ['active', 'poll', 'ready']]);
+      const ackSender = await openSync(replica, 'sender', 'poll');
+      const ackReceiver = await openSync(writer, 'recipient', 'poll');
+      const completed = { peerId: id(), episodeId: id(), transferId: randomBytes(16).toString('hex'),
+        eventId: id(), snapshotDigest: id() };
+      const live = () => requireCurrent();
+      const outgoing = createDMOwnDeviceSync({ api, storage: replica.storage, capability: ackSender.capability, clock,
+        interactiveCompletion: { ...completed, requireCurrent: live, authorizeInTransaction: async () => true,
+          check: live, capture: async () => ({ snapshotDigest: completed.snapshotDigest }) } });
+      const incoming = createDMOwnDeviceSync({ api, storage: writer.storage, capability: ackReceiver.capability, clock,
+        interactiveCompletion: { ...completed, requireCurrent: live, authorizeInTransaction: async () => true,
+          check: live, apply: async tx => {
+            const raw = await tx.getState('test-own-interactive-ack', completed.transferId);
+            if (raw !== null) { raw.fill(0); return 'duplicate'; }
+            await tx.insertState('test-own-interactive-ack', completed.transferId, Buffer.from(completed.snapshotDigest));
+            return 'applied';
+          } } });
+      const ackDeadline = Math.min(clock() + 15_000, ackSender.capability.context.expiresAtMs);
+      assert.deepEqual(await outgoing.stageCompletion({ operationId: randomBytes(16).toString('hex'),
+        expectedRevision: 0, expiresAtMs: ackDeadline }), { status: 'staged', revision: 1 });
+      assert.deepEqual(await outgoing.sendPending({ transport: ackSender.mailbox, signal }),
+        { status: 'relay-accepted', revision: 1 });
+      const ackPacket = (await ackReceiver.mailbox.pending()).items;
+      assert.equal(ackPacket.length, 1);
+      const wrongEpisode = createDMOwnDeviceSync({ api, storage: writer.storage,
+        capability: ackReceiver.capability, clock, interactiveCompletion: { ...completed,
+          episodeId: id(), requireCurrent: live, authorizeInTransaction: async () => true,
+          check: live, apply: async () => { throw new Error('Foreign episode cannot apply'); } } });
+      assert.deepEqual(await wrongEpisode.receive({ reference: ackPacket[0], transport: ackReceiver.mailbox, signal }),
+        { status: 'retry' }, 'foreign episode rolls back the Signal decrypt and leaves the packet available');
+      assert.deepEqual(await incoming.receive({ reference: ackPacket[0], transport: ackReceiver.mailbox, signal }),
+        { status: 'applied', acknowledged: true });
+      assert.equal((await writer.storage.transaction(tx => tx.getState('test-own-interactive-ack',
+        completed.transferId))).toString(), completed.snapshotDigest);
+      assert.deepEqual(await incoming.receive({ reference: ackPacket[0], transport: ackReceiver.mailbox, signal }),
+        { status: 'duplicate', acknowledged: true });
+      console.log('PASS native reverse interactive completion packet over pinned HTTPS (transport-only synthetic freshness)');
+      ackSender.mailbox.close();
+      ackReceiver.mailbox.close();
+      pollRevokeProbe = await openSync(replica, 'recipient', 'poll');
+    }
     assert.deepEqual(await action(writer, 'revoke'), { status: 'closed' });
     assert.equal(readOwnDeviceSyncAuthority(friendSender.capability).current(), false);
-    await assert.rejects(friendReceiver.mailbox.pending(), { code: 'DM_RELAY_MAILBOX_DENIED' });
+    await assert.rejects((pollRevokeProbe ?? friendReceiver).mailbox.pending(), { code: 'DM_RELAY_MAILBOX_DENIED' });
     assert.deepEqual(decisions, [[writer.local.deviceId, 'approve'], [replica.local.deviceId, 'approve'],
       [writer.local.deviceId, 'approve-text-history'], [replica.local.deviceId, 'approve-text-history'],
       [writer.local.deviceId, 'approve-thumbnail'], [replica.local.deviceId, 'approve-thumbnail'],
       [writer.local.deviceId, 'approve-friendship'], [replica.local.deviceId, 'approve-friendship'],
+      ...(process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_COMPLETION === '1'
+        ? [[writer.local.deviceId, 'approve-poll'], [replica.local.deviceId, 'approve-poll']] : []),
       [writer.local.deviceId, 'revoke']]);
     console.log('PASS explicit protected preload revoke closes both local sender and real remote recipient');
   } finally {

@@ -41,7 +41,13 @@ function mailboxMatches(mailbox, local, route) {
 
 // This provider handles the Relay consent control plane. E2EE session keys
 // and authority to use an observed active route are separate concerns.
-function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trackRevocations = false, now = Date.now, openTLS }) {
+function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trackRevocations = false, now = Date.now, openTLS,
+  lifecycleArchive }) {
+  if (lifecycleArchive !== undefined &&
+      (typeof lifecycleArchive?.archiveLifecycleRosterChainFromTransaction !== 'function' ||
+        typeof lifecycleArchive.confirmLifecycleRosterArchiveFromTransaction !== 'function')) {
+    throw new TypeError('Invalid lifecycle roster archive');
+  }
   const checkpoints = new DMRosterCheckpointStore(credentials);
   const rosters = new DMRosterReader(checkpoints);
   const devices = new FriendsDeviceIdentity({ credentials, friendsIdentity });
@@ -285,17 +291,56 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
             if (!requireLocal() || !checkedAt || typeof verifyAnchor !== 'function' || roster?.root !== peer.peerRoot) return false;
             const signedDeviceId = alternate ? roster.record.devices.find(item => item.deviceId !== peerDeviceId)?.deviceId : peerDeviceId;
             const device = readSignedRosterDevice({ pinnedRoot: peer.peerRoot, proof: roster, deviceId: signedDeviceId, nowMs: checkedAt });
-            if (!device || (!alternate && device.deviceKey !== peerRoster.deviceKey) || device.rosterHead === peerRoster.rosterHead) return false;
+            if (!device || (!alternate && device.deviceKey !== peerRoster.deviceKey)) return false;
+            const episode = acceptedFriendsEpisode(peer.pair, localProfileId, peerProfileId);
+            const archiveScope = episode && { profileId: localProfileId, peerId: peerProfileId, episodeId: episode };
+            const currentPairAndAnchor = async tx => {
+              if (!requireLocal() || !pairCurrent(await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId)) ||
+                  !await verifyAnchor(tx) || !requireLocal()) return false;
+              const at = readTime();
+              return at !== null && at < device.expiresAtMs && requireLocal();
+            };
+            if (device.rosterHead === peerRoster.rosterHead) {
+              if (lifecycleArchive && archiveScope) await storage.transaction(async tx => {
+                if (!await currentPairAndAnchor(tx)) return false;
+                return lifecycleArchive.confirmLifecycleRosterArchiveFromTransaction(tx, {
+                  scope: archiveScope, currentRosterHead: device.rosterHead, requireCurrent: requireLocal });
+              });
+              return false;
+            }
             const result = await rosters.observeChain({ localProfileId, pinnedRoot: peer.peerRoot, proof: roster, chain, nowMs: checkedAt,
               ...(!alternate && { retainedDevice: { deviceId: peerDeviceId, deviceKey: peerRoster.deviceKey } }),
-              withCommit: persist => storage.transaction(async tx => {
-                if (!requireLocal() || !pairCurrent(await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId)) ||
-                    !await verifyAnchor(tx) || !requireLocal()) return false;
-                const beforePersist = readTime();
-                if (beforePersist === null || beforePersist >= device.expiresAtMs) return false;
-                return persist();
-              }),
+              withCommit: async persist => {
+                // The signed step is archived in SQLCipher before the external
+                // CredentialStore checkpoint moves. A crash or failed persist
+                // leaves an unconfirmed archive and therefore no freshness.
+                const archived = await storage.transaction(async tx => {
+                  if (!await currentPairAndAnchor(tx)) return null;
+                  const archiveAt = readTime();
+                  if (archiveAt === null || archiveAt >= device.expiresAtMs) return null;
+                  return lifecycleArchive && archiveScope
+                    ? lifecycleArchive.archiveLifecycleRosterChainFromTransaction(tx, {
+                      scope: archiveScope, proofs: [...chain, roster], retirementsByHead: {},
+                      nowMs: archiveAt, requireCurrent: requireLocal }) : 'legacy';
+                });
+                if (!['archived', 'unchanged', 'legacy'].includes(archived) || !requireLocal()) return false;
+                const prePersist = await storage.transaction(async tx => {
+                  if (!await currentPairAndAnchor(tx)) return false;
+                  const at = readTime();
+                  return at !== null && at < device.expiresAtMs && requireLocal();
+                });
+                return prePersist === true && requireLocal() ? persist() : false;
+              },
             });
+            if (lifecycleArchive && archiveScope && ['accepted', 'unchanged'].includes(result.decision) && requireLocal()) {
+              // Reconcile after either a fresh persist or a trusted unchanged
+              // observation, without reading the checkpoint inside its gate.
+              await storage.transaction(async tx => {
+                if (!await currentPairAndAnchor(tx)) return false;
+                return lifecycleArchive.confirmLifecycleRosterArchiveFromTransaction(tx, {
+                  scope: archiveScope, currentRosterHead: device.rosterHead, requireCurrent: requireLocal });
+              });
+            }
             return result.decision === 'accepted' && requireLocal();
           }));
         },

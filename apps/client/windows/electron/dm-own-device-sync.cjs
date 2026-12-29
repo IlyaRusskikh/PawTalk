@@ -115,6 +115,24 @@ function readOfferPacket(bytes, binding, envelopeId, expiresAtMs) {
   finally { canonical.fill(0); }
 }
 
+function completionPacket(binding, envelopeId, expiresAtMs, revision, scope) {
+  if (!isId(envelopeId) || !positive(expiresAtMs) || !positive(revision) || revision > maxOfferRevisions ||
+      !exact(scope, ['peerId', 'episodeId', 'transferId', 'eventId', 'snapshotDigest']) ||
+      ![scope.peerId, scope.episodeId, scope.eventId, scope.snapshotDigest].every(isId) ||
+      !isOperation(scope.transferId)) throw invalid();
+  return { version: 1, kind: 'own-interactive-author-completion', binding, envelopeId,
+    expiresAtMs, revision, ...scope };
+}
+
+function readCompletionPacket(bytes, binding, envelopeId, expiresAtMs, scope) {
+  if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > maxPacketBytes) throw invalid();
+  const parsed = JSON.parse(bytes.toString('utf8'));
+  const expected = completionPacket(binding, envelopeId, expiresAtMs, parsed?.revision, scope);
+  const canonical = Buffer.from(JSON.stringify(expected));
+  try { if (!bytes.equals(canonical)) throw invalid(); return expected; }
+  finally { canonical.fill(0); }
+}
+
 function packetBytes(encoded) {
   if (typeof encoded !== 'string' || !encoded.length || encoded.length > Math.ceil(maxPacketBytes / 3) * 4) throw invalid();
   const result = Buffer.from(encoded, 'base64');
@@ -142,15 +160,16 @@ function readSent(row, publisher, activity, history) {
   return row;
 }
 
-function readReceived(row, history, sharedPin, presence, relationship, sharedUnpin, offer, interactive) {
-  const field = offer ? 'offerDigest' : sharedUnpin ? 'unpinDigest' : relationship ? 'relationshipDigest' : presence ? 'presenceDigest'
+function readReceived(row, history, sharedPin, presence, relationship, sharedUnpin, offer, interactive, completion) {
+  const field = completion ? 'completionDigest' : offer ? 'offerDigest' : sharedUnpin ? 'unpinDigest' : relationship ? 'relationshipDigest' : presence ? 'presenceDigest'
     : sharedPin ? 'sharedPinDigest' : history ? 'historyDigest' : 'nickname';
   const reviewed = history && row && Object.hasOwn(row, 'reviewedRowCount');
   if (!exact(row, ['version', 'revision', 'binding', field, 'seen', ...(history ? ['pageCount', 'historyExpiresAtMs'] : []),
-    ...(reviewed ? ['reviewedRowCount'] : [])]) ||
-      row.version !== (offer ? 7 : sharedUnpin ? 6 : relationship ? 5 : presence ? 4 : sharedPin ? 3 : history ? 2 : 1) || !positive(row.revision) ||
+    ...(interactive ? ['importComplete'] : []), ...(reviewed ? ['reviewedRowCount'] : [])]) ||
+      row.version !== (completion ? 8 : offer ? 7 : sharedUnpin ? 6 : relationship ? 5 : presence ? 4 : sharedPin ? 3 : history ? 2 : 1) || !positive(row.revision) ||
       !isId(row.binding) || (sharedPin ? row.revision !== 1 || !isId(row.sharedPinDigest) :
-        history || presence || relationship || sharedUnpin || offer ? !isId(row[field]) : normalizeNickname(row.nickname) !== row.nickname) ||
+        history || presence || relationship || sharedUnpin || offer || completion ? !isId(row[field]) : normalizeNickname(row.nickname) !== row.nickname) ||
+      (interactive && typeof row.importComplete !== 'boolean') ||
       (history && (!positive(row.pageCount) || row.pageCount > (interactive ? maxInteractivePages : maxHistoryPages) || row.revision > row.pageCount ||
         !positive(row.historyExpiresAtMs) || (reviewed && (!positive(row.reviewedRowCount) || row.reviewedRowCount < row.pageCount)))) ||
       !Array.isArray(row.seen) || row.seen.length < 1 || row.seen.length > maxSeen) throw invalid();
@@ -213,18 +232,26 @@ async function writeState(tx, namespace, key, value, limit = maxStoredBytes) {
 // role, exact device, pinned route and scope revision. It must only start a
 // network request inside the provided synchronous handoff callback.
 function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, history, sharedPin, sharedUnpin, presenceChange,
-  relationship, preview, offer, interactive }) {
+  relationship, preview, offer, interactive, interactiveCompletion }) {
   const authority = readOwnDeviceSyncAuthority(capability);
   if (!authority || typeof storage?.transaction !== 'function' || typeof storage.delivery !== 'function' ||
       !Number.isInteger(api?.CiphertextMessageType?.Whisper) || typeof clock !== 'function' ||
-      [history, sharedPin, sharedUnpin, presenceChange, relationship, preview, offer, interactive].filter(value => value !== undefined).length > 1) throw invalid();
+      [history, sharedPin, sharedUnpin, presenceChange, relationship, preview, offer, interactive, interactiveCompletion].filter(value => value !== undefined).length > 1) throw invalid();
   const { context, role, deviceId } = capability;
   const { profileId, senderDeviceId, recipientDeviceId } = context;
   const temporary = temporaryOwnDeviceStateBinding(context, authority.consentBinding);
   if (context.temporaryRoom && !temporary) throw invalid();
   if (temporary && (sharedPin !== undefined || sharedUnpin !== undefined || presenceChange !== undefined)) throw invalid();
-  if (temporary && relationship === undefined && history === undefined && preview === undefined && offer === undefined && interactive === undefined &&
+  if (temporary && relationship === undefined && history === undefined && preview === undefined && offer === undefined && interactive === undefined && interactiveCompletion === undefined &&
       authority.nicknameCategoryApproved !== true) throw invalid();
+  if (interactiveCompletion !== undefined && (!temporary || !['poll', 'checklist'].includes(authority.category) ||
+      !exact(interactiveCompletion, ['peerId', 'episodeId', 'transferId', 'eventId', 'snapshotDigest',
+        'requireCurrent', 'authorizeInTransaction', 'check', role === 'sender' ? 'capture' : 'apply']) ||
+      ![interactiveCompletion.peerId, interactiveCompletion.episodeId, interactiveCompletion.eventId,
+        interactiveCompletion.snapshotDigest].every(isId) || !isOperation(interactiveCompletion.transferId) ||
+      interactiveCompletion.peerId === profileId ||
+      ['requireCurrent', 'authorizeInTransaction', 'check', role === 'sender' ? 'capture' : 'apply']
+        .some(field => typeof interactiveCompletion[field] !== 'function'))) throw invalid();
   if (interactive !== undefined && (!temporary || !['poll', 'checklist'].includes(authority.category) ||
       !exact(interactive, ['peerId', 'episodeId', 'transferId', 'eventId', 'requireCurrent',
         'authorizeInTransaction', 'check', role === 'sender' ? 'capture' : 'apply']) ||
@@ -320,6 +347,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     (!groupedArchive || history.permitsGalleryArchive(scope) === true);
   const local = { profileId, deviceId };
   const legacyBaseKey = unpin ? unpin.key : pin ? pin.key : [profileId, senderDeviceId, recipientDeviceId, ...(historyScope ? [historyScope.peerId, historyScope.transferId] : []),
+    ...(interactiveCompletion ? [interactiveCompletion.peerId, interactiveCompletion.episodeId,
+      interactiveCompletion.transferId, interactiveCompletion.eventId, 'completion'] : []),
     ...(historyScope?.episodeId ? [historyScope.episodeId] : []),
     ...(preview ? [preview.messageId, 'preview'] : []),
     ...(interactive ? [interactive.eventId, 'interactive'] : []),
@@ -327,26 +356,30 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     ...(groupedArchive ? ['gallery'] : []), ...(temporary ? [temporary] : [])].join('.');
   // The added episode/category terms can exceed the protected writer's 400-byte
   // state-key limit. Keep legacy keys stable and hash only new scoped transfers.
-  const baseKey = offer ? digest(signatureFrame('pawtalk-own-device-offer-state-v1', legacyBaseKey, authority.consentBinding)) : historyScope?.episodeId
+  const baseKey = interactiveCompletion ? digest(signatureFrame('pawtalk-own-interactive-completion-key-v1', legacyBaseKey))
+    : offer ? digest(signatureFrame('pawtalk-own-device-offer-state-v1', legacyBaseKey, authority.consentBinding)) : historyScope?.episodeId
     ? digest(signatureFrame('pawtalk-own-device-scoped-state-key-v1', legacyBaseKey)) : legacyBaseKey;
   const closureBinding = ({ peerProfileId, episodeId, action }) =>
     digest(signatureFrame('pawtalk-friends-own-relationship-closure-v1', contextDigest(context), peerProfileId, episodeId, action));
   const key = outboundClosure ? `${baseKey}.${closureBinding(outboundClosure)}`
     : relationshipScope?.peerId ? `${baseKey}.${relationshipScope.peerId}` : baseKey;
-  const outbox = interactive ? 'own-interactive-author-outbox' : offer ? 'own-device-offer-outbox' : outboundClosure ? 'own-device-closure-outbox' : relationshipScope ? 'own-device-relationship-outbox'
+  const outbox = interactiveCompletion ? 'own-interactive-ack-outbox' : interactive ? 'own-interactive-author-outbox' : offer ? 'own-device-offer-outbox' : outboundClosure ? 'own-device-closure-outbox' : relationshipScope ? 'own-device-relationship-outbox'
     : presence ? `own-presence-${presenceChange.kind}-outbox`
     : unpin ? 'own-device-unpin-outbox' : pin ? 'own-device-pin-outbox' : attachmentScope ? 'own-device-history-file-outbox' : historyScope ? 'own-device-history-outbox' : sent;
   const relationshipInbox = 'own-device-relationship-inbox';
-  const inbox = interactive ? 'own-interactive-author-inbox' : offer ? 'own-device-offer-inbox' : discoverRelationship ? 'own-device-relationship-seen' : relationshipScope ? relationshipInbox : presence ? `own-presence-${presenceChange.kind}-inbox`
+  const inbox = interactiveCompletion ? 'own-interactive-ack-inbox' : interactive ? 'own-interactive-author-inbox' : offer ? 'own-device-offer-inbox' : discoverRelationship ? 'own-device-relationship-seen' : relationshipScope ? relationshipInbox : presence ? `own-presence-${presenceChange.kind}-inbox`
     : unpin ? 'own-device-unpin-inbox' : pin ? 'own-device-pin-inbox' : attachmentScope ? 'own-device-history-file-inbox' : historyScope ? 'own-device-history-inbox' : received;
   const receivedRow = row => {
-    const saved = readReceived(row, historyScope, pin, presence, relationshipScope, unpin, offer, interactive);
+    const saved = readReceived(row, historyScope, pin, presence, relationshipScope, unpin, offer, interactive, interactiveCompletion);
     if (!matchesApprovedText(saved.historyDigest, saved.historyExpiresAtMs) ||
         saved.reviewedRowCount !== approvedText?.review?.rowCount) throw new ScopeLost();
     return saved;
   };
   const relationshipBinding = peerId => digest(signatureFrame('pawtalk-friends-own-relationship-v1', contextDigest(context), peerId));
-  const binding = interactive ? digest(signatureFrame('pawtalk-own-interactive-author-v1', contextDigest(context),
+  const binding = interactiveCompletion ? digest(signatureFrame('pawtalk-own-interactive-completion-v1', contextDigest(context),
+    authority.consentBinding, interactiveCompletion.peerId, interactiveCompletion.episodeId,
+    interactiveCompletion.transferId, interactiveCompletion.eventId, interactiveCompletion.snapshotDigest))
+    : interactive ? digest(signatureFrame('pawtalk-own-interactive-author-v1', contextDigest(context),
     authority.consentBinding, interactive.peerId, interactive.episodeId, interactive.transferId, interactive.eventId))
     : offer ? digest(signatureFrame('pawtalk-own-history-offer-v1', contextDigest(context), authority.consentBinding))
     : discoverRelationship ? digest(signatureFrame('pawtalk-friends-own-relationship-seen-v1', contextDigest(context)))
@@ -374,7 +407,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     if (onExpiry) observeExpiry(time, deadline, onExpiry);
     if (!positive(time) || time < last || time >= deadline || authority.current() !== true ||
         (historyScope && verifyHistory(historyScope) !== true) || (approvedText && time >= approvedText.review.expiresAtMs) ||
-        (offer && offer.requireCurrent() !== true) || (pin && !pin.current()) ||
+        (offer && offer.requireCurrent() !== true) ||
+        (interactiveCompletion && interactiveCompletion.requireCurrent() !== true) || (pin && !pin.current()) ||
         (relationshipScope && relationshipScope.requireCurrent() !== true) || (unpin && unpin.current() !== true)) throw new ScopeLost();
     if (publisher && presenceChange.requireCurrent() !== true) throw new ScopeLost();
     if (presence && !publisher) {
@@ -415,6 +449,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         if (!await permitsEstablishedOwnDeviceSync(tx, context, authority.publicKey, authority.consentBinding)) throw new ScopeLost();
         if (historyScope && transferScope.authorizeInTransaction &&
             await transferScope.authorizeInTransaction(tx, historyScope) !== true) throw new ScopeLost();
+        if (interactiveCompletion && await interactiveCompletion.authorizeInTransaction(tx) !== true) throw new ScopeLost();
         if (pin && !await pin.permits(tx, observedAt)) throw new ScopeLost();
         if (unpin && !await unpin.permits(tx, observedAt)) throw new ScopeLost();
         held = tx;
@@ -423,6 +458,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         current(deadline, onExpiry);
         if (unpin && !unpin.check(held)) throw new ScopeLost();
         if (interactive && interactive.check(held) !== true) throw new ScopeLost();
+        if (interactiveCompletion && interactiveCompletion.check(held) !== true) throw new ScopeLost();
       });
     });
   }
@@ -679,7 +715,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         if (!positive(revisionFloor + 1)) return unavailable;
         const snap = await prepare(tx, previous);
         if (snap === null) return unavailable;
-        const bodyDigest = presence || relationshipScope || unpin || offer ? digest(JSON.stringify(snap))
+        const bodyDigest = presence || relationshipScope || unpin || offer || interactiveCompletion ? digest(JSON.stringify(snap))
           : pin ? snap.eventId : historyScope ? snap.snapshotDigest : digest(snap);
         if (retrying) {
           return previous.revision === revisionFloor + 1 && previous.binding === binding && previous.expiresAtMs === expiresAtMs &&
@@ -697,7 +733,11 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
             referenceFor({ envelopeId, expiresAtMs }), { ...snap, sequence: revision })
           : presence ? (presenceRequest ? encodeOwnPresenceRequestEnvelope : encodeOwnPresenceConfirmation)(
           context, presencePolicy.authorization, referenceFor({ envelopeId, expiresAtMs }), snap)
-          : Buffer.from(JSON.stringify(offer ? offerPacket(binding, envelopeId, expiresAtMs, revision, snap)
+          : Buffer.from(JSON.stringify(interactiveCompletion ? completionPacket(binding, envelopeId, expiresAtMs,
+            revision, { peerId: interactiveCompletion.peerId, episodeId: interactiveCompletion.episodeId,
+              transferId: interactiveCompletion.transferId, eventId: interactiveCompletion.eventId,
+              snapshotDigest: interactiveCompletion.snapshotDigest })
+          : offer ? offerPacket(binding, envelopeId, expiresAtMs, revision, snap)
           : outboundClosure ? closureBody(envelopeId, expiresAtMs, revision, snap)
           : relationshipScope ? relationshipBody(envelopeId, expiresAtMs, revision, snap)
           : unpin ? unpin.encode(binding, envelopeId, expiresAtMs, snap)
@@ -755,6 +795,33 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
           { status: 'progress', revision: 0, accepted: true, bodyDigest: null, expiresAtMs: null };
       }) ?? unavailable;
     } catch (error) { if (error instanceof ScopeLost) return unavailable; throw error; }
+  }
+
+  async function stageCompletion({ operationId, expectedRevision, expiresAtMs } = {}) {
+    if (!interactiveCompletion || role !== 'sender') return unavailable;
+    return stage(operationId, expectedRevision, expiresAtMs, tx => interactiveCompletion.capture(tx, expiresAtMs));
+  }
+
+  async function readCompletionProgress() {
+    if (!interactiveCompletion || role !== 'sender') return unavailable;
+    try {
+      return await writer(storage, context.expiresAtMs, async tx => {
+        const row = await readState(tx, outbox, key, sentRow);
+        return row?.binding === binding ? { status: 'progress', revision: row.revision,
+          accepted: row.accepted, expiresAtMs: row.expiresAtMs } :
+          { status: 'progress', revision: 0, accepted: true, expiresAtMs: null };
+      }) ?? unavailable;
+    } catch (error) { if (error instanceof ScopeLost) return unavailable; throw error; }
+  }
+
+  async function readCompletedInteractiveInTransaction(tx) {
+    if (!interactive || role !== 'recipient') return null;
+    current();
+    const row = await readState(tx, inbox, key, receivedRow);
+    return row?.binding === binding && row.revision === row.pageCount && row.importComplete === true
+      ? Object.freeze({ peerId: interactive.peerId, episodeId: interactive.episodeId,
+        transferId: interactive.transferId, eventId: interactive.eventId,
+        snapshotDigest: row.historyDigest }) : null;
   }
 
   function relationshipBody(envelopeId, expiresAtMs, revision, evidence, proofBinding = binding) {
@@ -1029,7 +1096,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
           current(deadline, onExpiry);
           signal?.throwIfAborted();
           if (!open || !transportCurrent(transport, method) || (unpin && !unpin.check(tx)) ||
-              (interactive && interactive.check(tx) !== true)) throw new ScopeLost();
+              (interactive && interactive.check(tx) !== true) ||
+              (interactiveCompletion && interactiveCompletion.check(tx) !== true)) throw new ScopeLost();
           started = true;
           start();
           return true;
@@ -1087,6 +1155,10 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         }
         if (offer) {
           const currentBody = await offer.capture(tx, row.expiresAtMs, row.revision);
+          return currentBody !== null && digest(JSON.stringify(currentBody)) === row.bodyDigest;
+        }
+        if (interactiveCompletion) {
+          const currentBody = await interactiveCompletion.capture(tx, row.expiresAtMs);
           return currentBody !== null && digest(JSON.stringify(currentBody)) === row.bodyDigest;
         }
         if (relationshipScope) {
@@ -1174,6 +1246,22 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
               signal?.throwIfAborted();
               return { saved: item, status: changed ? outcome : 'duplicate' };
             }
+            if (interactiveCompletion) {
+              const scope = { peerId: interactiveCompletion.peerId, episodeId: interactiveCompletion.episodeId,
+                transferId: interactiveCompletion.transferId, eventId: interactiveCompletion.eventId,
+                snapshotDigest: interactiveCompletion.snapshotDigest };
+              const body = readCompletionPacket(plaintext, binding, envelopeId, expiresAtMs, scope);
+              const completionDigest = digest(JSON.stringify(scope));
+              if (previous && (previous.binding !== binding || previous.completionDigest !== completionDigest ||
+                  body.revision > previous.revision + 1)) throw invalid();
+              const changed = !previous || body.revision > previous.revision;
+              const outcome = changed ? await interactiveCompletion.apply(tx, body) : 'duplicate';
+              if (!['applied', 'duplicate'].includes(outcome)) throw invalid();
+              const item = { binding, envelopeId, expiresAtMs, digest: packetDigest };
+              await writeState(tx, inbox, key, { version: 8, revision: changed ? body.revision : previous.revision,
+                binding, completionDigest, seen: [...recent, item] });
+              return { saved: item, status: changed ? outcome : 'duplicate' };
+            }
             if (presence) {
               const status = publisher ? await handoff.apply(tx, plaintext, binding, envelopeId, expiresAtMs)
                 : activity ? (await activityState.stageReceivedFromTransaction(tx,
@@ -1208,6 +1296,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
             if (pinStatus === 'waiting-for-predecessor') throw invalid();
             const head = changed ? { version: pin ? 3 : historyScope ? 2 : 1, revision: body.revision, binding, [valueField]: bodyValue,
               ...(historyScope && { pageCount: body.pageCount, historyExpiresAtMs: body.expiresAtMs }),
+              ...(interactive && { importComplete: ['applied', 'duplicate'].includes(historyStatus) }),
               ...(approvedText && { reviewedRowCount: approvedText.review.rowCount }) }
               : { version: pin ? 3 : 1, revision: previous.revision, binding: previous.binding, [valueField]: previous[valueField] };
             await writeState(tx, inbox, key, { ...head, seen: [...recent, item] });
@@ -1272,7 +1361,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         }
         const row = await readState(tx, inbox, key, receivedRow);
         if (row && (row.binding !== binding || row.historyExpiresAtMs <= current())) return unavailable;
-        return { status: 'progress', stagedThrough: row?.revision ?? 0, complete: !!row && row.revision === row.pageCount };
+        return { status: 'progress', stagedThrough: row?.revision ?? 0,
+          complete: !!row && row.revision === row.pageCount && (!interactive || row.importComplete) };
       }) ?? unavailable;
     } catch (error) {
       if (error instanceof ScopeLost) return unavailable;
@@ -1305,8 +1395,10 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   if (outboundClosure) return Object.freeze({ planClosure, stageClosure, sendPending });
   if (relationshipScope) return Object.freeze({ planRelationship, stageRelationship, sendPending, receive, readRelationshipSubmission: readSubmission });
   if (offer) return role === 'sender' ? Object.freeze({ stageOffer, sendPending, readOfferProgress }) : Object.freeze({ receive });
+  if (interactiveCompletion) return role === 'sender'
+    ? Object.freeze({ stageCompletion, sendPending, readCompletionProgress }) : Object.freeze({ receive });
   return historyScope ? Object.freeze({ [interactive ? 'stageInteractive' : preview ? 'stageThumbnail' : attachmentScope ? 'stageHistoryAttachment' : 'stageHistoryText']: stageHistory,
-    sendPending, receive, readHistoryProgress })
+    sendPending, receive, readHistoryProgress, ...(interactive && role === 'recipient' && { readCompletedInteractiveInTransaction }) })
     : Object.freeze({ stageNickname, sendPending, receive, readNickname });
 }
 
