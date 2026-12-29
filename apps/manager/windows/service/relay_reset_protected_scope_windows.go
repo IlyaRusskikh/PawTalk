@@ -1,0 +1,169 @@
+//go:build windows
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/sys/windows"
+	"pawtalk/manager-host/relayfloor"
+)
+
+// Persist the exact predecessor and deny-policy commitment before STAGE_RESET.
+// The operator consent alone does not carry either of them. A crash after
+// STAGE_RESET must reuse these bytes; deriving a new predecessor from the
+// changed F would silently drop the original deny-policy contract.
+type windowsRelayProtectedResetRecord struct {
+	Schema             int                            `json:"schema"`
+	ConsentSHA256      string                         `json:"consentSHA256"`
+	Project            string                         `json:"project"`
+	RelayID            string                         `json:"relayId"`
+	PreviousGeneration string                         `json:"previousGeneration"`
+	Generation         string                         `json:"generation"`
+	PreviousHead       windowsRelayDenyTransitionHead `json:"previousHead"`
+	Head               windowsRelayDenyTransitionHead `json:"head"`
+	PolicyDigest       string                         `json:"policyDigest"`
+	Proposal           string                         `json:"proposal"`
+}
+
+func (record windowsRelayProtectedResetRecord) scope(runtimeID string) (windowsRelayProtectedResetScope, error) {
+	scope := windowsRelayProtectedResetScope{Project: record.Project, RelayID: record.RelayID,
+		PreviousGeneration: record.PreviousGeneration, Generation: record.Generation,
+		RuntimeID: runtimeID, PreviousHead: record.PreviousHead, Head: record.Head,
+		PolicyDigest: record.PolicyDigest, Proposal: record.Proposal}
+	if record.Schema != 1 || !windowsRelayLaunchHex(record.ConsentSHA256, 64) || !scope.valid() {
+		return windowsRelayProtectedResetScope{}, errWindowsRelayProtectedReset
+	}
+	return scope, nil
+}
+
+func decodeWindowsRelayProtectedResetRecord(raw, consentRaw []byte, runtimeID string) (windowsRelayProtectedResetRecord, error) {
+	var denied windowsRelayProtectedResetRecord
+	if len(raw) == 0 || len(raw) > windowsRelayRetirementLimit || len(consentRaw) == 0 ||
+		!windowsRelayResetExactObject(raw, "schema", "consentSHA256", "project", "relayId",
+			"previousGeneration", "generation", "previousHead", "head", "policyDigest", "proposal") {
+		return denied, errWindowsRelayProtectedReset
+	}
+	var record windowsRelayProtectedResetRecord
+	if json.Unmarshal(raw, &record) != nil {
+		return denied, errWindowsRelayProtectedReset
+	}
+	canonical, err := json.Marshal(record)
+	consentDigest := sha256.Sum256(consentRaw)
+	if err != nil || !bytes.Equal(canonical, raw) || record.ConsentSHA256 != hex.EncodeToString(consentDigest[:]) {
+		return denied, errWindowsRelayProtectedReset
+	}
+	if _, err := record.scope(runtimeID); err != nil {
+		return denied, errWindowsRelayProtectedReset
+	}
+	var consent windowsRelayResetConsent
+	if json.Unmarshal(consentRaw, &consent) != nil || record.Project != consent.Project ||
+		record.RelayID != consent.RelayID || record.PreviousGeneration != consent.PreviousGeneration ||
+		record.Generation != consent.Generation || record.Proposal != consent.WindowsConsent.Proposal ||
+		record.Head.Revision != uint64(consent.Head.Revision) ||
+		record.Head.Operation != consent.Head.Operation || record.Head.Digest != consent.Head.Digest {
+		return denied, errWindowsRelayProtectedReset
+	}
+	return record, nil
+}
+
+func readWindowsRelayProtectedResetRecordHeld(lease *windowsRelayHostOperationLease, owner *windows.SID,
+	consentRaw []byte, runtimeID string) (windowsRelayProtectedResetRecord, error) {
+	if lease == nil || lease.file == 0 || owner == nil || !owner.IsValid() {
+		return windowsRelayProtectedResetRecord{}, errWindowsRelayProtectedReset
+	}
+	path := filepath.Join(lease.control, "relay-reset-protected-scope.json")
+	authorize := func(handle windows.Handle) bool { return windowsRelayFloorKeySecurity(handle, owner, false) }
+	raw, err := readWindowsRelayPlanFileWithControlShare(path, windowsRelayRetirementLimit, authorize, true)
+	if err != nil {
+		return windowsRelayProtectedResetRecord{}, errWindowsRelayProtectedReset
+	}
+	return decodeWindowsRelayProtectedResetRecord(raw, consentRaw, runtimeID)
+}
+
+func writeWindowsRelayProtectedResetRecordHeld(ctx context.Context, lease *windowsRelayHostOperationLease,
+	root string, request windowsRelayInstalledPlanRequest, offer windowsRelayResetOffer,
+	consentRaw []byte, owner *windows.SID) error {
+	if ctx == nil || ctx.Err() != nil || lease == nil || lease.file == 0 || owner == nil || !owner.IsValid() {
+		return errWindowsRelayProtectedReset
+	}
+	plan, err := decodeWindowsRelayInstalledPlan(request, offer.Plan)
+	if err != nil {
+		return errWindowsRelayProtectedReset
+	}
+	var consent windowsRelayResetConsent
+	if json.Unmarshal(consentRaw, &consent) != nil || consent.WindowsConsent.Proposal != offer.Proposal ||
+		consent.Project != plan.Project || consent.RelayID != plan.RelayID ||
+		consent.PreviousGeneration != plan.Generation || !windowsRelayLaunchHex(consent.Generation, 64) ||
+		consent.Head.Revision != 1 {
+		return errWindowsRelayProtectedReset
+	}
+	dir, err := openWindowsRelayFloorDirectoryExistingProtected(lease.control, windowsRelayFloorControlSecurity)
+	if err != nil {
+		return errWindowsRelayProtectedReset
+	}
+	defer dir.close()
+	snapshot, err := dir.readHostVerifiedSnapshot(root)
+	if err != nil || snapshot.state != windowsRelayFloorClean {
+		return errWindowsRelayProtectedReset
+	}
+	floor, err := relayfloor.Decode(snapshot.raw)
+	if err != nil || floor.MinimumProtocol != 3 || floor.Project != plan.Project ||
+		floor.Authority.RelayID != plan.RelayID || floor.Authority.Generation != plan.Generation ||
+		floor.Authority.Quarantined == nil || !*floor.Authority.Quarantined ||
+		floor.Authority.Pending != nil || floor.Authority.Reset != nil || floor.Authority.GenesisAvailable != nil {
+		return errWindowsRelayProtectedReset
+	}
+	document, err := readWindowsRelayDenyPolicyDocument(lease, plan.Project, plan.RelayID, plan.Generation)
+	if err != nil {
+		return errWindowsRelayProtectedReset
+	}
+	defer clear(document.key[:])
+	prior, valid := windowsRelayDenyPolicyHead(document.state["head"])
+	_, digest, err := document.projectedRows(nil)
+	if !valid || err != nil || document.state["pending"] != nil || prior.floor() != floor.Authority.Committed {
+		return errWindowsRelayProtectedReset
+	}
+	value := sha256.Sum256(consentRaw)
+	record := windowsRelayProtectedResetRecord{Schema: 1, ConsentSHA256: hex.EncodeToString(value[:]),
+		Project: plan.Project, RelayID: plan.RelayID, PreviousGeneration: plan.Generation,
+		Generation: consent.Generation, PreviousHead: prior,
+		Head: windowsRelayDenyTransitionHead{Revision: uint64(consent.Head.Revision),
+			Operation: consent.Head.Operation, Digest: consent.Head.Digest},
+		PolicyDigest: digest, Proposal: offer.Proposal}
+	scope, err := record.scope(strings.Repeat("0", 32))
+	if err != nil || !scope.matchesFloor(&floor, relayfloor.StageReset) {
+		return errWindowsRelayProtectedReset
+	}
+	encoded, err := json.Marshal(record)
+	if err != nil || len(encoded) > windowsRelayRetirementLimit {
+		return errWindowsRelayProtectedReset
+	}
+	path := filepath.Join(lease.control, "relay-reset-protected-scope.json")
+	authorize := func(handle windows.Handle) bool { return windowsRelayFloorKeySecurity(handle, owner, false) }
+	if existing, err := readWindowsRelayPlanFileWithControlShare(path, windowsRelayRetirementLimit, authorize, true); err == nil {
+		if !bytes.Equal(existing, encoded) {
+			return errWindowsRelayProtectedReset
+		}
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return errWindowsRelayProtectedReset
+	}
+	if ctx.Err() != nil || windowsRelayCapacityCreateProtected(path, owner, encoded) != nil ||
+		windowsRelayCapacityFlushControl(lease) != nil {
+		return errWindowsRelayProtectedReset
+	}
+	stored, err := readWindowsRelayPlanFileWithControlShare(path, windowsRelayRetirementLimit, authorize, true)
+	if err != nil || !bytes.Equal(stored, encoded) {
+		return errWindowsRelayProtectedReset
+	}
+	return nil
+}
