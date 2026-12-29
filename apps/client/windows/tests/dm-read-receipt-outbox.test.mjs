@@ -10,7 +10,8 @@ import receipts from '../electron/dm-read-receipt.cjs';
 import preferences from '../electron/friends-read-receipt-preferences.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
-const { stageDMReadReceipt, listStagedDMReadReceipts, submitStagedDMReadReceipt, createReadReceiptSubmitter } = receiptOutbox;
+const { stageDMReadReceipt, listStagedDMReadReceipts, hasPendingDMReadReceiptFromTransaction,
+  submitStagedDMReadReceipt, createReadReceiptSubmitter } = receiptOutbox;
 const id = digit => digit.repeat(64);
 const profileId = id('1');
 const peerId = id('2');
@@ -98,6 +99,8 @@ async function fixture(t, native, { markRead = true } = {}) {
     submit: extra => submit({ storage: db, address, authority, signal: controller.signal, now, ...extra }),
     defaultSubmit: () => submitStagedDMReadReceipt({ storage: db, address, authority, signal: controller.signal, now }),
     pending: () => listStagedDMReadReceipts({ storage: db, senderProfileId: profileId, senderDeviceId: deviceId, nowMs: now() }),
+    pendingProtected: () => db.transaction(tx => hasPendingDMReadReceiptFromTransaction(tx,
+      { senderProfileId: profileId, senderDeviceId: deviceId, nowMs: now() })),
     policy: mode => db.transaction(tx => preferences.writeFriendsReadReceiptPreference(tx, { profileId, peerId, mode })),
     put: (key, value) => db.transaction(tx => tx.putState(namespace, key, Buffer.from(value))),
     counter: () => db.transaction(tx => tx.getState(namespace, 'ratchet-counter')),
@@ -107,7 +110,9 @@ async function fixture(t, native, { markRead = true } = {}) {
 
 async function verifyRetry(t, native) {
   const f = await fixture(t, native);
+  assert.equal(await f.pendingProtected(), false);
   assert.deepEqual(await f.stage(), { status: 'staged', address });
+  assert.equal(await f.pendingProtected(), true);
   assert.deepEqual(await f.stage(), { status: 'already-staged', address });
   assert.deepEqual(await f.pending(), { items: [{ address, expiresAtMs }], nextCursor: null });
   assert.deepEqual(await f.defaultSubmit(), { status: 'unavailable' }, 'default submitter rejects a mailbox without authenticated binding');
@@ -123,6 +128,7 @@ async function verifyRetry(t, native) {
     envelopeId: address.envelopeId, expiresAtMs, routeRevision: routeBinding.sendRevision, ciphertext: f.captured[0].ciphertext });
   assert.equal(f.state.encryptions, 1);
   assert.deepEqual(await f.pending(), { items: [], nextCursor: null });
+  assert.equal(await f.pendingProtected(), false);
 }
 
 test('read receipts stage one Whisper ciphertext and retry those exact bytes after a lost PubAck and reopen', t => verifyRetry(t));

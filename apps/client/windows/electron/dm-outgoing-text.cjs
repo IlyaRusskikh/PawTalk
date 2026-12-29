@@ -271,6 +271,19 @@ async function listStagedOutgoingDMText({ storage, senderProfileId, senderDevice
   });
 }
 
+// Read-only priority probe inside the caller's existing SQLCipher transaction.
+// Every queued address is checked: a first page with no eligible row does not
+// prove that a later page has no ordinary work.
+async function hasPendingOutgoingDMTextFromTransaction(tx, { storage, senderProfileId, senderDeviceId, nowMs }) {
+  if (!isHexId(senderProfileId) || !isHexId(senderDeviceId) || !isPositiveInteger(nowMs) ||
+      typeof tx?.getState !== 'function' || typeof tx?.getOutgoing !== 'function') throw invalidQueue();
+  const owner = { senderProfileId, senderDeviceId };
+  for (const entry of await readQueue(tx, owner)) {
+    if (await pendingDescriptor(tx, storage, owner, entry, nowMs)) return true;
+  }
+  return false;
+}
+
 async function countPendingOutgoingDMTextFromTransaction(tx, { storage, senderProfileId, senderDeviceId, recipientProfileId, nowMs }) {
   if (![senderProfileId, senderDeviceId, recipientProfileId].every(isHexId) ||
       recipientProfileId === senderProfileId || !isPositiveInteger(nowMs)) throw invalidQueue();
@@ -297,4 +310,5 @@ async function readOutgoingDMTextEvidenceFromTransaction(tx, input) {
 }
 
 module.exports = { stageOutgoingDMText, stageOutgoingDMFileRecovery, stageOutgoingDMTextMutation, stageOutgoingDMSharedPin, readStagedOutgoingDMTextFromTransaction, listStagedOutgoingDMText,
+  hasPendingOutgoingDMTextFromTransaction,
   countPendingOutgoingDMTextFromTransaction, readOutgoingDMTextEvidenceFromTransaction };

@@ -14,7 +14,8 @@ import mutations from '../electron/dm-text-mutation.cjs';
 import mutationReceivers from '../electron/dm-text-mutation-receive.cjs';
 import temporaryText from '../electron/dm-temporary-text-packet.cjs';
 
-const { stageOutgoingDMText, readStagedOutgoingDMTextFromTransaction, listStagedOutgoingDMText } = outgoing;
+const { stageOutgoingDMText, readStagedOutgoingDMTextFromTransaction, listStagedOutgoingDMText,
+  hasPendingOutgoingDMTextFromTransaction } = outgoing;
 const { DMTransactionalState } = storage;
 const { FriendsPairStore } = pairStore;
 const { friendsProfileIdForRoot } = identity;
@@ -689,8 +690,12 @@ async function fixture(t, { mayEncrypt, history = false, bookmarks = false, onRe
 
 test('ordinary text stages a unique physical packet and retries without another ratchet step', async t => {
   const f = await fixture(t);
+  const pending = () => f.raw.transaction(tx => hasPendingOutgoingDMTextFromTransaction(tx, {
+    storage: f.raw, senderProfileId: address.senderProfileId, senderDeviceId: address.senderDeviceId, nowMs: now }));
+  assert.equal(await pending(), false);
   const results = await Promise.all([f.stage(), f.stage()]);
   assert.deepEqual(results, [{ status: 'staged' }, { status: 'already-staged' }]);
+  assert.equal(await pending(), true, 'typing priority sees committed ordinary work');
   assert.deepEqual(await f.read(), { ciphertext, receiptDigest: null, expiresAtMs });
   assert.deepEqual(await f.stage({ messageId: id('f') }), { status: 'unavailable' });
   assert.deepEqual(await f.stage({ text: 'other text' }), { status: 'unavailable' });

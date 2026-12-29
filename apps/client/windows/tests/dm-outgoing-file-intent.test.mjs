@@ -10,7 +10,8 @@ import { FriendsPairStore } from '../electron/friends-pair-store.cjs';
 import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
 import { queueFriendsFileIntent, queueFriendsGalleryIntent, queueFriendsSelectedFileIntent, queueFriendsVoiceIntent,
   openFriendsClipboardFile, withSelectedFile,
-  retryFriendsFileIntent, queueFriendsFileRecovery, listFriendsFileIntents, readStoredDMOutgoingFile,
+  retryFriendsFileIntent, queueFriendsFileRecovery, listFriendsFileIntents, hasPendingFriendsFileIntentFromTransaction,
+  readStoredDMOutgoingFile,
   readDMOutgoingGalleryDelivery, observeDMOutgoingGalleryDelivery } from '../electron/dm-outgoing-file-intent.cjs';
 import { stageOutgoingDMFile } from '../electron/dm-outgoing-file.cjs';
 import { processFriendsFileOutboxPage } from '../electron/dm-relay-file-intent-worker.cjs';
@@ -96,8 +97,10 @@ async function fixture(t, native) {
 
 async function queueAndDeliver(t, native) {
   const f = await fixture(t, native);
+  assert.equal(await f.tx(tx => hasPendingFriendsFileIntentFromTransaction(tx, local)), false);
   const { messageId, status } = await f.queue();
   assert.equal(status, 'queued');
+  assert.equal(await f.tx(tx => hasPendingFriendsFileIntentFromTransaction(tx, local)), true);
   const readStatus = async () => (await f.tx(tx => tx.readOutgoingHistory({ profileId, peerId, messageId, nowMs: now() }))).deliveryStatus;
   assert.equal(await readStatus(), 'queued');
   const { items: [queued] } = await f.getPage();

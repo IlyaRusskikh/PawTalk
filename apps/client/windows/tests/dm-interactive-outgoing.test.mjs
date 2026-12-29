@@ -123,7 +123,9 @@ async function fixture(t, { native, caps = limits, queueOwnOriginal } = {}) {
 
 async function verifyExactReplay(t, native) {
   const f = await fixture(t, { native });
+  assert.equal(await f.raw(tx => f.outbox.hasPendingFromTransaction(tx)), false);
   assert.deepEqual(await Promise.all([f.stage(), f.stage()]), [{ status: 'staged' }, { status: 'already-staged' }]);
+  assert.equal(await f.raw(tx => f.outbox.hasPendingFromTransaction(tx)), true);
   const { lastCiphertext, lastBody } = f.stats();
   assert.deepEqual(lastBody, body());
   assert.equal(f.stats().wiped, true);

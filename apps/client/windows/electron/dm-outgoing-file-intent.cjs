@@ -568,6 +568,16 @@ async function listFriendsFileIntents({ storage, profileId, deviceId, cursor = n
   });
 }
 
+async function hasPendingFriendsFileIntentFromTransaction(tx, { profileId, deviceId }) {
+  if (![profileId, deviceId].every(isId) || typeof tx?.getState !== 'function') throw unavailable();
+  for (const fileId of await readIndex(tx, profileId)) {
+    const intent = await readIntent(tx, profileId, fileId);
+    if (!intent || intent.retired) throw unavailable();
+    if (intent.deviceId === deviceId) return true;
+  }
+  return false;
+}
+
 // All members must address the same devices. A later roster or route lookup
 // cannot move just the remaining members to a different device set.
 function decodeGalleryAudience(saved) {
@@ -704,5 +714,6 @@ module.exports = { queueFriendsFileIntent, queueFriendsGalleryIntent, queueFrien
   openFriendsClipboardFile, withSelectedFile, readStoredDMOutgoingFileGroup,
   readDMOutgoingGalleryDelivery, observeDMOutgoingGalleryDelivery,
   retryFriendsFileIntent, queueFriendsFileRecovery, listFriendsFileIntents, settledFriendsGalleryAudience,
+  hasPendingFriendsFileIntentFromTransaction,
   reserveFriendsFileAttempt, reserveFriendsGalleryAttempts, retireFriendsFileIntent,
   hasActiveFriendsFileCycle, readFileIntentPairState, readStoredDMOutgoingFile };

@@ -497,7 +497,21 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
     });
   }
 
-  return Object.freeze({ stage, stageAction, stageCreate, readPrepared, readLocalAuthoredSource, list });
+  async function hasPendingFromTransaction(tx) {
+    const check = clock();
+    check();
+    await tx.readInboxActivityHead({ profileId });
+    for (const entry of await readQueue(tx)) {
+      const prepared = await findPrepared(tx, entryAddress(entry));
+      if (!prepared) throw invalid();
+      if (prepared.packet.receiptDigest === null && prepared.marker.expiresAtMs > check()) return true;
+    }
+    check();
+    return false;
+  }
+
+  return Object.freeze({ stage, stageAction, stageCreate, readPrepared, readLocalAuthoredSource,
+    list, hasPendingFromTransaction });
 }
 
 module.exports = { createDMInteractiveOutbox };

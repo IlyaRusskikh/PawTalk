@@ -207,6 +207,13 @@ async function listStagedDMReadReceipts({ storage, senderProfileId, senderDevice
   });
 }
 
+async function hasPendingDMReadReceiptFromTransaction(tx, { senderProfileId, senderDeviceId, nowMs }) {
+  if (![senderProfileId, senderDeviceId].every(isId) || !isTime(nowMs) ||
+      typeof tx?.getState !== 'function') throw invalid();
+  const owner = senderProfileId + '.' + senderDeviceId;
+  return (await readIndex(tx, owner)).some(([, expiresAtMs]) => expiresAtMs > nowMs);
+}
+
 function createReadReceiptSubmitter(authenticateMailbox = readAuthenticatedDirectMailboxRoute) {
   return async function submitStagedDMReadReceipt({ storage, address: input, authority, signal, now = Date.now } = {}) {
     const scope = routeScope(authority, signal, now);
@@ -268,4 +275,5 @@ function createReadReceiptSubmitter(authenticateMailbox = readAuthenticatedDirec
 }
 
 const submitStagedDMReadReceipt = createReadReceiptSubmitter();
-module.exports = { stageDMReadReceipt, listStagedDMReadReceipts, submitStagedDMReadReceipt, createReadReceiptSubmitter };
+module.exports = { stageDMReadReceipt, listStagedDMReadReceipts,
+  hasPendingDMReadReceiptFromTransaction, submitStagedDMReadReceipt, createReadReceiptSubmitter };
