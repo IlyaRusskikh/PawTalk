@@ -11,6 +11,8 @@ const { verifyVersionedRequest } = require('./friends-request-versioned.cjs');
 const { applyShadowRequesterDecisionAckFromTransaction,
   readShadowDecisionRecordFromTransaction } = require('./friends-preaccept-decision-authority-prototype.cjs');
 const { verifyDeadlineRevision, applyDeadlineEvent } = require('./friends-preaccept-deadline-prototype.cjs');
+const { verifyPreacceptWithdrawalV2 } = require('./friends-preaccept-withdraw-v2.cjs');
+const { applyVerifiedPreacceptWithdrawalV2FromTransaction } = require('./friends-preaccept-withdraw-v2-state.cjs');
 const { preparePreacceptReceipt, verifyPreacceptReceipt } = require('./friends-preaccept-receipt.cjs');
 
 const receivedNamespace = 'friends-preaccept-received-v1';
@@ -251,7 +253,21 @@ async function commitPreacceptEventAndReceipt({ storage, scope, eventId, expires
             item.requestDigest === original.request.requestDigest &&
             item.senderProfileId === scope.peerProfileId && item.recipientProfileId === scope.localProfileId);
           if (!row) throw new Error('Preaccept request is not current');
-          if (exact(event.proof, withdrawalFields) && event.proof.kind === 'withdraw') {
+          if (event.proof?.version === 2 && event.proof.kind === 'withdraw') {
+            if (original.request.version !== 2 || row.status !== 'pending') {
+              throw new Error('V2 preaccept withdrawal has no pending request');
+            }
+            const verified = await verifyPreacceptWithdrawalV2({ request: original.request,
+              proof: event.proof, pinnedSenderRoot: senderRoot, nowMs: currentMs,
+              verifySenderDevice });
+            if (verified.status !== 'verified') throw new Error('Invalid v2 preaccept withdrawal');
+            const result = await applyVerifiedPreacceptWithdrawalV2FromTransaction(tx, {
+              storage, scope, request: original.request, verified, nowMs: currentMs });
+            if (result.status !== 'withdrawn-locally') {
+              throw new Error('V2 preaccept withdrawal rejected: ' + result.status);
+            }
+            outcome = 'closed';
+          } else if (exact(event.proof, withdrawalFields) && event.proof.kind === 'withdraw') {
             const checked = await verifyPrivateFriendResolution({ request: original.request,
               proof: event.proof, pinnedActorRoot: senderRoot, nowMs: currentMs });
             if (checked.status !== 'verified' || checked.event.kind !== 'withdraw') {

@@ -15,6 +15,7 @@ import stockReceive from '../electron/friends-preaccept-stock-receive.cjs';
 import requestV2 from '../electron/friends-request-v2.cjs';
 import decision from '../electron/friends-preaccept-decision-authority-prototype.cjs';
 import decisionAck from '../electron/friends-preaccept-decision-ack.cjs';
+import withdrawalV2 from '../electron/friends-preaccept-withdraw-v2.cjs';
 import checkpointModule from '../electron/friends-preaccept-decision-checkpoint.cjs';
 
 const { commitPreacceptEventAndReceipt, commitPreacceptHandoffAckAndReceipt,
@@ -207,7 +208,8 @@ async function handoffFixture() {
   };
   return { storage, scope, request, decisionScope, confirmation, ack, makeEvent,
     checkpoint, checkpointFault,
-    localRoot, senderRoot, sender, localDeviceKey, holder, verifyRecipientDevice, verifySenderDevice };
+    localRoot, senderRoot, sender, senderDevice, localDeviceKey, holder,
+    verifyRecipientDevice, verifySenderDevice };
 }
 
 test('v2 handoff ACK and addressed encrypted receipt share one protected receive commit', async () => {
@@ -335,6 +337,57 @@ test('versioned receiver applies v2 shortening and refuses legacy root-only with
   }
   assert.equal(outputs.length, 1);
   assert.equal(outputs[0].ciphertextLength, 2101);
+});
+
+test('v2 sender-device withdrawal closes only its protected pending pair', async () => {
+  const f = await handoffFixture();
+  try {
+    const senderDevice = generateKeyPairSync('ed25519');
+    const eventId = id('8');
+    const deviceFrame = withdrawalV2.preparePreacceptWithdrawalDeviceV2({
+      request: f.request, issuedAtMs: at + 5 });
+    // A foreign device cannot borrow the root signature to close this pair.
+    const wrongSignature = sign(null, deviceFrame, senderDevice.privateKey).toString('base64url');
+    const wrongPrepared = withdrawalV2.preparePreacceptWithdrawalV2({ request: f.request,
+      issuedAtMs: at + 5, deviceSignature: wrongSignature });
+    const wrong = { ...wrongPrepared.proof,
+      signature: sign(null, wrongPrepared.frame, f.sender.privateKey).toString('base64url') };
+    const base = { storage: f.storage, scope: f.scope, eventId,
+      expiresAtMs: f.request.expiresAtMs, ciphertext: Buffer.from([2, 7]),
+      localRoot: f.localRoot, senderRoot: f.senderRoot,
+      localDeviceKey: f.localDeviceKey, verifyRecipientDevice: f.verifyRecipientDevice,
+      verifySenderDevice: f.verifySenderDevice, requireCurrent: () => true,
+      maximumRequests: 32,
+      now: () => at + 5, newId: () => id('9'),
+      signReceipt: frame => sign(null, frame, f.holder.privateKey).toString('base64url') };
+    await assert.rejects(commitPreacceptEventAndReceipt({ ...base,
+      openAndSeal: async ({ plaintext }) => {
+        await plaintext(Buffer.from(f.makeEvent(wrong, eventId)));
+        return Buffer.from([2, 7]);
+      } }), /Invalid v2 preaccept withdrawal/);
+    const pair = await new FriendsPairStore({ storage: f.storage,
+      localProfileId: f.scope.localProfileId }).readPair(f.scope.localProfileId,
+      f.scope.peerProfileId);
+    assert.equal(pair.pair.requests[0].status, 'pending');
+    const deviceSignature = sign(null, deviceFrame, f.senderDevice.privateKey).toString('base64url');
+    const prepared = withdrawalV2.preparePreacceptWithdrawalV2({ request: f.request,
+      issuedAtMs: at + 5, deviceSignature });
+    const proof = { ...prepared.proof,
+      signature: sign(null, prepared.frame, f.sender.privateKey).toString('base64url') };
+    const first = await commitPreacceptEventAndReceipt({ ...base,
+      openAndSeal: async ({ plaintext }) => {
+        await plaintext(Buffer.from(f.makeEvent(proof, eventId)));
+        return Buffer.concat([Buffer.of(2), Buffer.alloc(2100, 7)]);
+      } });
+    assert.equal(first.status, 'committed');
+    assert.equal(first.outcome, 'closed');
+    const after = await new FriendsPairStore({ storage: f.storage,
+      localProfileId: f.scope.localProfileId }).readPair(f.scope.localProfileId,
+      f.scope.peerProfileId);
+    assert.equal(after.pair.requests[0].status, 'withdrawn');
+    assert.equal((await commitPreacceptEventAndReceipt({ ...base,
+      openAndSeal: () => assert.fail('exact retry entered Signal') })).status, 'already-committed');
+  } finally { await f.storage.close(); }
 });
 
 test('stock opaque mailbox passes exact v2 roster and checkpoint before transport ACK', async () => {

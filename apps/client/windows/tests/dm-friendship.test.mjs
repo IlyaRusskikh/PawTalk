@@ -67,6 +67,7 @@ test('v2 decision floor survives the request row and fences legacy resolution an
     senderRosterHead, ...legacyRequest } = v2.request;
   expectDenied(apply(restored, { ...v2, request: legacyRequest }), 'conflicting-request');
   expectDenied(apply(restored, resolve('accept', local, v2)), 'decision-authority-unverified');
+  expectDenied(apply(restored, resolve('withdraw', peer, v2)), 'decision-authority-unverified');
   expectDenied(apply(restored, request(local, '8')), 'decision-authority-unverified');
 });
 
