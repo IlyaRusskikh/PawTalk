@@ -2796,6 +2796,55 @@ def relay_authority_command(controller, args):
     if args.action == 'provision':
         controller.provision_relay_authority(args.relay_id, args.generation)
         return 0
+    if args.action in ('community-disclosure-key', 'community-disclosure-arm', 'community-disclosure-bundle'):
+        _require_relay_systemd(args)
+        if args.action != 'community-disclosure-bundle' and not args.yes:
+            raise ValueError('Community disclosure Host activation requires explicit confirmation')
+        from .relay_community_disclosure_attestation import provision_host_key, read_host_key_identity
+        from .relay_community_disclosure_authority import (
+            ACTIVATED, CommunityDisclosureAuthority, read_community_disclosure_launch_plan)
+        with lock(controller.directory/'relay-registration.lock', timeout=5):
+            stopped = _relay_stopped_supervisor(controller)
+            relay_scope = controller.qualified_relay_scope()
+            installation = release.read_relay_installation(controller.directory)
+            if installation is None:
+                raise ValueError('Community disclosure needs the registered Relay installation')
+            if args.action == 'community-disclosure-key':
+                try:
+                    identity = read_host_key_identity(controller.directory)
+                except FileNotFoundError:
+                    try:
+                        (controller.directory / ACTIVATED).lstat()
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise ValueError('A missing activated Host issuer needs verified recovery') from None
+                    identity = provision_host_key(controller.directory)
+                result = {'status': 'provisioned', 'project': installation['project'],
+                          'relayId': relay_scope['relayId'], 'generationId': relay_scope['generation'], **identity}
+            elif args.action == 'community-disclosure-arm':
+                identity = read_host_key_identity(controller.directory)
+                authority = CommunityDisclosureAuthority(controller.directory, installation['project'],
+                    args.server_id, args.cutover_digest, relay_scope['relayId'], relay_scope['generation'])
+                operation = secrets.token_hex(32)
+                authority.arm_initialization(operation)
+                result = {'status': 'armed', 'scope': authority.scope, 'operationId': operation,
+                          'issuerKeyId': identity['issuerKeyId']}
+            else:
+                identity = read_host_key_identity(controller.directory)
+                binding = {'project': installation['project'], 'relayId': relay_scope['relayId'],
+                           'generation': relay_scope['generation'], 'runtimeId': '0' * 32}
+                plan = read_community_disclosure_launch_plan(controller.directory, binding)
+                if plan is None or plan['operationId'] is not None:
+                    raise ValueError('Community disclosure Host has no clean activated scope')
+                ordered_scope = {key: plan['scope'][key] for key in
+                    ('project', 'serverId', 'cutoverDigest', 'relayId', 'generationId')}
+                result = {'version': 1, 'scope': ordered_scope,
+                          'publicKey': identity['publicKey'], 'issuerKeyId': identity['issuerKeyId']}
+            if _relay_stopped_supervisor(controller) != stopped or controller.qualified_relay_scope() != relay_scope:
+                raise ValueError('Relay installation changed during Community disclosure Host activation')
+        print(json.dumps(result, separators=(',', ':')))
+        return 0
     if args.action == 'reset':
         controller.reset_relay_authority(args.previous_relay_id, args.previous_generation,
                                          args.relay_id, args.generation)
@@ -3146,6 +3195,16 @@ def arguments(argv):
     relay_deny = relay_action.add_parser('activate-deny-policy',
                                          help='Promote a stopped, clean Relay to protected deny policy protocol 3')
     relay_deny.add_argument('--yes', action='store_true', required=True)
+    disclosure_key = relay_action.add_parser('community-disclosure-key',
+        help='Create or read the non-replaceable Linux Host issuer for shared Community proofs')
+    disclosure_key.add_argument('--yes', action='store_true', required=True)
+    disclosure_arm = relay_action.add_parser('community-disclosure-arm',
+        help='Arm one irreversible shared Community Host genesis for the next exact Relay launch')
+    disclosure_arm.add_argument('--server-id', required=True)
+    disclosure_arm.add_argument('--cutover-digest', required=True)
+    disclosure_arm.add_argument('--yes', action='store_true', required=True)
+    relay_action.add_parser('community-disclosure-bundle',
+        help='Export a clean activated Host public-key pin directly from Linux Manager')
     relay_reset = relay_action.add_parser('reset')
     for name in ('previous-relay-id', 'previous-generation', 'relay-id'):
         relay_reset.add_argument('--'+name, required=True)

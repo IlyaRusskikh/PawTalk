@@ -31,8 +31,11 @@ the exact launched container. Server checks the protected identity and opens
 the writer guard or commits genesis with the guard registered before commit.
 Host independently checks a read-only projection in the pinned Server process,
 image, and volume. A failure of this lane leaves ordinary Community available.
-Operator arming, recovery after ambiguous crashes, registration of every
-relevant writer path, and the public Host issuer are still disconnected. Copying `protected_policy`
+The operator explicitly creates a non-replaceable Host key and arms genesis
+once while the registered Relay is stopped. After a clean runtime close,
+Manager can export a strict public bundle for manual Client pinning. This does
+not open the public route. Recovery after ambiguous crashes and the public
+Host issuer are still disconnected. Copying `protected_policy`
 once would not detect a later mutation and rollback. A matching policy head
 also cannot establish membership/admission freshness because those can change
 without a new policy revision. An authority change must close disclosure until
@@ -64,10 +67,12 @@ B38 relevance needs explicit classification and projection tests. There are
 currently 45 direct `tx.Commit` sites in `internal/access`; wrapping the HTTP
 policy endpoint alone would miss other transitions.
 
-Each relevant mutation needs Host `PREPARE` before SQLite commit, a checked
-SQLite commit bound to the exact operation ID and projection, then Host
-`FINALIZE`. Host must mark the runtime unfinished before Server startup. On
-IPC loss B38 closes while Community continues. After restart, an unfinished
-runtime or ambiguous commit cannot be trusted merely because an old policy
-head matches. The common effect fence stays held through reply handoff. This
-contract is not implemented yet; stock `proveCommonCommunity` remains closed.
+The shared `access.Store` and `membershipStore` commit adapters now issue Host
+`PREPARE` before SQLite commit and `FINALIZE` afterward. Triggers over all
+authority tables track a direct write that skipped Host, even if a later writer
+restores the original bytes. Focused tests cover invite creation, guest
+admission under an unchanged policy head, Relay bans, and a missed direct
+writer. The remaining audit must cover exceptional migrations, restore, and
+both platforms; an unfinished runtime cannot be trusted merely because an old
+policy head matches. The common effect fence stays held through reply handoff.
+Stock `proveCommonCommunity` remains closed.

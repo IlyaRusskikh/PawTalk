@@ -112,6 +112,29 @@ func TestCommunityDisclosureGuardTracksProtectedAndMembershipWriters(t *testing.
 			if deny {
 				return
 			}
+			// A guest admission changes eligibility without advancing the
+			// signed policy revision. It must still advance the Host head.
+			guestKey := newTestMemberSigner(91)
+			claim := access.InviteRedeem{InviteID: invite.ID, OperationID: strings.Repeat("c", 32), Nickname: "Guest",
+				InvitePublicKey:  b64.EncodeToString(capability.Public().(ed25519.PublicKey)),
+				ProfilePublicKey: b64.EncodeToString(guestKey.root.Public().(ed25519.PublicKey)),
+				DevicePublicKey:  b64.EncodeToString(guestKey.device.Public().(ed25519.PublicKey)),
+				AgreementKey:     testRecipientKey(t, 91)}
+			claimFrame, err := protectedInviteRedemptionFrame(fixture.runtime.serverID, fixture.runtime.cutoverDigest, claim)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claim.InviteSignature = b64.EncodeToString(ed25519.Sign(capability, claimFrame))
+			claim.ProfileSignature = b64.EncodeToString(ed25519.Sign(guestKey.root, claimFrame))
+			claim.DeviceSignature = b64.EncodeToString(ed25519.Sign(guestKey.device, claimFrame))
+			if _, err := writer.RedeemInvite(ctx, claim, fixture.runtime.verifyInviteApplicant,
+				verifyProtectedInvitationSignature, verifyProtectedPolicyDraft, nil); err != nil {
+				t.Fatal(err)
+			}
+			if prepares != 2 || finalizes != 2 || guard.expected.Sequence != 3 || guard.dirty {
+				t.Fatalf("guest admission escaped Host: prepares=%d finalizes=%d expected=%+v dirty=%v",
+					prepares, finalizes, guard.expected, guard.dirty)
+			}
 			// The legacy membershipStore commit adapter shares the same guard.
 			legacyTx, err := store.db.BeginTx(ctx, nil)
 			if err != nil {
@@ -125,7 +148,7 @@ func TestCommunityDisclosureGuardTracksProtectedAndMembershipWriters(t *testing.
 			if err := store.commit(ctx, legacyTx); err != nil {
 				t.Fatal(err)
 			}
-			if prepares != 2 || finalizes != 2 || guard.expected.Sequence != 3 || guard.dirty {
+			if prepares != 3 || finalizes != 3 || guard.expected.Sequence != 4 || guard.dirty {
 				t.Fatalf("membership transition: prepares=%d finalizes=%d expected=%+v dirty=%v",
 					prepares, finalizes, guard.expected, guard.dirty)
 			}
@@ -140,7 +163,7 @@ func TestCommunityDisclosureGuardTracksProtectedAndMembershipWriters(t *testing.
 			if err := store.commit(ctx, noChange); err != nil {
 				t.Fatal(err)
 			}
-			if prepares != 2 || finalizes != 2 || guard.expectedSerial <= 0 || guard.dirty {
+			if prepares != 3 || finalizes != 3 || guard.expectedSerial <= 0 || guard.dirty {
 				t.Fatal("marker-only commit incorrectly requested Host transition")
 			}
 			// Simulate a missed direct writer and a later normal writer that
@@ -160,7 +183,7 @@ func TestCommunityDisclosureGuardTracksProtectedAndMembershipWriters(t *testing.
 			if err := store.commit(ctx, followup); err != nil {
 				t.Fatalf("ordinary Community write after an unobserved transition: %v", err)
 			}
-			if prepares != 2 || finalizes != 2 || !guard.dirty {
+			if prepares != 3 || finalizes != 3 || !guard.dirty {
 				t.Fatalf("unobserved transition was laundered: prepares=%d finalizes=%d dirty=%v",
 					prepares, finalizes, guard.dirty)
 			}

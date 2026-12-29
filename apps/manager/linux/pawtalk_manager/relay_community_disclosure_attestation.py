@@ -141,7 +141,13 @@ def provision_host_key(directory):
             temporary.unlink()
         except FileNotFoundError:
             pass
-    key = _host_private_key(root, name)
+    return read_host_key_identity(root)
+
+
+def read_host_key_identity(directory):
+    """Read the protected issuer's public identity without changing key bytes."""
+    root = Path(directory)
+    key = _host_private_key(root, 'relay-community-disclosure-key.pem')
     public = _openssl(['pkey', '-in', str(key), '-pubout', '-outform', 'DER'])
     if len(public) != 44 or not public.startswith(PUBLIC_DER_PREFIX):
         raise ValueError('Invalid Community disclosure Host signing key')
@@ -178,4 +184,4 @@ def sign_attestation(directory, scope, head, request_digest, proof_nonce, expire
     return artifact
 
 
-__all__ = ['attestation_frame', 'provision_host_key', 'sign_attestation']
+__all__ = ['attestation_frame', 'provision_host_key', 'read_host_key_identity', 'sign_attestation']

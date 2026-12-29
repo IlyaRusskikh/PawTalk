@@ -12,7 +12,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager.relay_community_disclosure_attestation import (
-    attestation_frame, provision_host_key, sign_attestation,
+    attestation_frame, provision_host_key, read_host_key_identity, sign_attestation,
 )
 
 
@@ -44,6 +44,7 @@ class CommunityDisclosureAttestationTests(unittest.TestCase):
             raw = base64.urlsafe_b64decode(identity['publicKey'] + '==')
             self.assertEqual(len(raw), 32)
             self.assertEqual(identity['issuerKeyId'], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(read_host_key_identity(root), identity)
             key = root / 'relay-community-disclosure-key.pem'
             original = key.read_bytes()
             self.assertEqual(key.stat().st_mode & 0o777, 0o600)
@@ -54,6 +55,8 @@ class CommunityDisclosureAttestationTests(unittest.TestCase):
             os.chmod(root, 0o777)
             with self.assertRaisesRegex(ValueError, 'Unprotected'):
                 provision_host_key(root)
+            with self.assertRaisesRegex(ValueError, 'Unprotected'):
+                read_host_key_identity(root)
 
     @unittest.skipUnless(sys.platform == 'linux' and shutil.which('openssl'), 'Linux OpenSSL required')
     def test_fixed_vector_signs_without_exporting_private_key(self):
