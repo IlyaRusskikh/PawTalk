@@ -68,7 +68,8 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 ) {
 	t.Helper()
 	revokeConsent := revocationMode != ""
-	historyDirect := nativeHistoryMode != ""
+	typingNative := nativeHistoryMode == "typing"
+	historyDirect := nativeHistoryMode != "" && !typingNative
 	embeddedLive := nativeHistoryMode == "embedded-live"
 	ownBootstrap := os.Getenv("PAWTALK_QUALIFY_FIRST_CONTACT_OWN_BOOTSTRAP") == "1"
 	historyRecovery := nativeHistoryMode == "recover"
@@ -110,6 +111,9 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		timeout = 160 * time.Second
 	}
 	if historyProfile != "" || os.Getenv("PAWTALK_QUALIFY_TEXT_RETRY") == "1" || os.Getenv("PAWTALK_QUALIFY_TEXT_MUTATION") == "1" || os.Getenv("PAWTALK_QUALIFY_SHARED_PINS") == "1" {
+		timeout = 100 * time.Second
+	}
+	if typingNative {
 		timeout = 100 * time.Second
 	}
 	if os.Getenv("PAWTALK_QUALIFY_LIFECYCLE_FRESHNESS") == "1" {
@@ -431,6 +435,13 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		maxInFlight = 8
 	}
 	handler := newRelayMailboxHTTPHandler(mailbox, maxInFlight)
+	if typingNative {
+		stock := handler.(*relayMailboxHTTPHandler)
+		stock.typing = newRelayTypingHTTPHandlerWithBudget(mailbox, stock.slots, stock.requestRate, 2, 3)
+		if _, ok := stock.typing.(*relayTypingHTTPHandler); !ok {
+			t.Fatal("qualified Go typing fixture did not mount")
+		}
+	}
 	var lostFirstContact *relayFirstContactLostReply
 	if friendRequest && electron != "" {
 		lostFirstContact = &relayFirstContactLostReply{next: handler, bilateralConsent: bilateralConsent, revokeConsent: revokeConsent,
@@ -564,6 +575,15 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		return
 	}
 	if electron != "" {
+		if typingNative {
+			runRelayTypingElectronNativeHTTPS(t, ctx, electron, map[string]any{
+				"origin":    testServer.URL,
+				"certPem":   string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
+				"sender":    device(senderRoster, sender.device, senderScopes),
+				"recipient": device(recipientRoster, recipient.device, recipientScopes),
+			})
+			return
+		}
 		runRelaySignalElectronNativeHTTPS(t, ctx, electron, nativeBroker, map[string]any{
 			"origin": testServer.URL, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
 			"sender": device(senderRoster, sender.device, senderScopes), "recipient": device(recipientRoster, recipient.device, recipientScopes),
