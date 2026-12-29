@@ -70,6 +70,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	revokeConsent := revocationMode != ""
 	historyDirect := nativeHistoryMode != ""
 	embeddedLive := nativeHistoryMode == "embedded-live"
+	ownBootstrap := os.Getenv("PAWTALK_QUALIFY_FIRST_CONTACT_OWN_BOOTSTRAP") == "1"
 	historyRecovery := nativeHistoryMode == "recover"
 	recoverAfterExpiry := nativeHistoryMode == "attachments-recovery"
 	historyFiles := nativeHistoryMode == "attachments" || recoverAfterExpiry
@@ -369,6 +370,27 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			t.Fatal("native fixture did not finalize the combined broker budget before HTTPS startup")
 		}
 	}
+	if ownBootstrap {
+		if !friendRequest || !embeddedLive || electron == "" {
+			t.Fatal("own-device bootstrap requires native first contact and embedded Relay")
+		}
+		runtime.ownDeviceSync = true
+		forward := relayOwnDevicePermission{ProfileID: recipientRoster.profileID,
+			SenderDevice:    recipientProof.Approval.WriterDevice,
+			RecipientDevice: publicKeyID(sibling.Public().(ed25519.PublicKey)),
+			RosterHead:      recipientRoster.head, GrantID: recipientGrantID,
+			Revision: 1, ExpiresMS: now.Add(2 * time.Minute).UnixMilli()}
+		reverse := forward
+		reverse.SenderDevice, reverse.RecipientDevice = forward.RecipientDevice, forward.SenderDevice
+		for index, permission := range []relayOwnDevicePermission{forward, reverse} {
+			if _, err := gate.change(ctx, strings.Repeat(string(rune('d'+index)), 64), func(ctx context.Context, tx *sql.Tx) error {
+				return storeRelayOwnDevicePermission(ctx, tx, scope, now, 0, permission)
+			}); err != nil {
+				t.Fatalf("own-device permission %d: %v", index, err)
+			}
+		}
+		initialTransitions = len(transitions)
+	}
 	if historyRecovery {
 		mailbox.friendRequests.maxTTL = 15 * time.Second
 		mailbox.directConsent.limits.maxLease = 2 * time.Minute
@@ -448,16 +470,25 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			t.Fatal(err)
 		}
 		defer clear(recipientRootKey)
+		var ownSibling, ownSiblingAuthority any
+		if ownBootstrap {
+			ownSibling = device(recipientRoster, sibling, recipientScopes)
+			ownSiblingAuthority = relayFriendCodeClientAuthority{
+				GrantID: recipientGrantID, GrantExpiresAtMS: now.Add(time.Hour).UnixMilli(), Roster: recipientProof, RootKey: recipientRootKey,
+			}
+		}
 		runRelayFirstContactElectronNativeHTTPS(t, ctx, electron, nativeBroker, lostFirstContact, map[string]any{
 			"origin": testServer.URL, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
 			"sender": device(senderRoster, sender.device, senderScopes), "recipient": device(recipientRoster, recipient.device, recipientScopes),
+			"sibling": ownSibling,
 			"senderAuthority": relayFriendCodeClientAuthority{
 				GrantID: senderGrantID, GrantExpiresAtMS: now.Add(time.Hour).UnixMilli(), Roster: senderProof, RootKey: senderRootKey,
 			},
 			"recipientAuthority": relayFriendCodeClientAuthority{
 				GrantID: recipientGrantID, GrantExpiresAtMS: now.Add(time.Hour).UnixMilli(), Roster: recipientProof, RootKey: recipientRootKey,
 			},
-			"expiresAtMs": expires.UnixMilli(), "requestTTLMillis": mailbox.friendRequests.maxTTL.Milliseconds(),
+			"siblingAuthority": ownSiblingAuthority,
+			"expiresAtMs":      expires.UnixMilli(), "requestTTLMillis": mailbox.friendRequests.maxTTL.Milliseconds(),
 			"bilateralConsent":    bilateralConsent,
 			"revokeConsent":       revokeConsent,
 			"selectionRevocation": revocationMode == "selection",
@@ -479,9 +510,14 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		if revokeConsent {
 			wantTransitions, wantRevoked = 18, 2
 		}
+		if ownBootstrap {
+			// Sibling identity/prekey publication and bilateral bootstrap cross
+			// the same Host authority gate as the first-contact operations.
+			wantTransitions += 4
+		}
 		if len(transitions)-initialTransitions != wantTransitions || runtime.authorityUncertain {
-			t.Fatalf("first-contact native retry unexpectedly advanced Host: transitions=%d, uncertain=%t",
-				len(transitions), runtime.authorityUncertain)
+			t.Fatalf("first-contact native retry unexpectedly advanced Host: transitions=%d, initial=%d, expected delta=%d, uncertain=%t",
+				len(transitions), initialTransitions, wantTransitions, runtime.authorityUncertain)
 		}
 		var uses, reservations, addresses, preKeys, claims, settled, acceptedResponses, directRoutes, revokedRoutes int
 		err = fixture.store.db.QueryRowContext(ctx, `SELECT
@@ -496,7 +532,11 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			(SELECT count(*) FROM relay_direct_route_permissions WHERE revoked=1 AND revision=2)`,
 			recipientRoster.profileID, recipientProof.Approval.WriterDevice, recipientGrantID).
 			Scan(&uses, &reservations, &addresses, &preKeys, &claims, &settled, &acceptedResponses, &directRoutes, &revokedRoutes)
-		if err != nil || uses != 1 || reservations != 1 || addresses != 1 || preKeys != 1 || claims != 1 || settled != 1 ||
+		wantPreKeys := 1
+		if ownBootstrap {
+			wantPreKeys++
+		}
+		if err != nil || uses != 1 || reservations != 1 || addresses != 1 || preKeys != wantPreKeys || claims != 1 || settled != 1 ||
 			acceptedResponses != 1 || directRoutes != wantRoutes || revokedRoutes != wantRevoked {
 			t.Fatalf("first-contact restart left unexpected Relay journals: uses=%d reservations=%d addresses=%d prekeys=%d claims=%d settled=%d responses=%d direct routes=%d revoked=%d, %v",
 				uses, reservations, addresses, preKeys, claims, settled, acceptedResponses, directRoutes, revokedRoutes, err)

@@ -483,7 +483,11 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{"senderStorageKey", "recipientStorageKey"} {
+	fields := []string{"senderStorageKey", "recipientStorageKey"}
+	if fixture["sibling"] != nil && os.Getenv("PAWTALK_QUALIFY_FIRST_CONTACT_OWN_BOOTSTRAP") == "1" {
+		fields = append(fields, "siblingStorageKey")
+	}
+	for _, field := range fields {
 		var key [32]byte
 		if _, err := rand.Read(key[:]); err != nil {
 			t.Fatal(err)
@@ -673,6 +677,10 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	}
 	packets, err := broker.verifiedPackets(ctx)
 	wantPackets := 2
+	if os.Getenv("PAWTALK_QUALIFY_FIRST_CONTACT_OWN_BOOTSTRAP") == "1" {
+		// The authorized sibling handshake commits one packet in each direction.
+		wantPackets += 2
+	}
 	if lost.historyInteractive {
 		wantPackets += 10
 		if result.InteractiveObjects != 2 || len(consentReplies) < 2 || consentReplies[0] || !consentReplies[len(consentReplies)-1] {
@@ -864,9 +872,10 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		}
 		t.Log("both native histories restored the original active consent after first-contact expiry and delivered the text queued during outage")
 	}
-	if err != nil || len(packets) != wantPackets || countRelayPacketDigest(packets, result.ReceiptDigest) != 1 ||
-		countRelayPacketDigest(packets, result.ResolutionDigest) != 1 {
-		t.Fatalf("expected one committed copy of the request and acceptance, got %d broker packets: %v", len(packets), err)
+	receiptCount, resolutionCount := countRelayPacketDigest(packets, result.ReceiptDigest), countRelayPacketDigest(packets, result.ResolutionDigest)
+	if err != nil || len(packets) != wantPackets || receiptCount != 1 || resolutionCount != 1 {
+		t.Fatalf("expected one committed copy of the request and acceptance, got %d/%d broker packets, receipt=%d, resolution=%d: %v",
+			len(packets), wantPackets, receiptCount, resolutionCount, err)
 	}
 	t.Log("native sender retransmitted the original Signal packet after a lost reply; native receiver reopened SQLCipher and retried its exact durable receipt without refetching")
 	t.Log("native history accepted the request, sender committed and acknowledged the encrypted acceptance, and both profiles retained it after reopening")

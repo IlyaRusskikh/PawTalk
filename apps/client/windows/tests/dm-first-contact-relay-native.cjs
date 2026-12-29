@@ -33,6 +33,7 @@ const { loadFirstContactResolutionState } = require('../electron/friends-first-c
 const { loadFirstContactReturn } = require('../electron/friends-first-contact-return.cjs');
 const { createFriendsHistoryService } = require('../electron/friends-history-service.cjs');
 const { createFriendsRelayDiagnostics } = require('../electron/friends-relay-diagnostics.cjs');
+const { createNativeFriendsOwnDeviceBootstrapWorker } = require('../electron/friends-native-own-device-bootstrap.cjs');
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
 const { createFriendsNativeConsentProvider } = require('../electron/friends-native-consent-provider.cjs');
 const { createNativeFriendsFirstContactReceiver } = require('../electron/friends-native-first-contact-receiver.cjs');
@@ -41,6 +42,7 @@ const { createNativeFriendsRequestActions } = require('../electron/friends-nativ
 const { createNativeFriendsTargetLookup } = require('../electron/friends-native-target-lookup.cjs');
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { acceptedFriendsEpisode } = require('../electron/friends-accepted-episode.cjs');
+const { readFriendsRelationshipEvidenceFromTransaction } = require('../electron/friends-relationship-proof.cjs');
 const { readLifecycleAuthorsFromTransaction, readLifecycleOriginFromTransaction } =
   require('../electron/friends-lifecycle-freshness.cjs');
 const { createLifecycleControlPolicy } = require('../electron/friends-lifecycle-control-policy.cjs');
@@ -1673,7 +1675,9 @@ function recipientUIRunner({fixture, route, sender, recipient, signal}) {
   };
 }
 async function exercise(fixture, api, native, { afterAccepted } = {}) {
-  const signal = AbortSignal.timeout(qualifyLifecycleFreshness || qualifyPeerClosure || qualifyPaw && process.env.PAWTALK_TEST_CONTACT_AGGREGATE_JOINED === '1' ? 120_000 :
+  const signal = AbortSignal.timeout(qualifyLifecycleFreshness || qualifyPeerClosure ||
+    process.env.PAWTALK_QUALIFY_FIRST_CONTACT_OWN_BOOTSTRAP === '1' ||
+    qualifyPaw && process.env.PAWTALK_TEST_CONTACT_AGGREGATE_JOINED === '1' ? 120_000 :
     qualifyPaw || fixture.historyProfile || process.env.PAWTALK_QUALIFY_TEXT_RETRY === '1' ||
       process.env.PAWTALK_QUALIFY_TEXT_MUTATION === '1' || process.env.PAWTALK_QUALIFY_SHARED_PINS === '1' ? 85_000
     : (fixture.historyFiles || fixture.historyInteractive || fixture.historyFanout || fixture.retryResolution)
@@ -1822,8 +1826,15 @@ async function exercise(fixture, api, native, { afterAccepted } = {}) {
         await party.storage.close();
         party.storage = party.open('open');
       }
+      let sibling;
+      if (process.env.PAWTALK_QUALIFY_FIRST_CONTACT_OWN_BOOTSTRAP === '1') {
+        sibling = await firstContactParty(fixture, 'sibling', api, native);
+        parties.push(sibling);
+        assert.equal(sibling.local.profileId, recipient.local.profileId);
+        assert.notEqual(sibling.local.deviceId, recipient.local.deviceId);
+      }
       await afterAccepted({ fixture, api, native, sender, recipient, route,
-        requestId, signal, openTLS, exchange, clock });
+        requestId, signal, openTLS, exchange, clock, sibling });
     }
     return { requestId, receiptDigest: receipt.digest, ...exchange };
   } finally {
@@ -1846,12 +1857,52 @@ async function runDirectly() {
   const api = require(signalPackage);
   const native = require(path.resolve(process.env.PAWTALK_TEST_DM_STORAGE_NATIVE));
   const afterAccepted = process.env.PAWTALK_QUALIFY_FIRST_CONTACT_COMPOSITION === '1'
-    ? async ({ sender, recipient, requestId }) => {
+    ? async ({ api, sender, recipient, sibling, route, signal, openTLS, requestId }) => {
       for (const [party, peer] of [[sender, recipient], [recipient, sender]]) {
         const pair = await new FriendsPairStore({ storage: party.storage,
           localProfileId: party.local.profileId }).readPair(party.local.profileId, peer.local.profileId);
         assert.equal(pair?.pair?.requests?.find(row => row.requestId === requestId)?.status, 'accepted');
-        assert.match(acceptedFriendsEpisode(pair.pair, party.local.profileId, peer.local.profileId), /^[a-f0-9]{64}$/);
+        const episodeId = acceptedFriendsEpisode(pair.pair, party.local.profileId, peer.local.profileId);
+        assert.match(episodeId, /^[a-f0-9]{64}$/);
+        const evidence = await party.storage.transaction(tx => readFriendsRelationshipEvidenceFromTransaction(tx, {
+          localProfileId: party.local.profileId, peerProfileId: peer.local.profileId,
+          pair: pair.pair, nowMs: clock(),
+        }));
+        assert.equal(evidence?.episodeId, episodeId, 'the current party retains original signed friendship evidence');
+        assert.equal(evidence.requests.length, 1);
+        assert.ok(evidence.requests[0].request?.signature && evidence.requests[0].acceptance?.signature,
+          'neither signed lifecycle author may be replaced by a sibling assertion');
+      }
+      if (sibling) {
+        const pair = await new FriendsPairStore({ storage: sibling.storage,
+          localProfileId: sibling.local.profileId }).readPair(sibling.local.profileId, sender.local.profileId);
+        assert.equal(pair, null, 'a newly enrolled sibling has no imported friendship before E2EE transfer');
+        const workers = [];
+        try {
+          for (const [party, other] of [[recipient, sibling], [sibling, recipient]]) {
+            const worker = await createNativeFriendsOwnDeviceBootstrapWorker({
+              identity: party.identity, devices: party.devices, rosters: party.rosters, api,
+              storage: party.storage, selection: { profileId: party.local.profileId,
+                deviceId: party.local.deviceId, peerDeviceId: other.local.deviceId, route,
+                requireCurrent, withCurrent: action => action() }, packetTTL: 20_000,
+              preKeyTTL: 30_000, signal, clock, openTLS,
+            });
+            assert.ok(worker, 'approved exact-device bootstrap worker must be available');
+            workers.push(worker);
+          }
+          const deadline = clock() + 30_000;
+          let states;
+          do {
+            states = await Promise.all(workers.map(worker => worker.poll()));
+            if (states.every(state => state.status === 'ready')) break;
+            await delay(50, undefined, { signal });
+          } while (clock() < deadline);
+          assert.deepEqual(states.map(state => state.status), ['ready', 'ready'],
+            'both current roster devices must establish the same authorized Signal session');
+        } finally { await Promise.all(workers.map(worker => worker.close())); }
+        assert.equal(await new FriendsPairStore({ storage: sibling.storage,
+          localProfileId: sibling.local.profileId }).readPair(sibling.local.profileId, sender.local.profileId), null,
+        'Signal bootstrap without a selected friendship category must not import or synthesize the pair');
       }
     } : undefined;
   const result = await exercise(JSON.parse(readFileSync(0, 'utf8')), api, native, { afterAccepted });
