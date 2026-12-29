@@ -2,9 +2,9 @@
 
 const { createHash } = require('node:crypto');
 
-// Inert Client-side primitive for a separately established libsignal typing
-// session. No production path writes the mutual qualification record yet.
-// Until that authenticated control path exists, reserve() always fails closed.
+// Client-side primitive for a separately established libsignal typing session.
+// The protected control writer can create mutual qualification, but no
+// production dispatcher or live provider invokes this reservation yet.
 const hex = /^[a-f0-9]{64}$/;
 const maxUnconfirmed = 64;
 const qualificationNamespace = 'typing-mutual-v1';

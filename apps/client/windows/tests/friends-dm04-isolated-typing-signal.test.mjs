@@ -13,6 +13,7 @@ import storageModule from '../electron/dm-transactional-state.cjs';
 import budgetModule from '../electron/dm-typing-isolated-budget.cjs';
 import control from '../electron/dm-typing-mutual-control.cjs';
 import typingWriter from '../electron/dm-typing-mutual-writer.cjs';
+import typingInitiation from '../electron/dm-typing-initiation.cjs';
 import typingTransport from '../electron/dm-typing-control-transport.cjs';
 import relayMailbox from '../electron/dm-relay-mailbox.cjs';
 
@@ -209,6 +210,16 @@ test('DM04 control transcript rejects foreign conversation, device, Relay and ch
   const scope = { sessionId: id('e'), conversationId: id('9'), relayId: id('5'), generationId: id('6'),
     senderProfileId: id('1'), senderDeviceId: id('2'), recipientProfileId: id('3'), recipientDeviceId: id('4') };
   const setup = Buffer.of(3, 1, 2), response = Buffer.of(2, 4, 5);
+  const initiationBase = { conversationId: scope.conversationId, relayId: scope.relayId,
+    generationId: scope.generationId, senderProfileId: scope.senderProfileId,
+    senderDeviceId: scope.senderDeviceId, recipientProfileId: scope.recipientProfileId,
+    recipientDeviceId: scope.recipientDeviceId };
+  const initiationBytes = control.encodeInitiation(scope, Date.now() + 60_000);
+  assert.deepEqual(control.decodeInitiation(initiationBytes, initiationBase).scope, scope);
+  assert.throws(() => control.decodeInitiation(initiationBytes,
+    { ...initiationBase, relayId: id('a') }), /scope/);
+  assert.throws(() => control.decodeInitiation(Buffer.from(initiationBytes.toString() + ' '),
+    initiationBase), /encoding/);
   assert.deepEqual(decodeSetup(scope, encodeSetup(scope, setup)), setup);
   assert.deepEqual(decodeResponse(scope, setup, encodeResponse(scope, setup, response)), response);
   assert.match(decodeConfirmation(scope, setup, response, encodeConfirmation(scope, setup, response)), /^[a-f0-9]{64}$/);
@@ -425,7 +436,8 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       await party.store?.close();
       party.key.fill(0);
     } rmSync(directory, { recursive: true, force: true }); });
-    const sessionId = id('e'), conversationId = id('9'), relayId = id('5'), generationId = id('6');
+    let sessionId;
+    const conversationId = id('9'), relayId = id('5'), generationId = id('6');
     let qualificationDigest = id('7');
     const bind = (local, peer, phase = 'setup') => createDMSignalBinding({ api,
       local: local.identity, peer: { ...peer.identity, publicKey: peer.publicKey },
@@ -450,13 +462,58 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       .decryptMessage(backward, ordinaryReply))).toString(), 'ordinary authenticated response');
     const delayedOrdinaryForward = await alice.store.transaction(tx => ordinary(alice, bob)(tx)
       .encryptMessage(forward, Buffer.from('delayed ordinary forward'), { requireWhisper: true }));
-    const scope = { sessionId, conversationId, relayId, generationId, ...forward };
+    const baseScope = { conversationId, relayId, generationId, ...forward };
     let active = true;
+    const ordinaryInitiation = (local, peer) => ({ api, storage: local.store, baseScope,
+      bindOrdinary: tx => ordinary(local, peer)(tx), controlExpiresAtMs: Date.now() + 60_000,
+      requireCurrent: () => active });
+    const intentId = id('a');
+    const initiation = await typingInitiation.prepareInitiation(ordinaryInitiation(alice, bob),
+      alice.identity, intentId, Date.now());
+    assert.deepEqual((await typingInitiation.prepareInitiation(ordinaryInitiation(alice, bob),
+      alice.identity, intentId, Date.now())).ciphertext, initiation.ciphertext);
+    await assert.rejects(typingInitiation.prepareInitiation({ ...ordinaryInitiation(alice, bob),
+      baseScope: { ...baseScope, conversationId: id('b') } }, alice.identity, intentId, Date.now()), /scope|Changed/);
+    sessionId = initiation.scope.sessionId;
+    const scope = initiation.scope;
     const writerInput = (local, peer) => ({ api, storage: local.store, scope,
       bindOrdinary: tx => ordinary(local, peer)(tx), bindTyping: tx => bind(local, peer)(tx),
       pinnedIdentity: peer.publicKey, nowMs: Date.now(), controlExpiresAtMs: Date.now() + 60_000,
       requireCurrent: () => active });
     const relay = await typingMailboxFixture(t, parties, relayId, generationId);
+    const initiationTransport = (local, peer) => ({ input: ordinaryInitiation(local, peer),
+      mailbox: relay.mailboxes.get(local.identity.profileId), route: relay.route,
+      withCurrent: work => work(() => active), requireAuthority: () => active });
+    assert.equal((await typingTransport.submitPreparedTypingInitiation({ ...initiationTransport(alice, bob),
+      intentId })).relaySubmitted, true);
+    const initiationQueued = relay.queued(initiation.address, bob);
+    assert.ok(initiationQueued);
+    const initiationReference = { senderId: alice.identity.profileId, senderDeviceId: alice.identity.deviceId,
+      envelopeId: initiation.address.envelopeId };
+    relay.replaceQueued(initiation.address, bob,
+      { ...initiationQueued, expiresAtMs: initiationQueued.expiresAtMs - 1 });
+    await assert.rejects(typingTransport.receiveTypingInitiation({
+      ...initiationTransport(bob, alice), reference: initiationReference,
+      expiresAtMs: initiationQueued.expiresAtMs - 1 }), /envelope expiry changed/);
+    relay.replaceQueued(initiation.address, bob, initiationQueued);
+    relay.replaceQueued(initiation.address, bob,
+      { ...initiationQueued, ciphertext: Buffer.of(2, 0).toString('base64') });
+    await assert.rejects(typingTransport.receiveTypingInitiation({
+      ...initiationTransport(bob, alice), reference: initiationReference,
+      expiresAtMs: initiationQueued.expiresAtMs }));
+    relay.replaceQueued(initiation.address, bob, initiationQueued);
+    relay.withholdAck();
+    const acceptedInitiation = await typingTransport.receiveTypingInitiation({
+      ...initiationTransport(bob, alice), reference: initiationReference,
+      expiresAtMs: initiationQueued.expiresAtMs });
+    assert.deepEqual(acceptedInitiation.scope, scope);
+    assert.equal(acceptedInitiation.relayAcknowledged, true);
+    assert.deepEqual((await typingTransport.receiveTypingInitiation({
+      ...initiationTransport(bob, alice), reference: initiationReference,
+      expiresAtMs: initiationQueued.expiresAtMs })).scope, scope);
+    await assert.rejects(typingInitiation.acceptInitiation(ordinaryInitiation(bob, alice),
+      { ...forward, envelopeId: id('d') }, delayedOrdinaryForward, Date.now() + 1000,
+      Date.now()), /initiation/);
     const transportInput = (local, peer) => ({ input: writerInput(local, peer),
       mailbox: relay.mailboxes.get(local.identity.profileId), route: relay.route,
       withCurrent: work => work(() => active), requireAuthority: () => active });
@@ -566,6 +623,9 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     assert.deepEqual((await typingWriter.prepareOffer(writerInput(bob, alice),
       bob.identity, Date.now())).ciphertext, offerRecord.ciphertext,
     'restart preserves exact prekey offer ciphertext');
+    assert.deepEqual((await typingInitiation.preparedInitiation(ordinaryInitiation(alice, bob),
+      intentId, Date.now())).ciphertext, initiation.ciphertext,
+    'restart preserves exact first control ciphertext');
     assert.equal((await typingTransport.submitPreparedTypingControl({ ...transportInput(bob, alice),
       phase: 'offer' })).relaySubmitted, true);
     assert.equal(relay.queued(offerRecord.address, alice)?.ciphertext,
@@ -609,9 +669,17 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       .update(JSON.stringify(control.exactScope(revokedScope))).update('\n').update('offer-outbox').digest('hex');
     assert.equal(await bob.store.transaction(tx => tx.getState('typing-control-offer-v1', offerKey)), null,
       'revocation rolled back the exact offer outbox');
+    let initiationChecks = 0;
+    await assert.rejects(typingInitiation.prepareInitiation({ ...ordinaryInitiation(alice, bob),
+      requireCurrent: () => ++initiationChecks < 4 }, alice.identity, id('f'), Date.now()), /authority/);
+    assert.equal(initiationChecks, 4, 'initiation rechecks authority before protected commit');
+    await assert.rejects(typingInitiation.preparedInitiation(ordinaryInitiation(alice, bob),
+      id('f'), Date.now()), /expired|changed/);
     for (const name of readdirSync(directory)) {
       const disk = readFileSync(join(directory, name));
       assert.equal(disk.includes(Buffer.from('typing-mutual-v1')), false, 'typing state appears on disk');
+      assert.equal(disk.includes(Buffer.from('typing-initiation-outbox-v1')), false,
+        'typing initiation state appears on disk');
       assert.equal(disk.includes(Buffer.from('live pulse')), false, 'typing plaintext appears on disk');
     }
     await bob.store.transaction(async tx => {

@@ -9,6 +9,7 @@ const { buildVerifiedOrdinaryPreKeyBundle } = require('./friends-signal-prekey-b
 const hex = /^[a-f0-9]{64}$/;
 const scopeFields = ['sessionId', 'conversationId', 'relayId', 'generationId',
   'senderProfileId', 'senderDeviceId', 'recipientProfileId', 'recipientDeviceId'];
+const baseFields = scopeFields.filter(field => field !== 'sessionId');
 const maxControlBytes = 8192;
 const maxWireBytes = 4096;
 const controlKind = 'friends-typing-control';
@@ -48,6 +49,39 @@ function exactScope(input) {
     throw new Error('Invalid typing control scope');
   }
   return Object.fromEntries(scopeFields.map(key => [key, input[key]]));
+}
+
+function exactBaseScope(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) ||
+      Reflect.ownKeys(input).length !== baseFields.length ||
+      !baseFields.every(key => typeof input[key] === 'string' && hex.test(input[key])) ||
+      input.senderProfileId === input.recipientProfileId && input.senderDeviceId === input.recipientDeviceId) {
+    throw new Error('Invalid typing initiation scope');
+  }
+  return Object.fromEntries(baseFields.map(key => [key, input[key]]));
+}
+
+function encodeInitiation(scope, expiresAtMs) {
+  if (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0) throw new Error('Invalid typing initiation expiry');
+  return encode({ kind: controlKind, version: 1, type: 'initiation', scope: exactScope(scope), expiresAtMs });
+}
+
+function decodeInitiation(bytes, expectedBase) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 2 || bytes.length > maxControlBytes) {
+    throw new Error('Invalid typing initiation');
+  }
+  let value;
+  try { value = JSON.parse(bytes.toString('utf8')); }
+  catch { throw new Error('Invalid typing initiation'); }
+  const scope = exactScope(value?.scope);
+  const base = Object.fromEntries(baseFields.map(key => [key, scope[key]]));
+  if (!value || Object.keys(value).length !== 5 || value.kind !== controlKind ||
+      value.version !== 1 || value.type !== 'initiation' ||
+      JSON.stringify(base) !== JSON.stringify(exactBaseScope(expectedBase)) ||
+      !bytes.equals(encodeInitiation(scope, value.expiresAtMs))) {
+    throw new Error('Typing initiation scope or encoding changed');
+  }
+  return { scope, expiresAtMs: value.expiresAtMs };
 }
 
 function wireBytes(value) {
@@ -171,6 +205,7 @@ function decodeConfirmation(scope, setup, response, bytes) {
   return qualificationDigest(scope, setup, response);
 }
 
-module.exports = { exactScope, encodeOffer, decodeOffer, buildVerifiedTypingBundle,
+module.exports = { exactScope, exactBaseScope, encodeInitiation, decodeInitiation,
+  encodeOffer, decodeOffer, buildVerifiedTypingBundle,
   encodeSetup, decodeSetup, encodeResponse, decodeResponse,
   encodeConfirmation, decodeConfirmation, qualificationDigest };

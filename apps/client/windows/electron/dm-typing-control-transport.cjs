@@ -3,7 +3,8 @@
 const { createHash } = require('node:crypto');
 const { readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs');
 const writer = require('./dm-typing-mutual-writer.cjs');
-const { exactScope } = require('./dm-typing-mutual-control.cjs');
+const initiation = require('./dm-typing-initiation.cjs');
+const { exactScope, exactBaseScope } = require('./dm-typing-mutual-control.cjs');
 
 // Uses the ordinary authorized mailbox. This is not a typing pulse lane.
 // The normal inbox must select a candidate exact scope before calling receive;
@@ -83,6 +84,27 @@ function clearPrepared(prepared) {
     prepared?.record?.setup, prepared?.record?.response]) if (Buffer.isBuffer(value)) value.fill(0);
 }
 
+async function acknowledgeProtected(mailbox, reference, ciphertext, local, route, base,
+  withCurrent, requireAuthority, signal) {
+  const digest = createHash('sha256').update(ciphertext).digest('hex');
+  try {
+    await mailbox.acknowledge(reference, digest, { signal, async withSend(start) {
+      await fenced(withCurrent, requireAuthority, signal, live => {
+        exactRoute(mailbox, local, route, 'receive', base);
+        requireCurrent(live, signal);
+        start();
+        return true;
+      });
+    } });
+    return true;
+  } catch (error) {
+    if (typeof error?.code !== 'string' || !error.code.startsWith('DM_RELAY_MAILBOX_')) throw error;
+    // The protected result is committed; a later exact fetch may settle the
+    // Relay copy. Transport acknowledgement is not cryptographic progress.
+    return false;
+  }
+}
+
 async function submitPreparedTypingControl({ input, phase, mailbox, route, withCurrent, requireAuthority,
   signal, clock = Date.now }) {
   const scope = exactScope(input?.scope);
@@ -158,27 +180,93 @@ async function receiveTypingControl({ input, phase, mailbox, route, withCurrent,
       if (phase === 'response') return writer.acceptResponse(secured, incomingAddress, packet.ciphertext);
       return writer.acceptConfirmation(secured, incomingAddress, packet.ciphertext);
     });
-    const digest = createHash('sha256').update(packet.ciphertext).digest('hex');
-    let relayAcknowledged = false;
-    try {
-      await mailbox.acknowledge(reference, digest, { signal, async withSend(start) {
-        await fenced(withCurrent, requireAuthority, signal, live => {
-          exactRoute(mailbox, local, route, 'receive', scope);
-          requireCurrent(live, signal);
-          start();
-          return true;
-        });
-      } });
-      relayAcknowledged = true;
-    } catch (error) {
-      if (typeof error?.code !== 'string' || !error.code.startsWith('DM_RELAY_MAILBOX_')) throw error;
-      // The protected result is committed. A later exact fetch may settle the
-      // Relay copy; a transport ACK is never mutual cryptographic progress.
-    }
+    const relayAcknowledged = await acknowledgeProtected(mailbox, reference, packet.ciphertext,
+      local, route, scope, withCurrent, requireAuthority, signal);
     return { outcome, relayAcknowledged };
   } finally {
     if (Buffer.isBuffer(packet?.ciphertext)) packet.ciphertext.fill(0);
   }
 }
 
-module.exports = { submitPreparedTypingControl, receiveTypingControl, requireRelaySequence };
+async function submitPreparedTypingInitiation({ input, intentId, mailbox, route, withCurrent,
+  requireAuthority, signal, clock = Date.now }) {
+  const base = exactBaseScope(input?.baseScope);
+  if (typeof clock !== 'function') throw new Error('Invalid typing initiation dispatch');
+  const local = { profileId: base.senderProfileId, deviceId: base.senderDeviceId };
+  exactRoute(mailbox, local, route, 'send', base);
+  const read = live => initiation.preparedInitiation({ ...input, requireCurrent: live }, intentId, clock());
+  const prepared = await fenced(withCurrent, requireAuthority, signal, read);
+  try {
+    const exactAddress = { senderProfileId: base.senderProfileId, senderDeviceId: base.senderDeviceId,
+      recipientProfileId: base.recipientProfileId, recipientDeviceId: base.recipientDeviceId };
+    if (!validAddress(prepared.address, exactAddress) || prepared.expiresAtMs <= clock()) {
+      throw new Error('Typing initiation expired or changed');
+    }
+    const ciphertext = Buffer.from(prepared.ciphertext);
+    try {
+      const sequence = await mailbox.submit({ recipientId: base.recipientProfileId,
+        recipientDeviceId: base.recipientDeviceId, envelopeId: prepared.address.envelopeId,
+        expiresAtMs: prepared.expiresAtMs, ciphertext }, { signal, async withSend(start) {
+        await fenced(withCurrent, requireAuthority, signal, async live => {
+          exactRoute(mailbox, local, route, 'send', base);
+          const current = await read(live);
+          try {
+            if (clock() >= prepared.expiresAtMs || current.expiresAtMs !== prepared.expiresAtMs ||
+                !sameInitiation(current, prepared)) throw new Error('Typing initiation changed');
+            start();
+            return true;
+          } finally { current.ciphertext.fill(0); }
+        });
+      } });
+      return { relaySubmitted: true, sequence: requireRelaySequence(sequence),
+        scope: prepared.scope, envelopeId: prepared.address.envelopeId };
+    } finally { ciphertext.fill(0); }
+  } finally { prepared.ciphertext.fill(0); }
+}
+
+function sameInitiation(left, right) {
+  return left && right && left.packetDigest === right.packetDigest &&
+    JSON.stringify(left.address) === JSON.stringify(right.address) &&
+    JSON.stringify(left.scope) === JSON.stringify(right.scope) && left.ciphertext.equals(right.ciphertext);
+}
+
+async function receiveTypingInitiation({ input, mailbox, route, withCurrent, requireAuthority,
+  reference, expiresAtMs, signal, clock = Date.now }) {
+  const base = exactBaseScope(input?.baseScope);
+  if (typeof clock !== 'function' || !Number.isSafeInteger(expiresAtMs) ||
+      expiresAtMs <= clock() || expiresAtMs > input.controlExpiresAtMs) {
+    throw new Error('Invalid typing initiation receive');
+  }
+  const local = { profileId: base.recipientProfileId, deviceId: base.recipientDeviceId };
+  exactRoute(mailbox, local, route, 'receive', base);
+  if (!reference || reference.senderId !== base.senderProfileId ||
+      reference.senderDeviceId !== base.senderDeviceId || !hex.test(reference.envelopeId)) {
+    throw new Error('Typing initiation address changed');
+  }
+  const packet = await mailbox.fetch(reference, { signal, async withSend(start) {
+    await fenced(withCurrent, requireAuthority, signal, live => {
+      exactRoute(mailbox, local, route, 'receive', base);
+      requireCurrent(live, signal);
+      start();
+      return true;
+    });
+  } });
+  try {
+    if (!packet || packet.expiresAtMs !== expiresAtMs || !Buffer.isBuffer(packet.ciphertext) ||
+        clock() >= expiresAtMs) throw new Error('Typing initiation envelope changed');
+    const incomingAddress = { senderProfileId: base.senderProfileId, senderDeviceId: base.senderDeviceId,
+      recipientProfileId: base.recipientProfileId, recipientDeviceId: base.recipientDeviceId,
+      envelopeId: reference.envelopeId };
+    const accepted = await fenced(withCurrent, requireAuthority, signal, live =>
+      initiation.acceptInitiation({ ...input, requireCurrent: live }, incomingAddress,
+        packet.ciphertext, expiresAtMs, clock()));
+    try {
+      const relayAcknowledged = await acknowledgeProtected(mailbox, reference, packet.ciphertext,
+        local, route, base, withCurrent, requireAuthority, signal);
+      return { scope: accepted.scope, relayAcknowledged };
+    } finally { accepted.ciphertext.fill(0); }
+  } finally { if (Buffer.isBuffer(packet?.ciphertext)) packet.ciphertext.fill(0); }
+}
+
+module.exports = { submitPreparedTypingControl, receiveTypingControl,
+  submitPreparedTypingInitiation, receiveTypingInitiation, requireRelaySequence };

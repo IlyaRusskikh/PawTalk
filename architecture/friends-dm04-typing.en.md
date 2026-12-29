@@ -10,9 +10,9 @@ open typing setup, and typing keys cannot provision an ordinary session. A
 separate durable per-device ID reservation closes reuse of the same session ID
 under another conversation, Relay or generation.
 
-The `dm-typing-mutual-control.cjs` codec binds setup, response and confirmation
-to the exact scope and original Signal packets. A two-device native probe sent
-these three controls inside an already established ordinary libsignal E2EE
+The `dm-typing-mutual-control.cjs` codec binds initiation, offer, setup,
+response and confirmation to the exact scope and original Signal packets. A
+two-device native probe sent these five controls inside an already established ordinary libsignal E2EE
 session, established the separate typing session, reopened both real SQLCipher
 stores, and confirmed that the 64-slot budget and ordinary DM session survived.
 It also rejected foreign scope, changed setup, duplicate key IDs and altered
@@ -22,17 +22,32 @@ bytes after restart, rejects a changed retry, and writes the mutual record only
 after the original response or confirmation is decrypted and verified. It
 rechecks current authority immediately before commit. The native test revokes
 authority at that boundary and confirms rollback of both the session ID and
-outbox. A protected offer step now provisions distinct one-use keys and stores
+outbox. A protected initiation first generates a globally reserved random
+session ID and introduces the exact conversation, device pair, Relay and
+generation inside an ordinary Whisper packet. Its intent-bound outbox and the
+receiver's envelope-bound inbox survive restart; an altered retry or expired
+request fails closed. A protected offer step then provisions distinct one-use
+keys and stores
 the exact ordinary E2EE offer in one transaction. The other device checks the
 offer against its pinned peer identity and current deadline before setup. A
+production dispatcher must supply a durable initiation intent ID; a fresh ID
+on retry would create a different Signal packet. The
 separate control transport uses the existing authenticated mailbox for exact
-saved-byte submit, fetch and ACK. The native test moves all four control phases
+saved-byte submit, fetch and ACK. The native test moves all five control phases
 between two real SQLCipher profiles over a pinned loopback HTTPS fixture,
 including a duplicate offer, altered ciphertext, wrong route, wrong identity
 and changed envelope expiry. This fixture models the Relay mailbox; it is not
 the installed Go Relay. Production still lacks ordinary inbox dispatch for
 these controls, route/Host authority wiring and the qualified live provider.
 No live typing HTTPS route or UI activation is open.
+
+The stock inbox hook must attempt initiation in the same ordered receive lane
+before ordinary payload parsing, with failed control decoding rolling back its
+ordinary Signal transaction. Later phases need a bounded lookup of the exact
+protected initiation scope for that pair and route before trying their writer.
+It must acknowledge an envelope only after one protected handler commits and
+must not classify the event by a Relay-visible field. That lookup and hook are
+not implemented in the current integration tree.
 
 The production typing flag stays off. `FriendsTyping.tsx` already provides a
 2-second publication interval and 5-second local display lifetime, but has no
@@ -41,29 +56,24 @@ authenticated native provider. The isolated `TypingLane` is a RAM-only,
 mailbox and cannot transmit a pulse. Its exact address now includes the Relay
 generation, so a waiter from one generation cannot claim another's pulse.
 
-The current libsignal binding exposes `hasCurrentSession()` and encrypts into
-the SQLCipher transaction, but does not expose a stable session generation or
-an authenticated forward-chain progress position. A local current session does
-not establish that the other device has installed the same active session.
-Ordinary end-to-end receipts authenticate a specific saved ciphertext, while
-Relay ACK only settles the Relay copy. Neither the existing binding nor the
-writer correlates such a receipt with all earlier ephemeral encryptions on the
-same session generation and atomically retires a durable lost-pulse budget.
-`requireWhisper` alone is not a mutual-session proof. Sending ephemeral
-ciphertext now could exhaust skipped-message keys or advance a ratchet past
-ordinary messages without a recoverable, bounded accounting rule.
+The ordinary libsignal session has no stable generation or authenticated
+forward-chain progress witness. Relay ACK is only transport evidence. The
+separate `typing-session-v1` therefore keeps ephemeral encryptions away from
+ordinary messages and never releases its 64-slot loss budget. A local active
+session alone still cannot prove mutual establishment; the authenticated
+five-phase control transcript and protected mutual record provide that proof
+for this isolated session. A new session needs a new random ID and fresh
+bilateral qualification. The existing native test has not proved that the
+installed Client and Go Relay preserve this contract under process termination
+or a hostile Relay.
 
-Before enabling the HTTP receive lane, qualify the pinned libsignal binding
-for a stable, opaque session-generation and forward-progress witness. Extend
-the protected writer to atomically reserve a per-session budget before a
-single network attempt, conservatively count ambiguous sends, and release
-budget only on a recipient-authenticated ordinary-message witness proved to
-follow those encryptions. Ensure competing ordinary messages, receipts and
-files have priority. Bind a short receiver challenge and both authenticated
-device credentials to the exact conversation and authorized Relay in a
-bounded HTTPS request, then test two native clients, reordered ciphertext,
-both ratchet directions, hostile Relay, process termination, physical storage
-and ordinary DM regression. Do not mount the prototype until those gates pass.
+Before enabling live HTTP, bind a short receiver challenge and both current
+device credentials to the exact conversation and authorized Relay. Qualify
+active-only receive, no replay/retry/recovery of pulses, one simultaneous
+send, a four-second wait and the existing global connection budget. Ordinary
+messages, receipts and uploads must take priority. Test two installed clients,
+reordered ciphertext, both ratchet directions, hostile Relay, process
+termination, physical storage and ordinary DM regression.
 
 The shared Go Relay HTTP handler `apps/server/membership_relay_mailbox_http.go`
 is untouched by this isolated commit. Its request schema, dispatch, rate
@@ -85,18 +95,16 @@ exact conversation, pair, Relay, generation and session ID. The isolated
 writer can create this qualification after the protected E2EE control exchange;
 no production dispatcher invokes it yet. This does not enable live pulses.
 
-The next contract is to agree on a fresh ID and exact devices/Relay over the
-ordinary authenticated E2EE channel; publish distinct one-time EC/PQ keys for
-setup; obtain a peer-authenticated confirmation that setup was decrypted; and
-persist bilateral qualification in a protected transaction. Revoking the
-friendship, device or Relay invalidates it. Sending, retry and receive recheck
-current authority. A replacement session needs a new ID and budget; archived
-state is never accepted. Ordinary messages, receipts and files take priority.
-Only then may the short receiver challenge and bounded RAM-only HTTPS lane be
-connected under the EAR-11 limits.
+The isolated writer and HTTPS fixture now exercise agreement on a fresh ID,
+distinct EC/PQ setup keys, peer-authenticated confirmation and protected
+bilateral qualification. A production inbox hook must run these controls
+through the normal E2EE receive transaction and recheck friendship, exact
+devices and Relay authority. Revoke, retry and restart still need installed
+verification. A replacement session gets a new ID and budget; archived state
+is never accepted. The short-challenge RAM-only HTTPS lane remains closed.
 
 Local real-libsignal checks used two independent transactional stores and
 covered isolated setup, live PreKey and archived-session rejection. A separate
 native SQLCipher probe covers reopen and physical plaintext inspection. Two
-installed clients, HTTPS, Host/Relay authority and hostile Relay acceptance
+installed clients, Go Relay HTTPS, Host/Relay authority and hostile Relay acceptance
 remain open. Production typing stays off.
