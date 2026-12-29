@@ -65,6 +65,33 @@ func TestRelayCapacityOperatorPlanRejectsIncompleteOrUnboundedChoices(t *testing
 	}
 }
 
+func TestRelayCapacityTypingPlanRequiresSeparateDigestAndBudget(t *testing.T) {
+	plan, limits := testRelayCapacityOperatorPlan()
+	if relayCapacityOperatorPlanDomain(plan) != "pawtalk/relay-capacity/operator-plan/v1" {
+		t.Fatal("legacy plan acquired typing domain")
+	}
+	plan["typing"] = map[string]any{"typingEnabled": "1", "maxWaiters": "2", "maxConnections": "3"}
+	if err := validateRelayCapacityOperatorPlan(plan, limits); err != nil ||
+		relayCapacityOperatorPlanDomain(plan) != "pawtalk/relay-capacity/operator-plan/v3" {
+		t.Fatalf("valid typing plan rejected: %v", err)
+	}
+	for _, budget := range []map[string]any{
+		{"typingEnabled": "0", "maxWaiters": "2", "maxConnections": "3"},
+		{"typingEnabled": "1", "maxWaiters": "2", "maxConnections": "2"},
+		{"typingEnabled": "1", "maxWaiters": "1025", "maxConnections": "1026"},
+		{"typingEnabled": "1", "maxWaiters": "2", "maxConnections": "26"},
+	} {
+		plan["typing"] = budget
+		if validateRelayCapacityOperatorPlan(plan, limits) == nil {
+			t.Fatalf("accepted unbounded typing plan: %v", budget)
+		}
+	}
+	plan["typing"] = map[string]any{"typingEnabled": "0", "maxWaiters": "0", "maxConnections": "0"}
+	if err := validateRelayCapacityOperatorPlan(plan, limits); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRelayCapacityPreviewRequiresExplicitSignedPlanLeaf(t *testing.T) {
 	plan, limits := testRelayCapacityOperatorPlan()
 	if got := relayCapacityOperatorPlanDomain(plan); got != "pawtalk/relay-capacity/operator-plan/v1" {

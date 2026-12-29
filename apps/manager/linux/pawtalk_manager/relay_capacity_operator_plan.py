@@ -6,10 +6,12 @@ from .relay_capacity_records import (CapacityRecordError, canonical_bytes, decim
 
 PLAN_DOMAIN = 'pawtalk/relay-capacity/operator-plan/v1'
 PREVIEW_PLAN_DOMAIN = 'pawtalk/relay-capacity/operator-plan/v2'
+TYPING_PLAN_DOMAIN = 'pawtalk/relay-capacity/operator-plan/v3'
 BROKER_BUDGET_DOMAIN = 'pawtalk/relay-capacity/broker-budget/v1'
 PLAN_FIELDS = {'admission', 'sessions', 'attachments', 'friendRequest', 'signalPreKeys',
                'directConsent', 'rosterPublication', 'enrollment', 'checkpoint',
                'pressure', 'intakeControl', 'grantInactivity', 'brokerBudgetDigest'}
+TYPING_FIELDS = {'typingEnabled', 'maxWaiters', 'maxConnections'}
 SECTIONS = {
     'admission': {'reservedMembers', 'activePerProfile', 'activePerIssuer',
                   'storedRecords', 'grantMaxLifetimeMs'},
@@ -45,9 +47,21 @@ MAX_DURATION_MS = (2**63 - 1) // 1_000_000
 
 def validate_operator_plan(plan, limits):
     validate_limits(limits)
-    if type(plan) is not dict or plan.keys() != PLAN_FIELDS:
+    if type(plan) is not dict or plan.keys() != (PLAN_FIELDS | {'typing'} if 'typing' in plan else PLAN_FIELDS):
         raise CapacityRecordError('Incomplete v2 operator plan')
     result = {'brokerBudgetDigest': hex_id(plan['brokerBudgetDigest'])}
+    if 'typing' in plan:
+        typing = plan['typing']
+        if type(typing) is not dict or typing.keys() != TYPING_FIELDS or type(typing['typingEnabled']) is not str:
+            raise CapacityRecordError('Incomplete Host typing budget')
+        enabled = typing['typingEnabled']
+        waiters = decimal(typing['maxWaiters'])
+        connections = decimal(typing['maxConnections'])
+        if not ((enabled == '0' and waiters == connections == 0) or
+                (enabled == '1' and 1 <= waiters <= 1024 and
+                 waiters + 1 <= connections <= int(limits['maxConnections']))):
+            raise CapacityRecordError('Invalid Host typing budget')
+        result['typing'] = dict(typing)
     for section, fields in SECTIONS.items():
         values = plan[section]
         if section == 'directConsent' and type(values) is dict and 'filePreviewCapability' in values:
@@ -123,8 +137,8 @@ def validate_operator_plan(plan, limits):
 
 def operator_plan_digest(plan, limits):
     validate_operator_plan(plan, limits)
-    domain = (PREVIEW_PLAN_DOMAIN if 'filePreviewCapability' in plan['directConsent']
-              else PLAN_DOMAIN)
+    domain = (TYPING_PLAN_DOMAIN if 'typing' in plan else
+              PREVIEW_PLAN_DOMAIN if 'filePreviewCapability' in plan['directConsent'] else PLAN_DOMAIN)
     return digest(domain, canonical_bytes(plan))
 
 

@@ -28,6 +28,9 @@ var relayCapacityOperatorSections = map[string][]string{
 // An explicit preview leaf selects the next exact operator-plan shape inside
 // the authenticated Host P v2 record. Existing plans retain their old meaning.
 func relayCapacityOperatorPlanDomain(plan map[string]any) string {
+	if _, present := plan["typing"]; present {
+		return "pawtalk/relay-capacity/operator-plan/v3"
+	}
 	consent, _ := plan["directConsent"].(map[string]any)
 	if _, present := consent["filePreviewCapability"]; present {
 		return "pawtalk/relay-capacity/operator-plan/v2"
@@ -46,7 +49,12 @@ func validateRelayCapacityOperatorPlan(plan, limits map[string]any) error {
 	if err != nil || len(raw) > 1900 {
 		return errRelayCapacityRecord
 	}
-	if len(plan) != len(relayCapacityOperatorSections)+1 ||
+	typing, hasTyping := plan["typing"]
+	fields := len(relayCapacityOperatorSections) + 1
+	if hasTyping {
+		fields++
+	}
+	if len(plan) != fields ||
 		!relayCapacityHex(relayCapacityString(plan, "brokerBudgetDigest"), false) ||
 		!relayCapacityFields(limits, relayCapacityLimitFields) {
 		return errRelayCapacityRecord
@@ -56,10 +64,31 @@ func validateRelayCapacityOperatorPlan(plan, limits map[string]any) error {
 			return errRelayCapacityRecord
 		}
 	}
+	if hasTyping {
+		budget, ok := typing.(map[string]any)
+		if !ok || !relayCapacityFields(budget, []string{"typingEnabled", "maxWaiters", "maxConnections"}) {
+			return errRelayCapacityRecord
+		}
+		enabled := relayCapacityString(budget, "typingEnabled")
+		waiters := relayCapacityString(budget, "maxWaiters")
+		connections := relayCapacityString(budget, "maxConnections")
+		if !relayCapacityDecimal(waiters, false) || !relayCapacityDecimal(connections, false) {
+			return errRelayCapacityRecord
+		}
+		w, _ := strconv.ParseUint(waiters, 10, 64)
+		c, _ := strconv.ParseUint(connections, 10, 64)
+		maximum, _ := strconv.ParseUint(relayCapacityString(limits, "maxConnections"), 10, 64)
+		if !(enabled == "0" && w == 0 && c == 0 ||
+			enabled == "1" && w >= 1 && w <= 1024 && c > w && c <= maximum) {
+			return errRelayCapacityRecord
+		}
+	}
 	for section, fields := range relayCapacityOperatorSections {
 		node, ok := plan[section].(map[string]any)
-		if section == "directConsent" && relayCapacityOperatorPlanDomain(plan) == "pawtalk/relay-capacity/operator-plan/v2" {
-			fields = append(append([]string{}, fields...), "filePreviewCapability")
+		if section == "directConsent" {
+			if _, present := node["filePreviewCapability"]; present {
+				fields = append(append([]string{}, fields...), "filePreviewCapability")
+			}
 		}
 		if !ok || !relayCapacityFields(node, fields) {
 			return errRelayCapacityRecord

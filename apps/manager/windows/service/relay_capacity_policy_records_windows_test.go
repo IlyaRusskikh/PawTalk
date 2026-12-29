@@ -9,6 +9,36 @@ import (
 	"testing"
 )
 
+func TestWindowsRelayTypingOperatorPlanV3IsSeparateAndBounded(t *testing.T) {
+	var key [32]byte
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	policy, _, _ := testWindowsRelayCapacityV2Records(t, key, false)
+	plan := policy["operatorPlan"].(map[string]any)
+	limits, err := windowsRelayCapacityVerifyLimits(policy["limits"].(map[string]any))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan["typing"] = map[string]any{"typingEnabled": "1", "maxWaiters": "2", "maxConnections": "3"}
+	if windowsRelayCapacityValidateOperatorPlan(plan, limits) != nil ||
+		windowsRelayCapacityOperatorPlanDomain(plan) != "pawtalk/relay-capacity/operator-plan/v3" {
+		t.Fatal("valid typing plan rejected")
+	}
+	planRaw, _ := json.Marshal(plan)
+	if got := windowsRelayCapacityRecordDigest(windowsRelayCapacityOperatorPlanDomain(plan), planRaw); got != "1470a90ee371f4e08e946e1405849c26804e69f2df94d9dbc0ac5da7fa0ac9c4" {
+		t.Fatalf("typing plan differs from Linux reference: %s", got)
+	}
+	plan["typing"] = map[string]any{"typingEnabled": "1", "maxWaiters": "2", "maxConnections": "2"}
+	if windowsRelayCapacityValidateOperatorPlan(plan, limits) == nil {
+		t.Fatal("accepted typing plan without short-request slot")
+	}
+	plan["typing"] = map[string]any{"typingEnabled": "0", "maxWaiters": "0", "maxConnections": "0"}
+	if windowsRelayCapacityValidateOperatorPlan(plan, limits) != nil {
+		t.Fatal("disabled typing plan rejected")
+	}
+}
+
 func testWindowsRelayCapacityV2Records(t *testing.T, key [32]byte, crossLanguage bool) (map[string]any, map[string]any, map[string]any) {
 	t.Helper()
 	plan := map[string]any{

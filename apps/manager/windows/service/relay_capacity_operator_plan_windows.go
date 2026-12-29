@@ -25,6 +25,9 @@ var windowsRelayCapacityPlanSections = map[string][]string{
 }
 
 func windowsRelayCapacityOperatorPlanDomain(plan map[string]any) string {
+	if _, present := plan["typing"]; present {
+		return "pawtalk/relay-capacity/operator-plan/v3"
+	}
 	consent, _ := plan["directConsent"].(map[string]any)
 	if _, present := consent["filePreviewCapability"]; present {
 		return "pawtalk/relay-capacity/operator-plan/v2"
@@ -33,15 +36,37 @@ func windowsRelayCapacityOperatorPlanDomain(plan map[string]any) string {
 }
 
 func windowsRelayCapacityValidateOperatorPlan(plan map[string]any, limits map[string]uint64) error {
-	if len(plan) != len(windowsRelayCapacityPlanSections)+1 ||
+	typing, hasTyping := plan["typing"]
+	fields := len(windowsRelayCapacityPlanSections) + 1
+	if hasTyping {
+		fields++
+	}
+	if len(plan) != fields ||
 		!windowsRelayCapacityRecordHex(windowsRelayCapacityRecordString(plan, "brokerBudgetDigest"), false) {
 		return errWindowsRelayCapacityPolicyRecord
+	}
+	if hasTyping {
+		budget, ok := typing.(map[string]any)
+		if !ok || !windowsRelayCapacityExactFields(budget, []string{"typingEnabled", "maxWaiters", "maxConnections"}) {
+			return errWindowsRelayCapacityPolicyRecord
+		}
+		enabled := windowsRelayCapacityRecordString(budget, "typingEnabled")
+		waiters, waitersOK := windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(budget, "maxWaiters"), false)
+		connections, connectionsOK := windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(budget, "maxConnections"), false)
+		if !waitersOK || !connectionsOK ||
+			!(enabled == "0" && waiters == 0 && connections == 0 ||
+				enabled == "1" && waiters >= 1 && waiters <= 1024 &&
+					connections > waiters && connections <= limits["maxConnections"]) {
+			return errWindowsRelayCapacityPolicyRecord
+		}
 	}
 	numbers := make(map[string]map[string]uint64, len(windowsRelayCapacityPlanSections))
 	for section, fields := range windowsRelayCapacityPlanSections {
 		values, ok := plan[section].(map[string]any)
-		if section == "directConsent" && windowsRelayCapacityOperatorPlanDomain(plan) == "pawtalk/relay-capacity/operator-plan/v2" {
-			fields = append(append([]string{}, fields...), "filePreviewCapability")
+		if section == "directConsent" {
+			if _, present := values["filePreviewCapability"]; present {
+				fields = append(append([]string{}, fields...), "filePreviewCapability")
+			}
 		}
 		if !ok || !windowsRelayCapacityExactFields(values, fields) {
 			return errWindowsRelayCapacityPolicyRecord

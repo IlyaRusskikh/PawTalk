@@ -62,6 +62,27 @@ def plan(budgets=BUDGETS):
 
 
 class OperatorPlanTest(unittest.TestCase):
+    def test_typing_plan_uses_separate_digest_and_bounded_host_budget(self):
+        legacy = plan()
+        old_digest = operator_plan_digest(legacy, LIMITS)
+        enabled = copy.deepcopy(legacy)
+        enabled['typing'] = {'typingEnabled': '1', 'maxWaiters': '2', 'maxConnections': '3'}
+        self.assertNotEqual(operator_plan_digest(enabled, LIMITS), old_digest)
+        self.assertEqual(operator_plan_digest(enabled, LIMITS),
+                         '1470a90ee371f4e08e946e1405849c26804e69f2df94d9dbc0ac5da7fa0ac9c4')
+        self.assertEqual(validate_operator_plan(enabled, LIMITS)['typing'], enabled['typing'])
+        for invalid in ({'typingEnabled': '0', 'maxWaiters': '2', 'maxConnections': '3'},
+                        {'typingEnabled': '1', 'maxWaiters': '2', 'maxConnections': '2'},
+                        {'typingEnabled': '1', 'maxWaiters': '1025', 'maxConnections': '1026'},
+                        {'typingEnabled': '1', 'maxWaiters': '2', 'maxConnections': '26'}):
+            broken = copy.deepcopy(enabled)
+            broken['typing'] = invalid
+            with self.assertRaises(CapacityRecordError):
+                validate_operator_plan(broken, LIMITS)
+        disabled = copy.deepcopy(legacy)
+        disabled['typing'] = {'typingEnabled': '0', 'maxWaiters': '0', 'maxConnections': '0'}
+        validate_operator_plan(disabled, LIMITS)
+
     def test_explicit_preview_plan_requires_new_signed_digest(self):
         legacy = plan()
         self.assertEqual(legacy['directConsent']['fileGalleryCapability'], '1')
