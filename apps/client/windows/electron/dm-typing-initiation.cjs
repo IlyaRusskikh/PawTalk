@@ -218,6 +218,46 @@ async function preparedInitiation(input, intentId, nowMs) {
   }, () => current(requireCurrent));
 }
 
+async function readInitiationEnvelopeFromTransaction(tx, baseScope, incomingAddress) {
+  const base = control.exactBaseScope(baseScope);
+  const exactAddress = address(base, incomingAddress?.envelopeId);
+  if (!sameAddress(incomingAddress, exactAddress)) throw new Error('Typing initiation address changed');
+  const prior = await read(tx, inboxSpace, inboxKey(base, exactAddress), base);
+  if (!prior) return null;
+  try { return { scope: prior.scope, expiresAtMs: prior.expiresAtMs, packetDigest: prior.packetDigest }; }
+  finally { prior.ciphertext.fill(0); }
+}
+
+async function stageDecryptedInitiationFromTransaction(tx, input, incomingAddress,
+  incomingCiphertext, plaintext, envelopeExpiresAtMs, nowMs) {
+  const { baseScope: base, requireCurrent, types, controlExpiresAtMs } = check(input);
+  if (!Number.isSafeInteger(nowMs) || nowMs <= 0 || !Number.isSafeInteger(envelopeExpiresAtMs) ||
+      envelopeExpiresAtMs <= nowMs || envelopeExpiresAtMs > controlExpiresAtMs ||
+      !Buffer.isBuffer(plaintext)) throw new Error('Invalid typing initiation stage');
+  const exactAddress = address(base, incomingAddress?.envelopeId);
+  if (!sameAddress(incomingAddress, exactAddress) || incomingCiphertext?.[0] !== types.Whisper) {
+    throw new Error('Typing initiation address or Signal type changed');
+  }
+  current(requireCurrent);
+  if (await readInitiationEnvelopeFromTransaction(tx, base, exactAddress) !== null) {
+    throw new Error('Typing initiation envelope already staged');
+  }
+  const decoded = control.decodeInitiation(plaintext, base);
+  if (decoded.expiresAtMs !== envelopeExpiresAtMs || decoded.expiresAtMs <= nowMs) {
+    throw new Error('Typing initiation envelope expiry changed');
+  }
+  if (!Number.isSafeInteger(nowMs + 60_000) || decoded.expiresAtMs > nowMs + 60_000) {
+    throw new Error('Typing initiation lifetime exceeded');
+  }
+  await claimSlot(tx, base, decoded.scope, decoded.expiresAtMs, nowMs);
+  await tx.insertState(usedIDSpace, usedIDKey(base.recipientProfileId, base.recipientDeviceId, decoded.scope.sessionId),
+    Buffer.from(key([decoded.scope.sessionId, decoded.scope.conversationId,
+      decoded.scope.relayId, decoded.scope.generationId]), 'hex'));
+  current(requireCurrent);
+  return write(tx, inboxSpace, inboxKey(base, exactAddress), decoded.scope,
+    decoded.expiresAtMs, exactAddress, incomingCiphertext);
+}
+
 async function acceptInitiation(input, incomingAddress, incomingCiphertext, envelopeExpiresAtMs, nowMs) {
   const { storage, baseScope: base, bindOrdinary, requireCurrent, types, controlExpiresAtMs } = check(input);
   if (!Number.isSafeInteger(nowMs) || nowMs <= 0) throw new Error('Invalid typing initiation clock');
@@ -247,23 +287,12 @@ async function acceptInitiation(input, incomingAddress, incomingCiphertext, enve
     if (incomingCiphertext[0] !== types.Whisper) throw new Error('Typing initiation requires ordinary Whisper');
     const plaintext = await bindOrdinary(tx).decryptMessage(exactAddress, incomingCiphertext,
       { requireExistingSession: true });
-    let decoded;
-    try { decoded = control.decodeInitiation(plaintext, base); }
+    try { return await stageDecryptedInitiationFromTransaction(tx, input, exactAddress,
+      incomingCiphertext, plaintext, envelopeExpiresAtMs, nowMs); }
     finally { plaintext.fill(0); }
-    if (decoded.expiresAtMs !== envelopeExpiresAtMs || decoded.expiresAtMs <= nowMs) {
-      throw new Error('Typing initiation envelope expiry changed');
-    }
-    if (!Number.isSafeInteger(nowMs + 60_000) || decoded.expiresAtMs > nowMs + 60_000) {
-      throw new Error('Typing initiation lifetime exceeded');
-    }
-    await claimSlot(tx, base, decoded.scope, decoded.expiresAtMs, nowMs);
-    await tx.insertState(usedIDSpace, usedIDKey(base.recipientProfileId, base.recipientDeviceId, decoded.scope.sessionId),
-      Buffer.from(key([decoded.scope.sessionId, decoded.scope.conversationId,
-        decoded.scope.relayId, decoded.scope.generationId]), 'hex'));
-    current(requireCurrent);
-    return write(tx, inboxSpace, recordKey, decoded.scope, decoded.expiresAtMs, exactAddress, incomingCiphertext);
   }, () => current(requireCurrent));
 }
 
 module.exports = { prepareInitiation, preparedInitiation, acceptInitiation,
-  readActiveInitiationFromTransaction };
+  readActiveInitiationFromTransaction, readInitiationEnvelopeFromTransaction,
+  stageDecryptedInitiationFromTransaction };

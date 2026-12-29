@@ -680,6 +680,26 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       .encryptMessage(forward, Buffer.from('ordinary still works'), { requireWhisper: true }));
     assert.equal((await bob.store.transaction(tx => ordinary(bob, alice)(tx)
       .decryptMessage(forward, laterOrdinary))).toString(), 'ordinary still works');
+    const alternateBase = { ...baseScope, conversationId: id('f') };
+    const alternateInput = (local, peer) => ({ ...ordinaryInitiation(local, peer), baseScope: alternateBase });
+    const alternate = await typingInitiation.prepareInitiation(alternateInput(alice, bob),
+      alice.identity, id('b'), Date.now());
+    const stagedAlternate = await bob.store.transaction(async tx => {
+      const plaintext = await ordinary(bob, alice)(tx).decryptMessage(alternate.address, alternate.ciphertext);
+      try { return await typingInitiation.stageDecryptedInitiationFromTransaction(tx,
+        alternateInput(bob, alice), alternate.address, alternate.ciphertext, plaintext,
+        alternate.expiresAtMs, Date.now()); }
+      finally { plaintext.fill(0); }
+    });
+    assert.deepEqual(stagedAlternate.scope, alternate.scope);
+    stagedAlternate.ciphertext.fill(0);
+    const alternateReceipt = await bob.store.transaction(tx =>
+      typingInitiation.readInitiationEnvelopeFromTransaction(tx, alternateBase, alternate.address));
+    assert.equal(alternateReceipt.packetDigest,
+      createHash('sha256').update(alternate.ciphertext).digest('hex'));
+    assert.deepEqual((await typingInitiation.acceptInitiation(alternateInput(bob, alice),
+      alternate.address, alternate.ciphertext, alternate.expiresAtMs, Date.now())).scope,
+    alternate.scope, 'the generic inbox duplicate resolves before a second Signal decrypt');
     const revokedScope = { ...scope, sessionId: id('f') };
     let checks = 0;
     const revokedInput = { api, storage: bob.store, scope: revokedScope,
@@ -698,11 +718,11 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       'revocation rolled back the exact offer outbox');
     let initiationChecks = 0;
     await assert.rejects(typingInitiation.prepareInitiation({ ...ordinaryInitiation(alice, bob),
-      baseScope: { ...baseScope, conversationId: id('f') },
+      baseScope: { ...baseScope, conversationId: id('d') },
       requireCurrent: () => ++initiationChecks < 4 }, alice.identity, id('f'), Date.now()), /authority/);
     assert.equal(initiationChecks, 4, 'initiation rechecks authority before protected commit');
     await assert.rejects(typingInitiation.preparedInitiation({ ...ordinaryInitiation(alice, bob),
-      baseScope: { ...baseScope, conversationId: id('f') } },
+      baseScope: { ...baseScope, conversationId: id('d') } },
       id('f'), Date.now()), /expired|changed/);
     for (const name of readdirSync(directory)) {
       const disk = readFileSync(join(directory, name));
