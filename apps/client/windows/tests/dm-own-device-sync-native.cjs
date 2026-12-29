@@ -656,6 +656,17 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
   const { signal } = controller;
   const clockLimit = Math.min(input.roster.record.expiresAtMs, expiresAtMs);
   const requireCurrent = () => !signal.aborted && clock() < clockLimit;
+  async function nextPending(mailbox) {
+    let cursor = null;
+    for (let page = 0; page < 32 && requireCurrent(); page++) {
+      const result = await mailbox.pending(cursor, { signal });
+      if (result.items.length) return result.items;
+      if (!result.nextCursor) return [];
+      assert.notEqual(result.nextCursor, cursor, 'pending cursor must advance');
+      cursor = result.nextCursor;
+    }
+    assert.fail('pending mailbox did not advance to a visible packet');
+  }
   const community = Object.freeze({ serverId, origin, tlsFingerprint, cutoverDigest, anchorDigest });
   const membership = { findJoinedFriendsLocalRelayCommunity: async wanted => wanted === serverId && requireCurrent() ? community : null,
     withCurrentFriendsLocalRelayCommunity: (approved, work) => approved === community && requireCurrent() ? work() : null };
@@ -1221,7 +1232,7 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
           { status: 'staged', revision: eventPages + 1 });
         assert.deepEqual(await eventSend.sendPending({ transport: eventSender.mailbox, signal }),
           { status: 'relay-accepted', revision: eventPages + 1 });
-        const pending = (await eventReceiver.mailbox.pending()).items;
+        const pending = await nextPending(eventReceiver.mailbox);
         assert.equal(pending.length, 1);
         if (eventPages === 0) {
           const wrongEpisode = createDMOwnDeviceSync({ api, storage: replica.storage,
@@ -1270,7 +1281,7 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
         expectedRevision: 0, expiresAtMs: ackDeadline }), { status: 'staged', revision: 1 });
       assert.deepEqual(await outgoing.sendPending({ transport: ackSender.mailbox, signal }),
         { status: 'relay-accepted', revision: 1 });
-      const ackPacket = (await ackReceiver.mailbox.pending()).items;
+      const ackPacket = await nextPending(ackReceiver.mailbox);
       assert.equal(ackPacket.length, 1);
       const wrongEpisode = createDMOwnDeviceSync({ api, storage: writer.storage,
         capability: ackReceiver.capability, clock, interactiveCompletion: { ...completed,
