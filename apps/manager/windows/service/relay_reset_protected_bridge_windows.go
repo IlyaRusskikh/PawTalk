@@ -114,6 +114,15 @@ func driveWindowsRelayProtectedResetPeerHeld(ctx context.Context, lease *windows
 		writeWindowsRelayProtectedResetLineContext(ctx, serverIn, []byte(`{"ready":true}`)) != nil {
 		return errWindowsRelayProtectedReset
 	}
+	pageSource, closePageSource, err := openWindowsRelayProtectedResetPageSourceHeld(lease, scope)
+	if err != nil {
+		return errWindowsRelayProtectedReset
+	}
+	defer func() {
+		if closePageSource != nil {
+			closePageSource()
+		}
+	}()
 	for pages := 0; pages <= 6250; pages++ {
 		frame, err := readWindowsRelayProtectedResetLineContext(ctx, reader)
 		if err != nil || verifyStopped() != nil || verifyConsent(scope) != nil || verifyRetirement() != nil || ctx.Err() != nil {
@@ -131,8 +140,8 @@ func driveWindowsRelayProtectedResetPeerHeld(ctx context.Context, lease *windows
 			if pages == 6250 {
 				return errWindowsRelayProtectedReset
 			}
-			response, err := serveWindowsRelayProtectedResetPageHeld(ctx, lease, root, scope, secret, workerNonce,
-				frame, verifyStopped, verifyConsent)
+			response, err := serveWindowsRelayProtectedResetPageFromDocumentHeld(ctx, lease, root, scope,
+				secret, workerNonce, frame, verifyStopped, verifyConsent, pageSource)
 			if err != nil || writeWindowsRelayProtectedResetLineContext(ctx, serverIn, response) != nil {
 				return errWindowsRelayProtectedReset
 			}
@@ -141,6 +150,10 @@ func driveWindowsRelayProtectedResetPeerHeld(ctx context.Context, lease *windows
 		if operation != "deny-policy-reset-commit" {
 			return errWindowsRelayProtectedReset
 		}
+		// The exact pages are complete. Release the read pin before the Host
+		// atomically replaces the protected policy on COMMIT_RESET.
+		closePageSource()
+		closePageSource = nil
 		permit, err := verifyWindowsRelayProtectedResetCommitRequest(frame, scope, secret, workerNonce, time.Now())
 		if err != nil || verifyStopped() != nil || verifyConsent(scope) != nil || verifyRetirement() != nil {
 			return errWindowsRelayProtectedReset

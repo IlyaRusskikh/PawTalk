@@ -203,4 +203,14 @@ func TestWindowsRelayDenyTransitionReadsPolicyWhileHostHoldsWritableControl(t *t
 	if err != nil || string(content) != "protected" {
 		t.Fatal("Host-held control reader changed the file", err)
 	}
+	if err := os.WriteFile(path, []byte("replacement"), 0600); err == nil {
+		t.Fatal("pinned policy permitted in-place replacement during page exchange")
+	}
+	if err := os.Rename(path, path+".renamed"); err == nil {
+		t.Fatal("pinned policy permitted rename during page exchange")
+	}
+	content, err = os.ReadFile(path)
+	if err != nil || string(content) != "protected" {
+		t.Fatal("pinned policy bytes changed after denied replacement", err)
+	}
 }

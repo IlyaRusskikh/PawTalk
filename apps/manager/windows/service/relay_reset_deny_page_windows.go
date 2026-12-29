@@ -7,6 +7,8 @@ import (
 	"crypto/hmac"
 	"encoding/hex"
 	"encoding/json"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"time"
 
@@ -37,13 +39,11 @@ func (document *windowsRelayDenyPolicyDocument) generationResetPage(after *strin
 	}
 	start := 0
 	if after != nil {
-		found := false
-		for i, row := range document.rows {
-			if row.([]any)[0] == *after {
-				start, found = i+1, true
-				break
-			}
-		}
+		index := sort.Search(len(document.rows), func(i int) bool {
+			return document.rows[i].([]any)[0].(string) >= *after
+		})
+		found := index < len(document.rows) && document.rows[index].([]any)[0] == *after
+		start = index + 1
 		if !found || start%16 != 0 || start >= len(document.rows) {
 			return nil, nil, errWindowsRelayProtectedReset
 		}
@@ -59,6 +59,41 @@ func (document *windowsRelayDenyPolicyDocument) generationResetPage(after *strin
 		next = &value
 	}
 	return page, next, nil
+}
+
+// Pin the authenticated policy bytes once across the page exchange. This
+// read-only handle denies write and delete sharing, so a later page cannot
+// observe different rows while the reset worker assembles the signed set.
+func openWindowsRelayProtectedResetPageSourceHeld(lease *windowsRelayHostOperationLease,
+	scope windowsRelayProtectedResetScope) (*windowsRelayDenyPolicyDocument, func(), error) {
+	if lease == nil || lease.file == 0 || !scope.valid() {
+		return nil, nil, errWindowsRelayProtectedReset
+	}
+	path := filepath.Join(lease.control, "relay-deny-policy-v1.json")
+	file, parents, err := pinWindowsRelayPlanFileWithControlShare(path, windowsRelayFloorControlSecurity, true)
+	if err != nil {
+		return nil, nil, errWindowsRelayProtectedReset
+	}
+	document, err := readWindowsRelayDenyPolicyDocument(lease, scope.Project, scope.RelayID, scope.PreviousGeneration)
+	if err != nil {
+		file.Close()
+		parents.close()
+		return nil, nil, errWindowsRelayProtectedReset
+	}
+	changed, err := document.stageGenerationReset(scope.PreviousGeneration, scope.Generation,
+		scope.PreviousHead, scope.Head, scope.PolicyDigest)
+	if err != nil || changed {
+		clear(document.key[:])
+		file.Close()
+		parents.close()
+		return nil, nil, errWindowsRelayProtectedReset
+	}
+	close := func() {
+		clear(document.key[:])
+		_ = file.Close()
+		parents.close()
+	}
+	return &document, close, nil
 }
 
 func verifyWindowsRelayProtectedResetPageRequest(raw []byte, scope windowsRelayProtectedResetScope,
@@ -122,6 +157,14 @@ func verifyWindowsRelayProtectedResetPageRequest(raw []byte, scope windowsRelayP
 func serveWindowsRelayProtectedResetPageHeld(ctx context.Context, lease *windowsRelayHostOperationLease,
 	root string, scope windowsRelayProtectedResetScope, secret [32]byte, workerNonce string,
 	raw []byte, verifyStopped func() error, verifyConsent func(windowsRelayProtectedResetScope) error) ([]byte, error) {
+	return serveWindowsRelayProtectedResetPageFromDocumentHeld(ctx, lease, root, scope, secret, workerNonce,
+		raw, verifyStopped, verifyConsent, nil)
+}
+
+func serveWindowsRelayProtectedResetPageFromDocumentHeld(ctx context.Context, lease *windowsRelayHostOperationLease,
+	root string, scope windowsRelayProtectedResetScope, secret [32]byte, workerNonce string,
+	raw []byte, verifyStopped func() error, verifyConsent func(windowsRelayProtectedResetScope) error,
+	pinned *windowsRelayDenyPolicyDocument) ([]byte, error) {
 	if ctx == nil || ctx.Err() != nil || lease == nil || lease.file == 0 || verifyStopped == nil ||
 		verifyConsent == nil || verifyStopped() != nil || verifyConsent(scope) != nil {
 		return nil, errWindowsRelayProtectedReset
@@ -144,16 +187,20 @@ func serveWindowsRelayProtectedResetPageHeld(ctx context.Context, lease *windows
 		floor.Authority.Reset == nil || floor.Authority.Reset.Phase != "issued" {
 		return nil, errWindowsRelayProtectedReset
 	}
-	document, err := readWindowsRelayDenyPolicyDocument(lease, scope.Project, scope.RelayID, scope.PreviousGeneration)
-	if err != nil {
-		return nil, errWindowsRelayProtectedReset
+	document := pinned
+	if document == nil {
+		fresh, err := readWindowsRelayDenyPolicyDocument(lease, scope.Project, scope.RelayID, scope.PreviousGeneration)
+		if err != nil {
+			return nil, errWindowsRelayProtectedReset
+		}
+		defer clear(fresh.key[:])
+		if changed, err := fresh.stageGenerationReset(scope.PreviousGeneration, scope.Generation,
+			scope.PreviousHead, scope.Head, scope.PolicyDigest); err != nil || changed {
+			return nil, errWindowsRelayProtectedReset
+		}
+		document = &fresh
 	}
-	defer clear(document.key[:])
 	if document.state["pending"] == nil {
-		return nil, errWindowsRelayProtectedReset
-	}
-	if changed, err := document.stageGenerationReset(scope.PreviousGeneration, scope.Generation,
-		scope.PreviousHead, scope.Head, scope.PolicyDigest); err != nil || changed {
 		return nil, errWindowsRelayProtectedReset
 	}
 	page, next, err := document.generationResetPage(request.AfterProfileID)
