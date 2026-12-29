@@ -47,6 +47,9 @@ func prepareWindowsRelayProtectedResetConsentHeld(ctx context.Context, lease *wi
 		return nil, errWindowsRelayProtectedReset
 	}
 	offer.Proposal = proposal.Proposal
+	if offer.Mode == "new" && rolloverWindowsRelayProtectedResetHeld(ctx, lease, root, fence, request, offer, owner) != nil {
+		return nil, errWindowsRelayProtectedReset
+	}
 	path := filepath.Join(lease.control, "relay-reset-operation.json")
 	journalACL := func(handle windows.Handle) bool { return windowsRelayFloorKeySecurity(handle, owner, false) }
 	if _, statErr := os.Lstat(path); statErr == nil {

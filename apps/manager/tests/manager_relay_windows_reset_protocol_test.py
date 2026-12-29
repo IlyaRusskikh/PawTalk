@@ -14,6 +14,85 @@ from pawtalk_manager import native
 
 
 class WindowsResetProtocolGateTests(unittest.TestCase):
+    def test_protected_inspection_releases_lock_before_native_qualification(self):
+        with TemporaryDirectory() as root:
+            held = {'lock': False, 'fence': False}
+            controller = SimpleNamespace(directory=Path(root), relay_recovery=SimpleNamespace(
+                _require_admin=lambda: None, lock_file=Path(root) / 'operation.lock'))
+
+            @contextmanager
+            def stopped(*_):
+                held['fence'] = True
+                try:
+                    yield 1
+                finally:
+                    held['fence'] = False
+
+            @contextmanager
+            def operation_lock(*_, **__):
+                self.assertFalse(held['lock'])
+                held['lock'] = True
+                try:
+                    yield
+                finally:
+                    held['lock'] = False
+
+            @contextmanager
+            def offer(*_):
+                self.assertTrue(held['fence'] and held['lock'])
+                yield {'proposal': 'a' * 64}, {}
+
+            def read(_):
+                self.assertTrue(held['fence'])
+                self.assertFalse(held['lock'], 'native Host cannot acquire operation.lock while Python holds it')
+                return b'qualified'
+
+            incoming = SimpleNamespace(read=lambda count: b'')
+            with (patch.object(relay_host_worker, '_read_windows_plan_request', return_value=(Path(root), {'root': root})),
+                  patch.object(relay_host_worker, 'Controller', return_value=controller),
+                  patch.object(native, '_inherited_recovery_fence', stopped),
+                  patch.object(relay_host_worker, 'lock', operation_lock),
+                  patch.object(relay_host_worker, 'read_relay_recovery_floor', return_value={'minimumProtocol': 3}),
+                  patch.object(relay_host_worker, '_windows_protected_reset_offer_locked', offer),
+                  patch.object(relay_host_worker, '_write_windows_plan', side_effect=lambda *_: self.assertTrue(held['lock'])),
+                  patch.object(relay_host_worker, '_read_frame', read)):
+                relay_host_worker._inspect_reset_plan(root, 1, incoming, object())
+            self.assertFalse(held['fence'] or held['lock'])
+
+    def test_completed_protected_consent_is_only_a_new_candidate_after_exact_result(self):
+        with TemporaryDirectory() as root:
+            directory = Path(root)
+            project, relay_id = 'pawtalk-' + '1' * 12, '2' * 64
+            generation, operation_id = '3' * 64, '4' * 64
+            state = {'project': project}
+            authority = {'relayId': relay_id, 'generation': generation}
+            witness = {'installed': '8' * 64, 'server': '9' * 64,
+                       'fence': {'volumeSerial': 'a' * 8, 'fileIndex': 'b' * 16},
+                       'room': {'volumeSerial': 'c' * 8, 'fileIndex': 'd' * 16}}
+            operation = {'schema': 1, 'project': project, 'image': 'pinned-image', 'volume': project,
+                         'previousRelayId': relay_id, 'relayId': relay_id, 'generation': generation,
+                         'previousGeneration': '5' * 64, 'resume': False,
+                         'head': {'revision': 1, 'operation': operation_id, 'digest': '6' * 64},
+                         'windowsConsent': {'proposal': '7' * 64, 'witness': witness}}
+            result = {'schema': 1, 'project': project, 'relayId': relay_id, 'generation': generation,
+                      'operationId': operation_id, 'recordedAtMs': 1}
+            (directory / ('relay-reset-result-' + operation_id + '.json')).write_text('{}')
+            with (patch.object(relay_host_worker, 'read_relay_reset_result', return_value=result),
+                  patch.object(relay_host_worker, 'read_relay_reset_result_by_id', return_value=result)):
+                self.assertTrue(relay_host_worker._windows_completed_protected_reset(
+                    directory, operation, state, authority))
+                self.assertFalse(relay_host_worker._windows_completed_protected_reset(
+                    directory, operation | {'generation': '8' * 64}, state, authority))
+                self.assertFalse(relay_host_worker._windows_completed_protected_reset(
+                    directory, operation | {'windowsConsent': {'proposal': '7' * 64}}, state, authority))
+                incomplete = dict(operation)
+                incomplete.pop('image')
+                self.assertFalse(relay_host_worker._windows_completed_protected_reset(
+                    directory, incomplete, state, authority))
+                (directory / ('relay-reset-result-' + operation_id + '.json')).unlink()
+                self.assertFalse(relay_host_worker._windows_completed_protected_reset(
+                    directory, operation, state, authority))
+
     def test_protected_inspection_only_emits_stopped_plan(self):
         with TemporaryDirectory() as root:
             directory = Path(root)

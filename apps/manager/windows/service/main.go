@@ -993,6 +993,22 @@ func main() {
 		if err == nil {
 			_, err = fmt.Fprintln(os.Stdout, proposal)
 		}
+	} else if len(args) == 2 && args[0] == "relay-reset-progress-protected" {
+		var progress string
+		progress, err = requestWindowsRelayRecoveryAction(args[1], windowsRelayReadProtectedResetProgress, "")
+		if err == nil {
+			_, err = fmt.Fprintln(os.Stdout, progress)
+		}
+	} else if len(args) == 3 && args[0] == "relay-reset-confirm-protected" && args[2] == "--yes" {
+		var input []byte
+		input, err = io.ReadAll(io.LimitReader(os.Stdin, windowsRelayOperatorCommandLimit+1))
+		if err == nil {
+			var result string
+			result, err = requestWindowsRelayRecoveryAction(args[1], windowsRelayConfirmProtectedReset, string(input))
+			if err == nil {
+				_, err = fmt.Fprintln(os.Stdout, result)
+			}
+		}
 	} else if len(args) == 2 && args[0] == "start-recovered-community" {
 		err = startWindowsRelayRecoveredCommunity(args[1])
 	} else if len(args) == 3 && args[0] == "select-recovered-community" {

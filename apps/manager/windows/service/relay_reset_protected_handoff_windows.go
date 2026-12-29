@@ -262,11 +262,15 @@ func publishWindowsRelayProtectedCommunityHandoffHeld(ctx context.Context, lease
 		return errWindowsRelayProtectedReset
 	}
 	path := filepath.Join(lease.control, "relay-reset-community-handoff-v1.json")
+	replace := false
 	if previous, err := readWindowsRelayPlanFileWithControlShare(path, 2048, windowsRelayFloorControlSecurity, true); err == nil {
-		if !bytes.Equal(previous, raw) {
+		if bytes.Equal(previous, raw) {
+			return nil
+		}
+		if !qualifyWindowsRelayPriorHandoffReplacementHeld(lease, owner, scope, previous) {
 			return errWindowsRelayProtectedReset
 		}
-		return nil
+		replace = true
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return errWindowsRelayProtectedReset
 	}
@@ -298,8 +302,12 @@ func publishWindowsRelayProtectedCommunityHandoffHeld(ctx context.Context, lease
 		writeErr = file.Sync()
 	}
 	closeErr := file.Close()
+	flags := uint32(windows.MOVEFILE_WRITE_THROUGH)
+	if replace {
+		flags |= windows.MOVEFILE_REPLACE_EXISTING
+	}
 	if writeErr != nil || closeErr != nil || count != len(raw) || windowsRelayCapacityFlushControl(lease) != nil ||
-		windows.MoveFileEx(wide(temp), wide(path), windows.MOVEFILE_WRITE_THROUGH) != nil ||
+		windows.MoveFileEx(wide(temp), wide(path), flags) != nil ||
 		windowsRelayCapacityFlushControl(lease) != nil {
 		return errors.Join(errWindowsRelayProtectedReset, writeErr, closeErr)
 	}

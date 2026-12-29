@@ -19,6 +19,8 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 		"capture-published", "capture-retired", "capture-refused", "capture-foreign-token",
 		"publish-retry", "publish-wrong-id", "publish-foreign-token", "publish-busy",
 		"proposal-ready", "proposal-unavailable", "proposal-foreign-token", "proposal-with-operation",
+		"reset-ready", "reset-foreign-token", "reset-bad-command",
+		"progress-ready", "progress-foreign-token", "progress-with-operation",
 		"operations-ready", "operations-unavailable", "operations-foreign-token", "operations-with-operation", "operations-oversize",
 		"inventory-ready", "inventory-first", "inventory-foreign-token", "inventory-bad-cursor"} {
 		t.Run(mode, func(t *testing.T) {
@@ -33,6 +35,12 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 			}
 			if strings.HasPrefix(mode, "proposal-") {
 				action = windowsRelayReadResetProposal
+			}
+			if strings.HasPrefix(mode, "reset-") {
+				action = windowsRelayConfirmProtectedReset
+			}
+			if strings.HasPrefix(mode, "progress-") {
+				action = windowsRelayReadProtectedResetProgress
 			}
 			if strings.HasPrefix(mode, "operations-") {
 				action = windowsRelayObserveOperations
@@ -132,7 +140,14 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 						}
 						entered <- cursor
 						return []byte(inventory)
-					})
+					}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+						func(_ context.Context, command string) []byte {
+							entered <- command
+							return []byte(`{"status":"pending"}`)
+						}, func(_ context.Context, _ string) []byte {
+							entered <- "progress"
+							return []byte(`{"status":"none"}`)
+						})
 				})
 			}()
 			defer func() { stopServer(); <-done }()
@@ -175,6 +190,12 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 			if mode == "publish-wrong-id" {
 				request = strings.Repeat("bf", 16)
 			}
+			if strings.HasPrefix(mode, "reset-") {
+				request = `{"action":"confirm","proposal":"` + strings.Repeat("a", 64) + `","operation":""}`
+				if mode == "reset-bad-command" {
+					request = `{"action":"confirm","proposal":"wrong","operation":""}`
+				}
+			}
 			go func() {
 				confirmed, err := callWindowsRelayRecoveryAction(ctx, name, process, clientRoot, action, request, func(pipe windows.Handle) bool {
 					var pid uint32
@@ -183,7 +204,7 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 				result <- response{confirmed, err}
 			}()
 			expectSelection := mode != "foreign-root" && !strings.HasSuffix(mode, "foreign-token") &&
-				!strings.HasSuffix(mode, "with-operation") && mode != "inventory-bad-cursor"
+				!strings.HasSuffix(mode, "with-operation") && mode != "inventory-bad-cursor" && mode != "reset-bad-command"
 			if expectSelection {
 				select {
 				case checkpoint := <-entered:
@@ -200,6 +221,12 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 					if action == windowsRelayObserveInventory {
 						expected = request
 					}
+					if action == windowsRelayConfirmProtectedReset {
+						expected = request
+					}
+					if action == windowsRelayReadProtectedResetProgress {
+						expected = "progress"
+					}
 					if checkpoint != expected {
 						t.Fatalf("operation mismatch: %s", checkpoint)
 					}
@@ -214,7 +241,8 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 			published := mode == "publish-retry" || mode == "publish-busy"
 			inventoryReady := mode == "inventory-first" || mode == "inventory-ready"
 			if (reply.err == nil) != (mode == "selected" || mode == "capture-published" || published ||
-				mode == "proposal-ready" || mode == "operations-ready" || inventoryReady) {
+				mode == "proposal-ready" || mode == "operations-ready" || inventoryReady ||
+				mode == "reset-ready" || mode == "progress-ready") {
 				t.Fatalf("%s: %v", mode, reply.err)
 			}
 			if (reply.operation == operation) != (mode == "capture-published" || mode == "capture-retired" || mode == "selected" || published) {
@@ -234,6 +262,12 @@ func TestWindowsRelayRecoveryOperatorBindsRequestAndResult(t *testing.T) {
 			}
 			if inventoryReady && reply.operation != inventory {
 				t.Fatalf("read-only inventory mismatch: %q", reply.operation)
+			}
+			if mode == "reset-ready" && reply.operation != `{"status":"pending"}` {
+				t.Fatalf("reset reply mismatch: %q", reply.operation)
+			}
+			if mode == "progress-ready" && reply.operation != `{"status":"none"}` {
+				t.Fatalf("progress reply mismatch: %q", reply.operation)
 			}
 		})
 	}

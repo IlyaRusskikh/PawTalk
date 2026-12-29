@@ -20,6 +20,7 @@ from pawtalk_manager.controller import (
     Controller, RelayResetProposalChanged, _RELAY_HOST_SOCKET_LIMIT, _relay_authority_head, _relay_host_binding_scope,
     _relay_observation_matches, _relay_reset_head, _remaining_relay_host_window, read_windows_relay_overview, record_relay_reset_result,
     _require_relay_host_secret, _reject_relay_socket_json_constant, _unique_relay_socket_json_object,
+    read_relay_reset_result, read_relay_reset_result_by_id,
 )
 from pawtalk_manager.platforms import secure
 
@@ -293,16 +294,27 @@ def _inspect_reset_plan(root_arg, fence, incoming, outgoing):
         raise ValueError('Windows Relay reset plan does not match the installation root')
     controller = Controller(root)
     controller.relay_recovery._require_admin()
-    with (_inherited_recovery_fence(controller.directory, fence) as stopped,
-          lock(controller.relay_recovery.lock_file, timeout=0)):
+    with _inherited_recovery_fence(controller.directory, fence) as stopped:
         floor = read_relay_recovery_floor(controller.directory)
         protected = floor is not None and (floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL or
                                             has_relay_deny_policy_evidence(controller.directory))
-        offer_context = (_windows_protected_reset_offer_locked if protected else _windows_reset_offer_locked)
-        with offer_context(controller, stopped, request) as (offer, _):
-            _write_windows_plan(outgoing, offer)
+        if protected:
+            # The native Host independently locks operation.lock and verifies
+            # F, policy, installed image and room before answering. Keeping
+            # this read-only inspector's lock while waiting for its answer
+            # deadlocks that exact qualification. The stopped fence remains
+            # held; all pinned offer inputs are reopened by the native Host.
+            with lock(controller.relay_recovery.lock_file, timeout=0):
+                with _windows_protected_reset_offer_locked(controller, stopped, request) as (offer, _):
+                    _write_windows_plan(outgoing, offer)
             if _read_frame(incoming) != b'qualified' or incoming.read(1):
                 raise ValueError('Native Windows Relay reset plan qualification failed')
+        else:
+            with lock(controller.relay_recovery.lock_file, timeout=0):
+                with _windows_reset_offer_locked(controller, stopped, request) as (offer, _):
+                    _write_windows_plan(outgoing, offer)
+                    if _read_frame(incoming) != b'qualified' or incoming.read(1):
+                        raise ValueError('Native Windows Relay reset plan qualification failed')
 
 
 @contextmanager
@@ -341,6 +353,11 @@ def _windows_protected_reset_offer_locked(controller, stopped, request):
         marker = hashlib.sha256(json.dumps({'plan': plan, 'witness': witness, 'restore': restore},
                                             sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         operation = controller._read_relay_reset_operation()
+        if _windows_completed_protected_reset(controller.directory, operation, state, authority):
+            # This is solely read-only candidate selection. Native Host must
+            # revalidate the terminal result, archive the exact old metadata,
+            # and create a new durable decision under operation.lock.
+            operation = None
         mode = 'new'
         if operation is not None:
             expected = {'schema', 'project', 'image', 'volume', 'previousRelayId', 'previousGeneration',
@@ -365,6 +382,55 @@ def _windows_protected_reset_offer_locked(controller, stopped, request):
         offer = {'proposal': marker, 'mode': mode, 'previousGeneration': authority['generation'],
                  'plan': plan, 'room': identity, 'restoreOperation': restore}
         yield offer, witness
+
+
+def _windows_completed_protected_reset(directory, operation, state, authority):
+    if operation is None:
+        return False
+    if type(operation) is not dict or type(state) is not dict or type(authority) is not dict:
+        return False
+    consent = operation.get('windowsConsent')
+    head = operation.get('head')
+    expected = {'schema', 'project', 'image', 'volume', 'previousRelayId', 'previousGeneration',
+                'relayId', 'generation', 'head', 'resume', 'windowsConsent'}
+    if 'restoreOperation' in operation:
+        expected.add('restoreOperation')
+    witness = consent.get('witness') if type(consent) is dict else None
+    fence = witness.get('fence') if type(witness) is dict else None
+    room = witness.get('room') if type(witness) is dict else None
+    if (operation.keys() != expected or operation.get('schema') != 1 or
+            type(consent) is not dict or consent.keys() != {'proposal', 'witness'} or
+            not _relay_observation_matches(consent['proposal'], r'[a-f0-9]{64}') or
+            type(witness) is not dict or witness.keys() != {'fence', 'room', 'installed', 'server'} or
+            type(fence) is not dict or fence.keys() != {'volumeSerial', 'fileIndex'} or
+            type(room) is not dict or room.keys() != {'volumeSerial', 'fileIndex'} or
+            any(not _relay_observation_matches(witness[key], r'[a-f0-9]{64}') for key in ('installed', 'server')) or
+            any(not _relay_observation_matches(item['volumeSerial'], r'[a-f0-9]{8}') or
+                    not _relay_observation_matches(item['fileIndex'], r'[a-f0-9]{16}') for item in (fence, room)) or
+            type(head) is not dict or
+            not isinstance(operation.get('image'), str) or not isinstance(operation.get('volume'), str) or
+            operation.get('previousRelayId') != authority.get('relayId') or
+            not _relay_observation_matches(operation.get('previousGeneration'), r'[a-f0-9]{64}') or
+            operation.get('project') != state.get('project') or
+            operation.get('relayId') != authority.get('relayId') or
+            operation.get('generation') != authority.get('generation') or
+            operation.get('previousGeneration') == operation.get('generation') or
+            operation.get('resume') is not False):
+        return False
+    try:
+        operation_id = _relay_reset_head(head)['operation']
+        archived_path = Path(directory) / ('relay-reset-result-' + operation_id + '.json')
+        if not archived_path.is_file():
+            return False
+        current = read_relay_reset_result(directory)
+        archived = read_relay_reset_result_by_id(directory, operation_id)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return (current is not None and current == archived and
+            current['project'] == state['project'] and
+            current['relayId'] == authority['relayId'] and
+            current['generation'] == authority['generation'] and
+            current['operationId'] == operation_id)
 
 
 @contextmanager
