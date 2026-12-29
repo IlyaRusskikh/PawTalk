@@ -98,3 +98,48 @@ func TestTypingLaneExpiryAndCancellation(t *testing.T) {
 		t.Fatal("expired waiter retained", err)
 	}
 }
+
+func TestTypingLaneDiscardsBufferedPulseOnCancelOrExpiry(t *testing.T) {
+	for _, mode := range []string{"cancel", "expiry", "deadline-select"} {
+		t.Run(mode, func(t *testing.T) {
+			now := time.Unix(200, 0)
+			lane := NewTypingLane(1, func() time.Time { return now })
+			address := typingTestAddress()
+			challenge, receive, err := lane.Register(address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry := lane.entries[address]
+			if err := lane.Deliver(address, challenge, strings.Repeat("9", 64), []byte{2, 1, 9}); err != nil {
+				t.Fatal(err)
+			}
+			buffered := <-entry.result
+			entry.result <- buffered
+			switch mode {
+			case "cancel":
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				if _, err := receive(ctx); err == nil {
+					t.Fatal("canceled waiter accepted pulse")
+				}
+			case "expiry":
+				now = now.Add(4 * time.Second)
+				if _, err := receive(context.Background()); err == nil {
+					t.Fatal("expired waiter accepted pulse")
+				}
+			case "deadline-select":
+				// Simulate the deadline branch winning while Deliver has already
+				// copied a pulse into the buffered result channel.
+				lane.remove(address, entry)
+			}
+			for _, b := range buffered.Ciphertext {
+				if b != 0 {
+					t.Fatal("abandoned ciphertext remained in the RAM lane")
+				}
+			}
+			if len(entry.result) != 0 {
+				t.Fatal("abandoned pulse remained buffered")
+			}
+		})
+	}
+}

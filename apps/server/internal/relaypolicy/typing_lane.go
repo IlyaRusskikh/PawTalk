@@ -81,7 +81,8 @@ func (l *TypingLane) RegisterWithChallenge(address TypingAddress, challenge stri
 		defer cancel()
 		select {
 		case pulse := <-entry.result:
-			if !l.now().Before(entry.until) {
+			if deadline.Err() != nil || !l.now().Before(entry.until) {
+				clear(pulse.Ciphertext)
 				return TypingPulse{}, ErrTypingUnavailable
 			}
 			return pulse, nil
@@ -133,6 +134,13 @@ func (l *TypingLane) remove(address TypingAddress, entry *typingWaiter) {
 	defer l.mu.Unlock()
 	if l.entries[address] == entry {
 		delete(l.entries, address)
+	}
+	// Deliver removes the map entry before buffering the copied pulse. If a
+	// canceled waiter selected its deadline, no caller owns that buffer.
+	select {
+	case pulse := <-entry.result:
+		clear(pulse.Ciphertext)
+	default:
 	}
 }
 
