@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -149,5 +151,51 @@ func TestWindowsProtectedCommunityCrashResumeNeverRepeatsReset(t *testing.T) {
 				t.Fatalf("unsafe completion step %v, %v", got, err)
 			}
 		})
+	}
+}
+
+func TestWindowsProtectedResetResultRecoversArchiveBeforeCurrent(t *testing.T) {
+	if _, err := localWindowsRelaySystem(); err != nil {
+		t.Skip("protected result file requires LocalSystem; ordinary-user fixture cannot set its ACL")
+	}
+	control, pins := fixtureWindowsRelayHostOperation(t, []byte("0"))
+	pins.close()
+	parents, err := pinWindowsRelayLaunchDirectoriesWithControlWriteShare(control, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := lockWindowsRelayHostOperationFile(t.Context(), control, parents, testWindowsRelayFloorOwner)
+	if err != nil {
+		parents.close()
+		t.Fatal(err)
+	}
+	defer lease.close()
+	marker := testWindowsRelayProtectedCommunityHandoff()
+	if err := recordWindowsRelayProtectedResetResultHeld(t.Context(), lease, marker); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(control, "relay-reset-result-"+marker.Operation+".json")
+	current := filepath.Join(control, "relay-reset-result.json")
+	before, found, err := readWindowsRelayProtectedResetResult(archive)
+	if err != nil || !found {
+		t.Fatal("durable result archive missing", err)
+	}
+	if err := os.Remove(current); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := windowsRelayProtectedResetRecordedHeld(lease, marker.Project, marker.RelayID,
+		marker.Generation, marker.Operation); err != nil || !found {
+		t.Fatal("archive did not fence a second reset", err)
+	}
+	if err := recordWindowsRelayProtectedResetResultHeld(t.Context(), lease, marker); err != nil {
+		t.Fatal(err)
+	}
+	after, found, err := readWindowsRelayProtectedResetResult(current)
+	if err != nil || !found || before != after {
+		t.Fatal("result retry changed recorded outcome", err)
+	}
+	if found, err := windowsRelayProtectedResetRecordedHeld(lease, marker.Project, marker.RelayID,
+		strings.Repeat("e", 64), marker.Operation); err == nil || found {
+		t.Fatal("foreign generation reused a completed reset")
 	}
 }
