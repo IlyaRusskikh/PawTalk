@@ -684,6 +684,13 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     const alternateInput = (local, peer) => ({ ...ordinaryInitiation(local, peer), baseScope: alternateBase });
     const alternate = await typingInitiation.prepareInitiation(alternateInput(alice, bob),
       alice.identity, id('b'), Date.now());
+    await assert.rejects(bob.store.transaction(async tx => {
+      const plaintext = await ordinary(bob, alice)(tx).decryptMessage(alternate.address, alternate.ciphertext);
+      try { return await typingInitiation.stageDecryptedInitiationFromTransaction(tx,
+        alternateInput(bob, alice), alternate.address, alternate.ciphertext, plaintext,
+        alternate.expiresAtMs - 1, Date.now()); }
+      finally { plaintext.fill(0); }
+    }), /expiry changed/, 'a failed in-transaction stage rolls back the ordinary ratchet');
     const stagedAlternate = await bob.store.transaction(async tx => {
       const plaintext = await ordinary(bob, alice)(tx).decryptMessage(alternate.address, alternate.ciphertext);
       try { return await typingInitiation.stageDecryptedInitiationFromTransaction(tx,
@@ -692,7 +699,8 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       finally { plaintext.fill(0); }
     });
     assert.deepEqual(stagedAlternate.scope, alternate.scope);
-    stagedAlternate.ciphertext.fill(0);
+    assert.equal(Object.hasOwn(stagedAlternate, 'ciphertext'), false,
+      'the stock inbox stage must not return a second packet copy');
     const alternateReceipt = await bob.store.transaction(tx =>
       typingInitiation.readInitiationEnvelopeFromTransaction(tx, alternateBase, alternate.address));
     assert.equal(alternateReceipt.packetDigest,

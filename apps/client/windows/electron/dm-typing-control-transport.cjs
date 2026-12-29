@@ -260,11 +260,9 @@ async function receiveTypingInitiation({ input, mailbox, route, withCurrent, req
     const accepted = await fenced(withCurrent, requireAuthority, signal, live =>
       initiation.acceptInitiation({ ...input, requireCurrent: live }, incomingAddress,
         packet.ciphertext, expiresAtMs, clock()));
-    try {
-      const relayAcknowledged = await acknowledgeProtected(mailbox, reference, packet.ciphertext,
-        local, route, base, withCurrent, requireAuthority, signal);
-      return { scope: accepted.scope, relayAcknowledged };
-    } finally { accepted.ciphertext.fill(0); }
+    const relayAcknowledged = await acknowledgeProtected(mailbox, reference, packet.ciphertext,
+      local, route, base, withCurrent, requireAuthority, signal);
+    return { scope: accepted.scope, relayAcknowledged };
   } finally { if (Buffer.isBuffer(packet?.ciphertext)) packet.ciphertext.fill(0); }
 }
 

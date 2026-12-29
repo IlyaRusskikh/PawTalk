@@ -254,8 +254,11 @@ async function stageDecryptedInitiationFromTransaction(tx, input, incomingAddres
     Buffer.from(key([decoded.scope.sessionId, decoded.scope.conversationId,
       decoded.scope.relayId, decoded.scope.generationId]), 'hex'));
   current(requireCurrent);
-  return write(tx, inboxSpace, inboxKey(base, exactAddress), decoded.scope,
+  const record = await write(tx, inboxSpace, inboxKey(base, exactAddress), decoded.scope,
     decoded.expiresAtMs, exactAddress, incomingCiphertext);
+  try { return { scope: record.scope, expiresAtMs: record.expiresAtMs,
+    packetDigest: record.packetDigest }; }
+  finally { record.ciphertext.fill(0); }
 }
 
 async function acceptInitiation(input, incomingAddress, incomingCiphertext, envelopeExpiresAtMs, nowMs) {
@@ -281,8 +284,9 @@ async function acceptInitiation(input, incomingAddress, incomingCiphertext, enve
         if (prior.packetDigest !== incoming || prior.expiresAtMs !== envelopeExpiresAtMs ||
             !sameAddress(prior.address, exactAddress)) throw new Error('Conflicting typing initiation retry');
         if (!await bindOrdinary(tx).hasCurrentSession()) throw new Error('Typing initiation session retired');
-        return prior;
-      } catch (error) { prior.ciphertext.fill(0); throw error; }
+        return { scope: prior.scope, expiresAtMs: prior.expiresAtMs,
+          packetDigest: prior.packetDigest };
+      } finally { prior.ciphertext.fill(0); }
     }
     if (incomingCiphertext[0] !== types.Whisper) throw new Error('Typing initiation requires ordinary Whisper');
     const plaintext = await bindOrdinary(tx).decryptMessage(exactAddress, incomingCiphertext,
