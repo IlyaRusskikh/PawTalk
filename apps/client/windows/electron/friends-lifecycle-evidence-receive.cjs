@@ -11,6 +11,7 @@ const key = address => Object.values(copyDMAddress(address)).join('.');
 const same = (left, right) => Object.keys(right).every(field => left?.[field] === right[field]);
 
 async function readLifecycleEvidenceReceipt(tx, address) {
+  if (typeof tx.getState !== 'function') return null;
   const raw = await tx.getState(receiptSpace, key(address));
   if (raw === null) return null;
   try {

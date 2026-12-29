@@ -10,6 +10,7 @@ const addressKey = address => [address.recipientProfileId, address.recipientDevi
   address.senderProfileId, address.senderDeviceId, address.envelopeId].join('.');
 
 async function readLifecycleOriginEnvelopeReceipt(tx, address) {
+  if (typeof tx.getState !== 'function') return null;
   const raw = await tx.getState(receiptSpace, addressKey(copyDMAddress(address)));
   if (raw === null) return null;
   try {

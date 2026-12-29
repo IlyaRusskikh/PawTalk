@@ -354,7 +354,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
       const responseReceiver = controlAllowed() && typeof freshness?.recordResponse === 'function'
         ? createLifecycleResponseReceiver({ freshness, address: controlAddress,
           verifyPair: lease.verifyPair, requireCurrent: controlAllowed, clock }) : null;
-      const evidenceReceiver = originScope
+      const evidenceReceiver = originScope && isId(envelopeId) && typeof lease.verifyPair === 'function'
         ? createLifecycleEvidenceReceiver({ address: controlAddress, verifyPair: lease.verifyPair,
           requireCurrent: originAllowed, clock }) : null;
       const lifecyclePacket = receiver => receiver && Object.freeze({

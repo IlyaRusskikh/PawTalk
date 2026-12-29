@@ -18,6 +18,7 @@ const samePair = (left, right) => ['senderProfileId', 'senderDeviceId', 'recipie
   .every(field => left?.[field] === right?.[field]);
 
 async function readChallengeReceipt(tx, address) {
+  if (typeof tx.getState !== 'function') return null;
   const raw = await tx.getState(receiptSpace, key(address));
   if (raw === null) return null;
   try {
@@ -109,6 +110,7 @@ function createLifecycleChallengeReceiver({ storage, address: input, verifyPair,
 }
 
 async function readLifecycleResponseReceipt(tx, address) {
+  if (typeof tx.getState !== 'function') return null;
   const raw = await tx.getState(responseReceiptSpace, key(address));
   if (raw === null) return null;
   try {
