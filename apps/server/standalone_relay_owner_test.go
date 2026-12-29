@@ -156,6 +156,7 @@ func TestStandaloneRelayOwnerRejectsInvalidConsentPolicyBeforeStartup(t *testing
 		{"friend request policy absent", func(p *standaloneRelayPolicy) { p.friendRequest = nil }},
 		{"response capability disabled", func(p *standaloneRelayPolicy) { p.friendRequest.resolutions = false }},
 		{"prekey policy absent", func(p *standaloneRelayPolicy) { p.signalPreKeys = nil }},
+		{"preview without gallery", func(p *standaloneRelayPolicy) { p.directConsent.filePreviewCapability = true }},
 		{"alternate route authority supplied", func(p *standaloneRelayPolicy) { p.directRoute = authorizeStoredRelayDirectRoute }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -458,6 +459,25 @@ func TestStandaloneRelayOwnerReopensDurableConsentOverTLS(t *testing.T) {
 		t.Fatalf("restarted standalone owner changed the durable offer: %+v", response)
 	}
 	stopReopened()
+	previewPolicy := qualified
+	previewConsent := *qualified.directConsent
+	previewConsent.fileGalleryCapability, previewConsent.filePreviewCapability = true, true
+	previewPolicy.directConsent = &previewConsent
+	previewFiles, _ := openManagedAttachmentTestLease(t, t.TempDir(), fixture.scope)
+	previewPolicy.attachments = &standaloneRelayAttachmentPolicy{files: previewFiles, limits: relaypolicy.AttachmentLimits{
+		MaxAttachmentBytes: 64, MaxReservedBytes: 128, MaxReservations: 2, MaxRetainedReservations: 4,
+		MaxSenderReservedBytes: 64, MaxSenderReservations: 1, MaxSenderRetained: 2, MaxTTL: time.Minute,
+	}}
+	preview, stopPreview := start(previewPolicy)
+	if !preview.mailbox.filePreviewCapabilityHTTPEnabled() {
+		t.Fatal("qualified owner lost the requested preview capability")
+	}
+	if err := preview.mailbox.gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return requireRelayFilePreviewCapabilitySchema(ctx, tx)
+	}); err != nil {
+		t.Fatalf("qualified owner did not initialize preview storage: %v", err)
+	}
+	stopPreview()
 	if _, err := fixture.store.db.ExecContext(ctx, "DROP TABLE main.relay_consent_signal_receipts"); err != nil {
 		t.Fatal(err)
 	}

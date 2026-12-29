@@ -176,6 +176,14 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 				maxPairs: 8, challengeTTL: 15 * time.Second, maxLease: 15 * time.Minute, policy: strings.Repeat("a", 64)}},
 	}
 	prepareStockInstalledRelayBroker(t, ctx, &mailbox)
+	if err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if err := ensureRelayFileGalleryCapabilitySchema(ctx, tx, fixture.scope); err != nil {
+			return err
+		}
+		return ensureRelayFilePreviewCapabilitySchema(ctx, tx, fixture.scope)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if !mailbox.fileGalleryCapabilityHTTPEnabled() || !mailbox.filePreviewCapabilityHTTPEnabled() || !mailbox.attachmentStorageReady() {
 		t.Fatal("installed QA Relay lacks its required encrypted attachment gallery and addressed preview")
 	}
