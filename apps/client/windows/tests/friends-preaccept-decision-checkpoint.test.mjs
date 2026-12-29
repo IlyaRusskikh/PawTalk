@@ -66,6 +66,20 @@ test('independent pinned decision head rejects rollback, fork and lost handoff a
     requesterAckDigest: createHash('sha256').update(JSON.stringify(requesterAck)).digest('hex'),
     deviceId: b.id, issuedAtMs: 102 }, b);
   const acknowledged = { ...original, pending: { intent, requesterAck } };
+  const operationDigest = id('7');
+  assert.equal((await reopened.prepareHandoffAck({ request, record: pending,
+    operationDigest })).decision, 'prepared');
+  assert.equal((await reopened.observe({ request, record: pending })).decision, 'commit-ambiguous');
+  assert.equal((await reopened.finalizeHandoffAck({ request, record: pending,
+    operationDigest, receiptVerified: true })).decision, 'commit-ambiguous');
+  const crashed = new checkpoint.FriendsPreacceptDecisionCheckpoint(credentials);
+  assert.equal((await crashed.observe({ request, record: acknowledged })).decision, 'commit-ambiguous');
+  assert.equal((await crashed.finalizeHandoffAck({ request, record: acknowledged,
+    operationDigest, receiptVerified: false })).decision, 'commit-ambiguous');
+  assert.equal((await crashed.finalizeHandoffAck({ request, record: acknowledged,
+    operationDigest: id('8'), receiptVerified: true })).decision, 'commit-ambiguous');
+  assert.equal((await crashed.finalizeHandoffAck({ request, record: acknowledged,
+    operationDigest, receiptVerified: true })).decision, 'finalized');
   assert.equal((await reopened.observe({ request, record: acknowledged })).phase, 'transferring');
   assert.equal((await reopened.observe({ request, record: pending })).decision, 'rollback-or-fork');
   const completed = { ...original, transfers: [{ intent, requesterAck, confirmation }] };

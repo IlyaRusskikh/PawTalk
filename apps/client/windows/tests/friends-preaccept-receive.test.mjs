@@ -15,6 +15,7 @@ import stockReceive from '../electron/friends-preaccept-stock-receive.cjs';
 import requestV2 from '../electron/friends-request-v2.cjs';
 import decision from '../electron/friends-preaccept-decision-authority-prototype.cjs';
 import decisionAck from '../electron/friends-preaccept-decision-ack.cjs';
+import checkpointModule from '../electron/friends-preaccept-decision-checkpoint.cjs';
 
 const { commitPreacceptEventAndReceipt, commitPreacceptHandoffAckAndReceipt,
   readPreacceptDeadlineFromTransaction, plaintextBytes } = receiver;
@@ -162,6 +163,20 @@ async function handoffFixture() {
     expiresAtMs: at + 50_000 }, holder);
   assert.equal((await decision.stageShadowDecisionTransfer({ storage, scope: decisionScope,
     requireCurrent: () => true, now: () => at + 2, input: intent })).status, 'recorded');
+  const checkpointSaved = new Map();
+  const checkpointFault = { failFinalize: false };
+  const checkpoint = new checkpointModule.FriendsPreacceptDecisionCheckpoint({
+    async load(key) { return checkpointSaved.get(key) ?? null; },
+    async save(key, value) {
+      if (checkpointFault.failFinalize && JSON.parse(value).ackDigest) {
+        throw new Error('independent checkpoint write failed');
+      }
+      checkpointSaved.set(key, value);
+    },
+  });
+  const currentRecord = await storage.transaction(tx =>
+    decision.readShadowDecisionRecordFromTransaction(tx, decisionScope));
+  assert.equal((await checkpoint.observe({ request, record: currentRecord })).decision, 'observed');
   const ackPrepared = decisionAck.preparePreacceptDecisionAck({ request, intent,
     issuedAtMs: at + 3 });
   const ack = { ...ackPrepared.proof,
@@ -182,6 +197,7 @@ async function handoffFixture() {
     return padded;
   };
   return { storage, scope, request, decisionScope, confirmation, ack, makeEvent,
+    checkpoint, checkpointFault,
     localRoot, senderRoot, localDeviceKey, holder, verifyRecipientDevice };
 }
 
@@ -195,6 +211,7 @@ test('v2 handoff ACK and addressed encrypted receipt share one protected receive
       expiresAtMs: f.request.expiresAtMs, ciphertext: Buffer.from([2, 7]),
       localRoot: f.localRoot, senderRoot: f.senderRoot,
       localDeviceKey: f.localDeviceKey, verifyRecipientDevice: f.verifyRecipientDevice,
+      verifySenderDevice: () => ({ authoritative: true }), checkpoint: f.checkpoint,
       requireCurrent: () => true, now: () => at + 5, newId: () => id('9'),
       signReceipt: frame => sign(null, frame, f.holder.privateKey).toString('base64url'),
       openAndSeal: async ({ tx, plaintext }) => {
@@ -207,17 +224,6 @@ test('v2 handoff ACK and addressed encrypted receipt share one protected receive
     assert.equal((await commitPreacceptHandoffAckAndReceipt({ ...input,
       verifyRecipientDevice: () => ({ authoritative: false }) })).status, 'deferred');
     assert.equal(opens, 0);
-    const badEvent = f.makeEvent({ ...f.ack, signature: 'invalid' }, eventId);
-    await assert.rejects(commitPreacceptHandoffAckAndReceipt({ ...input,
-      openAndSeal: async ({ tx, plaintext }) => {
-        await tx.putState('fixture-signal', 'session', Buffer.from([99]));
-        await plaintext(Buffer.from(badEvent));
-        return Buffer.from([2, 7]);
-      } }), /V2 handoff ACK rejected/);
-    await f.storage.transaction(async tx => assert.equal(await tx.getState('fixture-signal', 'session'), null));
-    await assert.rejects(commitPreacceptHandoffAckAndReceipt({ ...input,
-      signReceipt: () => { throw new Error('receipt signer crash'); } }), /receipt signer crash/);
-    await f.storage.transaction(async tx => assert.equal(await tx.getState('fixture-signal', 'session'), null));
     assert.equal((await decision.confirmShadowDecisionTransfer({ storage: f.storage,
       scope: f.decisionScope, request: f.request, input: f.confirmation,
       requireCurrent: () => true, now: () => at + 5 })).status, 'invalid');
@@ -225,7 +231,7 @@ test('v2 handoff ACK and addressed encrypted receipt share one protected receive
     assert.equal(first.status, 'committed');
     assert.equal(first.outcome, 'acknowledged');
     assert.equal(first.packet.requestId, eventId);
-    assert.equal(opens, 2);
+    assert.equal(opens, 1);
     const expected = { requesterProfileId: f.scope.peerProfileId,
       requesterDeviceId: f.scope.peerDeviceId, recipientProfileId: f.scope.localProfileId,
       recipientDeviceId: f.scope.localDeviceId, relayId: f.scope.relayId,
@@ -240,10 +246,68 @@ test('v2 handoff ACK and addressed encrypted receipt share one protected receive
       openAndSeal: () => assert.fail('retry entered Signal') });
     assert.equal(retry.status, 'already-committed');
     assert.deepEqual(retry.packet, first.packet);
-    assert.equal(opens, 2);
+    assert.equal(opens, 1);
     assert.equal((await decision.confirmShadowDecisionTransfer({ storage: f.storage,
       scope: f.decisionScope, request: f.request, input: f.confirmation,
       requireCurrent: () => true, now: () => at + 5 })).status, 'recorded');
+  } finally { await f.storage.close(); }
+});
+
+test('crash before protected ACK commit preserves independent ambiguity and rolls back Signal', async () => {
+  const f = await handoffFixture();
+  try {
+    const eventId = id('8');
+    const input = { storage: f.storage, scope: f.scope, eventId,
+      expiresAtMs: f.request.expiresAtMs, ciphertext: Buffer.from([2, 7]),
+      localRoot: f.localRoot, senderRoot: f.senderRoot,
+      localDeviceKey: f.localDeviceKey, verifyRecipientDevice: f.verifyRecipientDevice,
+      verifySenderDevice: () => ({ authoritative: true }), checkpoint: f.checkpoint,
+      requireCurrent: () => true, now: () => at + 5, newId: () => id('9'),
+      signReceipt: frame => sign(null, frame, f.holder.privateKey).toString('base64url') };
+    const badEvent = f.makeEvent({ ...f.ack, signature: 'invalid' }, eventId);
+    await assert.rejects(commitPreacceptHandoffAckAndReceipt({ ...input,
+      openAndSeal: async ({ tx, plaintext }) => {
+        await tx.putState('fixture-signal', 'session', Buffer.from([99]));
+        await plaintext(Buffer.from(badEvent));
+        return Buffer.from([2, 7]);
+      } }), /V2 handoff ACK rejected/);
+    await f.storage.transaction(async tx => assert.equal(await tx.getState('fixture-signal', 'session'), null));
+    const record = await f.storage.transaction(tx => decision.readShadowDecisionRecordFromTransaction(tx,
+      f.decisionScope));
+    assert.equal((await f.checkpoint.observe({ request: f.request, record })).decision, 'commit-ambiguous');
+    assert.equal((await commitPreacceptHandoffAckAndReceipt({ ...input,
+      openAndSeal: () => assert.fail('ambiguous retry entered Signal') })).status, 'commit-ambiguous');
+  } finally { await f.storage.close(); }
+});
+
+test('lost independent FINALIZE recovers only the exact committed ACK and receipt', async () => {
+  const f = await handoffFixture();
+  try {
+    const eventId = id('8');
+    const event = f.makeEvent(f.ack, eventId);
+    const input = { storage: f.storage, scope: f.scope, eventId,
+      expiresAtMs: f.request.expiresAtMs, ciphertext: Buffer.from([2, 7]),
+      localRoot: f.localRoot, senderRoot: f.senderRoot,
+      localDeviceKey: f.localDeviceKey, verifyRecipientDevice: f.verifyRecipientDevice,
+      verifySenderDevice: () => ({ authoritative: true }), checkpoint: f.checkpoint,
+      requireCurrent: () => true, now: () => at + 5, newId: () => id('9'),
+      signReceipt: frame => sign(null, frame, f.holder.privateKey).toString('base64url'),
+      openAndSeal: async ({ plaintext }) => {
+        await plaintext(Buffer.from(event));
+        return Buffer.concat([Buffer.of(2), Buffer.alloc(2100, 7)]);
+      } };
+    f.checkpointFault.failFinalize = true;
+    await assert.rejects(commitPreacceptHandoffAckAndReceipt(input), /independent checkpoint write failed/);
+    const after = await f.storage.transaction(tx => decision.readShadowDecisionRecordFromTransaction(tx,
+      f.decisionScope));
+    assert.equal((await f.checkpoint.observe({ request: f.request, record: after })).decision, 'commit-ambiguous');
+    f.checkpointFault.failFinalize = false;
+    const replay = await commitPreacceptHandoffAckAndReceipt({ ...input,
+      openAndSeal: () => assert.fail('recovery reentered Signal') });
+    assert.equal(replay.status, 'already-committed');
+    assert.equal((await f.checkpoint.observe({ request: f.request, record: after })).decision, 'observed');
+    assert.equal((await f.checkpoint.observe({ request: f.request,
+      record: { ...after, pending: after.pending.intent } })).decision, 'rollback-or-fork');
   } finally { await f.storage.close(); }
 });
 

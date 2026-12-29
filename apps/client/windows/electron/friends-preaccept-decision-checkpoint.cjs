@@ -17,9 +17,17 @@ function slot(request) {
 }
 function parse(raw) {
   if (raw === null) return null;
-  if (typeof raw !== 'string' || Buffer.byteLength(raw) > 1024) throw new Error('Invalid pinned decision checkpoint');
+  if (typeof raw !== 'string' || Buffer.byteLength(raw) > 2048) throw new Error('Invalid pinned decision checkpoint');
   let value;
   try { value = JSON.parse(raw); } catch { throw new Error('Invalid pinned decision checkpoint'); }
+  if (value?.version === 3) {
+    if (Object.keys(value).sort().join(',') !== 'operationDigest,phase,prior,version' ||
+        value.phase !== 'prepared' || !hex(value.operationDigest) ||
+        !(value.prior === null || (value.prior?.version === 2 &&
+          parse(JSON.stringify(value.prior))?.version === 2)) ||
+        JSON.stringify(value) !== raw) throw new Error('Invalid pinned decision checkpoint');
+    return value;
+  }
   const legacy = value?.version === 1 && Object.keys(value).sort().join(',') ===
     'epoch,head,pendingDigest,phase,version';
   const current = value?.version === 2 && Object.keys(value).sort().join(',') ===
@@ -81,11 +89,70 @@ class FriendsPreacceptDecisionCheckpoint {
     const previousTask = byKey.get(key) ?? Promise.resolve();
     const task = previousTask.catch(() => {}).then(async () => {
       const prior = parse(await this.#credentials.load(key, { required: true }));
+      if (prior?.phase === 'prepared') return { decision: 'commit-ambiguous', authoritative: false };
       const next = projection(chain, record);
       if (!extendsPinned(prior, next, record)) return { decision: 'rollback-or-fork', authoritative: false };
       if (JSON.stringify(prior) !== JSON.stringify(next)) await this.#credentials.save(key, JSON.stringify(next));
       return { decision: 'observed', epoch: next.epoch, phase: next.phase,
         head: next.head, authoritative: false };
+    });
+    byKey.set(key, task);
+    try { return await task; } finally { if (byKey.get(key) === task) byKey.delete(key); }
+  }
+  // The marker is durable before the protected writer may commit a requester
+  // ACK. A lost response is intentionally ambiguous until exact protected
+  // receipt and chain evidence are checked by the caller.
+  async prepareHandoffAck({ request, record, operationDigest }) {
+    const key = slot(request);
+    if (!hex(operationDigest)) throw new Error('Invalid handoff operation');
+    const chain = inspectShadowDecisionChainForRequest({ request, record });
+    if (!chain || chain.phase !== 'transferring' || record.pending?.requesterAck) {
+      return { decision: 'invalid-chain', authoritative: false };
+    }
+    const byKey = queues.get(this.#credentials) ?? new Map();
+    queues.set(this.#credentials, byKey);
+    const previousTask = byKey.get(key) ?? Promise.resolve();
+    const task = previousTask.catch(() => {}).then(async () => {
+      const prior = parse(await this.#credentials.load(key, { required: true }));
+      if (prior?.phase === 'prepared') return { decision: 'commit-ambiguous', authoritative: false };
+      const before = projection(chain, record);
+      if (JSON.stringify(prior) !== JSON.stringify(before)) {
+        return { decision: 'unverified-prior', authoritative: false };
+      }
+      await this.#credentials.save(key, JSON.stringify({ version: 3, phase: 'prepared',
+        prior, operationDigest }));
+      return { decision: 'prepared', prior: before, authoritative: false };
+    });
+    byKey.set(key, task);
+    try { return await task; } finally { if (byKey.get(key) === task) byKey.delete(key); }
+  }
+  // Only call after reading and verifying the exact protected receipt from
+  // SQLCipher. Missing or mismatched evidence keeps the independent marker.
+  async finalizeHandoffAck({ request, record, operationDigest, receiptVerified }) {
+    const key = slot(request);
+    if (!hex(operationDigest) || receiptVerified !== true) {
+      return { decision: 'commit-ambiguous', authoritative: false };
+    }
+    const chain = inspectShadowDecisionChainForRequest({ request, record });
+    if (!chain || chain.phase !== 'transferring' || !record.pending?.requesterAck) {
+      return { decision: 'commit-ambiguous', authoritative: false };
+    }
+    const byKey = queues.get(this.#credentials) ?? new Map();
+    queues.set(this.#credentials, byKey);
+    const previousTask = byKey.get(key) ?? Promise.resolve();
+    const task = previousTask.catch(() => {}).then(async () => {
+      const marker = parse(await this.#credentials.load(key, { required: true }));
+      const next = projection(chain, record);
+      if (marker?.version !== 3 || marker.phase !== 'prepared' ||
+          marker.operationDigest !== operationDigest ||
+          !extendsPinned(marker.prior, next, record) ||
+          marker.prior?.phase !== 'transferring' ||
+          next.pendingDigest !== marker.prior.pendingDigest ||
+          marker.prior.ackDigest !== null || next.ackDigest === null) {
+        return { decision: 'commit-ambiguous', authoritative: false };
+      }
+      await this.#credentials.save(key, JSON.stringify(next));
+      return { decision: 'finalized', epoch: next.epoch, head: next.head, authoritative: false };
     });
     byKey.set(key, task);
     try { return await task; } finally { if (byKey.get(key) === task) byKey.delete(key); }

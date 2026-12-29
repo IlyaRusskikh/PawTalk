@@ -8,7 +8,8 @@ const { readFriendsRelationshipRequestFromTransaction } = require('./friends-rel
 const { rememberReceivedFriendWithdrawalFromTransaction } = require('./friends-request-withdraw-pending.cjs');
 const { verifyPrivateFriendRequest, verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
 const { verifyVersionedRequest } = require('./friends-request-versioned.cjs');
-const { applyShadowRequesterDecisionAckFromTransaction } = require('./friends-preaccept-decision-authority-prototype.cjs');
+const { applyShadowRequesterDecisionAckFromTransaction,
+  readShadowDecisionRecordFromTransaction } = require('./friends-preaccept-decision-authority-prototype.cjs');
 const { verifyDeadlineRevision, applyDeadlineEvent } = require('./friends-preaccept-deadline-prototype.cjs');
 const { preparePreacceptReceipt, verifyPreacceptReceipt } = require('./friends-preaccept-receipt.cjs');
 
@@ -321,13 +322,16 @@ async function commitPreacceptEventAndReceipt({ storage, scope, eventId, expires
 // callback and the same pinned route lease used by ordinary preaccept receive.
 // It is deliberately not mounted by the stock background receiver.
 async function commitPreacceptHandoffAckAndReceipt({ storage, scope, eventId, expiresAtMs,
-  ciphertext, localRoot, senderRoot, localDeviceKey, verifyRecipientDevice,
+  ciphertext, localRoot, senderRoot, localDeviceKey, verifyRecipientDevice, verifySenderDevice,
+  checkpoint,
   openAndSeal, signReceipt, requireCurrent, now = Date.now,
   newId = () => randomBytes(32).toString('hex') }) {
   const key = receiveKey(scope, eventId);
   if (typeof storage?.transaction !== 'function' || typeof openAndSeal !== 'function' ||
       typeof signReceipt !== 'function' || typeof requireCurrent !== 'function' ||
-      typeof verifyRecipientDevice !== 'function' || !tick(expiresAtMs) ||
+      typeof verifyRecipientDevice !== 'function' || typeof verifySenderDevice !== 'function' ||
+      typeof checkpoint?.prepareHandoffAck !== 'function' ||
+      typeof checkpoint?.finalizeHandoffAck !== 'function' || !tick(expiresAtMs) ||
       !Buffer.isBuffer(ciphertext) || ciphertext.length < 2 ||
       ciphertext.length > maxCiphertextBytes ||
       friendsProfileIdForRoot(localRoot) !== scope.localProfileId ||
@@ -337,8 +341,63 @@ async function commitPreacceptHandoffAckAndReceipt({ storage, scope, eventId, ex
   }
   const bytes = Buffer.from(ciphertext);
   const eventDigest = digest(bytes);
+  const operationDigest = digest(Buffer.from(JSON.stringify([scope, eventId, eventDigest, expiresAtMs])));
+  const decisionScope = { localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId,
+    requestId: scope.requestId };
   try {
-    return await storage.transaction(async tx => {
+    if (!requireCurrent() || !tick(now()) || now() >= expiresAtMs) return { status: 'unavailable' };
+    const before = await storage.transaction(async tx => {
+      const proof = await readFriendsRelationshipRequestFromTransaction(tx, {
+        localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId,
+        requestId: scope.requestId });
+      const verified = await verifyVersionedRequest({ proof,
+        expectedSenderProfileId: scope.peerProfileId,
+        expectedRecipientProfileId: scope.localProfileId,
+        pinnedSenderRoot: senderRoot, nowMs: now(),
+        verifyRecipientDevice, verifySenderDevice });
+      if (verified.status !== 'verified' || verified.request.version !== 2) return null;
+      const snapshot = await new FriendsPairStore({ storage, localProfileId: scope.localProfileId })
+        .readPairFromTransaction(tx, scope.localProfileId, scope.peerProfileId);
+      const row = snapshot?.pair.requests.find(item => item.requestId === scope.requestId &&
+        item.requestDigest === verified.request.requestDigest && item.status === 'pending');
+      if (!snapshot || snapshot.peerRoot !== senderRoot || snapshot.pair.blocked || !row) return null;
+      const record = await readShadowDecisionRecordFromTransaction(tx, {
+        ...decisionScope, requestDigest: verified.request.requestDigest });
+      if (!record) return null;
+      const existing = readReceived(await tx.getState(receivedNamespace, key), scope, eventId);
+      const index = readIndex(await tx.getState(receivedIndexNamespace, receivedIndexKey(scope)));
+      return { request: verified.request, record,
+        recordDigest: digest(Buffer.from(JSON.stringify(record))), existing, index };
+    });
+    if (!before) return { status: 'deferred' };
+    if (before.existing) {
+      const expected = { requesterProfileId: scope.peerProfileId,
+        requesterDeviceId: scope.peerDeviceId, recipientProfileId: scope.localProfileId,
+        recipientDeviceId: scope.localDeviceId, relayId: scope.relayId,
+        generationId: scope.generationId, requestId: scope.requestId,
+        eventId, receiptId: before.existing.packet.envelopeId,
+        requestDigest: before.request.requestDigest, eventDigest, expiresAtMs };
+      const receiptVerified = before.index.includes(eventId) &&
+        before.existing.kind === 'handoff-ack' &&
+        before.existing.eventDigest === eventDigest &&
+        before.existing.packet.expiresAtMs === expiresAtMs &&
+        verifyPreacceptReceipt({ proof: before.existing.proof, expected,
+          deviceKey: localDeviceKey, nowMs: now(), eventKind: 'handoff-ack' });
+      if (!receiptVerified) return { status: 'conflict' };
+      const recovered = await checkpoint.finalizeHandoffAck({ request: before.request,
+        record: before.record, operationDigest, receiptVerified: true });
+      if (recovered.decision !== 'finalized') {
+        const observed = await checkpoint.observe({ request: before.request, record: before.record });
+        if (observed.decision !== 'observed') return { status: 'commit-ambiguous' };
+      }
+      if (!requireCurrent() || now() >= expiresAtMs) return { status: 'unavailable' };
+      return { status: 'already-committed', packet: before.existing.packet,
+        proof: before.existing.proof };
+    }
+    const prepared = await checkpoint.prepareHandoffAck({ request: before.request,
+      record: before.record, operationDigest });
+    if (prepared.decision !== 'prepared') return { status: 'commit-ambiguous' };
+    const result = await storage.transaction(async tx => {
       const observedAtMs = now();
       if (!tick(observedAtMs) || observedAtMs >= expiresAtMs || !requireCurrent()) {
         return { status: 'unavailable' };
@@ -353,13 +412,19 @@ async function commitPreacceptHandoffAckAndReceipt({ storage, scope, eventId, ex
       const original = await verifyVersionedRequest({ proof: requestProof,
         expectedSenderProfileId: scope.peerProfileId,
         expectedRecipientProfileId: scope.localProfileId,
-        pinnedSenderRoot: senderRoot, nowMs: observedAtMs, verifyRecipientDevice });
+        pinnedSenderRoot: senderRoot, nowMs: observedAtMs,
+        verifyRecipientDevice, verifySenderDevice });
       const request = original.request;
       const row = snapshot.pair.requests.find(item => item.requestId === scope.requestId &&
         item.requestDigest === request?.requestDigest && item.decisionFloor === 'decision-epoch-v2' &&
         item.senderProfileId === scope.peerProfileId && item.recipientProfileId === scope.localProfileId);
       if (original.status !== 'verified' || !row || row.status !== 'pending' ||
           request.expiresAtMs !== expiresAtMs) return { status: 'deferred' };
+      const currentDecision = await readShadowDecisionRecordFromTransaction(tx, {
+        ...decisionScope, requestDigest: request.requestDigest });
+      if (!currentDecision || before.recordDigest !== digest(Buffer.from(JSON.stringify(currentDecision)))) {
+        return { status: 'commit-ambiguous' };
+      }
       const index = readIndex(await tx.getState(receivedIndexNamespace, receivedIndexKey(scope)));
       const existing = readReceived(await tx.getState(receivedNamespace, key), scope, eventId);
       if (existing) {
@@ -432,6 +497,19 @@ async function commitPreacceptHandoffAckAndReceipt({ storage, scope, eventId, ex
     }, () => {
       if (!requireCurrent() || now() >= expiresAtMs) throw new Error('V2 handoff authority expired before commit');
     });
+    if (result.status !== 'committed') return { status: 'commit-ambiguous' };
+    const after = await storage.transaction(async tx => ({
+      record: await readShadowDecisionRecordFromTransaction(tx, {
+        ...decisionScope, requestDigest: before.request.requestDigest }),
+      receipt: readReceived(await tx.getState(receivedNamespace, key), scope, eventId),
+    }));
+    const verifiedReceipt = after.record && after.receipt?.kind === 'handoff-ack' &&
+      after.receipt.eventDigest === eventDigest && after.receipt.proof?.signature === result.proof.signature;
+    const finalized = await checkpoint.finalizeHandoffAck({ request: before.request,
+      record: after.record, operationDigest, receiptVerified: verifiedReceipt });
+    if (finalized.decision !== 'finalized') return { status: 'commit-ambiguous' };
+    if (!requireCurrent() || now() >= expiresAtMs) return { status: 'unavailable' };
+    return result;
   } finally { bytes.fill(0); }
 }
 

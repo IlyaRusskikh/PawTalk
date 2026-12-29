@@ -258,6 +258,10 @@ async function readShadowDecisionEpoch({ storage, scope }) {
   const { phase, epoch, holder, head } = current.state;
   return Object.freeze({ phase, epoch, holderDeviceId: holder.deviceId, head, authoritative: false });
 }
+async function readShadowDecisionRecordFromTransaction(tx, scope) {
+  const current = await load(tx, scope);
+  return current?.record ?? null;
+}
 // Portable cryptographic check only. Roster freshness, complete audience and
 // rollback protection require independent evidence before this can authorize.
 function inspectShadowDecisionChainForRequest({ request, record }) {
@@ -302,6 +306,7 @@ async function verifyShadowDecisionAccept({ storage, scope, request, input, reso
 }
 
 module.exports = { prepareShadowDecisionFrame: frame, readShadowDecisionEpoch,
+  readShadowDecisionRecordFromTransaction,
   verifyShadowDecisionAccept, inspectShadowDecisionChainForRequest,
   recordShadowDecisionGenesis: input => transition({ ...input, kind: 'genesis' }),
   stageShadowDecisionTransfer: input => transition({ ...input, kind: 'transfer' }),
