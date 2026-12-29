@@ -16,8 +16,10 @@ function validRequest(request, local, peer) {
     && timestamp(request.issuedAtMs) && timestamp(request.expiresAtMs)
     && request.expiresAtMs > request.issuedAtMs
     && request.expiresAtMs - request.issuedAtMs <= friendRequestMaxAgeMs
-    && (request.decisionFloor === undefined || request.decisionFloor === 'decision-epoch-v2' &&
-      request.version === 2 && identifier(request.recipientDeviceId));
+    && (request.decisionFloor === undefined
+      ? request.version === undefined && request.recipientDeviceId === undefined
+      : request.decisionFloor === 'decision-epoch-v2' && request.version === 2 &&
+        identifier(request.recipientDeviceId));
 }
 
 function sameRequest(left, right) {

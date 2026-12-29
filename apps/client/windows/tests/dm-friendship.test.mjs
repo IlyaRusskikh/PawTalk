@@ -51,6 +51,11 @@ test('a verified request is pending and its exact replay after reopening is idem
 });
 
 test('v2 decision floor survives the request row and fences legacy resolution and crossing', () => {
+  for (const malformed of [{ version: 2 }, { recipientDeviceId: 'e'.repeat(64) },
+    { version: 1, decisionFloor: 'decision-epoch-v2', recipientDeviceId: 'e'.repeat(64) },
+    { version: 2, decisionFloor: 'decision-epoch-v2' }]) {
+    expectDenied(apply(null, request(peer, '9', malformed)), 'invalid-request');
+  }
   const v2 = request(peer, '7', { version: 2, decisionFloor: 'decision-epoch-v2',
     recipientDeviceId: 'e'.repeat(64) });
   const first = apply(null, v2);
