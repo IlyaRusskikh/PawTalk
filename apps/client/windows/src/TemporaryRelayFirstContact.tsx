@@ -3,6 +3,7 @@ import { t, useLanguage } from './i18n';
 import { Button } from './ui/Button';
 import type { ServerRecord } from './membership';
 import { TemporaryRelayOwnDeviceSync } from './TemporaryRelayOwnDeviceSync';
+import { TemporaryRelayPostAccept } from './TemporaryRelayPostAccept';
 
 export function TemporaryRelayEnrollment({ serverId, address, name, friendsAvailable }:
   Pick<ServerRecord, 'serverId' | 'address' | 'name'> & { friendsAvailable: boolean }) {
@@ -45,6 +46,7 @@ export function TemporaryRelayEnrollment({ serverId, address, name, friendsAvail
       {status === 'unavailable' && <p role="status">{t('Временный Relay недоступен для этой комнаты.')}</p>}
     </div>
     {status === 'roster-ready' && friendsAvailable && canStartFirstContact && <TemporaryRelayFirstContact serverId={serverId}/>}
+    {status === 'roster-ready' && friendsAvailable && <TemporaryRelayPostAccept serverId={serverId}/>}
     {friendsAvailable && <TemporaryRelayOwnDeviceSync serverId={serverId} name={name}/>}
   </div>;
 }

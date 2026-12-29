@@ -366,6 +366,11 @@ interface Window {
     listTemporaryFriendsOwnDeviceSync?(serverId: string): Promise<
       { status: 'ready'; devices: { deviceId: string; name: string | null; status: 'off' | 'waiting' | 'approved' | 'closing'; category: 'nickname' | 'friendship' | 'text-history' | 'thumbnail' | 'poll' | 'checklist' | null }[] } |
       { status: 'unavailable' | 'locked' }>;
+    listTemporaryPostAcceptFriends?(serverId: string): Promise<
+      { status: 'ready'; items: { peerId: string; alias: string | null; devices: { deviceId: string; selected: boolean }[] }[] } |
+      { status: 'unavailable' }>;
+    chooseTemporaryPostAcceptFriend?(serverId: string, peerId: string, peerDeviceId: string): Promise<
+      { status: 'active' | 'waiting' | 'cancelled' | 'unavailable' }>;
     changeTemporaryFriendsOwnDeviceSync?(serverId: string, peerDeviceId: string, action: 'approve' | 'approve-friendship' | 'approve-text-history' | 'approve-thumbnail' | 'approve-poll' | 'approve-checklist' | 'revoke'): Promise<
       { status: 'waiting' | 'approved' | 'closing' | 'closed' | 'unavailable' | 'locked' | 'cancelled' }>;
     queueTemporaryFriendsOwnDeviceTextTransfer?(serverId: string, peerDeviceId: string, peerId: string,

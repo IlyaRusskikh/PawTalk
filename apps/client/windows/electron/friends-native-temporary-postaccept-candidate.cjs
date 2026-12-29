@@ -9,6 +9,8 @@ const { readSignedTemporaryRouteRendezvous,
   readCurrentTemporaryRouteRendezvousForRoomFromTransaction } = require('./friends-temporary-route-rendezvous.cjs');
 
 const namespace = 'friends-temp-postaccept-route';
+const indexNamespace = 'friends-temp-candidate-index';
+const maximumIndexedRoutes = 200;
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const unavailable = Object.freeze({ status: 'unavailable' });
@@ -37,8 +39,51 @@ async function readRecord(tx, scope) {
 
 async function writeRecord(tx, scope, record) {
   const raw = Buffer.from(JSON.stringify(record));
-  try { await tx.putState(namespace, keyFor(scope), raw); }
+  try {
+    await tx.putState(namespace, keyFor(scope), raw);
+    const key = `${scope.profileId}.${scope.deviceId}`;
+    const previous = await tx.getState(indexNamespace, key);
+    let rows = [];
+    try {
+      if (previous !== null) {
+        if (!Buffer.isBuffer(previous) || previous.length > 65536) throw new Error('Invalid temporary candidate index');
+        rows = JSON.parse(previous.toString('utf8'));
+        if (!Array.isArray(rows) || rows.length > maximumIndexedRoutes ||
+            rows.some(row => !id(row.peerId) || !id(row.peerDeviceId) ||
+              !id(row.room?.authorityId) || !id(row.room?.relayId) || !id(row.room?.generationId) ||
+              typeof row.room.serverId !== 'string' || row.room.serverId.length !== 32 ||
+              !id(row.binding?.digest) || !positive(row.binding.sendRevision) || !positive(row.binding.receiveRevision) ||
+              !positive(row.expiresAtMs))) throw new Error('Invalid temporary candidate index');
+      }
+    } finally { previous?.fill(0); }
+    rows = rows.filter(row => row.expiresAtMs > record.observedAtMs &&
+      (row.peerId !== scope.peerId || row.peerDeviceId !== scope.peerDeviceId));
+    rows.push({ peerId: scope.peerId, peerDeviceId: scope.peerDeviceId,
+      room: { serverId: record.proof.room.serverId, authorityId: scope.expected.authorityId,
+        relayId: record.proof.room.relayId, generationId: record.proof.room.generationId },
+      binding: { digest: record.digest, sendRevision: record.sendRevision, receiveRevision: record.receiveRevision },
+      expiresAtMs: record.expiresAtMs });
+    if (rows.length > maximumIndexedRoutes) throw new Error('Temporary candidate index full');
+    rows.sort((a, b) => `${a.peerId}.${a.peerDeviceId}`.localeCompare(`${b.peerId}.${b.peerDeviceId}`));
+    const index = Buffer.from(JSON.stringify(rows));
+    try { await tx.putState(indexNamespace, key, index); }
+    finally { index.fill(0); }
+  }
   finally { raw.fill(0); }
+}
+
+async function listCandidateRoutesFromTransaction(tx, { profileId, deviceId, nowMs }) {
+  if (![profileId, deviceId].every(id) || !positive(nowMs)) return [];
+  const raw = await tx.getState(indexNamespace, `${profileId}.${deviceId}`);
+  if (raw === null) return [];
+  try {
+    if (!Buffer.isBuffer(raw) || raw.length > 65536) throw new Error('Invalid temporary candidate index');
+    const rows = JSON.parse(raw.toString('utf8'));
+    if (!Array.isArray(rows) || rows.length > maximumIndexedRoutes) throw new Error('Invalid temporary candidate index');
+    return rows.filter(row => row.expiresAtMs > nowMs).map(row => ({ profileId, deviceId,
+      peerId: row.peerId, peerDeviceId: row.peerDeviceId, temporaryRoom: row.room,
+      expectedRouteBinding: row.binding, expiresAtMs: row.expiresAtMs }));
+  } finally { raw.fill(0); }
 }
 
 function matchesChoice(proof, choice, localProfileId) {
@@ -344,7 +389,8 @@ function createNativeTemporaryPostAcceptCandidate({ identity, devices, rosters, 
     } finally { for (const route of routes.reverse()) route.release(); }
   }
 
-  return Object.freeze({ advance, acquireRoute, hasAnyProtectedCandidate, withTextRecipients });
+  return Object.freeze({ advance, acquireRoute, hasAnyProtectedCandidate, withTextRecipients,
+    listCandidateRoutesFromTransaction });
 }
 
 module.exports = { createNativeTemporaryPostAcceptCandidate };

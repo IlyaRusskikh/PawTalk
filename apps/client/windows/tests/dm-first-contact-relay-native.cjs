@@ -47,6 +47,7 @@ const { createNativeTemporaryPostAcceptChoice } = require('../electron/friends-t
 const { createNativeTemporaryRendezvousSender } = require('../electron/friends-native-temporary-rendezvous-sender.cjs');
 const { createTemporaryRouteRendezvousReceiver } = require('../electron/friends-temporary-route-rendezvous-receive.cjs');
 const { createNativeTemporaryPostAcceptCandidate } = require('../electron/friends-native-temporary-postaccept-candidate.cjs');
+const { createTemporaryFriendsDirectInbox } = require('../electron/friends-temporary-direct-inbox.cjs');
 const { createNativeTemporaryDirectRoute } = require('../electron/friends-native-temporary-direct-route.cjs');
 const { createNativeFriendsDirectOutbox } = require('../electron/friends-native-direct-outbox.cjs');
 const { createNativeFriendsDirectInbox } = require('../electron/friends-native-direct-inbox.cjs');
@@ -2099,6 +2100,23 @@ async function qualifyTemporaryOwnFriendship({ room, branded, roomTLS, carrierRo
         'one confirmation must not authorize delivery');
       assert.deepEqual(await senderCandidate.advance(candidateInput(sender, selected[1])), { status: 'active' });
       assert.deepEqual(await recipientCandidate.advance(candidateInput(recipient, selected[0])), { status: 'active' });
+      const discoveredInbox = createTemporaryFriendsDirectInbox({ api, devices: recipient.devices,
+        acquireRoute: input => recipientCandidate.acquireRoute(input), postAcceptCandidate: recipientCandidate,
+        clock, tick: clock });
+      let discoveredRoutes = [];
+      const stopDiscovery = discoveredInbox.subscribeRoutes({ profileId: recipient.local.profileId,
+        deviceId: recipient.local.deviceId, storage: recipient.storage, signal, requireCurrent: current,
+        replaceRoutes: routes => { discoveredRoutes = routes; } });
+      try {
+        for (let attempt = 0; attempt < 30 && !discoveredRoutes.length; attempt++)
+          await new Promise(resolve => setTimeout(resolve, 10));
+        assert.ok(discoveredRoutes.some(route => route.relayId === relayId && route.generationId === generationId),
+          'stock temporary inbox discovers the active B candidate from protected state');
+        const discovered = discoveredRoutes.find(route => route.relayId === relayId && route.generationId === generationId);
+        const liveMailbox = await discovered.open(signal);
+        assert.ok(liveMailbox, 'stock temporary inbox can open the discovered B route');
+        discovered.close(liveMailbox);
+      } finally { stopDiscovery(); }
       for (const actor of sessions) {
         const active = await actor.mailbox.lookupDirectConsent({ digest: ready.digest }, actor.guard);
         assert.equal(active.active, true, 'the exact two votes must authorize both directed routes');

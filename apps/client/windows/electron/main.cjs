@@ -69,6 +69,10 @@ const { archiveLifecycleRosterChainFromTransaction,
   confirmLifecycleRosterArchiveFromTransaction } = require('./friends-lifecycle-freshness.cjs');
 const { createNativeTemporaryFriendsConsent } = require('./friends-native-temporary-consent.cjs');
 const { createNativeTemporaryDirectRoute } = require('./friends-native-temporary-direct-route.cjs');
+const { createNativeTemporaryPostAcceptChoice } = require('./friends-temporary-postaccept-choice.cjs');
+const { createNativeTemporaryRendezvousSender } = require('./friends-native-temporary-rendezvous-sender.cjs');
+const { createNativeTemporaryPostAcceptCandidate } = require('./friends-native-temporary-postaccept-candidate.cjs');
+const { registerTemporaryPostAcceptIPC } = require('./friends-temporary-postaccept-ipc.cjs');
 const { createNativeFriendsDirectOutbox } = require('./friends-native-direct-outbox.cjs');
 const { createTemporaryFriendsDirectInbox } = require('./friends-temporary-direct-inbox.cjs');
 const { bindTemporaryFriendsDelivery, readTemporaryTextSelectionFromTransaction } = require('./friends-temporary-direct-delivery.cjs');
@@ -273,7 +277,17 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
       return openStandbyCapability(friendsStandbyTextCapability, scope);
     } } }),
   });
-  const temporaryDirect = enableTemporaryFirstContact && direct && createNativeTemporaryDirectRoute({ ...nativeContext, membership: membershipClient });
+  const temporaryPostAcceptChoice = enableTemporaryFirstContact && direct &&
+    createNativeTemporaryPostAcceptChoice({ ...nativeContext, membership: membershipClient });
+  const temporaryRendezvousIssuer = temporaryPostAcceptChoice &&
+    createNativeTemporaryRendezvousSender({ api: nativeSignal.api, identity, devices: relayDevice,
+      choice: temporaryPostAcceptChoice, acquireCarrier: direct.acquireTemporaryPostAcceptCarrier });
+  const temporaryPostAcceptCandidate = temporaryRendezvousIssuer &&
+    createNativeTemporaryPostAcceptCandidate({ ...nativeContext, membership: membershipClient,
+      choice: temporaryPostAcceptChoice, issuer: temporaryRendezvousIssuer,
+      acquireCarrier: direct.acquireTemporaryPostAcceptCarrier });
+  const temporaryDirect = enableTemporaryFirstContact && direct && createNativeTemporaryDirectRoute({
+    ...nativeContext, membership: membershipClient, postAcceptCandidate: temporaryPostAcceptCandidate });
   const temporarySibling = temporaryDirect && nativeSignal?.ownDeviceSync &&
     createNativeTemporarySiblingConsent({ ...nativeContext, membership: membershipClient, temporaryDirect });
   const temporaryRenewal = temporarySibling &&
@@ -290,7 +304,8 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
       acquireRoute: temporaryDirect.acquireRoute, withTextRecipients: temporaryDirect.withTextRecipients,
       requireCompleteTextRoster: true, textTTL: nativeSignal.directTextTTL, temporaryRoute: true, prepareTemporarySiblingBootstrap,
       enableTemporaryPendingText: Boolean(prepareTemporarySiblingBootstrap) }),
-    temporaryInbox: createTemporaryFriendsDirectInbox({ api: nativeSignal.api, devices: relayDevice, acquireRoute: temporaryDirect.acquireRoute }),
+    temporaryInbox: createTemporaryFriendsDirectInbox({ api: nativeSignal.api, devices: relayDevice,
+      acquireRoute: temporaryDirect.acquireRoute, postAcceptCandidate: temporaryPostAcceptCandidate }),
   });
   const openAlternateConsentReceiver = () =>
     createFriendsAlternateConsentReceiver({ api: nativeSignal.api, identity, devices: relayDevice, rosters: rosterReader, consent,
@@ -1214,6 +1229,23 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
         : status === 'admitted' ? 'Допуск к Relay получен.' : 'Не удалось получить допуск к Relay.';
       void dialog.showMessageBox(win, { type: 'info', message: t(message) }).catch(() => {});
     },
+  });
+  registerTemporaryPostAcceptIPC({ ipcMain, authorized, captureForeground,
+    captureDocument: captureCurrentDocument, withSelectionAccess: withRelaySelection,
+    identity, devices: relayDevice, rosters: rosterReader, membership: membershipClient,
+    choice: temporaryPostAcceptChoice, issuer: temporaryRendezvousIssuer,
+    candidate: temporaryPostAcceptCandidate, openTLS: nativeSignal?.openTLS,
+    async confirmChoice({ serverId, peerId, peerDeviceId }) {
+      const action = t('Подключить друга через временный Relay');
+      const result = await dialog.showMessageBox(win, { type: 'question', title: action, message: action,
+        detail: [t('ID Community') + ' ' + serverId, t('ID контакта') + ' ' + peerId,
+          t('ID устройства') + ' ' + peerDeviceId,
+          t('Доставка откроется после подтверждения на обоих устройствах.')].join('\n'),
+        buttons: [t('Отмена'), action], cancelId: 0, defaultId: 0, noLink: true });
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
+    onChanged() { void history.resumeOutbox(); },
   });
   registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard: protectedClipboard,
     ...(galleryDraft && { captureGalleryDocument(event) {

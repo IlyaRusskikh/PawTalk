@@ -31,7 +31,8 @@ function matches(lease, entry) {
 
 // Schedule polling by opaque room generation. The private physical route is
 // available only inside the active connection and peer acquisition.
-function createTemporaryFriendsDirectInbox({ api, devices, acquireRoute, clock = Date.now, tick = () => Math.floor(performance.now()) }) {
+function createTemporaryFriendsDirectInbox({ api, devices, acquireRoute, postAcceptCandidate,
+  clock = Date.now, tick = () => Math.floor(performance.now()) }) {
   if ([acquireRoute, clock, tick].some(value => typeof value !== 'function')) throw new TypeError('Invalid temporary Friends inbox provider');
   const carrier = new WeakMap();
   const handlesRoute = value => carrier.has(value);
@@ -176,6 +177,24 @@ function createTemporaryFriendsDirectInbox({ api, devices, acquireRoute, clock =
           } else {
             group.push({ profileId, deviceId, peerId, peerDeviceId, temporaryRoom,
               expectedRouteBinding: { digest, sendRevision, receiveRevision }, expiresAtMs });
+            partition.set(key, group);
+          }
+        }
+        const candidates = postAcceptCandidate ? await postAcceptCandidate.listCandidateRoutesFromTransaction(tx,
+          { profileId, deviceId, nowMs }) : [];
+        for (const candidate of candidates) {
+          const key = scopeKey(candidate.temporaryRoom);
+          const group = partition.get(key) ?? [];
+          const samePeer = row => row.peerId === candidate.peerId && row.peerDeviceId === candidate.peerDeviceId;
+          const matching = group.filter(samePeer);
+          if (matching.length) {
+            if (matching.length !== 1 || !sameBinding(matching[0].expectedRouteBinding, candidate.expectedRouteBinding)) {
+              const remaining = group.filter(row => !samePeer(row));
+              if (remaining.length) partition.set(key, remaining);
+              else partition.delete(key);
+            }
+          } else {
+            group.push(candidate);
             partition.set(key, group);
           }
         }
