@@ -66,8 +66,10 @@ RELAY_PROVISIONED_FILE = 'relay-recovery-provisioned.json'
 RELAY_DENY_POLICY_FILE = 'relay-deny-policy-v1.json'
 RELAY_DENY_POLICY_MARKER = 'relay-deny-policy-activated-v1.json'
 RELAY_DENY_POLICY_KEY = 'relay-deny-policy-key-v1'
+RELAY_PREACCEPT_MARKER = 'relay-preaccept-activated-v1.json'
 COMMUNITY_ONLY_BRIDGE_FILE = 'relay-community-only-bridge-v1.json'
 RELAY_DENY_POLICY_PROTOCOL = 3
+RELAY_PREACCEPT_PROTOCOL = 4
 _FLOOR_LIMIT = 4096
 
 # Add exact artifacts after their recovery protocol is qualified. Version
@@ -155,6 +157,16 @@ def has_relay_deny_policy_evidence(directory):
     return False
 
 
+def has_relay_preaccept_evidence(directory):
+    # This marker is a one-way launch fence, never a proof of v4 authority.
+    # A partial migration must not resurrect the v3 projection or issuer.
+    try:
+        (directory / RELAY_PREACCEPT_MARKER).lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def has_relay_capacity_evidence(directory):
     """A partial capacity publication must never reopen the legacy Relay path.
 
@@ -200,7 +212,7 @@ def has_relay_native_host_evidence(directory):
 
 def has_relay_recovery_evidence(directory):
     if (has_relay_deny_policy_evidence(directory) or has_relay_capacity_evidence(directory)
-            or has_relay_native_host_evidence(directory)):
+            or has_relay_native_host_evidence(directory) or has_relay_preaccept_evidence(directory)):
         return True
     for name in (FLOOR_FILE, RELAY_HOST_CUTOVER_FILE, RELAY_HOST_LINEAGE_FILE,
                  RELAY_PROVISIONED_FILE, COMMUNITY_ONLY_BRIDGE_FILE,
@@ -218,6 +230,8 @@ def require_legacy_relay_authority(directory, floor):
     """Keep legacy commands closed even when activated policy evidence is lost."""
     if has_relay_native_host_evidence(directory):
         raise ValueError('This Relay requires native Host authority')
+    if has_relay_preaccept_evidence(directory):
+        raise ValueError('This Relay requires the pre-accept Host protocol')
     if ((floor is not None and floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL)
             or has_relay_deny_policy_evidence(directory)):
         raise ValueError('This Relay requires the negotiated deny policy bridge')
@@ -229,6 +243,10 @@ def read_relay_recovery_floor(directory):
     floor = _read_relay_record(directory / FLOOR_FILE, _FLOOR_LIMIT, 'Relay recovery floor')
     if floor is not None:
         _validate_floor(floor)
+        preaccept = has_relay_preaccept_evidence(directory)
+        if (preaccept and floor['minimumProtocol'] < RELAY_PREACCEPT_PROTOCOL
+                or floor['minimumProtocol'] == RELAY_PREACCEPT_PROTOCOL and not preaccept):
+            raise ValueError('Relay pre-accept Host migration is incomplete')
         marker = read_relay_provisioning_marker(directory)
         if (floor['schema'] == 2 and marker is None
                 or marker is not None and (floor['schema'] != 2 or marker['project'] != floor['project'])):
@@ -264,6 +282,10 @@ def require_compatible_relay_server(directory, state, *, windows):
             raise ValueError('Missing Relay recovery floor for an activated installation')
         return False
     require_relay_community_artifact(directory, floor, state, windows=windows)
+    # A v4 artifact receipt alone cannot establish the new Host projection.
+    # Keep launch closed until the stopped migration and runtime wire prove it.
+    if floor['minimumProtocol'] >= RELAY_PREACCEPT_PROTOCOL:
+        raise ValueError('Relay pre-accept Host startup is not qualified')
     return True
 
 
@@ -335,6 +357,8 @@ def require_relay_community_artifact(directory, floor, state, *, windows):
     """Apply the retained policy fence to an already validated Host floor."""
     if floor['minimumProtocol'] < RELAY_DENY_POLICY_PROTOCOL and has_relay_deny_policy_evidence(directory):
         floor = floor | {'minimumProtocol': RELAY_DENY_POLICY_PROTOCOL}
+    if floor['minimumProtocol'] < RELAY_PREACCEPT_PROTOCOL and has_relay_preaccept_evidence(directory):
+        floor = floor | {'minimumProtocol': RELAY_PREACCEPT_PROTOCOL}
     require_relay_recovery_artifact(floor, state, windows=windows)
 
 

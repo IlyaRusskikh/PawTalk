@@ -92,6 +92,38 @@ class RecoveryFloorTests(unittest.TestCase):
             self.assertEqual(recovery.community_start_mode(self.control, self.state, windows=True),
                              'community-only')
 
+    def test_preaccept_migration_fences_v3_and_requires_exact_v4_artifact_and_host(self):
+        marker = self.control / recovery.RELAY_PREACCEPT_MARKER
+        marker.write_bytes(b'partial migration intent')
+        self.assertTrue(recovery.has_relay_recovery_evidence(self.control))
+        with self.assertRaisesRegex(ValueError, 'pre-accept Host protocol'):
+            recovery.require_legacy_relay_authority(self.control, None)
+        with self.assertRaisesRegex(ValueError, 'Missing Relay recovery floor'):
+            self.check()
+        self.write_floor(protocol=3)
+        with self.assertRaisesRegex(ValueError, 'migration is incomplete'):
+            self.check()
+        self.write_floor(protocol=4)
+        with patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS',
+                          {'compose': {self.digest: 3}, 'windows': {self.archive: 3}}):
+            with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                self.check()
+            with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                self.check(windows=True)
+        with patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS',
+                          {'compose': {self.digest: 4}, 'windows': {self.archive: 4}}):
+            for windows in (False, True):
+                with self.assertRaisesRegex(ValueError, 'startup is not qualified'):
+                    self.check(windows=windows)
+        with patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS',
+                          {'compose': {self.digest}, 'windows': {self.archive}}):
+            for windows in (False, True):
+                self.assertEqual(recovery.community_start_mode(self.control, self.state, windows=windows),
+                                 'community-only')
+        marker.unlink()
+        with self.assertRaisesRegex(ValueError, 'migration is incomplete'):
+            self.check()
+
     def test_windows_legacy_floor_writer_rejects_first_capacity_identity_or_schema_intent(self):
         authority = controller.RelayRecoveryAuthority(self.control)
         for name in ('pawtalk-host-identity', 'pawtalk-relay-capacity-schema'):
