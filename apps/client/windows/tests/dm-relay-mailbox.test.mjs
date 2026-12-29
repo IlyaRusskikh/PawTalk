@@ -802,6 +802,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
   const { friendTargetHeader, directConsentRefreshHeader, directConsentRefreshRosterHeader, directConsentRefreshCompletionHeader,
     refreshedConsentReceiptHeader, alternateConsentHeader, alternateConsentRosterHeader, alternateConsentLookupHeader,
     readReceiptCapabilityHeader, fileGalleryCapabilityHeader, candidateConsentHeader, ownDeviceHeader, relayStorageHeader,
+    sessionMaxAgeHeader,
     temporaryOwnDeviceConsentHeader, temporarySiblingRosterHeader, temporarySiblingReactivationHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
@@ -860,6 +861,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
           const siblingReactivation = typeof temporarySiblingReactivationHeader === 'function'
             ? temporarySiblingReactivationHeader() : temporarySiblingReactivationHeader;
           reply(response, 200, { credential: token }, {
+            ...(sessionMaxAgeHeader !== undefined && { 'PawTalk-Relay-Session-Max-Age-Ms': sessionMaxAgeHeader }),
             ...(storage !== undefined && { 'PawTalk-Relay-Storage': storage }),
             ...(ownDeviceConsent !== undefined && { 'PawTalk-Temporary-Own-Device-Consent': ownDeviceConsent }),
             ...(temporarySiblingRosterHeader !== undefined && { 'PawTalk-Temporary-Sibling-Roster': temporarySiblingRosterHeader }),
@@ -977,6 +979,26 @@ test('read-only own-device lookup closes its request and accepts the complete au
     signalPublicKey: 'fixture', signature } }), lookupResult);
   assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'lookupOwnDeviceSync', 'begin', 'finish',
     'publishOwnDeviceSyncIdentity', 'lookupOwnDeviceSync']);
+});
+
+test('announced Relay credential lifetime retires a pooled mailbox before the server rejects it', async t => {
+  const relay = await fixture(t, () => false, value => value, { sessionMaxAgeHeader: '5010' });
+  const first = await relay.open();
+  const { profileId, deviceId } = relay.expected;
+  assert.ok(readAuthenticatedDirectMailboxRoute(first, profileId, deviceId, 'send'));
+  await delay(25);
+  assert.throws(() => readAuthenticatedDirectMailboxRoute(first, profileId, deviceId, 'send'), denied);
+  await assert.rejects(first.submit(destination), closed);
+  const renewed = await relay.open();
+  t.after(() => renewed.close());
+  assert.ok(readAuthenticatedDirectMailboxRoute(renewed, profileId, deviceId, 'send'));
+  assert.deepEqual(relay.counts(), { connects: 2, tlsOpened: 2, signingCalls: 2, maxActive: 1 });
+});
+
+test('malformed Relay credential lifetime fails the pinned handshake closed', async t => {
+  const relay = await fixture(t, () => false, value => value, { sessionMaxAgeHeader: 'unbounded' });
+  await assert.rejects(relay.open(), protocol);
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
 });
 
 test('native direct inbox opens Whisper and fences PreKey continuations to the crossed requester lease', async t => {

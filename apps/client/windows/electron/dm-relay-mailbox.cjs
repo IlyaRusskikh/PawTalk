@@ -348,6 +348,7 @@ function acknowledgementFrom(reply) {
 function requireDirectMailbox(mailbox, profileId, deviceId, operation) {
   const session = authenticated.get(mailbox);
   const scope = directScopes[operation];
+  if (session && performance.now() >= session.refreshAt) mailbox.close();
   if (!session || session.signal.aborted || session.profileId !== profileId || session.deviceId !== deviceId ||
       !scope || (session.scopes & scope) !== scope) throw mailboxError('DENIED');
 }
@@ -664,6 +665,10 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   const lifetime = new AbortController();
   const url = new URL(endpoint, target);
   let credential;
+  // Older Relays do not announce a credential lifetime. Rotate those sessions
+  // conservatively; the current Relay supplies its exact issued lifetime.
+  let refreshAt = performance.now() + 20_000;
+  let sessionRefreshDelayMs = 20_000;
   let storageClass;
   let supportsFriendRosterChain = false;
   let supportsFriendTarget = false;
@@ -712,6 +717,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   signal?.addEventListener('abort', close, { once: true });
 
   async function exchange(payload, parse, maxBytes = maxControlBytes, authorize = true, operationSignal) {
+    if (authorize && performance.now() >= refreshAt) close();
     if (lifetime.signal.aborted || !socket.writable || (authorize && !credential)) throw mailboxError('CLOSED');
     const body = Buffer.from(JSON.stringify(payload), 'utf8');
     const limit = payload.op === 'submitWithAttachments' ? maxAttachedMessageWireBytes : maxWireBytes;
@@ -739,6 +745,15 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             consentPreKeyExpired = response.headersDistinct['pawtalk-consent-prekey-expired'];
           }
           if (payload.op === 'finish') {
+            const maxAge = response.headersDistinct['pawtalk-relay-session-max-age-ms'];
+            if (maxAge !== undefined) {
+              if (maxAge.length !== 1 || !/^[1-9][0-9]{0,5}$/.test(maxAge[0]) ||
+                  Number(maxAge[0]) > 300_000) {
+                reject(mailboxError('PROTOCOL'));
+                return;
+              }
+              sessionRefreshDelayMs = Math.max(0, Math.min(Number(maxAge[0]) - 5_000, 60_000));
+            }
             const storage = response.headersDistinct['pawtalk-relay-storage'];
             if (storage?.length === 1 && (storage[0] === 'volatile' || storage[0] === 'persistent')) storageClass = storage[0];
             supportsFriendRosterChain = response.headers['pawtalk-friend-roster-chain'] === '1';
@@ -831,6 +846,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   }
 
   async function exchangeAttachment(upload, download, operationSignal, sendBody) {
+    if (performance.now() >= refreshAt) close();
     if (lifetime.signal.aborted || !socket.writable || !credential) throw mailboxError('CLOSED');
     if (upload?.source.destroyed || (upload && Readable.isDisturbed(upload.source))) throw mailboxError('INVALID');
     const deadline = new AbortController();
@@ -938,6 +954,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     // The guard runs after earlier operations, immediately before the
     // authenticated write. A local revocation does not poison the connection.
     const current = tail.then(() => guardedSend(() => run(operationSignal), beforeSend, withSend, () => {
+      if (performance.now() >= refreshAt) close();
       if (lifetime.signal.aborted || operationSignal?.aborted) throw mailboxError('CLOSED');
     })).finally(() => { pending--; });
     tail = current.catch(() => {});
@@ -958,6 +975,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       throw mailboxError('PROTOCOL');
     }
     credential = await exchangeHandshake({ op: 'finish', nonce: proof.nonce, signature: proof.signature }, credentialFrom);
+    refreshAt = performance.now() + sessionRefreshDelayMs;
     if (lifetime.signal.aborted) throw mailboxError('CLOSED');
   } catch (error) {
     close();
@@ -1785,7 +1803,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   const route = Object.freeze({ origin: target.origin, relayId: selected.relayId,
     generationId: selected.generationId, tlsFingerprint: selected.fingerprint });
   authenticated.set(mailbox, { profileId: selected.profileId, deviceId: selected.deviceId, route,
-    scopes: selected.scopes, signal: lifetime.signal, supportsFriendResolution, storageClass });
+    scopes: selected.scopes, signal: lifetime.signal, refreshAt, supportsFriendResolution, storageClass });
   return mailbox;
 }
 

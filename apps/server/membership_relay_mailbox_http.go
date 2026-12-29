@@ -17,12 +17,18 @@ import (
 )
 
 const (
-	relayMailboxHTTPPath        = "/api/dm/v1/mailbox"
-	relayMailboxCiphertextLimit = 256 * 1024
-	relayMailboxRequestLimit    = ((relayMailboxCiphertextLimit + 2) / 3 * 4) + 2048
-	relayMailboxRequestTimeout  = 5 * time.Second
-	relayMailboxStorageHeader   = "PawTalk-Relay-Storage"
+	relayMailboxHTTPPath            = "/api/dm/v1/mailbox"
+	relayMailboxCiphertextLimit     = 256 * 1024
+	relayMailboxRequestLimit        = ((relayMailboxCiphertextLimit + 2) / 3 * 4) + 2048
+	relayMailboxRequestTimeout      = 5 * time.Second
+	relayMailboxStorageHeader       = "PawTalk-Relay-Storage"
+	relayMailboxSessionMaxAgeHeader = "PawTalk-Relay-Session-Max-Age-Ms"
 )
+
+type relayMailboxCredentialWithMaxAge struct {
+	value    any
+	maxAgeMS int64
+}
 
 type relayMailboxHTTPHandler struct {
 	mailbox                    relayDeviceMailbox
@@ -472,6 +478,13 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if session, ok := value.(relayMailboxCredentialWithMaxAge); ok {
+			if request.op != "finish" || session.maxAgeMS <= 0 {
+				return errRelaySessionDenied
+			}
+			w.Header().Set(relayMailboxSessionMaxAgeHeader, strconv.FormatInt(session.maxAgeMS, 10))
+			value = session.value
+		}
 		written = true
 		if claim, ok := value.(relayConsentPreKeyReply); ok && request.op == "claimConsentPreKey" &&
 			handler.temporaryEnrollment && handler.storageClass == "volatile" && claim.Proof == nil && claim.allocationExpired {
@@ -671,7 +684,8 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 			entry.Claim.Scopes&relayDirectConsentSessionScopes == relayDirectConsentSessionScopes {
 			response = relayCandidateConsentCredentialReply{Credential: credential}
 		}
-		if err := reply(response); err != nil {
+		if err := reply(relayMailboxCredentialWithMaxAge{value: response,
+			maxAgeMS: entry.ExpiresMS - entry.IssuedMS}); err != nil {
 			mailbox.gate.runtime.discardCredential(credential)
 			return err
 		}

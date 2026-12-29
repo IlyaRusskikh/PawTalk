@@ -92,6 +92,13 @@ func TestStockInstalledRelayAuthenticatesPersistentStorage(t *testing.T) {
 	if got := headers.Values(relayMailboxStorageHeader); len(got) != 1 || got[0] != "persistent" {
 		t.Fatalf("authenticated stock Relay storage announcement = %q, want [persistent]", got)
 	}
+	maxAge := headers.Values(relayMailboxSessionMaxAgeHeader)
+	if len(maxAge) != 1 {
+		t.Fatalf("authenticated stock Relay session lifetime announcement = %q", maxAge)
+	}
+	if age, err := strconv.ParseInt(maxAge[0], 10, 64); err != nil || age <= 0 || age > int64(time.Hour/time.Millisecond) {
+		t.Fatalf("invalid authenticated Relay session lifetime = %q: %v", maxAge[0], err)
+	}
 }
 
 func TestStockInstalledFriendsRelayWindows(t *testing.T) {
