@@ -287,6 +287,42 @@ function registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain, authorized, capture
     } catch { return locked; }
     finally { applying = false; }
   });
+
+  // The ordinary timeline can contain previews imported from another device.
+  // Only an authenticated addressed v5 locator on this device is a source.
+  ipcMain.handle('friends-temporary-own-device-thumbnail-source', async (event, serverId, peerDeviceId, peerId, messageId, ...extra) => {
+    authorized(event);
+    if (extra.length || !hex(serverId, 32) || !hex(peerDeviceId, 64) || !hex(peerId, 64) || !hex(messageId, 64)) return unavailable;
+    try {
+      const document = captureDocument(event);
+      const foreground = captureForeground();
+      const source = await withAccess(document, foreground, async scope => {
+        const info = await inspect(scope, serverId, peerDeviceId);
+        if (!info) return null;
+        const selected = await readTemporaryOwnDeviceSelection(baseScope(scope, peerDeviceId));
+        if (selected?.temporaryRoom.serverId !== serverId || selected.choice.status !== 'active' ||
+            selected.choice.approval?.category !== 'thumbnail' ||
+            selected.choice.approval.rosterHead !== info.roster.rosterHead) return null;
+        const lease = await acquireTemporaryOwnDeviceApproval({ ...baseScope(scope, peerDeviceId),
+          temporaryRoom: selected.temporaryRoom }, { expectedRevision: selected.choice.revision, clock });
+        if (!lease) return null;
+        try {
+          const current = () => scope.requireCurrent() && lease.requireCurrent();
+          return await scope.storage.transaction(async tx => {
+            const snapshot = await new FriendsPairStore({ storage: scope.storage,
+              localProfileId: scope.profileId }).readPairFromTransaction(tx, scope.profileId, peerId);
+            const episodeId = snapshot?.pair && acceptedFriendsEpisode(snapshot.pair, scope.profileId, peerId);
+            if (!current() || !episodeId || snapshot.pair.changedAtMs > clock()) return null;
+            return captureVerifiedOwnPreviewTransfer(tx, { profileId: scope.profileId, peerId, episodeId,
+              messageId, deviceId: scope.localDeviceId, requireCurrent: current });
+          });
+        } finally { lease.release(); }
+      });
+      document();
+      foreground();
+      return { status: source ? 'ready' : 'none' };
+    } catch { return locked; }
+  });
 }
 
 module.exports = { registerTemporaryFriendsOwnDeviceSyncIPC };

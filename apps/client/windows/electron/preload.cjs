@@ -90,6 +90,8 @@ contextBridge.exposeInMainWorld('desktop', {
     ipcRenderer.invoke('friends-temporary-own-device-text-transfer', serverId, peerDeviceId, peerId, role),
   queueTemporaryFriendsOwnDeviceThumbnailTransfer: (serverId, peerDeviceId, peerId, role, messageId = null) =>
     ipcRenderer.invoke('friends-temporary-own-device-thumbnail-transfer', serverId, peerDeviceId, peerId, role, messageId),
+  checkTemporaryFriendsOwnDeviceThumbnailSource: (serverId, peerDeviceId, peerId, messageId) =>
+    ipcRenderer.invoke('friends-temporary-own-device-thumbnail-source', serverId, peerDeviceId, peerId, messageId),
   friendsRelayInvitationPreview: code => ipcRenderer.invoke('friends-relay-invitation-preview', code),
   friendsRelayInvitationApply: token => ipcRenderer.invoke('friends-relay-invitation-apply', token),
   readFriendsHistory: (peerId, cursor = null) => ipcRenderer.invoke('friends-history-read', { peerId, cursor }),

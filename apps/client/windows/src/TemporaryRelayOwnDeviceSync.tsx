@@ -58,6 +58,7 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
   const { listTemporaryFriendsOwnDeviceSync: list, changeTemporaryFriendsOwnDeviceSync: change,
     queueTemporaryFriendsOwnDeviceTextTransfer: queueText,
     queueTemporaryFriendsOwnDeviceThumbnailTransfer: queueThumbnail,
+    checkTemporaryFriendsOwnDeviceThumbnailSource: checkThumbnailSource,
     readFriendsHistory: readHistory, listFriendsContacts: listFriends,
     listTemporaryFriendsRelationships: listContacts, approveTemporaryFriendsRelationship: approveContact,
     listTemporaryFriendsDeliveryRenewals: listRenewals, renewTemporaryFriendsDelivery: renewDelivery,
@@ -74,6 +75,8 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
   const [transferCategory, setTransferCategory] = useState<'text-history' | 'thumbnail'>('text-history');
   const [previewFriendId, setPreviewFriendId] = useState<string>();
   const [previewRows, setPreviewRows] = useState<Extract<Awaited<ReturnType<NonNullable<Desktop['readFriendsHistory']>>>, { status: 'ready' }>['items']>();
+  const [previewCursor, setPreviewCursor] = useState<string | null>(null);
+  const [previewUnavailable, setPreviewUnavailable] = useState(false);
   const [transferNotice, setTransferNotice] = useState<'queued' | 'unavailable' | 'locked' | 'cancelled'>();
   const [busy, setBusy] = useState(false);
   const active = useRef(roomUI(false));
@@ -144,6 +147,8 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
       setTransferDeviceId(undefined);
       setPreviewFriendId(undefined);
       setPreviewRows(undefined);
+      setPreviewCursor(null);
+      setPreviewUnavailable(false);
       setTransferNotice(undefined);
       setContacts(undefined);
       setRelationshipNotice(undefined);
@@ -213,25 +218,43 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
       setTransferCategory(category);
       setPreviewFriendId(undefined);
       setPreviewRows(undefined);
+      setPreviewCursor(null);
+      setPreviewUnavailable(false);
       setFriends(reply);
       setTransferNotice(undefined);
     });
   }
 
-  function showPreviews(friend: Friend) {
-    if (!readHistory || friends?.status !== 'ready' || !friends.rows.includes(friend)) return;
+  function showPreviews(peer: Peer, friend: Friend, cursor: string | null = null) {
+    if (!readHistory || !checkThumbnailSource || peer.deviceId !== transferDeviceId ||
+        friends?.status !== 'ready' || !friends.rows.includes(friend) ||
+        cursor !== null && (previewFriendId !== friend.peerId || cursor !== previewCursor)) return;
     void perform(async current => {
-      const reply = await readHistory(friend.peerId).catch(() => ({ status: 'unavailable' as const }));
+      const reply = await readHistory(friend.peerId, cursor).catch(() => ({ status: 'unavailable' as const }));
       if (!current()) return;
+      const eligible: NonNullable<typeof previewRows> = [];
+      let unavailable = reply.status !== 'ready';
+      if (reply.status === 'ready') {
+        for (const item of reply.items) {
+          if (item.direction === 'outgoing' || item.attachmentThumbnailAvailable !== true) continue;
+          const source = await checkThumbnailSource(serverId, peer.deviceId, friend.peerId, item.messageId)
+            .catch(() => ({ status: 'unavailable' as const }));
+          if (!current()) return;
+          if (source.status === 'ready') eligible.push(item);
+          if (source.status === 'locked' || source.status === 'unavailable') unavailable = true;
+        }
+      }
       setPreviewFriendId(friend.peerId);
-      setPreviewRows(reply.status === 'ready' ? reply.items.filter(item =>
-        item.direction !== 'outgoing' && item.attachmentThumbnailAvailable === true) : []);
+      setPreviewRows(previous => cursor === null ? eligible : [...(previous ?? []), ...eligible]);
+      setPreviewCursor(reply.status === 'ready' ? reply.nextCursor : null);
+      setPreviewUnavailable(unavailable);
     });
   }
 
   function queuePreviewTransfer(peer: Peer, friend: Friend, role: 'sender' | 'recipient', messageId: string | null) {
     if (!queueThumbnail || peer.deviceId !== transferDeviceId || friends?.status !== 'ready' ||
-        !friends.rows.includes(friend) || (role === 'sender' && !previewRows?.some(row => row.messageId === messageId))) return;
+        !friends.rows.includes(friend) || (role === 'sender' &&
+          (previewFriendId !== friend.peerId || !previewRows?.some(row => row.messageId === messageId)))) return;
     void perform(async current => {
       const ui = active.current;
       const result = await queueThumbnail(serverId, peer.deviceId, friend.peerId, role, messageId)
@@ -354,18 +377,24 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
                   {t('Принять текст этого диалога')}</Button>
               </div> : <div className="form-fields">
                 <div className="modal-actions">
-                  <Button type="button" disabled={busy} onClick={() => showPreviews(friend)}>
+                  <Button type="button" disabled={busy} onClick={() => showPreviews(peer, friend)}>
                     {t('Показать доступные миниатюры')}</Button>
                   <Button type="button" disabled={busy} onClick={() => queuePreviewTransfer(peer, friend, 'recipient', null)}>
-                    {t('Принять выбранную миниатюру')}</Button>
+                    {t('Принять одну миниатюру, выбранную на другом устройстве')}</Button>
                 </div>
+                <p>{t('Другое устройство выберет одну миниатюру из этого диалога. Оригинал файла не переносится.')}</p>
                 {previewFriendId === friend.peerId && (!previewRows?.length
-                  ? <p role="status">{t('На этой странице истории нет доступных миниатюр.')}</p>
+                  ? <p role="status">{t('Среди загруженных сообщений нет миниатюр, полученных этим устройством.')}</p>
                   : <ul className="form-fields">{previewRows.map(row => <li key={row.messageId}>
                     <p><bdi>{row.attachment?.name || row.messageId.slice(0, 12)}</bdi></p>
+                    <p><code>{row.messageId}</code></p>
                     <Button type="button" disabled={busy} onClick={() => queuePreviewTransfer(peer, friend, 'sender', row.messageId)}>
                       {t('Передать эту миниатюру')}</Button>
                   </li>)}</ul>)}
+                {previewFriendId === friend.peerId && previewUnavailable &&
+                  <p role="status">{t('Часть миниатюр сейчас недоступна. Обновите список.')}</p>}
+                {previewFriendId === friend.peerId && previewCursor && <Button type="button" disabled={busy}
+                  onClick={() => showPreviews(peer, friend, previewCursor)}>{t('Показать более ранние сообщения')}</Button>}
               </div>}
             </li>)}</ul>)}
           {friends && friends.status !== 'ready' && <p role="status">{t('Список диалогов сейчас недоступен.')}</p>}

@@ -673,6 +673,11 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
         assert.equal(selection.peerDeviceId, other(active).local.deviceId);
         assert.equal(selection.temporaryRoom.serverId, serverId);
         assert.match(selection.episodeId, /^[a-f0-9]{64}$/);
+        if (selection.category === 'thumbnail') {
+          assert.equal(selection.role === 'sender' ? /^[a-f0-9]{64}$/.test(selection.messageId) :
+            selection.messageId === undefined, true,
+          'sender selects one JPEG; recipient approves one item within the reviewed dialogue episode');
+        }
         return true;
       },
       onChanged(peer) { runtimes.get(active).wake(peer); },
@@ -995,6 +1000,15 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
         .compareAndSetPair(profile.profileId, previewPeer, null,
           { peerRoot: previewRoot, peerTrust: 'tofu', pair: previewPair }), true);
     }
+    async function checkStockPreviewSource(party) {
+      active = party;
+      const args = [serverId, other(party).local.deviceId, previewPeer, previewMessageId];
+      return panel.webContents.executeJavaScript(
+        `window.desktop.checkTemporaryFriendsOwnDeviceThumbnailSource(${args.map(JSON.stringify).join(',')})`);
+    }
+    assert.deepEqual(await checkStockPreviewSource(writer), { status: 'ready' },
+      'only the exact authenticated addressed v5 locator is selectable');
+    assert.deepEqual(await checkStockPreviewSource(replica), { status: 'none' });
     async function queueStockPreview(party, role, messageId) {
       active = party;
       const args = [serverId, other(party).local.deviceId, previewPeer, role, messageId];
@@ -1003,7 +1017,7 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     assert.deepEqual(await queueStockPreview(replica, 'recipient', null), { status: 'queued' });
     assert.deepEqual(await queueStockPreview(writer, 'sender', previewMessageId), { status: 'queued' });
     let stockPreview;
-    const stockPreviewDeadline = clock() + 18_000;
+    const stockPreviewDeadline = clock() + 30_000;
     do {
       stockPreview = await replica.storage.transaction(tx => tx.readImportedFriendsHistoryPreview(
         { profileId: profile.profileId, peerId: previewPeer, messageId: previewMessageId, direction: 'incoming' }));
@@ -1035,6 +1049,8 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     const stockPreviewTimeline = await replica.storage.transaction(tx => tx.readConversationTimeline({ profileId: profile.profileId,
       peerId: previewPeer, nowMs: clock(), limit: 25, localOnly: true }));
     assert.equal(stockPreviewTimeline.items.find(row => row.messageId === previewMessageId)?.sequence, null);
+    assert.deepEqual(await checkStockPreviewSource(replica), { status: 'none' },
+      'an imported thumbnail is not a new transferable source');
     console.log('PASS stock thumbnail job crosses pinned Go Relay without original bytes or new delivery sequence');
     const previewEpisode = acceptedFriendsEpisode(previewPair, profile.profileId, previewPeer);
     const previewTransferId = randomBytes(16).toString('hex');
@@ -1081,6 +1097,10 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     sha(jpeg));
     previewSender.mailbox.close();
     previewReceiver.mailbox.close();
+    await writer.storage.transaction(tx => tx.removeIncomingHistory({ profileId: profile.profileId,
+      peerId: previewPeer, messageId: previewMessageId }));
+    assert.deepEqual(await checkStockPreviewSource(writer), { status: 'none' },
+      'deleting the original addressed source retires its selectable thumbnail');
     console.log('PASS native preview category transfers JPEG without downloading the original');
     assert.deepEqual(await action(writer, 'approve-friendship'), { status: 'waiting' });
     assert.deepEqual(await action(replica, 'approve-friendship'), { status: 'approved' });

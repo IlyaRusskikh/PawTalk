@@ -372,6 +372,8 @@ interface Window {
       role: 'sender' | 'recipient'): Promise<{ status: 'queued' | 'unavailable' | 'locked' | 'cancelled' }>;
     queueTemporaryFriendsOwnDeviceThumbnailTransfer?(serverId: string, peerDeviceId: string, peerId: string,
       role: 'sender' | 'recipient', messageId?: string | null): Promise<{ status: 'queued' | 'unavailable' | 'locked' | 'cancelled' }>;
+    checkTemporaryFriendsOwnDeviceThumbnailSource?(serverId: string, peerDeviceId: string, peerId: string,
+      messageId: string): Promise<{ status: 'ready' | 'none' | 'unavailable' | 'locked' }>;
     listTemporaryFriendsRelationships?(serverId: string): Promise<
       { status: 'ready'; contacts: { peerId: string; sourceDeviceId: string }[] } | { status: 'unavailable' }>;
     approveTemporaryFriendsRelationship?(serverId: string, sourceDeviceId: string, peerId: string): Promise<
