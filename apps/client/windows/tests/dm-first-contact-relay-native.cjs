@@ -46,6 +46,7 @@ const { createNativeTemporaryPostAcceptChoice } = require('../electron/friends-t
 const { createNativeTemporaryRendezvousSender } = require('../electron/friends-native-temporary-rendezvous-sender.cjs');
 const { createTemporaryRouteRendezvousReceiver } = require('../electron/friends-temporary-route-rendezvous-receive.cjs');
 const { createNativeTemporaryPostAcceptCandidate } = require('../electron/friends-native-temporary-postaccept-candidate.cjs');
+const { createNativeTemporaryDirectRoute } = require('../electron/friends-native-temporary-direct-route.cjs');
 const { createNativeTemporarySiblingConsent, readNativeTemporarySiblingConsent } =
   require('../electron/friends-native-temporary-sibling-consent.cjs');
 const { createNativeTemporaryOwnDeviceConsentControl } = require('../electron/friends-native-temporary-own-device-consent.cjs');
@@ -2106,12 +2107,32 @@ async function qualifyTemporaryOwnFriendship({ room, branded, roomTLS, carrierRo
         'the A carrier and B room leases must remain live after acquireRoute returns');
       assert.equal(await sender.storage.transaction(tx => recovered.verifyPair(tx)), true,
         'the returned route must retain its exact protected A pair and B candidate');
+      assert.equal(recovered.peerDeviceCount, 2,
+        'the recipient roster contains the sibling that does not yet have a B candidate');
+      assert.deepEqual(await senderCandidate.withTextRecipients({ ...candidateInput(sender, selected[1]),
+        temporaryRoom: rooms.get(sender), expectedPairRevision: recovered.context.pairRevision,
+        friendSinceMs: recovered.context.friendSinceMs }, () => assert.fail('partial cohort sent an ordinary DM')),
+      { status: 'temporary-devices-unavailable' }, 'a partial candidate cannot authorize ordinary DM fanout');
+      const stockTemporary = createNativeTemporaryDirectRoute({ identity: sender.identity,
+        devices: sender.devices, rosters: sender.rosters, membership, api, openTLS: roomTLS,
+        clock, postAcceptCandidate: senderCandidate });
+      const selectedRoute = await stockTemporary.acquireRoute({ ...candidateInput(sender, selected[1]),
+        peerDeviceId: recipient.local.deviceId, temporaryRoom: rooms.get(sender) });
+      assert.equal(selectedRoute?.routeBinding.digest, ready.digest,
+        'stock temporary route lookup must select the exact active candidate');
+      assert.deepEqual(await stockTemporary.withTextRecipients({ ...candidateInput(sender, selected[1]),
+        temporaryRoom: rooms.get(sender), expectedPairRevision: recovered.context.pairRevision,
+        friendSinceMs: recovered.context.friendSinceMs }, () => assert.fail('stock partial cohort sent ordinary DM')),
+      { status: 'temporary-devices-unavailable' });
       recovered?.release();
       assert.equal(recovered.requireCurrent(), false, 'release must close the retained authority');
       if (process.env.PAWTALK_QUALIFY_POST_ACCEPT_SIBLING === '1') {
         postAcceptCandidate = { digest: ready.digest, expiresAtMs: ready.routeExpiresAtMs,
           senderChoice: selected[1], proposal: proposals.sender, senderCandidate };
       } else {
+        const held = await senderCandidate.acquireRoute({ ...candidateInput(sender, selected[1]),
+          temporaryRoom: rooms.get(sender) });
+        assert.ok(held, 'the candidate is live before explicit revocation');
         await first.mailbox.invalidateDirectConsent({ digest: ready.digest,
           requestId: randomBytes(32).toString('hex') }, first.guard);
         for (const actor of sessions) {
@@ -2129,6 +2150,12 @@ async function qualifyTemporaryOwnFriendship({ room, branded, roomTLS, carrierRo
           assert.equal(await localChoices.withCurrentHandoff(input, () => { handedOff = true; }), false);
           assert.equal(handedOff, false, 'a revoked choice must never start another network handoff');
         }
+        assert.equal(await sender.storage.transaction(tx => held.verifyPair(tx)), false,
+          'an already acquired candidate cannot stage after its protected B choice is revoked');
+        assert.equal(await sender.storage.transaction(tx => selectedRoute.verifyPair(tx)), false,
+          'stock temporary delivery cannot reuse a route after the protected choice changes');
+        selectedRoute.release();
+        held.release();
         assert.equal(await recipientCandidate.acquireRoute({ ...candidateInput(recipient, selected[0]),
           temporaryRoom: rooms.get(recipient) }), null,
         'a revoked local choice cannot revive the protected candidate on the other exact device');

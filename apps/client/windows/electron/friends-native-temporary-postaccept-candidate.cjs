@@ -1,6 +1,8 @@
 'use strict';
 
-const { openRelayMailbox } = require('./dm-relay-mailbox.cjs');
+const { openRelayMailbox, readAuthenticatedDirectMailboxStorage } = require('./dm-relay-mailbox.cjs');
+const { FriendsPairStore } = require('./friends-pair-store.cjs');
+const { readFriendsRelationshipEvidenceFromTransaction } = require('./friends-relationship-proof.cjs');
 const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
 const { acquireTemporaryRoomRoute } = require('./friends-local-relay-route.cjs');
 const { readSignedTemporaryRouteRendezvous,
@@ -50,7 +52,8 @@ function createNativeTemporaryPostAcceptCandidate({ identity, devices, rosters, 
   acquireCarrier, openTLS, clock = Date.now, acquireRoom = acquireTemporaryRoomRoute }) {
   if (typeof devices?.get !== 'function' || typeof acquireCarrier !== 'function' ||
       typeof choice?.readCurrent !== 'function' || typeof choice?.withCurrentHandoff !== 'function' ||
-      typeof choice?.withCurrentTransaction !== 'function' || typeof issuer?.readCurrent !== 'function') {
+      typeof choice?.withCurrentTransaction !== 'function' ||
+      typeof choice?.matchesSelectedFromTransaction !== 'function' || typeof issuer?.readCurrent !== 'function') {
     throw new TypeError('Trusted temporary candidate authority required');
   }
   async function scoped(input, work, activeRoute = false) {
@@ -123,7 +126,8 @@ function createNativeTemporaryPostAcceptCandidate({ identity, devices, rosters, 
         generationId: selected.generationId, fingerprint: lease.route.tlsFingerprint,
         rosterHead: lease.rosterHead, scopes: 4 | 8 }, signal: lease.signal,
       openTLS: lease.openTLS, signChallenge: lease.signChallenge });
-      if (!mailbox?.supportsRouteCandidateConsent || !live()) return null;
+      if (!mailbox?.supportsRouteCandidateConsent ||
+          readAuthenticatedDirectMailboxStorage(mailbox, scope.profileId, scope.deviceId) !== 'volatile' || !live()) return null;
       const guard = { signal: lease.signal, withSend: start => choice.withCurrentHandoff(scope, () => {
         if (!live()) throw new Error('Temporary candidate authority changed');
         start();
@@ -168,16 +172,17 @@ function createNativeTemporaryPostAcceptCandidate({ identity, devices, rosters, 
         async ({ scope, selected, carrier, proof, lease, live, saved }) => {
           let mailbox;
           try {
-            mailbox = await openRelayMailbox({ origin: lease.route.origin, expected: {
-              profileId: scope.profileId, deviceId: scope.deviceId, relayId: selected.relayId,
-              generationId: selected.generationId, fingerprint: lease.route.tlsFingerprint,
-              rosterHead: lease.rosterHead, scopes: 4 | 8 }, signal: lease.signal,
-            openTLS: lease.openTLS, signChallenge: lease.signChallenge });
-            if (!mailbox?.supportsRouteCandidateConsent || !live()) return null;
             const handoff = start => choice.withCurrentHandoff(scope, () => {
               if (!live()) throw new Error('Temporary candidate authority changed');
               start();
             });
+            mailbox = await openRelayMailbox({ origin: lease.route.origin, expected: {
+              profileId: scope.profileId, deviceId: scope.deviceId, relayId: selected.relayId,
+              generationId: selected.generationId, fingerprint: lease.route.tlsFingerprint,
+              rosterHead: lease.rosterHead, scopes: 4 | 8 }, signal: lease.signal,
+            openTLS: lease.openTLS, signChallenge: lease.signChallenge, withHandshakeSend: handoff });
+            if (!mailbox?.supportsRouteCandidateConsent ||
+                readAuthenticatedDirectMailboxStorage(mailbox, scope.profileId, scope.deviceId) !== 'volatile' || !live()) return null;
             const active = await mailbox.lookupDirectConsent({ digest: saved.digest },
               { signal: lease.signal, withSend: handoff });
             if (!active?.active || active.sendRevision !== saved.sendRevision ||
@@ -187,17 +192,28 @@ function createNativeTemporaryPostAcceptCandidate({ identity, devices, rosters, 
               return same(checked, selected) && current() && live() &&
                 await carrier.verifyPair(tx) === true && record?.digest === saved.digest &&
                 record.choiceRevision === selected.revision && record.carrierDigest === carrier.routeBinding.digest &&
-                record.proof.signature === proof.signature && live();
+                record.proof.signature === proof.signature &&
+                await choice.matchesSelectedFromTransaction(tx, scope, selected) === true && live();
             });
             if (confirmed !== true) return null;
+            const peerProof = await rosters.readStoredProof({ localProfileId: scope.profileId,
+              pinnedRoot: selected.peerRoot, nowMs: clock() });
+            const peer = peerProof && await rosters.readCurrentDevice({ localProfileId: scope.profileId,
+              pinnedRoot: selected.peerRoot, proof: peerProof, deviceId: scope.peerDeviceId, nowMs: clock() });
+            const peerDeviceCount = peerProof?.record?.devices?.length;
+            if (!peer || peer.rosterHead !== selected.peerRosterHead || !Number.isSafeInteger(peerDeviceCount) ||
+                peerDeviceCount < 1 || peerDeviceCount > 10 || !live()) return null;
             const heldMailbox = mailbox;
             mailbox = null;
             let released = false;
             const current = () => !released && live() && clock() < active.expiresAtMs;
             return { retainLease: lease, value: Object.freeze({ route: lease.route,
               temporaryRoom, mailbox: heldMailbox, pin: carrier.pin, signal: lease.signal,
+              peerDevice: Object.freeze({ ...peer, peerProfileId: scope.peerId }), peerDeviceCount,
+              expiresAtMs: Math.min(active.expiresAtMs, selected.expiresAtMs, peer.expiresAtMs),
               context: Object.freeze({ localProfileId: scope.profileId, localDeviceId: scope.deviceId,
-                peerProfileId: scope.peerId, peerDeviceId: scope.peerDeviceId, route: lease.route,
+                peerProfileId: scope.peerId, peerDeviceId: scope.peerDeviceId, peerRoot: selected.peerRoot,
+                episodeId: selected.episodeId, route: lease.route,
                 pairRevision: selected.pairRevision, friendSinceMs: selected.friendSinceMs }),
               rosterHeads: Object.freeze({ localRosterHead: selected.localRosterHead,
                 peerRosterHead: selected.peerRosterHead }),
@@ -207,7 +223,8 @@ function createNativeTemporaryPostAcceptCandidate({ identity, devices, rosters, 
               async verifyPair(tx) {
                 const record = await readRecord(tx, scope);
                 return current() && await carrier.verifyPair(tx) === true && record?.digest === saved.digest &&
-                  record.choiceRevision === selected.revision && record.carrierDigest === carrier.routeBinding.digest;
+                  record.choiceRevision === selected.revision && record.carrierDigest === carrier.routeBinding.digest &&
+                  await choice.matchesSelectedFromTransaction(tx, scope, selected) === true && current();
               },
               // The protected B choice owns the synchronous HTTPS start. Do
               // not nest this call under the room lease's authority lock.
@@ -226,7 +243,76 @@ function createNativeTemporaryPostAcceptCandidate({ identity, devices, rosters, 
     } catch { return null; }
   }
 
-  return Object.freeze({ advance, acquireRoute });
+  async function withTextRecipients(input, work) {
+    const { storage, profileId, peerId, expectedPairRevision, friendSinceMs,
+      temporaryRoom, signal, requireCurrent } = input ?? {};
+    if (typeof work !== 'function' || typeof storage?.transaction !== 'function' ||
+        ![profileId, peerId].every(id) || profileId === peerId || !positive(expectedPairRevision) ||
+        !positive(friendSinceMs) || !(signal instanceof AbortSignal) ||
+        typeof requireCurrent !== 'function' || !temporaryRoom?.serverId ||
+        requireCurrent() !== true || signal.aborted) return null;
+    const pairStore = new FriendsPairStore({ storage, localProfileId: profileId });
+    const snapshot = await pairStore.readPair(profileId, peerId);
+    if (!snapshot?.peerRoot || snapshot.pair?.blocked || snapshot.pair?.revision !== expectedPairRevision ||
+        snapshot.pair.friendSinceMs !== friendSinceMs) return null;
+    const peerRoot = snapshot.peerRoot;
+    const proof = await rosters.readStoredProof({ localProfileId: profileId,
+      pinnedRoot: peerRoot, nowMs: clock() });
+    const deviceIds = proof?.record?.devices?.map(device => device.deviceId);
+    if (!deviceIds?.length || deviceIds.length > 10 || !deviceIds.every(id) ||
+        new Set(deviceIds).size !== deviceIds.length) return null;
+    const peerDeviceIds = Object.freeze([...deviceIds].sort());
+    const peerScope = { localProfileId: profileId, pinnedRoot: peerRoot, proof,
+      deviceId: peerDeviceIds[0], nowMs: clock() };
+    const peer = await rosters.readCurrentDevice(peerScope);
+    if (!peer || !id(peer.rosterHead) || requireCurrent() !== true) return null;
+    const routes = [];
+    try {
+        for (const peerDeviceId of peerDeviceIds) {
+          const route = await acquireRoute({ ...input, peerDeviceId });
+          if (!route) return { status: 'temporary-devices-unavailable' };
+          routes.push(route);
+          if (route.context.peerRoot !== peerRoot || route.context.pairRevision !== expectedPairRevision ||
+              route.context.friendSinceMs !== friendSinceMs ||
+              route.rosterHeads.peerRosterHead !== peer.rosterHead ||
+              (routes.length > 1 && route.rosterHeads.localRosterHead !== routes[0].rosterHeads.localRosterHead) ||
+              route.peerDeviceCount !== peerDeviceIds.length || !route.requireCurrent()) return null;
+        }
+        // Each candidate acquisition reads the same peer roster. Do it
+        // before taking the roster guard: acquisition itself also needs that
+        // guard and must not try to reenter it.
+        return await rosters.useCurrentDevice(peerScope, async checked => {
+          if (checked.rosterHead !== peer.rosterHead || checked.deviceKey !== peer.deviceKey ||
+              requireCurrent() !== true) return null;
+        const current = () => !signal.aborted && requireCurrent() === true &&
+          routes.every(route => route.requireCurrent() === true);
+        async function verifyTargets(tx) {
+          if (!current()) return false;
+          const latest = await pairStore.readPairFromTransaction(tx, profileId, peerId);
+          const episode = latest?.peerRoot === peerRoot && await readFriendsRelationshipEvidenceFromTransaction(tx, {
+            localProfileId: profileId, peerProfileId: peerId, pair: latest.pair, nowMs: clock() });
+          if (!episode || routes.some(route => route.context.episodeId !== episode.episodeId) ||
+              latest.pair.revision !== expectedPairRevision ||
+              latest.pair.friendSinceMs !== friendSinceMs) return false;
+          for (const route of routes) {
+            if (!await route.verifyPair(tx) || !current()) return false;
+          }
+          return current();
+        }
+        if (!await storage.transaction(verifyTargets)) return null;
+        const targets = Object.freeze(routes.map(route => Object.freeze({
+          peerDeviceId: route.context.peerDeviceId, temporaryRoom, pin: route.pin,
+          routeBinding: route.routeBinding, expiresAtMs: route.expiresAtMs,
+        })));
+        const result = await work(Object.freeze({ localDeviceId: routes[0].context.localDeviceId,
+          rosterHead: peer.rosterHead, localRosterHead: routes[0].rosterHeads.localRosterHead,
+          temporaryRoom, friendSinceMs, peerDeviceIds, targets, requireCurrent: current, verifyTargets }));
+        return current() ? result : null;
+        });
+    } finally { for (const route of routes.reverse()) route.release(); }
+  }
+
+  return Object.freeze({ advance, acquireRoute, withTextRecipients });
 }
 
 module.exports = { createNativeTemporaryPostAcceptCandidate };

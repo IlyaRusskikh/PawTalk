@@ -240,6 +240,7 @@ async function acceptDMReceipt({ address, ciphertext, storage, temporary }) {
 // that records the text or the receipt for the reverse outgoing address.
 async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, recovery, readReceipt, readReceiptContext, profile,
   textMutation, sharedPin, routeProposal, temporaryRendezvous, lifecycleOrigin, lifecycleChallenge, lifecycleResponse, lifecycleEvidence, standby, temporary,
+  authorizeRoute,
   reportNewText = false, reportNewInteractive = false,
   signal, requireExistingAttachment = false,
   requireCurrent = () => signal?.throwIfAborted() }) {
@@ -252,6 +253,7 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
   const interactiveReceipts = interactive?.receipts === true;
   return storage.transaction(async tx => {
     requireCurrent();
+    if (authorizeRoute && await authorizeRoute(tx) !== true) throw new Error('DM route authority expired');
     if (standby && (!validStandbyDigest(standby.digest) || await standby.verify(tx) !== true)) throw new Error('Standby text authority expired');
     const previous = await tx.getIncoming(target);
     const pending = await tx.getOutgoing(original);

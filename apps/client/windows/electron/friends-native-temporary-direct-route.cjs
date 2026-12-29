@@ -20,7 +20,7 @@ function consentBinding({ offer, active }) {
 }
 
 function createNativeTemporaryDirectRoute({ identity, devices, rosters, membership, api, clock = Date.now, openTLS,
-  acquireRoom = acquireTemporaryRoomRoute, openMailbox = openRelayMailbox }) {
+  acquireRoom = acquireTemporaryRoomRoute, openMailbox = openRelayMailbox, postAcceptCandidate }) {
   const consent = createNativeTemporaryFriendsConsent({ identity, devices, rosters, membership, clock, openTLS, acquireRoom, openMailbox });
 
   async function acquireRoute({ storage, profileId, peerId, peerDeviceId, temporaryRoom: requestedRoom, route: requestedRoute,
@@ -66,6 +66,16 @@ function createNativeTemporaryDirectRoute({ identity, devices, rosters, membersh
       const locator = await readCurrentTemporaryConsentFromTransaction(tx, { storage, localProfileId: profileId, entry, nowMs });
       return locator && { entry, locator };
     });
+    if (!selected && postAcceptCandidate && temporaryRoom && peerDeviceId) {
+      const candidate = await postAcceptCandidate.acquireRoute({ storage, profileId, peerId, peerDeviceId,
+        temporaryRoom, signal, requireCurrent, localOnly });
+      if (!candidate || (expectedBinding && !matches(candidate.routeBinding, expectedBinding, bindingFields)) ||
+          (expectedRoute && !matches(candidate.route, expectedRoute, routeFields))) {
+        candidate?.release();
+        return null;
+      }
+      return candidate;
+    }
     if (!selected || readTime() === null) return null;
     if (selected.sibling) return acquireSibling({ row: selected.sibling, storage, signal, readTime, localOnly, expectedRoute });
     const { entry, locator } = selected;
@@ -232,6 +242,10 @@ function createNativeTemporaryDirectRoute({ identity, devices, rosters, membersh
       const [candidate] = await readCandidates(tx, nowMs);
       return candidate ?? null;
     });
+    if (!anchor && postAcceptCandidate && readTime() !== null) {
+      return postAcceptCandidate.withTextRecipients({ storage, profileId, peerId, expectedPairRevision,
+        friendSinceMs, temporaryRoom, signal, requireCurrent: callerCurrent }, work);
+    }
     if (!anchor || readTime() === null) return null;
     const pinnedRoot = anchor.peerRoot;
     const proof = await rosters.readStoredProof({ localProfileId: profileId, pinnedRoot, nowMs: observedAt });

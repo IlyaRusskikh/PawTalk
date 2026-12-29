@@ -141,6 +141,14 @@ function createNativeTemporaryPostAcceptChoice({ identity, devices, rosters, mem
     return scoped(input, context => selectedCurrent(input, context));
   }
 
+  // Used by the delivery writer while it already owns the protected
+  // transaction. It must not open another transaction or start a request.
+  async function matchesSelectedFromTransaction(tx, input, selected) {
+    if (!selected || ![input?.profileId, input?.deviceId, input?.peerId, input?.peerDeviceId].every(isId)) return false;
+    const stored = await readStored(tx, keyFor(input));
+    return stored !== null && !stored.revoked && JSON.stringify(stored) === JSON.stringify(selected);
+  }
+
   // The trusted sender can commit one exact Signal packet and its outbox row
   // under the same current friendship, room admission, roster and choice gate.
   // No network operation belongs in this callback.
@@ -181,7 +189,8 @@ function createNativeTemporaryPostAcceptChoice({ identity, devices, rosters, mem
     }, () => { if (!requireCurrent()) throw invalid(); });
   }
 
-  return Object.freeze({ select, readCurrent, withCurrentTransaction, withCurrentHandoff, revoke });
+  return Object.freeze({ select, readCurrent, matchesSelectedFromTransaction,
+    withCurrentTransaction, withCurrentHandoff, revoke });
 }
 
 module.exports = { createNativeTemporaryPostAcceptChoice };

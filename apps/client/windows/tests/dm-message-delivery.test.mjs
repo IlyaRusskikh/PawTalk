@@ -34,6 +34,23 @@ const receiptDigest = sha256(receiptCiphertext);
 const temporaryScope = { temporaryRoom: { serverId: '4'.repeat(32), authorityId: '5'.repeat(64),
   relayId: '6'.repeat(64), generationId: '7'.repeat(64) }, routeBinding: { digest: '8'.repeat(64), sendRevision: 17, receiveRevision: 18 } };
 
+test('temporary route revocation is checked inside the protected receive transaction', async () => {
+  const receiver = createFixture({ discovered: true, hasOutgoing: false });
+  receiver.options.discoveredPlaintext = encodeDMText(address, messageId, messageText, undefined, undefined,
+    temporaryTextWireDigest(temporaryScope));
+  let allowed = false;
+  const receive = () => acceptDiscoveredDMEnvelope({ address, ciphertext: messageCiphertext,
+    storage: receiver.storage, temporary: temporaryScope, authorizeRoute: async () => allowed });
+  await assert.rejects(receive(), /route authority expired/);
+  assert.equal(receiver.durable().messageRatchetSteps, 0, 'denial must not consume the Signal ratchet');
+  allowed = true;
+  assert.equal((await receive()).duplicate, false);
+  const steps = receiver.durable().messageRatchetSteps;
+  allowed = false;
+  await assert.rejects(receive(), /route authority expired/);
+  assert.equal(receiver.durable().messageRatchetSteps, steps, 'an old packet cannot retry after revoke');
+});
+
 test('temporary text authenticates room generation before first delivery and confines receipt replay', async () => {
   const receiver = createFixture({ discovered: true, hasOutgoing: false });
   const rebound = { ...temporaryScope, temporaryRoom: { ...temporaryScope.temporaryRoom, generationId: '9'.repeat(64) } };

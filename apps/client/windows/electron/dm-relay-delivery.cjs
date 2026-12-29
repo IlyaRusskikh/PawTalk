@@ -410,6 +410,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
         peerId: target.senderProfileId, ...notification, ...peer.notificationPair,
       } : undefined;
       const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment, requireExistingAttachment: exact,
+        authorizeRoute: peer.authorizeRoute,
         interactive: peer.interactive, recovery, readReceipt, profile: exact ? undefined : peer.profile,
         textMutation, sharedPin, routeProposal, temporaryRendezvous, lifecycleOrigin, lifecycleChallenge, lifecycleResponse, lifecycleEvidence,
         standby: peer.standby, temporary: peer.temporary, signal, requireCurrent: verifyPacket, reportNewText: true,

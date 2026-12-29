@@ -418,6 +418,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
       transferred = true;
       return Object.freeze({ storage, receiptRoute: mailbox, receiptRouteRevision: routeBinding?.sendRevision,
         ...(temporary && { temporary: Object.freeze({ temporaryRoom: room, routeBinding }) }),
+        ...(temporary && typeof lease.verifyPair === 'function' && { authorizeRoute: tx => lease.verifyPair(tx) }),
         ...(lease.standby && { standby: lease.standby, withHandoff: lease.withHandoff }),
         tracksIncomingTextRead: !temporary,
         ...(!temporary && !bootstrap && { isEstablishedPacket: packet => Buffer.isBuffer(packet) && packet[0] === types.Whisper }),

@@ -176,6 +176,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       };
       transferred = true;
       return { context, mailbox, pin, routeBinding, temporaryRoom, expiresAtMs, peerDeviceCount: lease.peerDeviceCount, requireCurrent: current,
+        verifyPair: lease.verifyPair,
         continueExistingSession: !temporaryRoute && lease.continueExistingSession === true && context.kind === undefined && context.direction === 'incoming',
         withCurrent: work => lease.withCurrent(guard => {
           const held = () => current() && (!temporaryRoute || (typeof guard === 'function' && guard() === true));
@@ -798,6 +799,8 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
           peer: { profileId: peerId, deviceId: peerDeviceId, publicKey }, continueExistingSession: route.continueExistingSession });
         const delivery = store.delivery(bind);
         return delivery.transaction(async tx => {
+          if (temporaryRoute && typeof route.verifyPair === 'function' &&
+              await route.verifyPair(tx) !== true) throw new DirectOutboxAuthorityLost();
           const snapshot = await pairs.readPairFromTransaction(tx, profileId, peerId);
           if (!snapshot || snapshot.pair.blocked || snapshot.pair.revision !== expectedPairRevision ||
               snapshot.pair.friendSinceMs !== friendSinceMs) throw new DirectOutboxAuthorityLost();
@@ -942,7 +945,8 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       return Object.freeze({ mailbox, requireCurrent: current, withCurrent, release, routeRevision: route.routeBinding.sendRevision,
         async checkRouteBinding(tx) {
           const marker = await tx.getState(bindingNamespace, key);
-          if (temporaryRoute) return sameTemporaryScope(saved, readTemporaryBinding(address, marker)) && current();
+          if (temporaryRoute) return sameTemporaryScope(saved, readTemporaryBinding(address, marker)) && current() &&
+            (typeof route.verifyPair !== 'function' || await route.verifyPair(tx) === true);
           return Buffer.isBuffer(marker) && current() &&
             (marker.equals(expected) || (marker.equals(expectedRecovery) && recoverySupported(route)) ||
               (Boolean(scope) && marker.equals(expectedMutation) && textMutations?.supportsPeer(scope.permission) === true) ||
