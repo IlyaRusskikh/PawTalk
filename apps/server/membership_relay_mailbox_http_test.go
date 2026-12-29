@@ -106,6 +106,9 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	if historyFiles || historyInteractive || historyFanout || embeddedLive {
 		timeout = 55 * time.Second
 	}
+	if ownBootstrap {
+		timeout = 160 * time.Second
+	}
 	if historyProfile != "" || os.Getenv("PAWTALK_QUALIFY_TEXT_RETRY") == "1" || os.Getenv("PAWTALK_QUALIFY_TEXT_MUTATION") == "1" || os.Getenv("PAWTALK_QUALIFY_SHARED_PINS") == "1" {
 		timeout = 100 * time.Second
 	}
@@ -470,17 +473,19 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			t.Fatal(err)
 		}
 		defer clear(recipientRootKey)
-		var ownSibling, ownSiblingAuthority any
+		var ownSibling, ownSiblingAuthority, ownTemporaryRoom any
 		if ownBootstrap {
 			ownSibling = device(recipientRoster, sibling, recipientScopes)
 			ownSiblingAuthority = relayFriendCodeClientAuthority{
 				GrantID: recipientGrantID, GrantExpiresAtMS: now.Add(time.Hour).UnixMilli(), Roster: recipientProof, RootKey: recipientRootKey,
 			}
+			ownTemporaryRoom = prepareFirstContactOwnTemporaryRoom(t, ctx, recipient.device, sibling, recipientProof)
 		}
 		runRelayFirstContactElectronNativeHTTPS(t, ctx, electron, nativeBroker, lostFirstContact, map[string]any{
 			"origin": testServer.URL, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
 			"sender": device(senderRoster, sender.device, senderScopes), "recipient": device(recipientRoster, recipient.device, recipientScopes),
-			"sibling": ownSibling,
+			"sibling":          ownSibling,
+			"temporaryOwnRoom": ownTemporaryRoom,
 			"senderAuthority": relayFriendCodeClientAuthority{
 				GrantID: senderGrantID, GrantExpiresAtMS: now.Add(time.Hour).UnixMilli(), Roster: senderProof, RootKey: senderRootKey,
 			},
