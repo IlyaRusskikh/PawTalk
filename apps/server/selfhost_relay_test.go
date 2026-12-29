@@ -187,6 +187,7 @@ func TestTemporarySelfhostRelayUsesExactProtectedEnrollment(t *testing.T) {
 	if err != nil || response.StatusCode != 200 || capability.RelayID != bootstrap.Binding.RelayID ||
 		capability.GenerationID != bootstrap.Binding.Generation ||
 		!slices.Equal(capability.Features, []string{"mailbox", "direct-consent-issue", "consent-signal-identity", "consent-prekey", "consent-receipt"}) ||
+		!slices.Equal(response.Header.Values(relayCandidateConsentHeader), []string{"1"}) ||
 		!slices.Equal(response.Header.Values("PawTalk-Temporary-Room-Enrollment"), []string{"1"}) ||
 		response.Header.Get(relayMailboxStorageHeader) != "" {
 		t.Fatalf("unexpected temporary Relay discovery: status=%d capability=%+v err=%v", response.StatusCode, capability, err)

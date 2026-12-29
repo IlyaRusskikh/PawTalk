@@ -14,7 +14,7 @@ import (
 // available throughout the transaction. Broker data lives outside these tables.
 const (
 	relayDeviceMailboxRouteTable    = "relay_device_mailbox_route_revision"
-	relayClosureControlTable       = "relay_closure_control"
+	relayClosureControlTable        = "relay_closure_control"
 	relayDirectRoutePermissionTable = "relay_direct_route_permissions"
 	relayOwnDevicePermissionTable   = "relay_own_device_permissions"
 	relaySignalIdentityTable        = "relay_signal_identities"
@@ -46,6 +46,8 @@ var relayOptionalMailboxTables = []string{
 	relayDirectPairReauthTable,
 	relayDirectPairPredecessorTable,
 	relayCandidateConsentTable,
+	relayOpaqueFriendEventTable,
+	relayOpaqueFriendCapabilityTable,
 	relayDirectConsentOfferTable,
 	relayDirectConsentTable,
 	relayDirectRoutePermissionTable,
@@ -93,6 +95,8 @@ var relayResetTables = []string{
 	relayDirectPairReauthTable,
 	relayDirectPairPredecessorTable,
 	relayCandidateConsentTable,
+	relayOpaqueFriendEventTable,
+	relayOpaqueFriendCapabilityTable,
 	relayDirectConsentOfferTable,
 	relayDirectConsentTable,
 	relayDirectRoutePermissionTable,
@@ -153,6 +157,8 @@ var relayScopedResetTables = []string{
 	relayDirectPairReauthTable,
 	relayDirectPairPredecessorTable,
 	relayCandidateConsentTable,
+	relayOpaqueFriendEventTable,
+	relayOpaqueFriendCapabilityTable,
 	relayDirectConsentOfferTable,
 	relayDirectConsentTable,
 	relayDirectRoutePermissionTable,

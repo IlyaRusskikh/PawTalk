@@ -73,6 +73,8 @@ func temporarySelfhostRelayPolicy() standaloneRelayPolicy {
 		signalPreKeys: &relaySignalPreKeyPolicy{maxTotal: 256, maxPerDevice: 16},
 		directConsent: &standaloneRelayDirectConsentPolicy{maxOffers: 64,
 			sibling: &relaySiblingConsentHTTPPolicy{maxCollections: 8, collectionTTL: time.Minute},
+			candidate: &relayCandidateConsentPolicy{maxPending: 64, maxPendingPerProfile: 4,
+				maxOffers: 64, ttl: time.Minute},
 			limits: relayDirectConsentLimits{maxPairs: 64, challengeTTL: 15 * time.Second, maxLease: 5 * time.Minute,
 				policy: hex.EncodeToString(digest[:])}},
 		rosterPublication: &relayRosterPublicationPolicy{maxWindow: 10 * time.Minute, maxStoredProfiles: profiles},

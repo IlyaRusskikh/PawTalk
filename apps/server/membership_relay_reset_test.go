@@ -282,6 +282,49 @@ func TestRelayResetClearsOnlyOldGenerationAndDoesNotTrustOldDigest(t *testing.T)
 	}
 }
 
+func TestRelayResetClearsOpaquePreacceptRowsAndRejectsForeignScope(t *testing.T) {
+	fixture := newRelayResetTestFixture(t, newRelayRosterTestFixture(t))
+	fixture.seedOldAuthority(t, strings.Repeat("c", 64))
+	ctx := t.Context()
+	tx := fixture.tx(t)
+	defer tx.Rollback()
+	if err := relaypolicy.InstallOpaqueFriendPrototypeSchema(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	scope := fixture.previous.scope
+	insertCapability := func(generation string) {
+		t.Helper()
+		if _, err := tx.ExecContext(ctx, `INSERT INTO main.relay_friend_opaque_capabilities
+			(relay_id,generation_id,secret_digest,sender_id,sender_device_id,sender_grant_id,
+			recipient_id,recipient_device_id,recipient_grant_id,issued_at_ms,expires_at_ms)
+			VALUES (?,?,zeroblob(32),'sender','device-a','grant-a','recipient','device-b','grant-b',1,2)`,
+			scope.RelayID, generation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertCapability(strings.Repeat("f", 64))
+	if err := requireRelayResetScopeRows(ctx, tx, scope); !errors.Is(err, errRelayServerAuthorityMismatch) {
+		t.Fatalf("foreign pre-accept scope accepted: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM main.relay_friend_opaque_capabilities`); err != nil {
+		t.Fatal(err)
+	}
+	insertCapability(scope.GenerationID)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO main.relay_friend_opaque_events
+		(relay_id,generation_id,event_id,secret_digest,sender_id,sender_device_id,
+		recipient_id,recipient_device_id,ciphertext_digest,ciphertext_bytes,expires_at_ms)
+		VALUES (?,?,'event',zeroblob(32),'sender','device-a','recipient','device-b',zeroblob(32),1,2)`,
+		scope.RelayID, scope.GenerationID); err != nil {
+		t.Fatal(err)
+	}
+	if err := clearPreviousRelayState(ctx, tx, scope); err != nil {
+		t.Fatalf("clear old pre-accept generation: %v", err)
+	}
+	if err := requireEmptyRelayResetTables(ctx, tx); err != nil {
+		t.Fatalf("old pre-accept rows survived reset: %v", err)
+	}
+}
+
 func TestRelayResetRejectsWrongApprovalOrPredecessor(t *testing.T) {
 	fixture := newRelayResetTestFixture(t, newRelayRosterTestFixture(t))
 	old := fixture.seedOldAuthority(t, strings.Repeat("c", 64))
