@@ -2329,6 +2329,21 @@ async function installCandidateSiblingFriendship({ room, roomTLS, api, recipient
   assert.equal(acceptedFriendsEpisode(pair?.pair, sibling.local.profileId, sender.local.profileId),
     approved.postAcceptCandidate.proposal.episodeId,
   'the new device must install the exact accepted episode with the two original lifecycle authors');
+  const senderPair = await new FriendsPairStore({ storage: sender.storage,
+    localProfileId: sender.local.profileId }).readPair(sender.local.profileId, recipient.local.profileId);
+  const stockTemporary = createNativeTemporaryDirectRoute({ identity: sender.identity, devices: sender.devices,
+    rosters: sender.rosters, membership: approved.membership, api, openTLS: roomTLS,
+    clock, postAcceptCandidate: approved.postAcceptCandidate.senderCandidate });
+  assert.equal(await stockTemporary.withTextRecipients({ storage: sender.storage,
+    profileId: sender.local.profileId, peerId: recipient.local.profileId,
+    expectedPairRevision: senderPair.pair.revision, friendSinceMs: senderPair.pair.friendSinceMs,
+    temporaryRoom: approved.rooms.get(sender), signal, requireCurrent: approved.current },
+  async cohort => {
+    assert.deepEqual(cohort.peerDeviceIds, [recipient.local.deviceId, sibling.local.deviceId].sort());
+    assert.equal(cohort.targets.length, 2, 'candidate and sibling permissions must cover the whole signed roster');
+    assert.equal(await sender.storage.transaction(tx => cohort.verifyTargets(tx)), true);
+    return 'ready';
+  }), 'ready', 'the original candidate and separately confirmed sibling route form one full cohort');
   const choice = approved.postAcceptCandidate.senderChoice;
   const lease = await acquireTemporaryRoomRoute({ identity: sender.identity, devices: sender.devices,
     rosters: sender.rosters, membership: approved.membership, storage: sender.storage,
@@ -2348,6 +2363,12 @@ async function installCandidateSiblingFriendship({ room, roomTLS, api, recipient
     await mailbox.invalidateDirectConsent({ digest: approved.postAcceptCandidate.digest,
       requestId: randomBytes(32).toString('hex') }, guard);
     assert.equal((await mailbox.lookupDirectConsent({ digest: approved.postAcceptCandidate.digest }, guard)).active, false);
+    assert.deepEqual(await stockTemporary.withTextRecipients({ storage: sender.storage,
+      profileId: sender.local.profileId, peerId: recipient.local.profileId,
+      expectedPairRevision: senderPair.pair.revision, friendSinceMs: senderPair.pair.friendSinceMs,
+      temporaryRoom: approved.rooms.get(sender), signal, requireCurrent: approved.current },
+    () => assert.fail('revoked candidate reopened the full cohort')),
+    { status: 'temporary-devices-unavailable' }, 'the sibling route cannot substitute for a revoked original candidate');
   } finally { mailbox?.close(); lease.release(); }
   assert.equal(await issuer.request(invite), null,
     'a revoked candidate anchor must not produce another sibling authorization');

@@ -183,13 +183,13 @@ function createNativeTemporaryDirectRoute({ identity, devices, rosters, membersh
         if (!key || Buffer.from(key.publicKey.serialize()).toString('base64url') !== pin || await withCurrent(() => true) !== true) return null;
       }
       const context = Object.freeze({ kind: 'temporary-sibling', localProfileId: profileId, localDeviceId: deviceId,
-        peerProfileId, peerDeviceId, peerRoot, siblingRole: row.siblingRole,
+        peerProfileId, peerDeviceId, peerRoot, episodeId: row.episodeId, siblingRole: row.siblingRole,
         pairRevision: row.pairRevision, friendSinceMs: row.friendSinceMs, route, temporaryRoom });
       const routeBinding = Object.freeze(Object.fromEntries(bindingFields.map(field => [field, row[field]])));
       transferred = true;
       return Object.freeze({ context, mailbox, pin, temporaryRoom, routeBinding, rosterHeads, peerDeviceCount,
         peerDevice: Object.freeze({ ...peer, peerProfileId }),
-        expiresAtMs, signal: lease.signal, requireCurrent: current, withCurrent, release });
+        expiresAtMs, signal: lease.signal, requireCurrent: current, verifyPair: verifyRow, withCurrent, release });
     } finally { if (!transferred) release(); }
   }
 
@@ -244,7 +244,8 @@ function createNativeTemporaryDirectRoute({ identity, devices, rosters, membersh
     });
     if (!anchor && postAcceptCandidate && readTime() !== null) {
       return postAcceptCandidate.withTextRecipients({ storage, profileId, peerId, expectedPairRevision,
-        friendSinceMs, temporaryRoom, signal, requireCurrent: callerCurrent }, work);
+        friendSinceMs, temporaryRoom, signal, requireCurrent: callerCurrent }, work,
+      input => acquireRoute(input));
     }
     if (!anchor || readTime() === null) return null;
     const pinnedRoot = anchor.peerRoot;
@@ -253,6 +254,12 @@ function createNativeTemporaryDirectRoute({ identity, devices, rosters, membersh
     if (!deviceIds?.length || deviceIds.length > 10 || !deviceIds.every(isId) || new Set(deviceIds).size !== deviceIds.length) return null;
     const peerDeviceIds = Object.freeze([...deviceIds].sort());
     const peerDevices = new Set(peerDeviceIds);
+    if (postAcceptCandidate && await postAcceptCandidate.hasAnyProtectedCandidate({ storage, profileId,
+      deviceId: localDeviceId, peerId, peerDeviceIds })) {
+      return postAcceptCandidate.withTextRecipients({ storage, profileId, peerId, expectedPairRevision,
+        friendSinceMs, temporaryRoom, signal, requireCurrent: callerCurrent }, work,
+      input => acquireRoute(input));
+    }
     const { serverId, authorityId, relayId, generationId } = temporaryRoom;
     const lease = await acquireRoom({ serverId, expected: { authorityId, relayId, generationId }, profileId, deviceId: localDeviceId,
       identity, devices, rosters, membership, storage, clock, signal, localOnly: true, requireCurrent: () => readTime() !== null });

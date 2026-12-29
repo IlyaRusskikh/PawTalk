@@ -243,7 +243,23 @@ function createNativeTemporaryPostAcceptCandidate({ identity, devices, rosters, 
     } catch { return null; }
   }
 
-  async function withTextRecipients(input, work) {
+  async function hasAnyProtectedCandidate({ storage, profileId, deviceId, peerId, peerDeviceIds }) {
+    if (typeof storage?.transaction !== 'function' ||
+        ![profileId, deviceId, peerId].every(id) || !Array.isArray(peerDeviceIds) ||
+        !peerDeviceIds.length || !peerDeviceIds.every(id)) return false;
+    return storage.transaction(async tx => {
+      for (const peerDeviceId of peerDeviceIds) {
+        const raw = await tx.getState(namespace, keyFor({ profileId, deviceId, peerId, peerDeviceId }));
+        if (raw !== null) {
+          if (Buffer.isBuffer(raw)) raw.fill(0);
+          return true;
+        }
+      }
+      return false;
+    });
+  }
+
+  async function withTextRecipients(input, work, acquireAlternativeRoute) {
     const { storage, profileId, peerId, expectedPairRevision, friendSinceMs,
       temporaryRoom, signal, requireCurrent } = input ?? {};
     if (typeof work !== 'function' || typeof storage?.transaction !== 'function' ||
@@ -262,6 +278,18 @@ function createNativeTemporaryPostAcceptCandidate({ identity, devices, rosters, 
     if (!deviceIds?.length || deviceIds.length > 10 || !deviceIds.every(id) ||
         new Set(deviceIds).size !== deviceIds.length) return null;
     const peerDeviceIds = Object.freeze([...deviceIds].sort());
+    const local = await devices.get(profileId);
+    if (local?.profileId !== profileId || !id(local.deviceId) ||
+        !await hasAnyProtectedCandidate({ storage, profileId, deviceId: local.deviceId, peerId, peerDeviceIds })) return null;
+    const hasCandidate = await storage.transaction(async tx => {
+      const result = new Map();
+      for (const peerDeviceId of peerDeviceIds) {
+        const raw = await tx.getState(namespace, keyFor({ profileId, deviceId: local.deviceId, peerId, peerDeviceId }));
+        result.set(peerDeviceId, raw !== null);
+        if (Buffer.isBuffer(raw)) raw.fill(0);
+      }
+      return result;
+    });
     const peerScope = { localProfileId: profileId, pinnedRoot: peerRoot, proof,
       deviceId: peerDeviceIds[0], nowMs: clock() };
     const peer = await rosters.readCurrentDevice(peerScope);
@@ -269,11 +297,14 @@ function createNativeTemporaryPostAcceptCandidate({ identity, devices, rosters, 
     const routes = [];
     try {
         for (const peerDeviceId of peerDeviceIds) {
-          const route = await acquireRoute({ ...input, peerDeviceId });
+          const route = hasCandidate.get(peerDeviceId)
+            ? await acquireRoute({ ...input, peerDeviceId })
+            : await acquireAlternativeRoute?.({ ...input, peerDeviceId });
           if (!route) return { status: 'temporary-devices-unavailable' };
           routes.push(route);
           if (route.context.peerRoot !== peerRoot || route.context.pairRevision !== expectedPairRevision ||
               route.context.friendSinceMs !== friendSinceMs ||
+              typeof route.verifyPair !== 'function' ||
               route.rosterHeads.peerRosterHead !== peer.rosterHead ||
               (routes.length > 1 && route.rosterHeads.localRosterHead !== routes[0].rosterHeads.localRosterHead) ||
               route.peerDeviceCount !== peerDeviceIds.length || !route.requireCurrent()) return null;
@@ -312,7 +343,7 @@ function createNativeTemporaryPostAcceptCandidate({ identity, devices, rosters, 
     } finally { for (const route of routes.reverse()) route.release(); }
   }
 
-  return Object.freeze({ advance, acquireRoute, withTextRecipients });
+  return Object.freeze({ advance, acquireRoute, hasAnyProtectedCandidate, withTextRecipients });
 }
 
 module.exports = { createNativeTemporaryPostAcceptCandidate };
