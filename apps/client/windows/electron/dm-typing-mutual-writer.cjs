@@ -129,6 +129,44 @@ async function readMutual(tx, scope) {
   } finally { raw.fill(0); }
 }
 
+async function readTypingControlProgressFromTransaction(tx, scopeInput, nowMs) {
+  const scope = control.exactScope(scopeInput);
+  if (!Number.isSafeInteger(nowMs) || nowMs <= 0) throw new Error('Invalid typing control progress clock');
+  let offerIn, offerOut, setup, response, confirm, confirmed;
+  try {
+    offerIn = await readOffer(tx, scope, 'offer-inbox');
+    offerOut = await readOffer(tx, scope, 'offer-outbox');
+    setup = await read(tx, scope, 'setup');
+    response = await read(tx, scope, 'response');
+    confirm = await read(tx, scope, 'confirm');
+    confirmed = await read(tx, scope, 'confirmed');
+    const mutualDigest = await readMutual(tx, scope);
+    if ((offerIn && offerOut) || (setup && response) || (confirm && confirmed) ||
+        (setup && !offerIn) || (response && !offerOut) ||
+        (confirm && !setup) || (confirmed && !response) ||
+        Boolean(mutualDigest) !== Boolean(confirm || confirmed) ||
+        (confirm && confirm.setupDigest !== setup.setupDigest) ||
+        (confirm && control.qualificationDigest(scope, confirm.setup, confirm.response) !== mutualDigest) ||
+        (confirmed && (confirmed.setupDigest !== response.setupDigest ||
+          confirmed.responseDigest !== mutualDigest ||
+          control.qualificationDigest(scope, response.setup, response.response) !== mutualDigest))) {
+      throw new Error('Changed typing control progress');
+    }
+    const offer = offerIn ?? offerOut;
+    return Object.freeze({ offerIn: Boolean(offerIn), offerOut: Boolean(offerOut),
+      setup: Boolean(setup), response: Boolean(response), confirm: Boolean(confirm),
+      confirmed: Boolean(confirmed),
+      mutualDigest: offer?.offer.expiresAtMs > nowMs ? mutualDigest : null,
+      expiresAtMs: offer?.offer.expiresAtMs ?? null });
+  } finally {
+    for (const record of [offerIn, offerOut, setup, response, confirm]) {
+      for (const bytes of [record?.ciphertext, record?.setup, record?.response]) {
+        if (Buffer.isBuffer(bytes)) bytes.fill(0);
+      }
+    }
+  }
+}
+
 async function write(tx, scope, phase, incoming, incomingAddress, outgoingAddress, ciphertext, setup, response) {
   const value = { version: 1, phase, scope: control.exactScope(scope), incomingDigest: incoming,
     setupDigest: packetDigest(setup), responseDigest: response ? packetDigest(response) : '0'.repeat(64),
@@ -645,6 +683,7 @@ async function acceptConfirmation(input, incomingAddress, incomingCiphertext) {
 
 module.exports = { prepareOffer, acceptOffer, preparedOffer, prepareSetup, acceptSetup, acceptResponse,
   acceptConfirmation, prepared, readOfferEnvelopeFromTransaction, readOfferExpiryFromTransaction,
+  readTypingControlProgressFromTransaction,
   stageDecryptedOfferFromTransaction,
   stageDecryptedSetupFromTransaction, stageDecryptedResponseFromTransaction,
   stageDecryptedConfirmationFromTransaction, readReceivedControlEnvelopeFromTransaction };

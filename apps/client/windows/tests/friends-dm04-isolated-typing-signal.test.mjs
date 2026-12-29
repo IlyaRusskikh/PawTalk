@@ -766,6 +766,19 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     assert.equal(stagedConfirmation.duplicate, false);
     const confirmed = (await receiveControl('confirm', bob, alice, confirmRecord)).outcome;
     assert.equal(stagedConfirmation.digest, confirmed.digest);
+    const senderProgress = await alice.store.transaction(tx =>
+      typingWriter.readTypingControlProgressFromTransaction(tx, scope, Date.now()));
+    const receiverProgress = await bob.store.transaction(tx =>
+      typingWriter.readTypingControlProgressFromTransaction(tx, scope, Date.now()));
+    assert.equal(senderProgress.confirm, true);
+    assert.equal(receiverProgress.confirmed, true);
+    assert.equal(senderProgress.mutualDigest, confirmed.digest);
+    assert.equal(receiverProgress.mutualDigest, confirmed.digest);
+    await alice.store.transaction(tx => tx.putState('typing-mutual-v1', budgetModule.scopeKey(scope), Buffer.alloc(32)));
+    await assert.rejects(alice.store.transaction(tx =>
+      typingWriter.readTypingControlProgressFromTransaction(tx, scope, Date.now())), /Changed typing control progress/);
+    await alice.store.transaction(tx => tx.putState('typing-mutual-v1', budgetModule.scopeKey(scope),
+      Buffer.from(confirmed.digest, 'hex')));
     assert.equal((await bob.store.transaction(tx =>
       typingWriter.readReceivedControlEnvelopeFromTransaction(tx, scope,
         confirmRecord.outgoingAddress, confirmRecord.ciphertext))).phase, 'confirmed');

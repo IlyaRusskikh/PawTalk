@@ -4,7 +4,7 @@ const { createDMSignalBinding } = require('./dm-signal-binding.cjs');
 const { createLiveTypingPulse } = require('./dm-typing-live-pulse.cjs');
 const { openRelayTypingHTTPS } = require('./dm-typing-live-https.cjs');
 const { exactScope } = require('./dm-typing-mutual-control.cjs');
-const { scopeKey } = require('./dm-typing-isolated-budget.cjs');
+const { readTypingControlProgressFromTransaction } = require('./dm-typing-mutual-writer.cjs');
 const { readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs');
 
 const hex = /^[a-f0-9]{64}$/;
@@ -61,11 +61,8 @@ async function openQualifiedTypingPair({ api, storage, audience, lease, local, p
   async function authorize(tx) {
     if (!live() || await audience.verifyPair(tx) !== true ||
         await lease.verifyPair(tx) !== true || !live()) return false;
-    const confirmed = await tx.getState('typing-mutual-v1', scopeKey(scope));
-    try {
-      if (!Buffer.isBuffer(confirmed) || confirmed.length !== 32 ||
-          confirmed.toString('hex') !== qualificationDigest) return false;
-    } finally { if (Buffer.isBuffer(confirmed)) confirmed.fill(0); }
+    const progress = await readTypingControlProgressFromTransaction(tx, scope, now());
+    if (progress.mutualDigest !== qualificationDigest) return false;
     return await binding(tx).hasCurrentSession() && live();
   }
   const qualified = await lease.withCurrent(() => storage.transaction(authorize, () => {
@@ -88,6 +85,7 @@ async function openQualifiedTypingPair({ api, storage, audience, lease, local, p
   const pulse = createLiveTypingPulse({ storage, bindTyping: tx => binding(tx), requireCurrent: live,
     authorize, submit: input => transport.send(scope, input, signal), now });
   return Object.freeze({ scope, direction: localSends ? 'send' : 'receive',
+    requireCurrent: live,
     async publish() {
       if (!localSends) throw new Error('Live typing direction unavailable');
       const challenge = await transport.challenge(scope, signal);

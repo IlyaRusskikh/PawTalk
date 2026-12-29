@@ -717,6 +717,7 @@ function projectConversations(page) {
 }
 
 function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged, onTimelineChanged,
+  onTypingControl,
   onNotificationCandidate, onFirstContactAttempt, onTextOutboxAttempt, onFileOutboxAttempt, onFileInboxAttempt, onResolutionAttempt,
   readRelayDiagnostics, readRelaySelectionMissing, readRelaySelectionDevice, readOwnProfileDetails,
   messaging, attachmentFiles, fetchLinkPreview, signLifecycleClosure, enablePeerClosureControl = false }) {
@@ -1023,6 +1024,15 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       lifecycle.worker = createRelayInboxWorker({ local: { profileId, deviceId }, mayRead,
         ...(onFileInboxAttempt && { onSelectedAttempt: onFileInboxAttempt }),
         onTextCommitted(kind, notification) {
+          if (kind === 'friends-typing-control') {
+            if (mayRead() && typeof onTypingControl === 'function' &&
+                notification?.peerId && notification?.peerDeviceId) {
+              void Promise.resolve().then(() => {
+                if (mayRead()) return onTypingControl(notification);
+              }).catch(() => {});
+            }
+            return;
+          }
           if (kind === 'friends-lifecycle-challenge' || kind === 'friends-lifecycle-response') {
             if (mayRead()) lease.acceptedConsent?.wake();
             return;

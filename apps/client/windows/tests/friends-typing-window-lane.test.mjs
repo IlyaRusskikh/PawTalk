@@ -1,0 +1,112 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const { createFriendsTypingWindowLane } = require('../electron/friends-typing-window-lane.cjs');
+const peerId = 'a'.repeat(64);
+const token = 'b'.repeat(32);
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+function fixture({ enabled = true, opener } = {}) {
+  let allowed = true;
+  const calls = [];
+  const events = [];
+  const history = { async withTypingAudience(scope, work) {
+    if (!allowed || scope.peerId !== peerId || scope.token !== token) return null;
+    return work({ requireCurrent: () => allowed });
+  } };
+  const lane = createFriendsTypingWindowLane({ history, enabled,
+    openCurrent: async input => { calls.push(input); return opener?.(input) ?? null; },
+    publishEvent: event => events.push(event), retryDelayMs: 100 });
+  return { lane, calls, events, revoke() { allowed = false; } };
+}
+
+test('disabled foreground lane cannot open or create background traffic', async () => {
+  const f = fixture({ enabled: false });
+  assert.equal(f.lane.open({ peerId, token }), null);
+  f.lane.wake({ peerId });
+  await tick();
+  assert.equal(f.calls.length, 0);
+});
+
+test('one foreground subscription binds exact token, closes old pair, and refuses stale events', async () => {
+  let closed = 0;
+  const f = fixture({ opener: () => ({ close() { closed++; }, requireCurrent: () => true,
+    publish: async () => {}, receiveOnce: () => new Promise(() => {}) }) });
+  const first = f.lane.open({ peerId, token });
+  await tick();
+  assert.equal(f.events[0].type, 'connected');
+  f.lane.wake({ peerId: 'c'.repeat(64) });
+  f.lane.wake({ peerId });
+  await tick();
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.lane.request('wrong'), false);
+  assert.equal(await f.lane.publish('wrong'), false);
+  const second = f.lane.open({ peerId, token });
+  await tick();
+  assert.notEqual(first, second);
+  assert.equal(closed, 1);
+  assert.equal(await f.lane.publish(first), false);
+  f.revoke();
+  f.lane.wake({ peerId });
+  await tick();
+  assert.equal(await f.lane.publish(second), false);
+  assert.equal(f.events.at(-1).type, 'closed');
+  f.lane.dispose();
+});
+
+test('an unresolved open after close cannot publish a connected event', async () => {
+  let resolveOpen;
+  let closed = 0;
+  const f = fixture({ opener: () => new Promise(resolve => { resolveOpen = resolve; }) });
+  const id = f.lane.open({ peerId, token });
+  await tick();
+  assert.equal(f.lane.close(id), true);
+  resolveOpen({ close() { closed++; }, requireCurrent: () => true,
+    publish: async () => {}, receiveOnce: async () => ({ expiresAtMs: Date.now() + 1000 }) });
+  await tick();
+  assert.equal(closed, 1);
+  assert.deepEqual(f.events.map(event => event.type), ['closed']);
+});
+
+test('typing request wakes only the selected open conversation and rechecks authority', async () => {
+  const f = fixture();
+  const id = f.lane.open({ peerId, token });
+  await tick();
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].requested, false);
+  assert.equal(f.lane.request(id), true);
+  await tick();
+  assert.equal(f.calls.at(-1).requested, true);
+  f.revoke();
+  f.lane.wake({ peerId });
+  await tick();
+  assert.equal(f.lane.request(id), false);
+  f.lane.dispose();
+});
+
+test('invalid received lifetime closes the pair and never emits typing', async () => {
+  let closed = 0;
+  const f = fixture({ opener: () => ({ close() { closed++; }, requireCurrent: () => true,
+    publish: async () => {}, receiveOnce: async () => ({ expiresAtMs: Date.now() + 60_000 }) }) });
+  f.lane.open({ peerId, token });
+  await tick();
+  assert.equal(closed, 1);
+  assert.deepEqual(f.events.map(event => event.type), ['connected']);
+  f.lane.dispose();
+});
+
+test('publish completion after conversation closure is not accepted', async () => {
+  let resolvePublish;
+  const f = fixture({ opener: () => ({ close() {}, requireCurrent: () => true,
+    publish: () => new Promise(resolve => { resolvePublish = resolve; }),
+    receiveOnce: () => new Promise(() => {}) }) });
+  const id = f.lane.open({ peerId, token });
+  await tick();
+  const sent = f.lane.publish(id);
+  f.lane.close(id);
+  resolvePublish();
+  assert.equal(await sent, false);
+  assert.deepEqual(f.events.map(event => event.type), ['connected', 'closed']);
+});

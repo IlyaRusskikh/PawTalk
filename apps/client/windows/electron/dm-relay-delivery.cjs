@@ -428,6 +428,10 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
       committed = true;
       requireCurrent();
       if (result.kind === 'receipt' && !result.duplicate) onDeliveryCommitted?.();
+      if (result.kind === 'friends-typing-control' && !result.duplicate) {
+        onTextCommitted?.(result.kind, { peerId: target.senderProfileId,
+          peerDeviceId: target.senderDeviceId });
+      }
       if ((result.kind === 'friends-lifecycle-challenge' || result.kind === 'friends-lifecycle-response') &&
           !result.duplicate) onTextCommitted?.(result.kind);
 
