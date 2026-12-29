@@ -89,6 +89,12 @@ func (owner *windowsRelayResidentOwner) drivePreparedProtectedReset(ctx context.
 		if err != nil || scope.Proposal != confirmedProposal || !authorized() {
 			return errWindowsRelayProtectedReset
 		}
+		// A confirmed result is a terminal boundary. A crash after Community
+		// starts must never rerun retirement or the reset worker.
+		if complete, readErr := windowsRelayProtectedResetRecordedHeld(lease, scope.Project, scope.RelayID,
+			scope.Generation, scope.Head.Operation); readErr != nil || complete {
+			return errWindowsRelayProtectedReset
+		}
 		consentPath := filepath.Join(lease.control, "relay-reset-operation.json")
 		journalACL := func(handle windows.Handle) bool {
 			return windowsRelayFloorKeySecurity(handle, ownerSID.User.Sid, false)

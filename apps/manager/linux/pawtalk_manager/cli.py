@@ -3095,6 +3095,8 @@ def arguments(argv):
     protected_reset = sub.add_parser('run-protected-reset-community')
     protected_reset.add_argument('operation')
     protected_reset.add_argument('fence_handle')
+    protected_health = sub.add_parser('check-protected-reset-community-health')
+    protected_health.add_argument('operation')
     stop = sub.add_parser('stop')
     stop.add_argument('--yes',action='store_true')
     settings = sub.add_parser('settings')
@@ -3606,6 +3608,12 @@ def main(argv=None):
             if args.command == 'run-protected-reset-community':
                 return serve_protected_reset_community(args.root, args.operation, args.fence_handle)
             return serve(args.root)
+        if args.command == 'check-protected-reset-community-health':
+            if not WINDOWS:
+                raise ValueError('Windows service operation')
+            from .native import check_protected_reset_community_health
+            print(check_protected_reset_community_health(args.root, args.operation))
+            return 0
         if not admin():
             raise ValueError(text('tui_admin_windows',lang) if WINDOWS and args.command == 'tui' else 'Run with sudo/root')
         if args.command == 'relay-grant-inventory':

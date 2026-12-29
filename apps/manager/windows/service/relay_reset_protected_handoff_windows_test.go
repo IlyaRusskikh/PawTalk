@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
 )
 
 func testWindowsRelayProtectedCommunityHandoff() windowsRelayProtectedCommunityHandoff {
@@ -94,5 +95,59 @@ func TestWindowsProtectedCommunitySCMRequiresExactOperationAndWitness(t *testing
 	if err := launchWithObservedJob(t.Context(), root,
 		[]string{"run-protected-reset-community", operation}, 0, true, nil); !errors.Is(err, errWindowsRelayCommunityRecovery) {
 		t.Fatal("postreset Community launched without inherited fenced Job", err)
+	}
+}
+
+func TestWindowsProtectedResetResultRequiresExactArchivedIdentity(t *testing.T) {
+	marker := testWindowsRelayProtectedCommunityHandoff()
+	result := windowsRelayProtectedResetResult{Schema: 1, Project: marker.Project, RelayID: marker.RelayID,
+		Generation: marker.Generation, OperationID: marker.Operation, RecordedAtMS: 1}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := decodeWindowsRelayProtectedResetResult(append(raw, '\n'))
+	if err != nil || decoded != result {
+		t.Fatal("valid durable result rejected", err)
+	}
+	for name, change := range map[string]func(*windowsRelayProtectedResetResult){
+		"missing operation": func(v *windowsRelayProtectedResetResult) { v.OperationID = "" },
+		"unsafe time":       func(v *windowsRelayProtectedResetResult) { v.RecordedAtMS = 1 << 53 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			modified := result
+			change(&modified)
+			body, err := json.Marshal(modified)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := decodeWindowsRelayProtectedResetResult(body); err == nil {
+				t.Fatal("invalid result accepted")
+			}
+		})
+	}
+}
+
+func TestWindowsProtectedCommunityCrashResumeNeverRepeatsReset(t *testing.T) {
+	for _, example := range []struct {
+		name     string
+		state    svc.State
+		recorded bool
+		want     windowsRelayProtectedCompletionAction
+		denied   bool
+	}{
+		{"stopped before commit", svc.Stopped, false, windowsRelayProtectedRunReset, false},
+		{"crash after committed result", svc.Stopped, true, windowsRelayProtectedStartCommunity, false},
+		{"crash after Community start", svc.Running, false, windowsRelayProtectedVerifyCommunity, false},
+		{"running with durable result", svc.Running, true, windowsRelayProtectedVerifyCommunity, false},
+		{"transition is ambiguous", svc.StartPending, false, 0, true},
+		{"stop transition is ambiguous", svc.StopPending, true, 0, true},
+	} {
+		t.Run(example.name, func(t *testing.T) {
+			got, err := windowsRelayProtectedCompletionStep(example.state, example.recorded)
+			if got != example.want || (err != nil) != example.denied {
+				t.Fatalf("unsafe completion step %v, %v", got, err)
+			}
+		})
 	}
 }

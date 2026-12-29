@@ -935,7 +935,8 @@ def _qualified_protected_reset_community(runtime, expected_operation, decimal_fe
              'proposal', 'installedSHA256', 'serverSHA256', 'volume', 'room', 'head',
              'policyDigest', 'retirementDigest', 'floorSHA256'}
     hex64 = lambda value: isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value)
-    if (set(marker) != names or type(marker['schema']) is not int or marker['schema'] != 1
+    if (not isinstance(marker, dict) or set(marker) != names
+            or type(marker['schema']) is not int or marker['schema'] != 1
             or not isinstance(marker['project'], str) or not re.fullmatch(r'pawtalk-[a-f0-9]{12}', marker['project'])
             or any(not hex64(marker[key]) for key in ('relayId', 'previousGeneration', 'generation',
                                                       'operationId', 'proposal', 'installedSHA256', 'serverSHA256',
@@ -964,7 +965,8 @@ def _qualified_protected_reset_community(runtime, expected_operation, decimal_fe
     floor_raw = _read_relay_file(control/'relay-recovery-floor.json', 4096, 'native Host floor')
     floor = read_relay_recovery_floor(control)
     authority = (floor or {}).get('authority', {})
-    if (floor_raw is None or hashlib.sha256(floor_raw).hexdigest() != marker['floorSHA256']
+    if (floor_raw is None or not isinstance(floor, dict)
+            or hashlib.sha256(floor_raw).hexdigest() != marker['floorSHA256']
             or floor['project'] != marker['project'] or floor['minimumProtocol'] < 3
             or authority.get('relayId') != marker['relayId']
             or authority.get('generation') != marker['generation']
@@ -994,6 +996,32 @@ def serve_protected_reset_community(root, expected_operation, decimal_fence):
     runtime = NativeRuntime(root)
     return _serve_native(runtime, _qualified_protected_reset_community(runtime, expected_operation, decimal_fence),
                          community_only=True)
+
+
+def check_protected_reset_community_health(root, expected_operation):
+    """Read-only health proof for the SYSTEM finalizer after SCM start."""
+    runtime = NativeRuntime(root)
+    if not isinstance(expected_operation, str) or not re.fullmatch(r'[a-f0-9]{64}', expected_operation):
+        raise ValueError('Invalid protected Relay reset operation')
+    marker = _read_relay_record(runtime.control/'relay-reset-community-handoff-v1.json', 2048,
+                                'protected Community reset handoff')
+    selected = _read_relay_record(runtime.control/'runtime.json', 4 * 1024 * 1024 + 65536,
+                                  'Windows Community runtime')
+    installed = read_relay_installation(runtime.control)
+    from .release import community_start_mode, require_windows_community_only_bridge
+    if (marker is None or marker.get('operationId') != expected_operation or installed is None
+            or selected is None or selected.get('state') != installed
+            or marker.get('project') != installed.get('project') or marker.get('volume') != installed.get('volume')
+            or community_start_mode(runtime.control, installed, windows=True) != 'community-only'):
+        raise ValueError('Protected Community reset selection changed')
+    require_windows_community_only_bridge(runtime.control, installed)
+    identity = installed.get('identity')
+    if not isinstance(identity, str) or not re.fullmatch(r'[a-f0-9]{64}', identity):
+        raise ValueError('Protected Community reset has no pinned identity')
+    config = validate(selected['config'])
+    if runtime.healthy(installed, config, expected=identity, timeout=30) != identity:
+        raise ValueError('Protected Community reset health identity changed')
+    return identity
 
 
 def _serve_native(runtime, launch, *, community_only=False):
