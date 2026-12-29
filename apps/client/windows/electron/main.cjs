@@ -739,14 +739,18 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     ipcMain, authorized, captureDocument: captureCurrentDocument, captureForeground, withSelectionAccess: withRelaySelection,
     identity, devices: relayDevice, rosters: rosterReader, membership: membershipClient, deviceNames: credentials,
     onChanged(peerDeviceId) { ownDeviceRelay?.wake(peerDeviceId); },
-    async confirmTransfer({ role, peerId, peerDeviceId, episodeId, rowCount }) {
-      const title = t('Подтвердить перенос текстовой истории');
+    async confirmTransfer({ role, peerId, peerDeviceId, episodeId, rowCount, category, messageId }) {
+      const thumbnail = category === 'thumbnail';
+      const title = t(thumbnail ? 'Подтвердить перенос миниатюры' : 'Подтвердить перенос текстовой истории');
       const result = await dialog.showMessageBox(win, { type: 'question', title,
-        message: t(role === 'sender'
-          ? 'Передать выбранную текстовую историю этого диалога своему устройству?'
-          : 'Принять текстовую историю этого диалога со своего устройства?'),
+        message: t(thumbnail ? role === 'sender'
+          ? 'Передать выбранную миниатюру этого диалога своему устройству? Оригинал файла не переносится.'
+          : 'Принять выбранную миниатюру этого диалога со своего устройства? Оригинал файла не переносится.'
+          : role === 'sender' ? 'Передать выбранную текстовую историю этого диалога своему устройству?'
+            : 'Принять текстовую историю этого диалога со своего устройства?'),
         detail: [t('ID устройства') + ' ' + peerDeviceId, t('ID контакта') + ' ' + peerId,
           t('Эпизод дружбы') + ' ' + episodeId,
+          ...(messageId ? [t('ID сообщения') + ' ' + messageId] : []),
           ...(rowCount !== null ? [t('Строк истории') + ' ' + rowCount] : [])].join('\n'),
         buttons: [t('Отмена'), title], cancelId: 0, defaultId: 0, noLink: true });
       await new Promise(resolve => setImmediate(resolve));

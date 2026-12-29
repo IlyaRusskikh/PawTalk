@@ -90,13 +90,17 @@ function readBody(bytes, binding, reference) {
 }
 
 function offerPacket(binding, envelopeId, expiresAtMs, revision, offer) {
+  const thumbnail = offer?.category === 'thumbnail';
   if (!isId(envelopeId) || !positive(expiresAtMs) || !positive(revision) || revision > maxOfferRevisions ||
-      !exact(offer, ['category', 'peerId', 'episodeId', 'transferId', 'snapshotDigest', 'rowCount']) ||
-      offer.category !== 'text-history' || ![offer.peerId, offer.episodeId, offer.snapshotDigest].every(isId) ||
-      !isOperation(offer.transferId) || !positive(offer.rowCount) || offer.rowCount > maxReviewedHistoryRows) throw invalid();
+      !exact(offer, ['category', 'peerId', 'episodeId', 'transferId',
+        ...(thumbnail ? ['messageId'] : ['snapshotDigest', 'rowCount'])]) ||
+      !['text-history', 'thumbnail'].includes(offer.category) || ![offer.peerId, offer.episodeId].every(isId) ||
+      !isOperation(offer.transferId) || (thumbnail ? !isId(offer.messageId) :
+        !isId(offer.snapshotDigest) || !positive(offer.rowCount) || offer.rowCount > maxReviewedHistoryRows)) throw invalid();
   return { version: 1, kind: 'own-history-offer', binding, envelopeId, expiresAtMs, revision,
     offer: { category: offer.category, peerId: offer.peerId, episodeId: offer.episodeId,
-      transferId: offer.transferId, snapshotDigest: offer.snapshotDigest, rowCount: offer.rowCount } };
+      transferId: offer.transferId, ...(thumbnail ? { messageId: offer.messageId } :
+        { snapshotDigest: offer.snapshotDigest, rowCount: offer.rowCount }) } };
 }
 
 function readOfferPacket(bytes, binding, envelopeId, expiresAtMs) {
@@ -219,7 +223,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   if (temporary && relationship === undefined && history === undefined && preview === undefined && offer === undefined &&
       authority.nicknameCategoryApproved !== true) throw invalid();
   if (temporary && history !== undefined && authority.category !== 'text-history') throw invalid();
-  if (offer !== undefined && (!temporary || authority.category !== 'text-history' ||
+  if (offer !== undefined && (!temporary || !['text-history', 'thumbnail'].includes(authority.category) ||
       !exact(offer, ['requireCurrent', role === 'sender' ? 'capture' : 'apply']) ||
       typeof offer.requireCurrent !== 'function' || typeof offer[role === 'sender' ? 'capture' : 'apply'] !== 'function')) throw invalid();
   if (preview !== undefined && (!temporary || authority.category !== 'thumbnail' ||

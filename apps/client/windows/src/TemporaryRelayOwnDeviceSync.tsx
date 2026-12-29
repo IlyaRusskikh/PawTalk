@@ -56,7 +56,9 @@ function foreground() {
 
 export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: string; name: string }) {
   const { listTemporaryFriendsOwnDeviceSync: list, changeTemporaryFriendsOwnDeviceSync: change,
-    queueTemporaryFriendsOwnDeviceTextTransfer: queueText, listFriendsContacts: listFriends,
+    queueTemporaryFriendsOwnDeviceTextTransfer: queueText,
+    queueTemporaryFriendsOwnDeviceThumbnailTransfer: queueThumbnail,
+    readFriendsHistory: readHistory, listFriendsContacts: listFriends,
     listTemporaryFriendsRelationships: listContacts, approveTemporaryFriendsRelationship: approveContact,
     listTemporaryFriendsDeliveryRenewals: listRenewals, renewTemporaryFriendsDelivery: renewDelivery,
     onFriendsHistoryCleared: onClear } = window.desktop ?? {};
@@ -69,6 +71,9 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
   const [message, setMessage] = useState<{ status: keyof typeof actionMessages; peerDeviceId: string }>();
   const [friends, setFriends] = useState<Friends>();
   const [transferDeviceId, setTransferDeviceId] = useState<string>();
+  const [transferCategory, setTransferCategory] = useState<'text-history' | 'thumbnail'>('text-history');
+  const [previewFriendId, setPreviewFriendId] = useState<string>();
+  const [previewRows, setPreviewRows] = useState<Extract<Awaited<ReturnType<NonNullable<Desktop['readFriendsHistory']>>>, { status: 'ready' }>['items']>();
   const [transferNotice, setTransferNotice] = useState<'queued' | 'unavailable' | 'locked' | 'cancelled'>();
   const [busy, setBusy] = useState(false);
   const active = useRef(roomUI(false));
@@ -137,6 +142,8 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
       setMessage(undefined);
       setFriends(undefined);
       setTransferDeviceId(undefined);
+      setPreviewFriendId(undefined);
+      setPreviewRows(undefined);
       setTransferNotice(undefined);
       setContacts(undefined);
       setRelationshipNotice(undefined);
@@ -197,14 +204,42 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
     });
   }
 
-  function showTextTransfer(peer: Peer) {
-    if (!listFriends || peer.status !== 'approved' || peer.category !== 'text-history') return;
+  function showTransfer(peer: Peer, category: 'text-history' | 'thumbnail') {
+    if (!listFriends || peer.status !== 'approved' || peer.category !== category) return;
     void perform(async current => {
       const reply = await listFriends(null).catch(() => ({ status: 'unavailable' as const }));
       if (!current()) return;
       setTransferDeviceId(peer.deviceId);
+      setTransferCategory(category);
+      setPreviewFriendId(undefined);
+      setPreviewRows(undefined);
       setFriends(reply);
       setTransferNotice(undefined);
+    });
+  }
+
+  function showPreviews(friend: Friend) {
+    if (!readHistory || friends?.status !== 'ready' || !friends.rows.includes(friend)) return;
+    void perform(async current => {
+      const reply = await readHistory(friend.peerId).catch(() => ({ status: 'unavailable' as const }));
+      if (!current()) return;
+      setPreviewFriendId(friend.peerId);
+      setPreviewRows(reply.status === 'ready' ? reply.items.filter(item =>
+        item.direction !== 'outgoing' && item.attachmentThumbnailAvailable === true) : []);
+    });
+  }
+
+  function queuePreviewTransfer(peer: Peer, friend: Friend, role: 'sender' | 'recipient', messageId: string | null) {
+    if (!queueThumbnail || peer.deviceId !== transferDeviceId || friends?.status !== 'ready' ||
+        !friends.rows.includes(friend) || (role === 'sender' && !previewRows?.some(row => row.messageId === messageId))) return;
+    void perform(async current => {
+      const ui = active.current;
+      const result = await queueThumbnail(serverId, peer.deviceId, friend.peerId, role, messageId)
+        .catch(() => ({ status: 'unavailable' as const }));
+      if (!ui.mounted || active.current !== ui) return;
+      ui.transferOutcome = result.status;
+      ui.refresh = true;
+      if (current()) { setTransferNotice(result.status); ui.transferOutcome = undefined; }
     });
   }
 
@@ -300,20 +335,38 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
             {peer.status === 'closing' ? t('Повторить отзыв доступа') : t('Отозвать доступ к синхронизации')}
           </Button>}
           {peer.status === 'approved' && peer.category === 'text-history' && queueText && listFriends &&
-            <Button type="button" disabled={busy} onClick={() => showTextTransfer(peer)}>
+            <Button type="button" disabled={busy} onClick={() => showTransfer(peer, 'text-history')}>
               {t('Выбрать диалог для переноса текста')}
+            </Button>}
+          {peer.status === 'approved' && peer.category === 'thumbnail' && queueThumbnail && listFriends &&
+            <Button type="button" disabled={busy} onClick={() => showTransfer(peer, 'thumbnail')}>
+              {t('Выбрать диалог для переноса миниатюры')}
             </Button>}
         </div>
         {transferDeviceId === peer.deviceId && <div className="form-fields">
           {friends?.status === 'ready' && (!friends.rows.length ? <p role="status">{t('Нет доступных диалогов.')}</p>
             : <ul className="form-fields">{friends.rows.map(friend => <li key={friend.peerId}>
               <p><bdi>{'alias' in friend && friend.alias || `${friend.peerId.slice(0, 8)}…${friend.peerId.slice(-8)}`}</bdi></p>
-              <div className="modal-actions">
+              {transferCategory === 'text-history' ? <div className="modal-actions">
                 <Button type="button" disabled={busy} onClick={() => queueTextTransfer(peer, friend, 'sender')}>
                   {t('Передать текст этого диалога')}</Button>
                 <Button type="button" disabled={busy} onClick={() => queueTextTransfer(peer, friend, 'recipient')}>
                   {t('Принять текст этого диалога')}</Button>
-              </div>
+              </div> : <div className="form-fields">
+                <div className="modal-actions">
+                  <Button type="button" disabled={busy} onClick={() => showPreviews(friend)}>
+                    {t('Показать доступные миниатюры')}</Button>
+                  <Button type="button" disabled={busy} onClick={() => queuePreviewTransfer(peer, friend, 'recipient', null)}>
+                    {t('Принять выбранную миниатюру')}</Button>
+                </div>
+                {previewFriendId === friend.peerId && (!previewRows?.length
+                  ? <p role="status">{t('На этой странице истории нет доступных миниатюр.')}</p>
+                  : <ul className="form-fields">{previewRows.map(row => <li key={row.messageId}>
+                    <p><bdi>{row.attachment?.name || row.messageId.slice(0, 12)}</bdi></p>
+                    <Button type="button" disabled={busy} onClick={() => queuePreviewTransfer(peer, friend, 'sender', row.messageId)}>
+                      {t('Передать эту миниатюру')}</Button>
+                  </li>)}</ul>)}
+              </div>}
             </li>)}</ul>)}
           {friends && friends.status !== 'ready' && <p role="status">{t('Список диалогов сейчас недоступен.')}</p>}
         </div>}

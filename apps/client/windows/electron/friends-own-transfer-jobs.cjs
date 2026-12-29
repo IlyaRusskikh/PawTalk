@@ -46,7 +46,7 @@ function readJob(value, profileId) {
       ![peerId, episodeId].every(id) || peerId === profileId ||
       ![friendSinceMs, pairRevision, createdAtMs, expiresAtMs].every(time) || createdAtMs < friendSinceMs ||
       expiresAtMs <= createdAtMs || expiresAtMs > approval.expiresAtMs ||
-      (thumbnail ? !id(messageId) : hasMessage) ||
+      (thumbnail ? value.role === 'sender' && !id(messageId) || hasMessage && !id(messageId) : hasMessage) ||
       (text ? hasReview !== (value.role === 'sender') : hasReview) || !operation(operationId) ||
       operationId !== jobId(approval, peerId, episodeId, messageId)) throw invalid();
   const reviewedText = hasReview && readFriendsHistoryTextReview(value.reviewedText,
@@ -138,32 +138,37 @@ function offerKey(job) {
 }
 
 function readOffer(value) {
-  if (!exact(value, ['category', 'peerId', 'episodeId', 'transferId', 'snapshotDigest', 'rowCount']) ||
-      value.category !== 'text-history' || ![value.peerId, value.episodeId, value.snapshotDigest].every(id) ||
-      !operation(value.transferId) || !time(value.rowCount) || value.rowCount > 800) throw invalid();
+  const thumbnail = value?.category === 'thumbnail';
+  if (!exact(value, ['category', 'peerId', 'episodeId', 'transferId',
+    ...(thumbnail ? ['messageId'] : ['snapshotDigest', 'rowCount'])]) ||
+      !['text-history', 'thumbnail'].includes(value.category) || ![value.peerId, value.episodeId].every(id) ||
+      !operation(value.transferId) || (thumbnail ? !id(value.messageId) :
+        !id(value.snapshotDigest) || !time(value.rowCount) || value.rowCount > 800)) throw invalid();
   return Object.freeze({ category: value.category, peerId: value.peerId, episodeId: value.episodeId,
-    transferId: value.transferId, snapshotDigest: value.snapshotDigest, rowCount: value.rowCount });
+    transferId: value.transferId, ...(thumbnail ? { messageId: value.messageId } :
+      { snapshotDigest: value.snapshotDigest, rowCount: value.rowCount }) });
 }
 
 function ownTransferOfferFromJob(job, revision) {
-  if (job?.role !== 'sender' || job.approval.category !== 'text-history' ||
+  if (job?.role !== 'sender' || !['text-history', 'thumbnail'].includes(job.approval.category) ||
       !time(revision) || revision > 24) throw invalid();
-  return readOffer({ category: 'text-history', peerId: job.peerId, episodeId: job.episodeId,
+  return readOffer({ category: job.approval.category, peerId: job.peerId, episodeId: job.episodeId,
     transferId: digest(['pawtalk-own-transfer-offer-revision-v1', job.operationId, revision]).slice(0, 32),
-    snapshotDigest: job.reviewedText.snapshotDigest,
-    rowCount: job.reviewedText.rowCount });
+    ...(job.approval.category === 'thumbnail' ? { messageId: job.messageId } :
+      { snapshotDigest: job.reviewedText.snapshotDigest, rowCount: job.reviewedText.rowCount }) });
 }
 
 async function acceptOwnTransferOfferFromTransaction(tx, { storage, approval: input, offer: inputOffer,
   expiresAtMs, revision, nowMs }) {
   const approval = readApproval(input);
   const offer = readOffer(inputOffer);
-  if (approval.category !== 'text-history' || !time(nowMs) || !time(expiresAtMs) ||
+  if (approval.category !== offer.category || !time(nowMs) || !time(expiresAtMs) ||
       !time(revision) || revision > 24 ||
       nowMs >= expiresAtMs || expiresAtMs > approval.expiresAtMs) return null;
   const jobs = await listCurrentOwnTransferJobsFromTransaction(tx, { storage, approval, nowMs });
   const job = jobs.find(item => item.role === 'recipient' && item.peerId === offer.peerId &&
-    item.episodeId === offer.episodeId && item.expiresAtMs >= expiresAtMs);
+    item.episodeId === offer.episodeId && item.expiresAtMs >= expiresAtMs &&
+    (approval.category !== 'thumbnail' || !item.messageId || item.messageId === offer.messageId));
   if (!job) return null;
   const key = offerKey(job);
   const record = { version: 1, jobId: job.operationId, offer, expiresAtMs, revision };
@@ -205,12 +210,14 @@ async function readAcceptedOwnTransferOfferFromTransaction(tx, { storage, approv
     if (!exact(saved, ['version', 'jobId', 'offer', 'expiresAtMs', 'revision']) || saved.version !== 1 ||
         !time(saved.revision) || saved.revision > 24 ||
         saved.jobId !== job.operationId || saved.expiresAtMs > job.expiresAtMs || saved.expiresAtMs <= nowMs ||
-        offer.peerId !== job.peerId || offer.episodeId !== job.episodeId ||
+        offer.category !== approval.category || offer.peerId !== job.peerId || offer.episodeId !== job.episodeId ||
+        (approval.category === 'thumbnail' && job.messageId && offer.messageId !== job.messageId) ||
         !raw.equals(Buffer.from(JSON.stringify({ version: 1, jobId: job.operationId, offer,
           expiresAtMs: saved.expiresAtMs, revision: saved.revision })))) throw invalid();
-    return Object.freeze({ job, transferId: offer.transferId, reviewedText: Object.freeze({
-      snapshotDigest: offer.snapshotDigest, rowCount: offer.rowCount, expiresAtMs: saved.expiresAtMs,
-    }) });
+    return Object.freeze({ job, transferId: offer.transferId,
+      ...(approval.category === 'thumbnail' ? { messageId: offer.messageId } : { reviewedText: Object.freeze({
+        snapshotDigest: offer.snapshotDigest, rowCount: offer.rowCount, expiresAtMs: saved.expiresAtMs,
+      }) }) });
   } finally { raw.fill(0); }
 }
 

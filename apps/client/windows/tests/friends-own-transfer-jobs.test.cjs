@@ -10,6 +10,7 @@ const { enqueueOwnTransferJobFromTransaction, listCurrentOwnTransferJobsFromTran
   require('../electron/friends-own-transfer-jobs.cjs');
 const { ownTransferOfferFromJob, acceptOwnTransferOfferFromTransaction,
   readAcceptedOwnTransferOfferFromTransaction } = require('../electron/friends-own-transfer-jobs.cjs');
+const { ownTransferOperationId } = require('../electron/friends-own-transfer-dispatch.cjs');
 
 const id = digit => digit.repeat(64);
 const profileId = id('1');
@@ -169,6 +170,51 @@ test('reviewed text offer is accepted only for an exact recipient job and surviv
     'a newer offer cannot authorize an older transfer ID');
   assert.notEqual(accepted.reviewedText.snapshotDigest, reviewedText.snapshotDigest,
     'an older in-flight history page no longer matches the current accepted offer');
+  const pairs = new FriendsPairStore({ storage: recipient, localProfileId: profileId });
+  await pairs.compareAndSetPair(profileId, peerId, snapshot,
+    { ...snapshot, pair: { ...snapshot.pair, revision: 2, changedAtMs: 4000 } });
+  assert.equal(await recipient.transaction(tx => readAcceptedOwnTransferOfferFromTransaction(tx,
+    { storage: recipient, approval: reverse, peerId, nowMs: 5000 })), null);
+});
+
+test('thumbnail offer binds the selected message to the exact recipient job and current episode', async () => {
+  const sender = store();
+  const recipient = store();
+  const snapshot = { peerRoot, peerTrust: 'tofu', pair: pair() };
+  for (const storage of [sender, recipient]) {
+    const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+    await pairs.compareAndSetPair(profileId, peerId, null, snapshot);
+  }
+  const selected = id('d');
+  const thumbnail = { ...approval, category: 'thumbnail' };
+  const reverse = { ...thumbnail, deviceId: thumbnail.peerDeviceId, peerDeviceId: thumbnail.deviceId };
+  const sending = await sender.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
+    { storage: sender, approval: thumbnail, role: 'sender', peerId, messageId: selected, nowMs: 2000, expiresAtMs: 9000 }));
+  await recipient.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
+    { storage: recipient, approval: reverse, role: 'recipient', peerId, nowMs: 2000, expiresAtMs: 9000 }));
+  const offer = ownTransferOfferFromJob(sending, 1);
+  const firstPage = ownTransferOperationId(sending, offer.transferId, 'page', 1);
+  assert.equal(firstPage, ownTransferOperationId(sending, offer.transferId, 'page', 1),
+    'same selected page retains its operation ID for an exact retry');
+  assert.notEqual(firstPage, ownTransferOperationId(sending, offer.transferId, 'page', 2),
+    'page two must advance the protected writer');
+  assert.notEqual(firstPage, ownTransferOperationId(sending, ownTransferOfferFromJob(sending, 2).transferId, 'page', 1),
+    'a renewed offer cannot replay a page under the old transfer');
+  assert.notEqual(firstPage, ownTransferOperationId(sending, offer.transferId, 'offer', 1));
+  const accept = (binding, proposal = offer) => recipient.transaction(tx => acceptOwnTransferOfferFromTransaction(tx,
+    { storage: recipient, approval: binding, offer: proposal, expiresAtMs: 9000, revision: 1, nowMs: 3000 }));
+  assert.equal(offer.category, 'thumbnail');
+  assert.equal(offer.messageId, selected);
+  assert.equal(await accept(reverse, { ...offer, episodeId: id('e') }), null);
+  assert.equal(await accept({ ...reverse, category: 'text-history' }), null);
+  assert.equal(await accept({ ...reverse, consentDigest: id('e') }), null);
+  assert.equal(await accept(reverse), 'applied');
+  assert.equal(await accept(reverse), 'duplicate');
+  assert.equal(await accept(reverse, { ...offer, messageId: id('e') }), null);
+  const held = await recipient.transaction(tx => readAcceptedOwnTransferOfferFromTransaction(tx,
+    { storage: recipient, approval: reverse, peerId, nowMs: 3000 }));
+  assert.equal(held.messageId, selected);
+  assert.equal(held.transferId, offer.transferId);
   const pairs = new FriendsPairStore({ storage: recipient, localProfileId: profileId });
   await pairs.compareAndSetPair(profileId, peerId, snapshot,
     { ...snapshot, pair: { ...snapshot.pair, revision: 2, changedAtMs: 4000 } });

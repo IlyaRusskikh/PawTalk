@@ -13,13 +13,18 @@ function exactJob(jobs, wanted) {
     item.expiresAtMs === wanted.expiresAtMs) ?? null;
 }
 
-// Limited direct path: one explicitly reviewed text dialogue per current
-// category consent. The protected job is checked in every Signal transaction.
-async function dispatchFriendsOwnTextTransfer({ api, storage, sender, recipient, choice, openTransport,
-  requireCurrent, signal, progress, clock = Date.now }) {
+const operationFor = (job, transferId, kind, revision) => createHash('sha256')
+  .update(JSON.stringify(['pawtalk-own-transfer-operation-v1', job.operationId, transferId, kind, revision]))
+  .digest('hex').slice(0, 32);
+
+// Limited direct path: one explicitly reviewed dialogue or addressed JPEG per
+// current category consent. The protected job is checked in every Signal transaction.
+async function dispatchFriendsOwnTransfer({ api, storage, sender, recipient, choice, openTransport,
+  requireCurrent, signal, progress, packetTTL, clock = Date.now }) {
   const outbound = readOwnDeviceSyncAuthority(sender);
   const inbound = readOwnDeviceSyncAuthority(recipient);
-  if (!outbound || !inbound || outbound.category !== 'text-history' || inbound.category !== 'text-history' ||
+  if (!outbound || !inbound || !['text-history', 'thumbnail'].includes(choice?.category) ||
+      outbound.category !== choice.category || inbound.category !== choice.category ||
       sender.role !== 'sender' || recipient.role !== 'recipient' || sender.deviceId !== recipient.deviceId ||
       typeof requireCurrent !== 'function' || typeof openTransport !== 'function' || !progress) return;
   const context = sender.context;
@@ -43,7 +48,11 @@ async function dispatchFriendsOwnTextTransfer({ api, storage, sender, recipient,
   const receiving = selected.find(job => job.role === 'recipient');
 
   if (sending) {
-    const expiresAtMs = Math.min(sending.expiresAtMs, context.expiresAtMs, recipient.context.expiresAtMs);
+    // The consent/job may outlive one Relay packet. Keep the reviewed JPEG
+    // handoff inside the temporary mailbox's ordinary short packet lifetime.
+    const expiresAtMs = Math.min(sending.expiresAtMs, context.expiresAtMs, recipient.context.expiresAtMs,
+      choice.category === 'thumbnail' ? clock() + Math.min(20_000,
+        Number.isSafeInteger(packetTTL) && packetTTL > 0 ? packetTTL : 20_000) : Number.MAX_SAFE_INTEGER);
     if (expiresAtMs <= clock()) return;
     const authorize = async tx => !!exactJob(await listCurrentOwnTransferJobsFromTransaction(tx,
       { storage, approval, nowMs: clock() }), sending);
@@ -56,8 +65,10 @@ async function dispatchFriendsOwnTextTransfer({ api, storage, sender, recipient,
       ownTransferOfferFromJob(sending, offered.revision))).digest('hex') : null;
     const reuse = offered.bodyDigest === priorDigest && offered.expiresAtMs > clock();
     const plannedRevision = reuse ? offered.revision : offered.revision + 1;
-    if (!reuse && offered.accepted && plannedRevision <= 24) {
-      await offer.stageOffer({ operationId: sending.operationId, expectedRevision: offered.revision, expiresAtMs });
+    if (!reuse && (offered.accepted || offered.expiresAtMs <= clock()) && plannedRevision <= 24) {
+      await offer.stageOffer({ operationId: operationFor(sending,
+        ownTransferOfferFromJob(sending, plannedRevision).transferId, 'offer', plannedRevision),
+        expectedRevision: offered.revision, expiresAtMs });
     }
     if (current()) {
       const transport = await openTransport(sender);
@@ -69,20 +80,33 @@ async function dispatchFriendsOwnTextTransfer({ api, storage, sender, recipient,
     if (settled.status !== 'progress' || !settled.accepted || settled.revision !== plannedRevision ||
         settled.bodyDigest !== wantedDigest || settled.expiresAtMs <= clock()) return;
     if (current()) {
-      const history = createDMOwnDeviceSync({ api, storage, capability: sender, clock,
-        history: { peerId: sending.peerId, episodeId: sending.episodeId,
-          transferId: ownTransferOfferFromJob(sending, plannedRevision).transferId,
+      const transferId = ownTransferOfferFromJob(sending, plannedRevision).transferId;
+      const transferScope = choice.category === 'thumbnail'
+        ? { preview: { peerId: sending.peerId, episodeId: sending.episodeId, transferId,
+          messageId: sending.messageId, requireCurrent: current, authorizeInTransaction: authorize } }
+        : { history: { peerId: sending.peerId, episodeId: sending.episodeId, transferId,
           requireCurrent: current, authorizeInTransaction: authorize,
-          reviewedText: { ...sending.reviewedText, expiresAtMs: settled.expiresAtMs } } });
+          reviewedText: { ...sending.reviewedText, expiresAtMs: settled.expiresAtMs } } };
+      const history = createDMOwnDeviceSync({ api, storage, capability: sender, clock, ...transferScope });
       // The current room capability can expire before the reviewed job. A
       // shorter packet deadline preserves the exact reviewed rows and consent.
-      const state = await history.readHistoryProgress();
-      if (state.status === 'progress' && current()) {
-        const request = { operationId: sending.operationId, expectedRevision: state.stagedThrough,
+      // Addressed JPEG pages are small, but a normal supervisor turn can be
+      // longer than a short mailbox packet lifetime. Advance accepted pages
+      // together so a recipient can assemble them before that deadline.
+      for (let attempt = 0; attempt < (choice.category === 'thumbnail' ? 32 : 1) && current(); attempt++) {
+        const state = await history.readHistoryProgress();
+        if (state.status !== 'progress' || state.complete) break;
+        const request = { operationId: operationFor(sending, transferId, 'page', state.stagedThrough + 1),
+          expectedRevision: state.stagedThrough,
           expiresAtMs: settled.expiresAtMs };
-        if (state.stagedThrough === state.relayAcceptedThrough) await history.stageHistoryText(request);
+        if (state.stagedThrough === state.relayAcceptedThrough) {
+          const staged = await (choice.category === 'thumbnail' ? history.stageThumbnail(request) : history.stageHistoryText(request));
+          if (!['staged', 'already-staged'].includes(staged?.status)) break;
+        }
         const transport = await openTransport(sender);
-        if (transport && current()) await history.sendPending({ transport, signal });
+        if (!transport || !current()) break;
+        const sent = await history.sendPending({ transport, signal });
+        if (sent.status !== 'relay-accepted') break;
       }
     }
   }
@@ -96,7 +120,7 @@ async function dispatchFriendsOwnTextTransfer({ api, storage, sender, recipient,
         revision, nowMs: clock() }) } });
   const cursor = progress.receiveTransport === transport ? progress.receiveCursor ?? null : null;
   const { items, nextCursor } = await transport.pending(cursor, { signal });
-  for (const reference of items.slice(0, 8)) {
+  for (const reference of items) {
     if (!current()) return;
     const offered = await offer.receive({ reference, transport, signal });
     if (offered.status === 'applied' || offered.status === 'duplicate') continue;
@@ -106,16 +130,22 @@ async function dispatchFriendsOwnTextTransfer({ api, storage, sender, recipient,
     const authorize = async tx => {
       const held = await readAcceptedOwnTransferOfferFromTransaction(tx,
         { storage, approval, peerId: receiving.peerId, nowMs: clock() });
-      return held?.transferId === accepted.transferId && held.reviewedText.snapshotDigest === accepted.reviewedText.snapshotDigest &&
-        held.reviewedText.expiresAtMs === accepted.reviewedText.expiresAtMs;
+      return held?.transferId === accepted.transferId && (choice.category === 'thumbnail'
+        ? held.messageId === accepted.messageId
+        : held.reviewedText.snapshotDigest === accepted.reviewedText.snapshotDigest &&
+          held.reviewedText.expiresAtMs === accepted.reviewedText.expiresAtMs);
     };
-    const history = createDMOwnDeviceSync({ api, storage, capability: recipient, clock,
-      history: { peerId: receiving.peerId, episodeId: receiving.episodeId, transferId: accepted.transferId,
-        requireCurrent: current, authorizeInTransaction: authorize, reviewedText: accepted.reviewedText } });
+    const transferScope = choice.category === 'thumbnail'
+      ? { preview: { peerId: receiving.peerId, episodeId: receiving.episodeId, transferId: accepted.transferId,
+        messageId: accepted.messageId, requireCurrent: current, authorizeInTransaction: authorize } }
+      : { history: { peerId: receiving.peerId, episodeId: receiving.episodeId, transferId: accepted.transferId,
+        requireCurrent: current, authorizeInTransaction: authorize, reviewedText: accepted.reviewedText } };
+    const history = createDMOwnDeviceSync({ api, storage, capability: recipient, clock, ...transferScope });
     await history.receive({ reference, transport, signal });
   }
   progress.receiveTransport = transport;
   progress.receiveCursor = nextCursor !== cursor ? nextCursor : null;
 }
 
-module.exports = { dispatchFriendsOwnTextTransfer };
+module.exports = { dispatchFriendsOwnTransfer, dispatchFriendsOwnTextTransfer: dispatchFriendsOwnTransfer,
+  ownTransferOperationId: operationFor };

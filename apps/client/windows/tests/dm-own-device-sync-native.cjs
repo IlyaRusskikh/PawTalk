@@ -948,7 +948,8 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     const previewSender = await openSync(writer, 'sender', 'thumbnail');
     const previewReceiver = await openSync(replica, 'recipient', 'thumbnail');
     const { jpeg } = await import('./fixtures/dm-attachment-preview.mjs');
-    const previewPeer = id();
+    const previewRoot = generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x;
+    const previewPeer = friendsProfileIdForRoot(previewRoot);
     const previewMessageId = id();
     const previewAddress = { senderProfileId: previewPeer, senderDeviceId: id(),
       recipientProfileId: profile.profileId, recipientDeviceId: writer.local.deviceId, envelopeId: id() };
@@ -983,7 +984,59 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
       await tx.publishIncomingFileHistory(previewAddress, { messageId: previewMessageId,
         manifestDigest: dmFileManifestDigest(previewManifest), metadata: projectFileManifest(previewManifest) });
     });
-    const previewEpisode = id();
+    const previewAt = clock();
+    const previewPair = { localProfileId: profile.profileId, peerProfileId: previewPeer, revision: 1,
+      blocked: false, closedThroughMs: 0, friendSinceMs: previewAt - 1000, changedAtMs: previewAt - 1000,
+      requests: [{ requestId: id(), requestDigest: id(), senderProfileId: profile.profileId,
+        recipientProfileId: previewPeer, issuedAtMs: previewAt - 1500, expiresAtMs: previewAt + 120_000,
+        status: 'accepted' }] };
+    for (const party of [writer, replica]) {
+      assert.equal(await new FriendsPairStore({ storage: party.storage, localProfileId: profile.profileId })
+        .compareAndSetPair(profile.profileId, previewPeer, null,
+          { peerRoot: previewRoot, peerTrust: 'tofu', pair: previewPair }), true);
+    }
+    async function queueStockPreview(party, role, messageId) {
+      active = party;
+      const args = [serverId, other(party).local.deviceId, previewPeer, role, messageId];
+      return panel.webContents.executeJavaScript(`window.desktop.queueTemporaryFriendsOwnDeviceThumbnailTransfer(${args.map(JSON.stringify).join(',')})`);
+    }
+    assert.deepEqual(await queueStockPreview(replica, 'recipient', null), { status: 'queued' });
+    assert.deepEqual(await queueStockPreview(writer, 'sender', previewMessageId), { status: 'queued' });
+    let stockPreview;
+    const stockPreviewDeadline = clock() + 18_000;
+    do {
+      stockPreview = await replica.storage.transaction(tx => tx.readImportedFriendsHistoryPreview(
+        { profileId: profile.profileId, peerId: previewPeer, messageId: previewMessageId, direction: 'incoming' }));
+      if (stockPreview) break;
+      await delay(100, undefined, { signal });
+    } while (requireCurrent() && clock() < stockPreviewDeadline);
+    if (!stockPreview) {
+      const approvalFor = async party => {
+        const selected = await readTemporaryOwnDeviceSelection(choiceScope(party));
+        return { profileId: profile.profileId, deviceId: party.local.deviceId,
+          peerDeviceId: other(party).local.deviceId, category: 'thumbnail', consentDigest: selected.choice.digest,
+          rosterHead: selected.choice.approval.rosterHead, relayId, generationId,
+          expiresAtMs: selected.choice.approval.permissionExpiresAtMs };
+      };
+      const senderApproval = await approvalFor(writer);
+      const recipientApproval = await approvalFor(replica);
+      const senderJobs = await writer.storage.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,
+        { storage: writer.storage, approval: senderApproval, nowMs: clock() }));
+      const recipientJobs = await replica.storage.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,
+        { storage: replica.storage, approval: recipientApproval, nowMs: clock() }));
+      const accepted = await replica.storage.transaction(tx => readAcceptedOwnTransferOfferFromTransaction(tx,
+        { storage: replica.storage, approval: recipientApproval, peerId: previewPeer, nowMs: clock() }));
+      console.log('PREVIEW_STOCK_DIAGNOSTIC', JSON.stringify({ senderJobs: senderJobs.length,
+        recipientJobs: recipientJobs.length, accepted: Boolean(accepted), senderRemainingMs: senderApproval.expiresAtMs - clock() }));
+    }
+    assert.equal(stockPreview?.preview.digest, sha(jpeg), 'stock thumbnail job must import the addressed JPEG');
+    assert.equal(await replica.storage.transaction(tx => tx.readImportedFriendsHistoryAttachment(
+      { profileId: profile.profileId, peerId: previewPeer, messageId: previewMessageId, direction: 'incoming' })), null);
+    const stockPreviewTimeline = await replica.storage.transaction(tx => tx.readConversationTimeline({ profileId: profile.profileId,
+      peerId: previewPeer, nowMs: clock(), limit: 25, localOnly: true }));
+    assert.equal(stockPreviewTimeline.items.find(row => row.messageId === previewMessageId)?.sequence, null);
+    console.log('PASS stock thumbnail job crosses pinned Go Relay without original bytes or new delivery sequence');
+    const previewEpisode = acceptedFriendsEpisode(previewPair, profile.profileId, previewPeer);
     const previewTransferId = randomBytes(16).toString('hex');
     const previewOptions = { peerId: previewPeer, episodeId: previewEpisode, transferId: previewTransferId,
       messageId: previewMessageId, requireCurrent: scope => requireCurrent() &&
@@ -998,9 +1051,12 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     const ownPreviewExpiry = Math.min(clock() + 25_000, previewSender.capability.context.expiresAtMs);
     let completedReference;
     for (let revision = 0; revision < 32; revision++) {
-      const staged = await ownPreviewSender.stageThumbnail({ operationId: randomBytes(16).toString('hex'),
-        expectedRevision: revision, expiresAtMs: ownPreviewExpiry });
+      const request = { operationId: randomBytes(16).toString('hex'),
+        expectedRevision: revision, expiresAtMs: ownPreviewExpiry };
+      const staged = await ownPreviewSender.stageThumbnail(request);
       assert.deepEqual(staged, { status: 'staged', revision: revision + 1 });
+      assert.deepEqual(await ownPreviewSender.stageThumbnail(request), { status: 'already-staged', revision: revision + 1 },
+        'same page retry must retain its exact staged ciphertext');
       assert.deepEqual(await ownPreviewSender.sendPending({ transport: previewSender.mailbox, signal }),
         { status: 'relay-accepted', revision: revision + 1 });
       const pending = (await previewReceiver.mailbox.pending()).items;
