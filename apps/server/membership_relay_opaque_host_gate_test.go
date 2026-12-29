@@ -8,8 +8,9 @@ import (
 )
 
 // Old v3 Host authority must close when a pre-accept ledger appears. The v4
-// projection covers every retained capability and event byte that can affect
-// replay or admission, including revocation and application settlement.
+// projection covers capability admission and revocation. Event and transport
+// settlement state requires its own payload checkpoint; it cannot induce one
+// Host transition per message.
 func TestRelayOpaqueLedgerRequiresVersionedHostAuthority(t *testing.T) {
 	fixture := newRelayRosterTestFixture(t)
 	authority := relayAuthorityDatabase{db: fixture.store.db, scope: fixture.scope, maxRows: 128}
@@ -51,6 +52,14 @@ func TestRelayOpaqueLedgerRequiresVersionedHostAuthority(t *testing.T) {
 		"recipient-grant", int64(1000), int64(2000)); err != nil {
 		t.Fatal(err)
 	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	capabilityHead := v4()
+	if before == capabilityHead {
+		t.Fatal("v4 did not cover capability admission")
+	}
+	tx = fixture.tx(t)
 	if _, err := tx.ExecContext(t.Context(), `INSERT INTO relay_friend_opaque_events
 		(relay_id,generation_id,event_id,secret_digest,sender_id,sender_device_id,
 		 recipient_id,recipient_device_id,ciphertext_digest,ciphertext_bytes,expires_at_ms)
@@ -63,8 +72,8 @@ func TestRelayOpaqueLedgerRequiresVersionedHostAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := v4()
-	if before == after {
-		t.Fatal("v4 did not cover capability and event rows")
+	if capabilityHead != after {
+		t.Fatal("message reservation changed the Host authority digest")
 	}
 	if _, err := fixture.store.db.ExecContext(t.Context(), `UPDATE relay_friend_opaque_capabilities
 		SET revoked_at_ms=1900 WHERE relay_id=? AND generation_id=?`,
@@ -80,8 +89,8 @@ func TestRelayOpaqueLedgerRequiresVersionedHostAuthority(t *testing.T) {
 		fixture.scope.RelayID, fixture.scope.GenerationID); err != nil {
 		t.Fatal(err)
 	}
-	if v4() == revoked {
-		t.Fatal("v4 did not cover event settlement")
+	if v4() != revoked {
+		t.Fatal("transport settlement changed the Host authority digest")
 	}
 	testRelayAuthorityDigest(t, fixture, authority, errRelayServerAuthorityMismatch)
 }

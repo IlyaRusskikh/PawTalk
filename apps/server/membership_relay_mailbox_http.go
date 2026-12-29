@@ -94,6 +94,7 @@ type relayMailboxHTTPRequest struct {
 	siblingDeviceID, replacesDigest           string
 	rendezvousID, peerProfileID, peerDeviceID string
 	grantID                                   string
+	opaqueBearer                              string
 	rosterPublicationProof                    json.RawMessage
 	rosterPublicationAncestors                []json.RawMessage
 	commonCommunityRaw                        json.RawMessage
@@ -117,6 +118,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"siblingDeviceId": &request.siblingDeviceID, "replaceDigest": &request.replacesDigest,
 		"rendezvousId": &request.rendezvousID, "peerProfileId": &request.peerProfileID, "peerDeviceId": &request.peerDeviceID,
 		"grantId": &request.grantID, "roster": &request.rosterPublicationProof,
+		"opaqueBearer":    &request.opaqueBearer,
 		"ancestors":       &request.rosterPublicationAncestors,
 		"commonCommunity": &request.commonCommunityRaw,
 		"feature":         &request.capabilityFeature,
@@ -217,6 +219,13 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"objectId"}
 	case "issueFriendCode", "revokeFriendCode":
 		expected = []string{"codeId"}
+	case "issueOpaqueFriendCapability":
+		if nullTargetField || !validHexID(request.recipientID, 64) ||
+			!validHexID(request.recipientDeviceID, 64) || !validHexID(request.requestID, 64) ||
+			request.expiresAtMS <= 0 || request.expiresAtMS > relayHostSafeInteger {
+			return request, errRelaySessionDenied
+		}
+		expected = []string{"recipientId", "recipientDeviceId", "requestId", "opaqueBearer", "expiresAtMs"}
 	case "submitFriend":
 		expected = []string{"recipientId", "requestId", "friendCode", "expiresAtMs", "ciphertext"}
 	case "submitDeviceFriend":
@@ -676,6 +685,8 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		return mailbox.closureControlHTTP(ctx, controller, request, credential, binding, reply)
 	}
 	switch request.op {
+	case "issueOpaqueFriendCapability":
+		return mailbox.issueOpaqueFriendCapabilityHTTP(ctx, request, binding, credential, reply)
 	case "proveCommonCommunity":
 		return mailbox.proveCommonCommunityHTTP(ctx, controller, request.commonCommunity, binding, credential, reply)
 	case "prepareTemporaryOwnDeviceConsent", "confirmTemporaryOwnDeviceConsent", "revokeTemporaryOwnDeviceConsent":

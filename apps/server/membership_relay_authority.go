@@ -206,16 +206,14 @@ var relayOptionalAuthorityProjection = []struct {
 const relayOpaqueFriendCapabilityTable = "relay_friend_opaque_capabilities"
 const relayOpaqueFriendEventTable = "relay_friend_opaque_events"
 
+// Host authority commits only admission-changing capability state. Events,
+// broker sequences and transport ACKs are payload/queue state, reconciled by
+// their own checkpoint and never used to mint authority from a restored DB.
 var relayOpaqueFriendAuthorityProjection = []relayAuthorityRows{
 	{"preaccept-capabilities", `SELECT json_array(hex(secret_digest),sender_id,sender_device_id,sender_grant_id,
 		recipient_id,recipient_device_id,recipient_grant_id,issued_at_ms,expires_at_ms,revoked_at_ms)
 		FROM main.relay_friend_opaque_capabilities WHERE relay_id=? AND generation_id=?
 		ORDER BY secret_digest`, true},
-	{"preaccept-events", `SELECT json_array(event_id,hex(secret_digest),sender_id,sender_device_id,
-		recipient_id,recipient_device_id,hex(ciphertext_digest),ciphertext_bytes,expires_at_ms,
-		broker_sequence,acknowledged)
-		FROM main.relay_friend_opaque_events WHERE relay_id=? AND generation_id=?
-		ORDER BY event_id`, true},
 }
 
 func relayOpaqueAuthorityTables(ctx context.Context, tx *sql.Tx) (bool, error) {

@@ -1,0 +1,30 @@
+package main
+
+import (
+	"context"
+	"time"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+// This narrow issuer only records a capability for a previously published,
+// exact-device friend request. The issuer validates the current Host authority,
+// grants and rosters in its writer transition. Stock mailbox construction leaves
+// opaqueFriendLimits nil until the v4 Host and receipt paths are qualified.
+func (mailbox relayDeviceMailbox) issueOpaqueFriendCapabilityHTTP(ctx context.Context,
+	request relayMailboxHTTPRequest, binding [32]byte, credential string, reply func(any) error) error {
+	if request.op != "issueOpaqueFriendCapability" || mailbox.opaqueFriendLimits == nil ||
+		mailbox.gate == nil || mailbox.gate.authority.protocol != 4 ||
+		request.expiresAtMS <= 0 || request.expiresAtMS > relayHostSafeInteger || reply == nil {
+		return relaypolicy.ErrOpaqueFriendDenied
+	}
+	expiry, err := mailbox.issueOpaqueFriendCapability(ctx, binding, credential,
+		request.recipientID, request.recipientDeviceID, request.requestID,
+		request.opaqueBearer, time.UnixMilli(request.expiresAtMS))
+	if err != nil {
+		return err
+	}
+	return reply(struct {
+		ExpiresAtMS int64 `json:"expiresAtMs"`
+	}{ExpiresAtMS: expiry.UnixMilli()})
+}
