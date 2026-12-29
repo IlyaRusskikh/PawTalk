@@ -35,5 +35,28 @@ func ChargedRelayQueuedBytes(ctx context.Context, tx *sql.Tx, scope FriendCodeSc
 		}
 		return 0, ErrFriendRequestQueueFull
 	}
-	return device + firstContact, nil
+	used := device + firstContact
+	var schema int
+	if err := tx.QueryRowContext(ctx, `SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&schema); err != nil {
+		return 0, err
+	}
+	if schema == 2 {
+		// Opaque rows remain charged after transport ACK or expiry. Neither is
+		// proof that the broker has durably removed the ciphertext. The v2
+		// tables are installed only by the stopped Host migration.
+		for _, table := range []string{"main.relay_friend_opaque_events", "main.relay_friend_opaque_receipts"} {
+			var bytes int64
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(ciphertext_bytes),0) FROM `+table+
+				` WHERE relay_id=? AND generation_id=?`, scope.RelayID, scope.GenerationID).Scan(&bytes); err != nil {
+				return 0, err
+			}
+			if bytes < 0 || bytes > int64(^uint64(0)>>1)-used {
+				return 0, ErrFriendRequestQueueFull
+			}
+			used += bytes
+		}
+	} else if schema != relaySchemaVersion {
+		return 0, ErrFriendRequestQueueFull
+	}
+	return used, nil
 }

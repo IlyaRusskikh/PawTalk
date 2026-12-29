@@ -135,3 +135,55 @@ func TestChargedRelayQueueRetainsExpiredUntilExplicitRelease(t *testing.T) {
 		t.Fatalf("released bytes remained charged: %d", got)
 	}
 }
+
+func TestChargedRelayQueueIncludesOpaqueEventAndReceiptInSchemaTwo(t *testing.T) {
+	db, now, scope, limits, event := opaquePrototypeFixture(t)
+	if err := grantTxn(t.Context(), db, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE main.relay_policy_schema SET version=2 WHERE id=1`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := reserveOpaqueFixture(t, db, scope, now, limits, event); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, &publicationTestBroker{}, scope,
+		opaqueFixedClock(now), event.EventID, event.Ciphertext); err != nil {
+		t.Fatal(err)
+	}
+	receipt := OpaqueFriendReceiptEnvelope{EventID: event.EventID, ReceiptID: "receipt-1",
+		SenderID: event.RecipientID, SenderDeviceID: event.RecipientDeviceID,
+		SenderGrantID: "recipient-grant", RecipientID: event.SenderID,
+		RecipientDeviceID: event.SenderDeviceID, ExpiresAt: event.ExpiresAt,
+		Ciphertext: []byte("encrypted reverse receipt")}
+	if err := grantTxn(t.Context(), db, func(tx *sql.Tx) error {
+		_, _, err := ReserveOpaqueFriendReceipt(t.Context(), tx, scope, now, limits, receipt)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := int64(len(event.Ciphertext) + len(receipt.Ciphertext))
+	if err := grantTxn(t.Context(), db, func(tx *sql.Tx) error {
+		used, err := ChargedRelayQueuedBytes(t.Context(), tx, scope)
+		if err != nil || used != want {
+			t.Errorf("charged opaque bytes = %d, want %d, err=%v", used, want, err)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// An untrusted TEMP table cannot hide charges in the main ledger.
+	if _, err := db.ExecContext(t.Context(), `CREATE TEMP TABLE relay_friend_opaque_events
+		(relay_id TEXT, generation_id TEXT, ciphertext_bytes INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := grantTxn(t.Context(), db, func(tx *sql.Tx) error {
+		used, err := ChargedRelayQueuedBytes(t.Context(), tx, scope)
+		if err != nil || used != want {
+			t.Errorf("TEMP-shadow charged opaque bytes = %d, want %d, err=%v", used, want, err)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

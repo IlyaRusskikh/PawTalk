@@ -13,7 +13,7 @@ import (
 // opaqueFriendLimits nil until the v4 Host and receipt paths are qualified.
 func (mailbox relayDeviceMailbox) issueOpaqueFriendCapabilityHTTP(ctx context.Context,
 	request relayMailboxHTTPRequest, binding [32]byte, credential string, reply func(any) error) error {
-	if request.op != "issueOpaqueFriendCapability" || mailbox.opaqueFriendLimits == nil ||
+	if request.op != "issueOpaqueFriendCapability" || !mailbox.qualifiedOpaqueFriendCapacity() ||
 		mailbox.gate == nil || mailbox.gate.authority.protocol != 4 ||
 		request.expiresAtMS <= 0 || request.expiresAtMS > relayHostSafeInteger || reply == nil {
 		return relaypolicy.ErrOpaqueFriendDenied
