@@ -219,6 +219,10 @@ async function test(window) {
   assert.equal((await guest.registry())[0].name,'Synthetic renamed server','other device caches shared name');
   await assert.rejects(guest.request(fixture.serverId,'/api/v2/server','PATCH',{name:'Forbidden rename',expectedName:'Synthetic renamed server',requestId:'9'.repeat(32)}),{code:'FORBIDDEN'});
   await until("document.querySelector('.member-server-list button').getAttribute('aria-label').startsWith('Synthetic renamed server')",'server rail uses shared name');
+  // The intervening join and rename can cause a legitimate stream catch-up.
+  // Measure push-only delivery only after the pinned event stream is live again.
+  await until(`(async()=>{const r=await window.desktop.membership('connect',{serverId:${JSON.stringify(fixture.serverId)}});return r.value?.eventsLive})()`,
+    'event stream live before peer delivery');
   await until("document.querySelector('.member-history')?.getAttribute('aria-busy')==='false'",'history ready before peer delivery');
   const beforePeer=memberReads.length,peerSent=await guest.send(fixture.serverId,liveChannel,{text:'Peer live envelope'});
   await until("document.querySelector('.member-history').innerText.includes('Peer live envelope')",'peer contents delivered');
