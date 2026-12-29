@@ -24,11 +24,15 @@ rechecks current authority immediately before commit. The native test revokes
 authority at that boundary and confirms rollback of both the session ID and
 outbox. A protected offer step now provisions distinct one-use keys and stores
 the exact ordinary E2EE offer in one transaction. The other device checks the
-offer against its pinned peer identity and current deadline before setup. This
-is still a protocol probe: the native test injects verified ordinary ciphertext
-between two SQLCipher profiles. Production lacks ordinary mailbox dispatch for
-these controls, route/Host authority wiring and the
-qualified live provider. No live HTTPS route or UI activation is open.
+offer against its pinned peer identity and current deadline before setup. A
+separate control transport uses the existing authenticated mailbox for exact
+saved-byte submit, fetch and ACK. The native test moves all four control phases
+between two real SQLCipher profiles over a pinned loopback HTTPS fixture,
+including a duplicate offer, altered ciphertext, wrong route, wrong identity
+and changed envelope expiry. This fixture models the Relay mailbox; it is not
+the installed Go Relay. Production still lacks ordinary inbox dispatch for
+these controls, route/Host authority wiring and the qualified live provider.
+No live typing HTTPS route or UI activation is open.
 
 The production typing flag stays off. `FriendsTyping.tsx` already provides a
 2-second publication interval and 5-second local display lifetime, but has no

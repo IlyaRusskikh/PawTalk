@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { once } from 'node:events';
+import https from 'node:https';
+import tls from 'node:tls';
 import { createRequire } from 'node:module';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,6 +13,8 @@ import storageModule from '../electron/dm-transactional-state.cjs';
 import budgetModule from '../electron/dm-typing-isolated-budget.cjs';
 import control from '../electron/dm-typing-mutual-control.cjs';
 import typingWriter from '../electron/dm-typing-mutual-writer.cjs';
+import typingTransport from '../electron/dm-typing-control-transport.cjs';
+import relayMailbox from '../electron/dm-relay-mailbox.cjs';
 
 const { createDMSignalBinding, provisionDMSignalIdentity, provisionDMSignalPreKeys,
   provisionDMSignalTypingPreKeys,
@@ -73,6 +78,131 @@ function prekeys(api, recipient, base) {
 function address(sender, recipient) {
   return { senderProfileId: sender.identity.profileId, senderDeviceId: sender.identity.deviceId,
     recipientProfileId: recipient.identity.profileId, recipientDeviceId: recipient.identity.deviceId };
+}
+
+test('DM04 never reports Relay acceptance without a valid mailbox sequence', () => {
+  for (const response of [undefined, null, '', '0', '01', '-1', '9223372036854775808']) {
+    assert.throws(() => typingTransport.requireRelaySequence(response), /acceptance unavailable/);
+  }
+  assert.equal(typingTransport.requireRelaySequence('9223372036854775807'), '9223372036854775807');
+});
+
+function fixtureCertificate() {
+  const der = (tag, ...parts) => {
+    const body = Buffer.concat(parts);
+    const length = body.length < 128 ? [body.length] : body.length < 256 ? [0x81, body.length]
+      : [0x82, body.length >> 8, body.length & 255];
+    return Buffer.concat([Buffer.from([tag, ...length]), body]);
+  };
+  const seq = (...parts) => der(0x30, ...parts);
+  const cn = seq(der(0x31, seq(der(6, Buffer.from('550403', 'hex')), der(0x0c, Buffer.from('dm04 relay')))));
+  const algorithm = seq(der(6, Buffer.from('2a8648ce3d040302', 'hex')));
+  const validity = seq(der(0x18, Buffer.from('20200101000000Z')), der(0x18, Buffer.from('20990101000000Z')));
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const tbs = seq(der(0xa0, der(2, Buffer.of(2))), der(2, Buffer.of(1)), algorithm, cn, validity, cn,
+    publicKey.export({ type: 'spki', format: 'der' }));
+  const certificate = seq(tbs, algorithm, der(3, Buffer.of(0), sign('sha256', tbs, privateKey)));
+  return { key: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    cert: '-----BEGIN CERTIFICATE-----\n' + certificate.toString('base64').match(/.{1,64}/g).join('\n')
+      + '\n-----END CERTIFICATE-----\n',
+    fingerprint: createHash('sha256').update(certificate).digest('hex') };
+}
+
+async function typingMailboxFixture(t, parties, relayId, generationId) {
+  const { key, cert, fingerprint } = fixtureCertificate();
+  const queue = new Map();
+  const observed = [];
+  const sockets = new Set();
+  const principal = new WeakMap();
+  let sequence = 0;
+  let withholdNextAck = false;
+  let serverError;
+  const token = 'ptrel1.' + Buffer.alloc(32, 7).toString('base64url');
+  const nonce = id('8');
+  const signature = Buffer.alloc(64, 2).toString('base64url');
+  const reply = (response, body) => {
+    const bytes = Buffer.from(JSON.stringify(body));
+    response.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': bytes.length });
+    response.end(bytes);
+  };
+  const server = https.createServer({ key, cert, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3' }, async (request, response) => {
+    try {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const input = JSON.parse(Buffer.concat(chunks).toString());
+      observed.push(input);
+      if (input.op === 'begin') {
+        principal.set(request.socket, { profileId: input.profileId, deviceId: input.deviceId });
+        reply(response, { challenge: { relayId, generationId, profileId: input.profileId,
+          deviceId: input.deviceId, rosterHead: input.rosterHead, scopes: input.scopes,
+          runtimeId: '1'.repeat(32), nonce, issuedMs: Date.now(), expiresMs: Date.now() + 5000 } });
+      } else if (input.op === 'finish') {
+        assert.deepEqual(input, { op: 'finish', nonce, signature });
+        reply(response, { credential: token });
+      } else {
+        assert.equal(request.headers.authorization, 'Bearer ' + token);
+        const owner = principal.get(request.socket);
+        assert.ok(owner);
+        if (input.op === 'submit') {
+          const index = [input.recipientId, input.recipientDeviceId, owner.profileId,
+            owner.deviceId, input.envelopeId].join('.');
+          const previous = queue.get(index);
+          if (previous) assert.deepEqual(previous, { ciphertext: input.ciphertext, expiresAtMs: input.expiresAtMs });
+          else queue.set(index, { ciphertext: input.ciphertext, expiresAtMs: input.expiresAtMs });
+          reply(response, { sequence: String(++sequence) });
+        } else {
+          const index = [owner.profileId, owner.deviceId, input.senderId,
+            input.senderDeviceId, input.envelopeId].join('.');
+          const saved = queue.get(index);
+          assert.ok(saved);
+          if (input.op === 'fetch') reply(response, saved);
+          else {
+            assert.equal(input.op, 'acknowledge');
+            assert.equal(input.digest, createHash('sha256').update(Buffer.from(saved.ciphertext, 'base64')).digest('hex'));
+            if (!withholdNextAck) queue.delete(index);
+            else withholdNextAck = false;
+            reply(response, { ok: true });
+          }
+        }
+      }
+    } catch (error) { serverError = error; response.destroy(); }
+  });
+  server.on('secureConnection', socket => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const origin = 'https://127.0.0.1:' + server.address().port;
+  const route = { origin, relayId, generationId, tlsFingerprint: fingerprint };
+  const mailboxes = new Map();
+  for (const party of parties) {
+    const expected = { fingerprint, relayId, generationId, profileId: party.identity.profileId,
+      deviceId: party.identity.deviceId, rosterHead: id('7'), scopes: 12 };
+    const mailbox = await relayMailbox.openRelayMailbox({ origin, expected,
+      signChallenge: async () => ({ nonce, signature }),
+      openTLS: async (_origin, _pin, { signal }) => {
+        const socket = tls.connect({ host: '127.0.0.1', port: server.address().port,
+          rejectUnauthorized: false, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', signal });
+        await once(socket, 'secureConnect');
+        return { socket, origin };
+      } });
+    mailboxes.set(party.identity.profileId, mailbox);
+  }
+  t.after(async () => {
+    for (const mailbox of mailboxes.values()) mailbox.close();
+    for (const socket of sockets) socket.destroy();
+    await new Promise(resolve => server.close(resolve));
+    assert.equal(serverError, undefined);
+  });
+  return { route, observed, queue, mailboxes,
+    withholdAck() { withholdNextAck = true; },
+    replaceQueued(reference, receiver, replacement) {
+      queue.set([receiver.identity.profileId, receiver.identity.deviceId,
+        reference.senderProfileId, reference.senderDeviceId, reference.envelopeId].join('.'), replacement);
+    },
+    queued(reference, receiver) { return queue.get([receiver.identity.profileId, receiver.identity.deviceId,
+      reference.senderProfileId, reference.senderDeviceId, reference.envelopeId].join('.')); } };
 }
 
 test('DM04 control transcript rejects foreign conversation, device, Relay and changed setup before qualification', () => {
@@ -326,13 +456,41 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       bindOrdinary: tx => ordinary(local, peer)(tx), bindTyping: tx => bind(local, peer)(tx),
       pinnedIdentity: peer.publicKey, nowMs: Date.now(), controlExpiresAtMs: Date.now() + 60_000,
       requireCurrent: () => active });
+    const relay = await typingMailboxFixture(t, parties, relayId, generationId);
+    const transportInput = (local, peer) => ({ input: writerInput(local, peer),
+      mailbox: relay.mailboxes.get(local.identity.profileId), route: relay.route,
+      withCurrent: work => work(() => active), requireAuthority: () => active });
+    const receiveControl = (phase, local, peer, record, overrides = {}) => {
+      const sent = record.address ?? record.outgoingAddress;
+      const saved = relay.queued(sent, local);
+      assert.ok(saved, 'control entered the pinned HTTPS queue');
+      return typingTransport.receiveTypingControl({ ...transportInput(local, peer), phase,
+        reference: { senderId: sent.senderProfileId, senderDeviceId: sent.senderDeviceId,
+          envelopeId: sent.envelopeId }, expiresAtMs: saved.expiresAtMs,
+        pinnedIdentity: peer.publicKey, ...overrides });
+    };
     await assert.rejects(typingWriter.prepareOffer(writerInput(bob, alice),
       alice.identity, Date.now()), /authority/);
     const offerRecord = await typingWriter.prepareOffer(writerInput(bob, alice), bob.identity, Date.now());
     assert.deepEqual((await typingWriter.prepareOffer(writerInput(bob, alice),
       bob.identity, Date.now())).ciphertext, offerRecord.ciphertext);
-    const acceptedOffer = await typingWriter.acceptOffer(writerInput(alice, bob),
-      offerRecord.address, offerRecord.ciphertext, bob.publicKey, Date.now());
+    assert.equal((await typingTransport.submitPreparedTypingControl({ ...transportInput(bob, alice),
+      phase: 'offer' })).relaySubmitted, true);
+    await assert.rejects(typingTransport.submitPreparedTypingControl({ ...transportInput(bob, alice),
+      route: { ...relay.route, tlsFingerprint: id('f') }, phase: 'offer' }), /route/);
+    await assert.rejects(receiveControl('offer', alice, bob, offerRecord,
+      { expiresAtMs: offerRecord.offer.expiresAtMs - 1 }), /envelope changed/);
+    const savedOfferEnvelope = relay.queued(offerRecord.address, alice);
+    relay.replaceQueued(offerRecord.address, alice,
+      { ...savedOfferEnvelope, expiresAtMs: savedOfferEnvelope.expiresAtMs - 1 });
+    await assert.rejects(receiveControl('offer', alice, bob, offerRecord), /envelope expiry changed/);
+    relay.replaceQueued(offerRecord.address, alice, savedOfferEnvelope);
+    await assert.rejects(receiveControl('offer', alice, bob, offerRecord,
+      { pinnedIdentity: alice.publicKey }), /identity|bundle|signature|Expired|public key/);
+    relay.withholdAck();
+    const acceptedOffer = (await receiveControl('offer', alice, bob, offerRecord)).outcome;
+    assert.equal((await receiveControl('offer', alice, bob, offerRecord)).outcome.packetDigest,
+      acceptedOffer.packetDigest, 'a repeated fetched offer uses the protected receipt state');
     await assert.rejects(typingWriter.acceptOffer({ ...writerInput(alice, bob),
       controlExpiresAtMs: offerRecord.offer.expiresAtMs - 1 },
     offerRecord.address, offerRecord.ciphertext, bob.publicKey, Date.now()), /exceeds route/);
@@ -344,6 +502,8 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     assert.throws(() => control.buildVerifiedTypingBundle(api, acceptedOffer.offer, bob.publicKey,
       acceptedOffer.offer.expiresAtMs), /Expired/);
     const setupRecord = await typingWriter.prepareSetup(writerInput(alice, bob));
+    assert.equal((await typingTransport.submitPreparedTypingControl({ ...transportInput(alice, bob),
+      phase: 'setup' })).relaySubmitted, true);
     await assert.rejects(typingWriter.prepared({ ...writerInput(alice, bob),
       controlExpiresAtMs: offerRecord.offer.expiresAtMs - 1 }, 'setup'), /offer/);
     await assert.rejects(typingWriter.prepared({ ...writerInput(alice, bob),
@@ -353,11 +513,14 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     assert.deepEqual((await typingWriter.prepareSetup(writerInput(alice, bob))).ciphertext,
       setupRecord.ciphertext, 'lost setup response reuses the saved ciphertext');
     active = false;
+    const submittedBeforeRevoke = relay.observed.filter(item => item.op === 'submit').length;
+    await assert.rejects(typingTransport.submitPreparedTypingControl({ ...transportInput(alice, bob),
+      phase: 'setup' }), /authority/);
+    assert.equal(relay.observed.filter(item => item.op === 'submit').length, submittedBeforeRevoke);
     await assert.rejects(typingWriter.acceptSetup(writerInput(bob, alice),
       setupRecord.outgoingAddress, setupRecord.ciphertext), /authority/);
     active = true;
-    const responseRecord = await typingWriter.acceptSetup(writerInput(bob, alice),
-      setupRecord.outgoingAddress, setupRecord.ciphertext);
+    const responseRecord = (await receiveControl('setup', bob, alice, setupRecord)).outcome;
     assert.deepEqual((await typingWriter.acceptSetup(writerInput(bob, alice),
       setupRecord.outgoingAddress, setupRecord.ciphertext)).ciphertext,
     responseRecord.ciphertext, 'lost response reuses the saved ciphertext');
@@ -368,13 +531,20 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       { ...setupRecord.outgoingAddress, envelopeId: id('0') }, setupRecord.ciphertext), /Conflicting/);
     const delayedOrdinaryBackward = await bob.store.transaction(tx => ordinary(bob, alice)(tx)
       .encryptMessage(backward, Buffer.from('delayed ordinary backward'), { requireWhisper: true }));
-    const confirmRecord = await typingWriter.acceptResponse(writerInput(alice, bob),
-      responseRecord.outgoingAddress, responseRecord.ciphertext);
+    assert.equal((await typingTransport.submitPreparedTypingControl({ ...transportInput(bob, alice),
+      phase: 'response' })).relaySubmitted, true);
+    const responseSaved = relay.queued(responseRecord.outgoingAddress, alice);
+    relay.replaceQueued(responseRecord.outgoingAddress, alice,
+      { ...responseSaved, ciphertext: Buffer.of(2, 0).toString('base64') });
+    await assert.rejects(receiveControl('response', alice, bob, responseRecord));
+    relay.replaceQueued(responseRecord.outgoingAddress, alice, responseSaved);
+    const confirmRecord = (await receiveControl('response', alice, bob, responseRecord)).outcome;
     assert.deepEqual((await typingWriter.acceptResponse(writerInput(alice, bob),
       responseRecord.outgoingAddress, responseRecord.ciphertext)).ciphertext,
     confirmRecord.ciphertext, 'lost confirmation reuses the saved ciphertext');
-    const confirmed = await typingWriter.acceptConfirmation(writerInput(bob, alice),
-      confirmRecord.outgoingAddress, confirmRecord.ciphertext);
+    assert.equal((await typingTransport.submitPreparedTypingControl({ ...transportInput(alice, bob),
+      phase: 'confirm' })).relaySubmitted, true);
+    const confirmed = (await receiveControl('confirm', bob, alice, confirmRecord)).outcome;
     assert.equal((await typingWriter.acceptConfirmation(writerInput(bob, alice),
       confirmRecord.outgoingAddress, confirmRecord.ciphertext)).duplicate, true);
     qualificationDigest = confirmed.digest;
@@ -396,6 +566,10 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     assert.deepEqual((await typingWriter.prepareOffer(writerInput(bob, alice),
       bob.identity, Date.now())).ciphertext, offerRecord.ciphertext,
     'restart preserves exact prekey offer ciphertext');
+    assert.equal((await typingTransport.submitPreparedTypingControl({ ...transportInput(bob, alice),
+      phase: 'offer' })).relaySubmitted, true);
+    assert.equal(relay.queued(offerRecord.address, alice)?.ciphertext,
+      offerRecord.ciphertext.toString('base64'), 'postrestart network retry uses the exact encrypted offer');
     assert.equal((await typingWriter.acceptOffer(writerInput(alice, bob),
       offerRecord.address, offerRecord.ciphertext, bob.publicKey, Date.now())).offer.signalPublicKey,
     offerRecord.offer.signalPublicKey);

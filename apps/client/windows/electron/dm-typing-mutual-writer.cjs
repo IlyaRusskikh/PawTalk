@@ -268,7 +268,7 @@ async function prepareOffer(input, local, nowMs) {
   }, () => current(requireCurrent));
 }
 
-async function acceptOffer(input, incomingAddress, incomingCiphertext, pinnedIdentity, nowMs) {
+async function acceptOffer(input, incomingAddress, incomingCiphertext, pinnedIdentity, nowMs, envelopeExpiresAtMs) {
   const { storage, scope, bindOrdinary, requireCurrent, types } = ensure(input, 'offer-inbox');
   if (!Number.isSafeInteger(nowMs) || nowMs <= 0 ||
       !Number.isSafeInteger(input.controlExpiresAtMs) || input.controlExpiresAtMs <= nowMs) {
@@ -281,6 +281,9 @@ async function acceptOffer(input, incomingAddress, incomingCiphertext, pinnedIde
     current(requireCurrent);
     const prior = await readOffer(tx, scope, 'offer-inbox');
     if (prior) {
+      if (envelopeExpiresAtMs !== undefined && prior.offer.expiresAtMs !== envelopeExpiresAtMs) {
+        throw new Error('Typing offer envelope expiry changed');
+      }
       if (prior.packetDigest !== incoming || !sameAddress(prior.address, incomingAddress)) {
         throw new Error('Conflicting typing offer retry');
       }
@@ -294,10 +297,24 @@ async function acceptOffer(input, incomingAddress, incomingCiphertext, pinnedIde
     let offer;
     try { offer = control.decodeOffer(scope, plaintext); }
     finally { plaintext.fill(0); }
+    if (envelopeExpiresAtMs !== undefined && offer.expiresAtMs !== envelopeExpiresAtMs) {
+      throw new Error('Typing offer envelope expiry changed');
+    }
     if (offer.expiresAtMs > input.controlExpiresAtMs) throw new Error('Typing offer exceeds route');
     const bundle = control.buildVerifiedTypingBundle(input.api, offer, pinnedIdentity, nowMs);
     current(requireCurrent);
     return { ...await writeOffer(tx, scope, 'offer-inbox', incomingAddress, incomingCiphertext, offer), bundle };
+  }, () => current(requireCurrent));
+}
+
+async function preparedOffer(input, role) {
+  if (!['offer-outbox', 'offer-inbox'].includes(role)) throw new Error('Invalid typing offer role');
+  const { storage, scope, bindOrdinary, requireCurrent } = ensure(input, role);
+  current(requireCurrent);
+  return storage.transaction(async tx => {
+    const saved = await requireLiveOffer(tx, scope, role, input.nowMs, input.controlExpiresAtMs);
+    if (!await bindOrdinary(tx).hasCurrentSession()) throw new Error('Typing control session retired');
+    return saved;
   }, () => current(requireCurrent));
 }
 
@@ -480,5 +497,5 @@ async function acceptConfirmation(input, incomingAddress, incomingCiphertext) {
   }, () => current(requireCurrent));
 }
 
-module.exports = { prepareOffer, acceptOffer, prepareSetup, acceptSetup, acceptResponse,
+module.exports = { prepareOffer, acceptOffer, preparedOffer, prepareSetup, acceptSetup, acceptResponse,
   acceptConfirmation, prepared };
