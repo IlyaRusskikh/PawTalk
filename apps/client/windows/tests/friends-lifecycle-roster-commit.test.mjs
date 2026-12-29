@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import commit from '../electron/friends-lifecycle-roster-commit.cjs';
+import ownArchive from '../electron/friends-lifecycle-own-roster-archive.cjs';
 
 const scope = { profileId: 'a'.repeat(64), proofs: [{ version: 2 }, { version: 2 }], nowMs: 200 };
 
@@ -40,4 +41,20 @@ test('failed archive cannot advance checkpoint; missing archive preserves ordina
   assert.equal(await commit.confirmRosterArchive({ lifecycleArchive: {
     confirm: async () => { throw new Error('confirm lost after persist'); },
   }, profileId: scope.profileId, rosterHead: 'b'.repeat(64), requireCurrent: () => true }), false);
+});
+
+test('own-roster archive enumerates protected peers under the exact local profile', async () => {
+  const reads = [];
+  const storage = { transaction: async work => work({
+    listFriendsPairPeers: async (owner, after, limit) => {
+      reads.push({ owner, after, limit });
+      return [];
+    },
+  }) };
+  const provider = ownArchive.createLocalLifecycleRosterArchive({ storage, localProfileId: scope.profileId });
+  assert.equal(await provider.archive({ ...scope, requireCurrent: () => true }), 'archived');
+  assert.equal(await provider.confirm({ profileId: scope.profileId,
+    currentRosterHead: 'b'.repeat(64), requireCurrent: () => true }), true);
+  assert.deepEqual(reads, [0, 1].map(() => ({ owner: scope.profileId, after: '', limit: 64 })));
+  assert.equal(await provider.archive({ ...scope, profileId: 'c'.repeat(64), requireCurrent: () => true }), null);
 });
