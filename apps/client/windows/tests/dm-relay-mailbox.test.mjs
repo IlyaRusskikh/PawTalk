@@ -364,6 +364,9 @@ test('pinned temporary LAN enrollment preserves exact joined scope through both 
     grantId: receipt.grantId, expiresAtMs: receipt.expiresAtMs });
   const grantScope = { origin, relayId: temporaryRoom.relayId, generationId: temporaryRoom.generationId, fingerprint: tlsFingerprint,
     profileId, deviceId: friends.deviceId, grantId: receipt.grantId };
+  assert.deepEqual(await storage.transaction(tx => admissions.readCurrentFromTransaction(tx, { requireCurrent, signal })),
+    { result: { ...grantScope, expiresAtMs: receipt.expiresAtMs }, revision: 2 },
+    'post-accept preparation reads only the exact current protected room admission');
   const lease = await admissions.acquire({ scope: grantScope, requireCurrent, signal });
   assert.equal(lease.admission.revision, 2);
   assert.equal(await lease.withCurrentGrant({ ...grantScope, fingerprint: hexId('e') }, () => assert.fail('foreign pin')), null);
@@ -372,6 +375,8 @@ test('pinned temporary LAN enrollment preserves exact joined scope through both 
   assert.equal(guard(), false);
   const clone = createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId: friends.deviceId, community,
     route: { ...temporaryRoom }, clock, withCurrentCommunity: withSend });
+  assert.equal(await storage.transaction(tx => clone.readCurrentFromTransaction(tx, { requireCurrent, signal })), null,
+    'an unbranded room copy cannot authorize a post-accept transport choice');
   assert.equal(await clone.acquire({ scope: grantScope, requireCurrent, signal }), null);
   assert.equal(await clone.save({ expectedRevision: 2, requireCurrent, signal,
     result: { ...grantScope, expiresAtMs: receipt.expiresAtMs + 1 } }), null);

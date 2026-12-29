@@ -1927,6 +1927,12 @@ async function qualifyTemporaryOwnFriendship({ room, branded, roomTLS, api, reci
         assert.equal(active.active, true, 'the exact two votes must authorize both directed routes');
         assert.ok(active.sendRevision > 0 && active.receiveRevision > 0 && active.expiresAtMs > clock());
       }
+      await first.mailbox.invalidateDirectConsent({ digest: ready.digest,
+        requestId: randomBytes(32).toString('hex') }, first.guard);
+      for (const actor of sessions) {
+        assert.equal((await actor.mailbox.lookupDirectConsent({ digest: ready.digest }, actor.guard)).active, false,
+          'the exact route must close for both devices after an explicit revoke');
+      }
     } finally {
       for (const { mailbox, lease } of sessions.reverse()) { mailbox.close(); lease.release(); }
     }

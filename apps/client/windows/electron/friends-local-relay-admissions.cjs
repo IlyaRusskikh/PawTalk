@@ -121,6 +121,22 @@ function createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId, co
   }
 
   return Object.freeze({
+    // A caller already holding a protected writer may check this exact room
+    // without opening another transaction. It still needs the live Community
+    // authority, current local policy and the original capability object.
+    async readCurrentFromTransaction(tx, { requireCurrent, signal } = {}) {
+      if (typeof tx?.getState !== 'function' || typeof requireCurrent !== 'function') return null;
+      const policy = captureFriendsRelayPolicy(profileId);
+      const live = () => !signal?.aborted && policy.current() && requireCurrent() === true && liveRoute();
+      if (!live()) return null;
+      return withCurrentCommunity(async () => {
+        const now = clock();
+        const record = await readRecord(tx);
+        if (!live() || await friendsRelayDeniedFromTransaction(tx, profileId, relayId)) return null;
+        const result = resultFor(record, now);
+        return result && live() ? Object.freeze({ result, revision: record.revision }) : null;
+      });
+    },
     // This local comparison prevents a persisted return route from probing a
     // replacement endpoint. A live capability is still required for use.
     async matchesAuthority({ endpointId, authorityId }) {
