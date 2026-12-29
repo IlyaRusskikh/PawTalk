@@ -83,7 +83,7 @@ jobs:
       - run: node --test tests/infrastructure/documentation.test.mjs
       - run: node tooling/ci/check-agents.mjs
       - run: node tooling/ci/check-website.mjs
-      - run: node --test tests/infrastructure/agent-infrastructure.test.mjs tests/release/release-catalog.test.mjs tests/infrastructure/ci-scope.test.mjs tests/release/release-routing.test.mjs tests/release/release-metadata.test.mjs tests/release/release-candidate.test.mjs tests/release/candidate-origin.test.mjs tests/release/release-notes.test.mjs tests/release/relay-qualification.test.mjs tests/release/relay-image-probe.test.mjs
+      - run: node --test tests/infrastructure/agent-infrastructure.test.mjs tests/release/release-catalog.test.mjs tests/infrastructure/ci-scope.test.mjs tests/infrastructure/friends-native-preflight-graph.test.mjs tests/release/release-routing.test.mjs tests/release/release-metadata.test.mjs tests/release/release-candidate.test.mjs tests/release/candidate-origin.test.mjs tests/release/release-notes.test.mjs tests/release/relay-qualification.test.mjs tests/release/relay-image-probe.test.mjs
       - name: Verify prepared OCI digest through isolated local registry
         run: node tooling/ci/release-image-smoke.mjs
       - name: Lint all GitHub Actions workflows
@@ -457,7 +457,7 @@ jobs:
           node apps/client/windows/scripts/friends-dpapi-msvc-smoke.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Qualify pinned Friends SQLCipher and OpenSSL with MSVC
-        if: (github.event_name == 'workflow_dispatch' && inputs.component == 'client') || (inputs.candidate && inputs.friends_native_candidate && matrix.runner == 'windows-2025')
+        if: (github.event_name == 'workflow_dispatch' && inputs.component == 'client' && !inputs.candidate) || (github.event_name == 'workflow_dispatch' && inputs.candidate && inputs.component == 'client' && inputs.friends_native_candidate && matrix.runner == 'windows-2025')
         shell: cmd
         timeout-minutes: 90
         run: |
@@ -467,7 +467,7 @@ jobs:
           if errorlevel 1 exit /b 1
           pwsh -NoProfile -File apps/client/windows/native/dm-storage/tests/qualify-msvc.ps1 -WorkRoot "%RUNNER_TEMP%\pawtalk-friends-native"
       - name: Install tools for optional Signal link inventory
-        if: (github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (inputs.candidate && inputs.friends_native_candidate && matrix.runner == 'windows-2025')
+        if: (github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (github.event_name == 'workflow_dispatch' && inputs.candidate && inputs.component == 'client' && inputs.friends_native_candidate && matrix.runner == 'windows-2025')
         shell: pwsh
         run: |
           rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
@@ -475,7 +475,7 @@ jobs:
           choco install nasm protoc --yes --no-progress
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Capture optional Signal Windows link evidence
-        if: (github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (inputs.candidate && inputs.friends_native_candidate && matrix.runner == 'windows-2025')
+        if: (github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (github.event_name == 'workflow_dispatch' && inputs.candidate && inputs.component == 'client' && inputs.friends_native_candidate && matrix.runner == 'windows-2025')
         shell: cmd
         timeout-minutes: 100
         run: |
@@ -485,7 +485,7 @@ jobs:
           if errorlevel 1 exit /b 1
           pwsh -NoProfile -File apps/client/windows/native/dm-storage/tests/inspect-signal-link-msvc.ps1 -EvidenceDir "%RUNNER_TEMP%\signal-link-evidence"
       - name: Preserve optional Signal link evidence, including failed builds
-        if: always() && ((github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (inputs.candidate && inputs.friends_native_candidate && matrix.runner == 'windows-2025'))
+        if: always() && ((github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (github.event_name == 'workflow_dispatch' && inputs.candidate && inputs.component == 'client' && inputs.friends_native_candidate && matrix.runner == 'windows-2025'))
         uses: actions/upload-artifact@v7
         with:
           name: friends-signal-link-evidence
@@ -620,7 +620,7 @@ jobs:
           node apps/client/windows/scripts/qualify-friends-stock-installer.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Qualify source-built Signal in unpublished installed Friends QA
-        if: github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022'
+        if: (github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (github.event_name == 'workflow_dispatch' && inputs.candidate && inputs.component == 'client' && inputs.friends_native_candidate && matrix.runner == 'windows-2025')
         timeout-minutes: 45
         env:
           PAWTALK_SIGNAL_SOURCE_INSTALLED_QA: '1'
@@ -628,7 +628,7 @@ jobs:
           ELECTRON_BUILDER_BINARIES_MIRROR: https://npmmirror.com/mirrors/electron-builder-binaries/
         run: pwsh -NoProfile -File apps/client/windows/native/dm-storage/tests/qualify-signal-source-installed.ps1 -EvidenceDir "${{ runner.temp }}\signal-link-evidence"
       - name: Preserve source-built Signal installed QA evidence
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022'
+        if: always() && ((github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (github.event_name == 'workflow_dispatch' && inputs.candidate && inputs.component == 'client' && inputs.friends_native_candidate && matrix.runner == 'windows-2025'))
         uses: actions/upload-artifact@v7
         with:
           name: friends-signal-source-installed-evidence
@@ -636,7 +636,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
       - name: Restore npm Signal prebuild after source-installed QA
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022'
+        if: always() && ((github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (github.event_name == 'workflow_dispatch' && inputs.candidate && inputs.component == 'client' && inputs.friends_native_candidate && matrix.runner == 'windows-2025'))
         shell: pwsh
         run: |
           $published = 'node_modules/@signalapp/libsignal-client-win32/prebuilds/win32-x64/@signalapp+libsignal-client.node'
@@ -654,7 +654,7 @@ jobs:
             throw 'Published npm Signal prebuild was not restored'
           }
       - name: Qualify isolated installed Friends QA Client with MSVC modules
-        if: github.event_name == 'workflow_dispatch' && inputs.component == 'client'
+        if: github.event_name == 'workflow_dispatch' && inputs.component == 'client' && !inputs.candidate
         timeout-minutes: 35
         env:
           ELECTRON_BUILDER_CACHE: ${{ runner.temp }}\electron-builder-cache
@@ -663,7 +663,7 @@ jobs:
           PAWTALK_EAR17_INTERACTIVE: '0'
         run: node apps/client/windows/scripts/friends-installed-msvc-qa.mjs
       - name: Qualify source-built Friends natives in the ordinary installer
-        if: (github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (inputs.candidate && inputs.friends_native_candidate && matrix.runner == 'windows-2025')
+        if: (github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (github.event_name == 'workflow_dispatch' && inputs.candidate && inputs.component == 'client' && inputs.friends_native_candidate && matrix.runner == 'windows-2025')
         timeout-minutes: 45
         env:
           PAWTALK_FRIENDS_PRODUCTION_STAGE: prepared-source-native
@@ -683,7 +683,7 @@ jobs:
           node apps/client/windows/scripts/qualify-friends-stock-installer.mjs | Tee-Object -FilePath "${{ runner.temp }}\signal-link-evidence\ordinary-relay-result.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Qualify exact source-built Friends natives with active installed QA profile
-        if: github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022'
+        if: (github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (github.event_name == 'workflow_dispatch' && inputs.candidate && inputs.component == 'client' && inputs.friends_native_candidate && matrix.runner == 'windows-2025')
         timeout-minutes: 35
         env:
           PAWTALK_FRIENDS_PRODUCTION_STAGE: prepared-source-native
@@ -697,7 +697,7 @@ jobs:
           node apps/client/windows/scripts/qualify-friends-stock-installer.mjs | Tee-Object -FilePath "${{ runner.temp }}\signal-link-evidence\source-active-result.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Preserve source-built ordinary installer composition evidence
-        if: always() && ((github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (inputs.candidate && inputs.friends_native_candidate && matrix.runner == 'windows-2025'))
+        if: always() && ((github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (github.event_name == 'workflow_dispatch' && inputs.candidate && inputs.component == 'client' && inputs.friends_native_candidate && matrix.runner == 'windows-2025'))
         uses: actions/upload-artifact@v7
         with:
           name: friends-ordinary-native-composition-evidence
@@ -713,7 +713,7 @@ jobs:
         if: steps.scope.outputs.client == 'true'
         shell: pwsh
         env:
-          PAWTALK_FRIENDS_NATIVE_RECEIPT: ${{ ((inputs.candidate && inputs.friends_native_candidate && matrix.runner == 'windows-2025') || (github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022')) && '1' || '0' }}
+          PAWTALK_FRIENDS_NATIVE_RECEIPT: ${{ ((github.event_name == 'workflow_dispatch' && inputs.candidate && inputs.component == 'client' && inputs.friends_native_candidate && matrix.runner == 'windows-2025') || (github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022')) && '1' || '0' }}
         run: |
           $version = (Get-Content apps/client/windows/package.json -Raw | ConvertFrom-Json).version
           $installer = "release/PawTalk Setup $version.exe"

@@ -107,7 +107,7 @@ test('EAR-17 installed quick-reply QA is an explicit noninteractive manual Clien
   assert.equal(check.on.workflow_call.inputs.ear17_qa, undefined);
   const step = clientWindows.steps.find(step => step.name === 'Qualify isolated installed Friends QA Client with MSVC modules');
   assert.ok(step);
-  assert.equal(step.if, "github.event_name == 'workflow_dispatch' && inputs.component == 'client'");
+  assert.equal(step.if, "github.event_name == 'workflow_dispatch' && inputs.component == 'client' && !inputs.candidate");
   assert.equal(step.env.PAWTALK_EAR17_INSTALLED_QA, "${{ inputs.ear17_qa && '1' || '0' }}");
   assert.equal(step.env.PAWTALK_EAR17_INTERACTIVE, '0');
 });
@@ -135,7 +135,7 @@ test('Signal link experiment is an isolated manual Client step in the registered
   assert.equal(check.on.workflow_call.inputs.friends_signal_link_qa, undefined);
   assert.equal(check.jobs['friends-signal-link-inventory'], undefined);
   const guard = "github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022'";
-  const nativeCandidate = "inputs.candidate && inputs.friends_native_candidate && matrix.runner == 'windows-2025'";
+  const nativeCandidate = "github.event_name == 'workflow_dispatch' && inputs.candidate && inputs.component == 'client' && inputs.friends_native_candidate && matrix.runner == 'windows-2025'";
   const combined = `(${guard}) || (${nativeCandidate})`;
   assert.equal(check.on.workflow_call.inputs.friends_native_candidate.default, false);
   assert.equal(release.on.workflow_dispatch.inputs.friends_native_candidate.default, false);
@@ -152,15 +152,15 @@ test('Signal link experiment is an isolated manual Client step in the registered
   assert.ok(sourceIndex > steps.findIndex(step => step.name === 'Verify packaged Client, shared core and receipt'));
   assert.ok(sourceIndex > steps.findIndex(step => step.name === 'Capture optional Signal Windows link evidence'));
   assert.ok(sourceIndex < steps.findIndex(step => step.name === 'Qualify isolated installed Friends QA Client with MSVC modules'));
-  assert.equal(steps[sourceIndex].if, guard);
+  assert.equal(steps[sourceIndex].if, combined);
   assert.equal(steps[sourceIndex].env.PAWTALK_SIGNAL_SOURCE_INSTALLED_QA, '1');
   assert.match(steps[sourceIndex].run, /qualify-signal-source-installed\.ps1/u);
   const evidence = steps.find(step => step.name === 'Preserve source-built Signal installed QA evidence');
-  assert.equal(evidence.if, `always() && ${guard}`);
+  assert.equal(evidence.if, `always() && (${combined})`);
   assert.equal(evidence.with.name, 'friends-signal-source-installed-evidence');
   assert.match(evidence.with.path, /signal-link-evidence\\source-\*/u);
   const restore = steps.find(step => step.name === 'Restore npm Signal prebuild after source-installed QA');
-  assert.equal(restore.if, `always() && ${guard}`);
+  assert.equal(restore.if, `always() && (${combined})`);
   assert.ok(steps.indexOf(restore) > sourceIndex);
   assert.ok(steps.indexOf(restore) < steps.findIndex(step =>
     step.name === 'Qualify isolated installed Friends QA Client with MSVC modules'));

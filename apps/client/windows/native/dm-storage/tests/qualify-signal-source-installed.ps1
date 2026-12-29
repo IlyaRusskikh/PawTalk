@@ -3,14 +3,15 @@ param([Parameter(Mandatory = $true)][string]$EvidenceDir)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-# Unpublished hosted QA only. The ordinary installer has already been built
-# before this script temporarily replaces the npm prebuild on this runner.
+# Hosted Client QA only, including an exact-main Preflight candidate. The
+# ordinary installer is built before this script temporarily replaces the npm
+# prebuild on the same runner. The caller must be a workflow_dispatch run.
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:CI -ne 'true' -or
     $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or
     $env:PAWTALK_SIGNAL_SOURCE_INSTALLED_QA -ne '1' -or
     -not $env:GITHUB_RUN_ID -or -not $env:GITHUB_RUN_ATTEMPT -or
     -not [IO.Path]::IsPathFullyQualified($EvidenceDir)) {
-  throw 'Signal source-installed QA requires the hosted manual Client job'
+  throw 'Signal source-installed QA requires a hosted Client workflow_dispatch job'
 }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../../../../../..')).Path
 $evidence = [IO.Path]::GetFullPath($EvidenceDir)
