@@ -75,7 +75,8 @@ func TestRelayPreacceptV4AuthorityPlansAndCommitsExactSuccessor(t *testing.T) {
 	expectRelayAuthorityCurrent(t, fixture, v4, planned, nil)
 	binding := relayHostBinding{Project: "pawtalk-000000000001", RelayID: fixture.scope.RelayID,
 		Generation: fixture.scope.GenerationID, RuntimeID: strings.Repeat("d", 32)}
-	if selected := startupRelayAuthority(fixture.store, binding); selected.protocol != 4 {
+	selected, err := selectStartupRelayAuthority(t.Context(), fixture.store, binding)
+	if err != nil || selected.protocol != 4 {
 		t.Fatalf("startup selected protocol %d for the committed v4 ledger", selected.protocol)
 	}
 	mutation := func(ctx context.Context, tx *sql.Tx) error {
@@ -98,5 +99,36 @@ func TestRelayPreacceptV4AuthorityPlansAndCommitsExactSuccessor(t *testing.T) {
 	expectRelayAuthorityCurrent(t, fixture, v4, next, nil)
 	if err := v4.commitPrepared(t.Context(), planned, next, mutation); !errors.Is(err, errRelayServerAuthorityMismatch) {
 		t.Fatalf("v4 successor committed twice: %v", err)
+	}
+}
+
+func TestRelayPreacceptStoppedCommitIsAtomicAndIdempotent(t *testing.T) {
+	fixture := newRelayRosterTestFixture(t)
+	v3 := relayAuthorityDatabase{db: fixture.store.db, scope: fixture.scope, maxRows: 128}
+	prior := testRelayAuthorityGenesis(t, fixture, v3)
+	tx := fixture.tx(t)
+	prepared, err := v3.planRelayPreacceptMigration(t.Context(), tx, prior, strings.Repeat("d", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.Rollback()
+	wrong := prepared
+	wrong.Digest = strings.Repeat("f", 64)
+	if err := v3.commitPreparedRelayPreacceptMigration(t.Context(), prior, wrong); !errors.Is(err, errRelayServerAuthorityMismatch) {
+		t.Fatalf("unprepared digest committed: %v", err)
+	}
+	expectRelayAuthorityCurrent(t, fixture, v3, prior, nil)
+	if err := v3.commitPreparedRelayPreacceptMigration(t.Context(), prior, prepared); err != nil {
+		t.Fatal(err)
+	}
+	if err := v3.commitPreparedRelayPreacceptMigration(t.Context(), prior, prepared); err != nil {
+		t.Fatalf("lost-response retry of exact stopped commit: %v", err)
+	}
+	v4 := v3
+	v4.protocol = 4
+	expectRelayAuthorityCurrent(t, fixture, v4, prepared, nil)
+	expectRelayAuthorityCurrent(t, fixture, v3, relayHostAuthorityHead{}, errRelayServerAuthorityMismatch)
+	if err := v3.commitPreparedRelayPreacceptMigration(t.Context(), prior, wrong); !errors.Is(err, errRelayServerAuthorityMismatch) {
+		t.Fatalf("different successor reused completed migration: %v", err)
 	}
 }

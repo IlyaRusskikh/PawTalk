@@ -367,8 +367,12 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 			stop()
 		}
 	}()
+	startupAuthority, err := selectStartupRelayAuthority(ctx, store, binding)
+	if err != nil {
+		return nil, nil, err
+	}
 	gate := &relayAuthorityGate{
-		authority: startupRelayAuthority(store, binding), runtime: sessions, project: binding.Project,
+		authority: startupAuthority, runtime: sessions, project: binding.Project,
 		secret: secret, clock: time.Now, observe: transport.observe, transition: transport.transition, pausedIngress: policy.pausedIngress,
 		intakeControl: policy.intakeControl, operatorAccess: policy.operatorAccess, invitePolicy: policy.invitePolicy,
 		operatorDenials: &relayOperatorDenialLimiter{},
@@ -699,7 +703,11 @@ func bootstrapInstalledRelayBrokerBudgets(ctx context.Context, store *membership
 		return errRelayHostObservationDenied
 	}
 	defer sessions.stop()
-	gate := &relayAuthorityGate{authority: startupRelayAuthority(store, binding), runtime: sessions,
+	startupAuthority, err := selectStartupRelayAuthority(ctx, store, binding)
+	if err != nil {
+		return err
+	}
+	gate := &relayAuthorityGate{authority: startupAuthority, runtime: sessions,
 		project: binding.Project, secret: secret, clock: time.Now,
 		observe: transport.observe, transition: transport.transition,
 		operatorDenials: &relayOperatorDenialLimiter{}}

@@ -54,14 +54,35 @@ func verifyRelayStartupAuthority(ctx context.Context, store *membershipStore, bi
 
 func startupRelayAuthority(store *membershipStore, binding relayHostBinding) relayAuthorityDatabase {
 	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
-	authority := relayAuthorityDatabase{db: store.db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
-	// This choice is only a local projection hint. The authenticated Host
-	// capability must still match the resulting exact head before Relay opens.
-	var schema int
-	if err := store.db.QueryRow(`SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&schema); err == nil && schema == 2 {
-		authority.protocol = 4
+	return relayAuthorityDatabase{db: store.db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
+}
+
+// Select only before taking a writer transaction. The common constructor is
+// also used inside transactions on a one-connection database and must not do
+// independent DB I/O. Host MAC/head verification still controls activation.
+func selectStartupRelayAuthority(ctx context.Context, store *membershipStore,
+	binding relayHostBinding) (relayAuthorityDatabase, error) {
+	authority := startupRelayAuthority(store, binding)
+	var present bool
+	if err := store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+		WHERE type='table' AND name='relay_policy_schema')`).Scan(&present); err != nil {
+		return relayAuthorityDatabase{}, err
 	}
-	return authority
+	if !present {
+		return authority, nil
+	}
+	var schema int
+	if err := store.db.QueryRowContext(ctx, `SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&schema); err != nil {
+		return relayAuthorityDatabase{}, err
+	}
+	switch schema {
+	case 1:
+	case 2:
+		authority.protocol = 4
+	default:
+		return relayAuthorityDatabase{}, errRelayServerAuthorityMismatch
+	}
+	return authority, nil
 }
 
 type relayDenyPolicyRuntimeTransport interface {

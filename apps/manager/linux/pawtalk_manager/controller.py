@@ -1711,6 +1711,10 @@ class Controller:
             return {'status': 'planned', 'generation': authority['generation'],
                     'predecessor': head, 'successor': successor}
 
+    def establish_relay_preaccept_migration(self, operation=None):
+        from .relay_preaccept_migration import establish
+        return establish(self, operation)
+
     def provision_relay_authority(self, relay_id, generation):
         """Record the initial head derived by the current verified Server, without activating it."""
         self.relay_recovery._require_admin()

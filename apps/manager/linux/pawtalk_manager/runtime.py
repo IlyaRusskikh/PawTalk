@@ -959,35 +959,63 @@ class Runtime:
         migration. A v4 artifact receipt is necessary, never sufficient.
         """
         from .relay_preaccept_plan import FRAME_LIMIT
-        from .release import (RELAY_PREACCEPT_PROTOCOL, RELAY_RECOVERY_ARTIFACTS,
-                              has_relay_preaccept_evidence)
+        from .release import RELAY_PREACCEPT_PROTOCOL, RELAY_RECOVERY_ARTIFACTS
 
         image, floor = self._relay_reset_image(state)
         binding, head = request.get('binding'), request.get('head')
         authority = floor['authority']
         protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image.split('@', 1)[1], 0)
+        pending = authority.get('pending')
         if (floor['minimumProtocol'] != 3 or protocol < RELAY_PREACCEPT_PROTOCOL
-                or has_relay_preaccept_evidence(self.directory)
                 or type(binding) is not dict or type(head) is not dict
                 or binding.get('project') != state['project'] or binding.get('relayId') != authority.get('relayId')
                 or binding.get('generation') != authority.get('generation')
-                or authority.get('committed') != head or authority.get('pending') is not None
+                or authority.get('committed') != head
+                or pending is not None and (type(pending) is not dict
+                                            or pending.get('operation') != request.get('operation'))
                 or authority.get('quarantined') is True or 'reset' in authority or 'genesisAvailable' in authority):
             raise ValueError('Relay pre-accept plan requires a clean v3 Host and exact v4 Server')
+        return self._run_relay_preaccept_worker(state, request, image, commit=False)
+
+    def run_relay_preaccept_commit_worker(self, state, request):
+        """Use the exact prepared Host head to advance one stopped Server DB."""
+        from .release import (RELAY_PREACCEPT_PROTOCOL, RELAY_RECOVERY_ARTIFACTS,
+                              has_relay_preaccept_evidence)
+
+        image, floor = self._relay_reset_image(state)
+        binding, head, successor = (request.get(key) for key in ('binding', 'head', 'successor'))
+        authority = floor['authority']
+        protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image.split('@', 1)[1], 0)
+        if (floor['minimumProtocol'] != 3 or protocol < RELAY_PREACCEPT_PROTOCOL
+                or not has_relay_preaccept_evidence(self.directory)
+                or type(binding) is not dict or type(head) is not dict or type(successor) is not dict
+                or binding.get('project') != state['project'] or binding.get('relayId') != authority.get('relayId')
+                or binding.get('generation') != authority.get('generation')
+                or authority.get('committed') != head or authority.get('pending') != successor
+                or authority.get('quarantined') is True or 'reset' in authority or 'genesisAvailable' in authority):
+            raise ValueError('Relay pre-accept commit requires exact prepared Host authority')
+        return self._run_relay_preaccept_worker(state, request, image, commit=True)
+
+    def _run_relay_preaccept_worker(self, state, request, image, *, commit):
+        from .relay_preaccept_plan import FRAME_LIMIT
+
         with self.relay_reset_daemon():
             self.assert_no_reset_worker(state)
             self._require_relay_reset_volume_offline(state, None)
-            name = state['project'] + '-relay-preaccept-plan'
-            mount = 'type=volume,source=' + state['volume'] + ',target=/data,volume-nocopy,readonly'
+            mode = 'commit' if commit else 'plan'
+            name = state['project'] + '-relay-preaccept-' + mode
+            mount = 'type=volume,source=' + state['volume'] + ',target=/data,volume-nocopy'
+            if not commit:
+                mount += ',readonly'
             args = ['create', '--name', name, '-i', *self._relay_reset_container_options(),
                     '--label', 'io.pawtalk.project=' + state['project'], '--mount', mount,
-                    image, 'serve', 'relay-preaccept-plan-worker']
+                    image, 'serve', 'relay-preaccept-' + mode + '-worker']
             try:
                 container_id = _docker_run(*args, timeout=_RELAY_RESET_DOCKER_TIMEOUT).decode('ascii').strip()
             except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError):
-                raise RuntimeError('Unable to identify the Relay pre-accept plan worker') from None
+                raise RuntimeError('Unable to identify the Relay pre-accept worker') from None
             if not _relay_reset_hex(container_id):
-                raise RuntimeError('Unable to identify the Relay pre-accept plan worker')
+                raise RuntimeError('Unable to identify the Relay pre-accept worker')
             try:
                 self._require_relay_reset_volume_offline(state, None)
                 deadline = time.monotonic() + _RELAY_RESET_TIMEOUT
@@ -999,7 +1027,7 @@ class Runtime:
                     child.stdin.close()
                     response = pipe.read_frame()
                     if response is None or pipe.read_frame() is not None or child.wait(timeout=pipe.remaining()) != 0:
-                        raise ValueError('Relay pre-accept plan worker did not finish its exchange')
+                        raise ValueError('Relay pre-accept worker did not finish its exchange')
                     return response
                 finally:
                     try:
@@ -1010,7 +1038,7 @@ class Runtime:
                         child.stdin.close()
                         child.stdout.close()
             except Exception:
-                raise RuntimeError('Relay pre-accept plan worker exchange failed') from None
+                raise RuntimeError('Relay pre-accept worker exchange failed') from None
             finally:
                 self._remove_relay_reset_worker(container_id)
 

@@ -245,8 +245,7 @@ def read_relay_recovery_floor(directory):
     if floor is not None:
         _validate_floor(floor)
         preaccept = has_relay_preaccept_evidence(directory)
-        if (preaccept and floor['minimumProtocol'] < RELAY_PREACCEPT_PROTOCOL
-                or floor['minimumProtocol'] == RELAY_PREACCEPT_PROTOCOL and not preaccept):
+        if floor['minimumProtocol'] == RELAY_PREACCEPT_PROTOCOL and not preaccept:
             raise ValueError('Relay pre-accept Host migration is incomplete')
         marker = read_relay_provisioning_marker(directory)
         if (floor['schema'] == 2 and marker is None
@@ -285,7 +284,7 @@ def require_compatible_relay_server(directory, state, *, windows):
     require_relay_community_artifact(directory, floor, state, windows=windows)
     # A v4 artifact receipt alone cannot establish the new Host projection.
     # Keep launch closed until the stopped migration and runtime wire prove it.
-    if floor['minimumProtocol'] >= RELAY_PREACCEPT_PROTOCOL:
+    if floor['minimumProtocol'] >= RELAY_PREACCEPT_PROTOCOL or has_relay_preaccept_evidence(directory):
         raise ValueError('Relay pre-accept Host startup is not qualified')
     return True
 

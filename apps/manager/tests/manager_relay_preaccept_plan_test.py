@@ -40,6 +40,15 @@ class PreacceptPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'successor changed'):
             relay_preaccept_plan.verify_response(request, bad, secret)
 
+        commit = relay_preaccept_plan.make_commit_request(binding, prior, successor, secret, nonce='2' * 64)
+        receipt = {key: commit[key] for key in ('version', 'binding', 'head', 'operation', 'nonce', 'successor')}
+        receipt['mac'] = _relay_host_mac(secret, 'pawtalk-relay-preaccept-commit-response-v1',
+                                         relay_preaccept_plan._commit_fields(commit))
+        self.assertEqual(relay_preaccept_plan.verify_commit_response(commit, receipt, secret), successor)
+        tampered = dict(receipt, successor=dict(successor, digest='3' * 64))
+        with self.assertRaisesRegex(ValueError, 'receipt changed'):
+            relay_preaccept_plan.verify_commit_response(commit, tampered, secret)
+
 
 class PreacceptStoppedHostTests(unittest.TestCase):
     def setUp(self):
@@ -55,6 +64,7 @@ class PreacceptStoppedHostTests(unittest.TestCase):
                           'image': release.IMAGE + '@sha256:' + 'a' * 64,
                           'windows': {'sha256': 'b' * 64}}
         self.mutate = None
+        self.commit_mutate = None
         self.enterContext(patch.object(config, 'secure'))
         self.enterContext(patch.object(controller, 'admin', return_value=True))
         self.enterContext(patch.object(controller.sys, 'platform', 'linux'))
@@ -84,6 +94,19 @@ class PreacceptStoppedHostTests(unittest.TestCase):
                                                      relay_preaccept_plan._RESPONSE_DOMAIN, fields)
         if self.mutate:
             self.mutate(response)
+        return response
+
+    def run_relay_preaccept_commit_worker(self, state, request):
+        self.assertEqual(state, self.installed)
+        floor = release.read_relay_recovery_floor(self.directory)
+        self.assertEqual(floor['authority']['pending'], request['successor'])
+        self.assertTrue(release.has_relay_preaccept_evidence(self.directory))
+        response = {key: request[key] for key in ('version', 'binding', 'head', 'operation', 'nonce', 'successor')}
+        response['mac'] = controller._relay_host_mac(bytes.fromhex(request['key']),
+                                                     'pawtalk-relay-preaccept-commit-response-v1',
+                                                     relay_preaccept_plan._commit_fields(request))
+        if self.commit_mutate:
+            self.commit_mutate(response)
         return response
 
     def test_exact_v4_artifact_and_signed_plan_without_host_mutation(self):
@@ -149,6 +172,47 @@ class PreacceptStoppedHostTests(unittest.TestCase):
         completed = release.read_relay_recovery_floor(self.directory)
         self.assertEqual(completed['authority']['committed'], successor)
         self.assertIsNone(completed['authority']['pending'])
+
+    def test_stopped_migration_stages_host_and_remains_closed(self):
+        key = bytes.fromhex('01' + '00' * 31)
+        state = {'project': self.project, 'relayId': self.relay_id, 'generation': self.generation,
+                 'head': self.head, 'pending': None}
+        policy_digest = 'c' * 64
+        def current(generation, head):
+            self.assertEqual((generation, head), (self.generation, self.head))
+            self.assertIsNone(state['pending'])
+            return {'policyDigest': policy_digest}
+        def prepare(generation, prior, successor, digest, *, change=None):
+            self.assertEqual((generation, prior, digest, change),
+                             (self.generation, self.head, policy_digest, None))
+            expected = {'generation': generation, 'head': successor, 'policyDigest': digest, 'change': None}
+            self.assertIn(state['pending'], (None, expected))
+            state['pending'] = expected
+        def reconcile(generation, head):
+            self.assertEqual((generation, head), (self.generation, state['pending']['head']))
+            state.update(head=head, pending=None)
+        policy = SimpleNamespace(current=current, prepare=prepare, _read=lambda: state,
+                                 reconcile_committed=reconcile)
+        with (patch.object(relay_deny_policy_bootstrap, 'read_key', return_value=key),
+              patch.object(relay_deny_policy, 'RelayDenyPolicy', return_value=policy)):
+            self.commit_mutate = lambda response: response.update(mac='0' * 64)
+            with self.assertRaisesRegex(ValueError, 'proof changed'):
+                self.manager.establish_relay_preaccept_migration('a' * 64)
+            pending_floor = release.read_relay_recovery_floor(self.directory)
+            self.assertEqual(pending_floor['minimumProtocol'], 3)
+            self.assertEqual(pending_floor['authority']['pending'], state['pending']['head'])
+            with self.assertRaisesRegex(ValueError, 'startup is not qualified'):
+                release.require_compatible_relay_server(self.directory, self.installed, windows=False)
+            self.commit_mutate = None
+            result = self.manager.establish_relay_preaccept_migration('a' * 64)
+        self.assertEqual(result['status'], 'migrated-closed')
+        self.assertEqual(result['head'], state['head'])
+        floor = release.read_relay_recovery_floor(self.directory)
+        self.assertEqual(floor['minimumProtocol'], 4)
+        self.assertEqual(floor['authority']['committed'], state['head'])
+        self.assertIsNone(floor['authority']['pending'])
+        with self.assertRaisesRegex(ValueError, 'startup is not qualified'):
+            release.require_compatible_relay_server(self.directory, self.installed, windows=False)
 
 
 if __name__ == '__main__':

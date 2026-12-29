@@ -101,7 +101,7 @@ class RecoveryFloorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Missing Relay recovery floor'):
             self.check()
         self.write_floor(protocol=3)
-        with self.assertRaisesRegex(ValueError, 'migration is incomplete'):
+        with self.assertRaisesRegex(ValueError, 'protocol floor'):
             self.check()
         self.write_floor(protocol=4)
         with patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS',
@@ -123,6 +123,24 @@ class RecoveryFloorTests(unittest.TestCase):
         marker.unlink()
         with self.assertRaisesRegex(ValueError, 'migration is incomplete'):
             self.check()
+
+    def test_preaccept_prepared_host_floor_stays_closed_after_partial_publication(self):
+        (self.control / recovery.RELAY_PROVISIONED_FILE).write_text(
+            json.dumps({'schema': 1, 'project': self.project}), encoding='utf-8')
+        head = {'revision': 1, 'operation': 'a' * 64, 'digest': 'b' * 64}
+        successor = {'revision': 2, 'operation': 'c' * 64, 'digest': 'd' * 64}
+        self.write_floor(protocol=3, authority={'relayId': 'e' * 64, 'generation': 'f' * 64,
+                                                'committed': head, 'pending': successor})
+        retained = json.loads(self.floor.read_text(encoding='utf-8'))
+        retained['schema'] = 2
+        self.floor.write_text(json.dumps(retained), encoding='utf-8')
+        (self.control / recovery.RELAY_PREACCEPT_MARKER).write_bytes(b'partial v4 migration')
+        self.assertEqual(recovery.read_relay_recovery_floor(self.control)['authority']['pending'], successor)
+        with patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS',
+                          {'compose': {self.digest: 4}, 'windows': {self.archive: 4}}):
+            for windows in (False, True):
+                with self.assertRaisesRegex(ValueError, 'startup is not qualified'):
+                    self.check(windows=windows)
 
     def test_windows_legacy_floor_writer_rejects_first_capacity_identity_or_schema_intent(self):
         authority = controller.RelayRecoveryAuthority(self.control)

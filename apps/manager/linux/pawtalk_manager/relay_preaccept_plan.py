@@ -51,3 +51,38 @@ def verify_response(request, response, secret):
     if not hmac.compare_digest(response['mac'], _relay_host_mac(secret, _RESPONSE_DOMAIN, fields)):
         raise ValueError('Relay pre-accept stopped plan proof changed')
     return successor
+
+
+def _commit_fields(request):
+    prior = _relay_authority_head(request['head'])
+    successor = _relay_authority_head(request['successor'])
+    if successor['revision'] != prior['revision'] + 1 or successor['operation'] != request['operation']:
+        raise ValueError('Relay pre-accept commit successor changed')
+    return (*_fields(request['binding'], prior, request['operation'], request['nonce']),
+            str(successor['revision']), successor['operation'], successor['digest'])
+
+
+def make_commit_request(binding, predecessor, successor, secret, *, nonce=None):
+    _require_relay_host_secret(secret, 'pre-accept commit')
+    nonce = nonce or secrets.token_hex(32)
+    request = {'version': 1, 'binding': dict(binding), 'head': dict(_relay_authority_head(predecessor)),
+               'operation': successor['operation'], 'nonce': nonce, 'key': secret.hex(),
+               'successor': dict(_relay_authority_head(successor))}
+    request['mac'] = _relay_host_mac(secret, 'pawtalk-relay-preaccept-commit-request-v1',
+                                     _commit_fields(request))
+    return request
+
+
+def verify_commit_response(request, response, secret):
+    _require_relay_host_secret(secret, 'pre-accept commit')
+    if (type(response) is not dict or set(response) !=
+            {'version', 'binding', 'head', 'operation', 'nonce', 'successor', 'mac'}
+            or type(response['version']) is not int or response['version'] != 1
+            or any(response[key] != request[key] for key in ('binding', 'head', 'operation', 'nonce', 'successor'))
+            or not isinstance(response['mac'], str) or not _HEX64.fullmatch(response['mac'])):
+        raise ValueError('Relay pre-accept stopped commit receipt changed')
+    fields = _commit_fields(request)
+    want = _relay_host_mac(secret, 'pawtalk-relay-preaccept-commit-response-v1', fields)
+    if not hmac.compare_digest(response['mac'], want):
+        raise ValueError('Relay pre-accept stopped commit proof changed')
+    return _relay_authority_head(response['successor'])

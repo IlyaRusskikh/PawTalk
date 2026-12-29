@@ -1,0 +1,146 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"time"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+const relayPreacceptCommitRequestDomain = "pawtalk-relay-preaccept-commit-request-v1"
+const relayPreacceptCommitResponseDomain = "pawtalk-relay-preaccept-commit-response-v1"
+
+func relayPreacceptCommitFields(frame relayPreacceptPlanFrame) []string {
+	fields := relayPreacceptPlanFields(frame)
+	if frame.Successor != nil {
+		fields = append(fields, strconv.FormatInt(frame.Successor.Revision, 10),
+			frame.Successor.Operation, frame.Successor.Digest)
+	}
+	return fields
+}
+
+func runStandaloneRelayPreacceptCommitWorker() error {
+	if runtime.GOOS != "linux" {
+		return errRelayServerAuthorityMismatch
+	}
+	ctx, stop := standaloneOneShotWorkerContext()
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	return runRelayPreacceptCommitWorker(ctx, stateDir(), os.Stdin, os.Stdout)
+}
+
+func runRelayPreacceptCommitWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer) error {
+	reader := bufio.NewReaderSize(input, relayPreacceptPlanFrameLimit+1)
+	line, err := reader.ReadSlice('\n')
+	if err != nil || len(line) > relayPreacceptPlanFrameLimit || ctx.Err() != nil {
+		return errRelayServerAuthorityMismatch
+	}
+	var extra [1]byte
+	if n, err := reader.Read(extra[:]); n != 0 || err != io.EOF {
+		return errRelayServerAuthorityMismatch
+	}
+	payload := bytes.TrimSuffix(line, []byte{'\n'})
+	object, err := decodeRelayDenyPolicyObject(payload,
+		"version", "binding", "head", "operation", "nonce", "key", "successor", "mac")
+	if err != nil {
+		return err
+	}
+	if _, err := decodeRelayDenyPolicyObject(object["binding"], "project", "relayId", "generation", "runtimeId"); err != nil {
+		return err
+	}
+	if _, err := decodeRelayDenyPolicyObject(object["head"], "revision", "operation", "digest"); err != nil {
+		return err
+	}
+	if _, err := decodeRelayDenyPolicyObject(object["successor"], "revision", "operation", "digest"); err != nil {
+		return err
+	}
+	var request relayPreacceptPlanFrame
+	if json.Unmarshal(payload, &request) != nil || request.Version != 1 || !request.Binding.valid() ||
+		!request.Head.valid() || request.Successor == nil || !request.Successor.valid() ||
+		request.Successor.Revision != request.Head.Revision+1 || request.Successor.Operation != request.Operation ||
+		!validHexID(request.Operation, 64) || !validHexID(request.Nonce, 64) ||
+		!validHexID(request.Key, 64) || !validHexID(request.MAC, 64) {
+		return errRelayServerAuthorityMismatch
+	}
+	var secret [32]byte
+	decoded, _ := hex.DecodeString(request.Key)
+	copy(secret[:], decoded)
+	clear(decoded)
+	defer clear(secret[:])
+	if secret == [32]byte{} {
+		return errRelayServerAuthorityMismatch
+	}
+	proof, _ := hex.DecodeString(request.MAC)
+	want, err := relayHostMAC(secret, append([]string{relayPreacceptCommitRequestDomain}, relayPreacceptCommitFields(request)...)...)
+	if err != nil || !hmac.Equal(want, proof) {
+		return errRelayServerAuthorityMismatch
+	}
+	path := filepath.Join(dataDir, membershipDatabaseFile)
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return errRelayServerAuthorityMismatch
+	}
+	release, err := pinRelayDenyBootstrapSource(dataDir, path)
+	if err != nil {
+		return err
+	}
+	defer release()
+	db, err := openExistingMembershipDatabase(path, url.Values{
+		"mode": {"rw"}, "_txlock": {"immediate"}, "_pragma": {"foreign_keys(1)", "busy_timeout(5000)"},
+	})
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var mode string
+	if err := db.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&mode); err != nil {
+		return errRelayServerAuthorityMismatch
+	}
+	setting := `PRAGMA synchronous=EXTRA`
+	wantSync := 3
+	if mode == "wal" {
+		setting = `PRAGMA synchronous=FULL`
+		wantSync = 2
+	} else if mode != "delete" && mode != "truncate" && mode != "persist" {
+		return errRelayServerAuthorityMismatch
+	}
+	if _, err := db.ExecContext(ctx, setting); err != nil {
+		return err
+	}
+	var synchronous, version int
+	if db.QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&synchronous) != nil || synchronous < wantSync ||
+		db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) != nil ||
+		version != protectedDataSchemaVersion && version != protectedStandaloneSchemaVersion {
+		return errRelayServerAuthorityMismatch
+	}
+	scope := relaypolicy.FriendCodeScope{RelayID: request.Binding.RelayID, GenerationID: request.Binding.Generation}
+	authority := relayAuthorityDatabase{db: db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
+	if err := authority.commitPreparedRelayPreacceptMigration(ctx, request.Head, *request.Successor); err != nil {
+		return err
+	}
+	response := relayPreacceptPlanFrame{Version: 1, Binding: request.Binding, Head: request.Head,
+		Operation: request.Operation, Nonce: request.Nonce, Successor: request.Successor}
+	mac, err := relayHostMAC(secret, append([]string{relayPreacceptCommitResponseDomain}, relayPreacceptCommitFields(response)...)...)
+	if err != nil {
+		return err
+	}
+	response.MAC = hex.EncodeToString(mac)
+	encoded, err := json.Marshal(response)
+	if err != nil || len(encoded)+1 > relayPreacceptPlanFrameLimit {
+		return errRelayServerAuthorityMismatch
+	}
+	_, err = io.Copy(output, bytes.NewReader(append(encoded, '\n')))
+	return err
+}
