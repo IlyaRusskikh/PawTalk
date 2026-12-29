@@ -457,20 +457,43 @@ func runWindowsResetFixtureManager(t *testing.T, root, room, python, manager, se
 	if err != nil || json.Unmarshal(proof, &consent) != nil {
 		return nil, fmt.Errorf("read durable reset consent: %w", err)
 	}
+	scope, serverDigest, err := qualifyWindowsRelayResetConsent(request, offer, fence, proof)
+	if err != nil {
+		return nil, err
+	}
+	for name, mutate := range map[string]func(map[string]any){
+		"foreign generation": func(record map[string]any) { record["generation"] = offer.PreviousGeneration },
+		"foreign room": func(record map[string]any) {
+			record["windowsConsent"].(map[string]any)["witness"].(map[string]any)["room"].(map[string]any)["fileIndex"] = strings.Repeat("0", 16)
+		},
+		"foreign fence": func(record map[string]any) {
+			record["windowsConsent"].(map[string]any)["witness"].(map[string]any)["fence"].(map[string]any)["fileIndex"] = strings.Repeat("0", 16)
+		},
+		"foreign image": func(record map[string]any) {
+			record["windowsConsent"].(map[string]any)["witness"].(map[string]any)["server"] = strings.Repeat("0", 64)
+		},
+		"unexpected field": func(record map[string]any) { record["unexpected"] = true },
+	} {
+		var record map[string]any
+		if json.Unmarshal(proof, &record) != nil {
+			return nil, errWindowsRelayResetPlan
+		}
+		mutate(record)
+		tampered, err := json.Marshal(record)
+		if err != nil {
+			return nil, err
+		}
+		if _, _, err := qualifyWindowsRelayResetConsent(request, offer, fence, tampered); err == nil {
+			return nil, fmt.Errorf("reset supervisor accepted %s", name)
+		}
+	}
 	if cut == "consent" {
 		waitForFixtureManagerDeath(ctx, cut)
 	}
 	durable := consent.WindowsConsent
-	volumeSerial, volumeErr := strconv.ParseUint(durable.Witness.Room.VolumeSerial, 16, 32)
-	roomFile, roomErr := strconv.ParseUint(durable.Witness.Room.FileIndex, 16, 64)
-	if volumeErr != nil || roomErr != nil || durable.Witness.Room != offer.Room || consent.Volume != filepath.Base(room) ||
-		consent.RestoreOperation != offer.RestoreOperation {
+	if consent.Volume != filepath.Base(room) {
 		return nil, errWindowsRelayResetPlan
 	}
-	scope := windowsRelayRetirementScope{Project: consent.Project, Volume: consent.Volume, Proposal: durable.Proposal,
-		Room: windowsRelayRetirementIdentity{Volume: uint32(volumeSerial), File: roomFile}, Operation: consent.Head.Operation,
-		PreviousRelayID: consent.PreviousRelayID, PreviousGeneration: consent.PreviousGeneration, RelayID: consent.RelayID,
-		Generation: consent.Generation, RestoreOperation: consent.RestoreOperation}
 	lease, err := openWindowsRelayPayloadRetirement(root, fence, scope, func() error {
 		body, err := os.ReadFile(filepath.Join(control, "installed.json"))
 		if err != nil || fixtureWindowsRelayPlanDigest(body) != durable.Witness.Installed {
@@ -510,10 +533,6 @@ func runWindowsResetFixtureManager(t *testing.T, root, room, python, manager, se
 	verify := func() (string, error) { return lease.verify(ctx) }
 	if raw, err := readWindowsResetFixtureVerifiedHost(hostIn, hostOut, verify); err != nil || !bytes.Equal(raw, []byte(`{"operation":"prepared"}`)) {
 		return nil, fmt.Errorf("prepare stopped exact worker: %s: %w", raw, err)
-	}
-	var serverDigest [32]byte
-	if count, err := hex.Decode(serverDigest[:], []byte(durable.Witness.Server)); err != nil || count != len(serverDigest) {
-		return nil, errWindowsRelayResetPlan
 	}
 	image, err := openWindowsRelayVerifiedImage(server, serverDigest)
 	if err != nil {
