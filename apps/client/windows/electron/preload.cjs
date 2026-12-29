@@ -86,6 +86,8 @@ contextBridge.exposeInMainWorld('desktop', {
     ipcRenderer.invoke('friends-temporary-delivery-renew', serverId, peerId, peerDeviceId),
   changeTemporaryFriendsOwnDeviceSync: (serverId, peerDeviceId, action) =>
     ipcRenderer.invoke('friends-temporary-own-device-sync-change', serverId, peerDeviceId, action),
+  queueTemporaryFriendsOwnDeviceTextTransfer: (serverId, peerDeviceId, peerId, role) =>
+    ipcRenderer.invoke('friends-temporary-own-device-text-transfer', serverId, peerDeviceId, peerId, role),
   friendsRelayInvitationPreview: code => ipcRenderer.invoke('friends-relay-invitation-preview', code),
   friendsRelayInvitationApply: token => ipcRenderer.invoke('friends-relay-invitation-apply', token),
   readFriendsHistory: (peerId, cursor = null) => ipcRenderer.invoke('friends-history-read', { peerId, cursor }),

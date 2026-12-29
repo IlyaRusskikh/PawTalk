@@ -9,6 +9,8 @@ type Contacts = Awaited<ReturnType<NonNullable<Desktop['listTemporaryFriendsRela
 type Contact = Extract<Contacts, { status: 'ready' }>['contacts'][number];
 type Renewals = Awaited<ReturnType<NonNullable<Desktop['listTemporaryFriendsDeliveryRenewals']>>>;
 type Renewal = Extract<Renewals, { status: 'ready' }>['routes'][number];
+type Friends = Awaited<ReturnType<NonNullable<Desktop['listFriendsContacts']>>>;
+type Friend = Extract<Friends, { status: 'ready' }>['rows'][number];
 type Action = 'approve' | 'approve-friendship' | 'approve-text-history' | 'approve-thumbnail' | 'revoke';
 
 const deviceStatuses = {
@@ -44,7 +46,8 @@ const renewalMessages = {
 
 function roomUI(mounted: boolean) {
   return { mounted, opened: false, renewalsOpened: false, pending: false, refresh: false, epoch: 0,
-    renewalOutcome: undefined as keyof typeof renewalMessages | undefined };
+    renewalOutcome: undefined as keyof typeof renewalMessages | undefined,
+    transferOutcome: undefined as 'queued' | 'unavailable' | 'locked' | 'cancelled' | undefined };
 }
 
 function foreground() {
@@ -53,6 +56,7 @@ function foreground() {
 
 export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: string; name: string }) {
   const { listTemporaryFriendsOwnDeviceSync: list, changeTemporaryFriendsOwnDeviceSync: change,
+    queueTemporaryFriendsOwnDeviceTextTransfer: queueText, listFriendsContacts: listFriends,
     listTemporaryFriendsRelationships: listContacts, approveTemporaryFriendsRelationship: approveContact,
     listTemporaryFriendsDeliveryRenewals: listRenewals, renewTemporaryFriendsDelivery: renewDelivery,
     onFriendsHistoryCleared: onClear } = window.desktop ?? {};
@@ -63,6 +67,9 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
   const [renewals, setRenewals] = useState<Renewals>();
   const [renewalNotice, setRenewalNotice] = useState<keyof typeof renewalMessages>();
   const [message, setMessage] = useState<{ status: keyof typeof actionMessages; peerDeviceId: string }>();
+  const [friends, setFriends] = useState<Friends>();
+  const [transferDeviceId, setTransferDeviceId] = useState<string>();
+  const [transferNotice, setTransferNotice] = useState<'queued' | 'unavailable' | 'locked' | 'cancelled'>();
   const [busy, setBusy] = useState(false);
   const active = useRef(roomUI(false));
 
@@ -88,7 +95,12 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
   const readVisible = useCallback(async (current: () => boolean) => {
     const ui = active.current;
     if (ui.opened) await readDevices(current);
-    if (!current() || (!ui.renewalsOpened && !ui.renewalOutcome)) return;
+    if (!current()) return;
+    if (ui.transferOutcome) {
+      setTransferNotice(ui.transferOutcome);
+      ui.transferOutcome = undefined;
+    }
+    if (!ui.renewalsOpened && !ui.renewalOutcome) return;
     const reply = await readRenewals(current);
     if (current() && reply?.status === 'ready') {
       ui.renewalsOpened = true;
@@ -123,13 +135,16 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
       ui.renewalOutcome = undefined;
       setListing(undefined);
       setMessage(undefined);
+      setFriends(undefined);
+      setTransferDeviceId(undefined);
+      setTransferNotice(undefined);
       setContacts(undefined);
       setRelationshipNotice(undefined);
       setRenewals(undefined);
       setRenewalNotice(undefined);
     }
     function focus() {
-      if ((!ui.opened && !ui.renewalsOpened && !ui.renewalOutcome) || !foreground()) return;
+      if ((!ui.opened && !ui.renewalsOpened && !ui.renewalOutcome && !ui.transferOutcome) || !foreground()) return;
       if (ui.pending) ui.refresh = true;
       else void perform(readVisible);
     }
@@ -182,6 +197,34 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
     });
   }
 
+  function showTextTransfer(peer: Peer) {
+    if (!listFriends || peer.status !== 'approved' || peer.category !== 'text-history') return;
+    void perform(async current => {
+      const reply = await listFriends(null).catch(() => ({ status: 'unavailable' as const }));
+      if (!current()) return;
+      setTransferDeviceId(peer.deviceId);
+      setFriends(reply);
+      setTransferNotice(undefined);
+    });
+  }
+
+  function queueTextTransfer(peer: Peer, friend: Friend, role: 'sender' | 'recipient') {
+    if (!queueText || peer.deviceId !== transferDeviceId || friends?.status !== 'ready' ||
+        !friends.rows.includes(friend)) return;
+    void perform(async current => {
+      const ui = active.current;
+      const result = await queueText(serverId, peer.deviceId, friend.peerId, role)
+        .catch(() => ({ status: 'unavailable' as const }));
+      if (!ui.mounted || active.current !== ui) return;
+      ui.transferOutcome = result.status;
+      ui.refresh = true;
+      if (current()) {
+        setTransferNotice(result.status);
+        ui.transferOutcome = undefined;
+      }
+    });
+  }
+
   function showContacts() {
     if (!listContacts) return;
     void perform(async current => {
@@ -229,6 +272,9 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
     {listing?.status === 'unavailable' && !message && <p role="status">{t('Синхронизация устройств пока недоступна для этой комнаты.')}</p>}
     {listing?.status === 'locked' && !message && <p role="status">{t(actionMessages.locked)}</p>}
     {announce && <p role="status">{t(actionMessages[message.status])}</p>}
+    {transferNotice && <p role="status">{t(transferNotice === 'queued'
+      ? 'Перенос этого диалога поставлен в очередь.' : transferNotice === 'cancelled'
+        ? 'Действие отменено.' : 'Не удалось поставить перенос в очередь. Обновите список.')}</p>}
     {!!peers.length && <ul className="form-fields">{peers.map(peer => {
       const label = peer.name && peers.filter(other => other.name === peer.name).length === 1
         ? peer.name : `${peer.name || t('Устройство')} (${peer.deviceId.slice(-8)})`;
@@ -253,7 +299,24 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
             aria-label={t('Отозвать доступ к синхронизации для устройства {0}', label)} onClick={() => changeAccess(peer, 'revoke')}>
             {peer.status === 'closing' ? t('Повторить отзыв доступа') : t('Отозвать доступ к синхронизации')}
           </Button>}
+          {peer.status === 'approved' && peer.category === 'text-history' && queueText && listFriends &&
+            <Button type="button" disabled={busy} onClick={() => showTextTransfer(peer)}>
+              {t('Выбрать диалог для переноса текста')}
+            </Button>}
         </div>
+        {transferDeviceId === peer.deviceId && <div className="form-fields">
+          {friends?.status === 'ready' && (!friends.rows.length ? <p role="status">{t('Нет доступных диалогов.')}</p>
+            : <ul className="form-fields">{friends.rows.map(friend => <li key={friend.peerId}>
+              <p><bdi>{'alias' in friend && friend.alias || `${friend.peerId.slice(0, 8)}…${friend.peerId.slice(-8)}`}</bdi></p>
+              <div className="modal-actions">
+                <Button type="button" disabled={busy} onClick={() => queueTextTransfer(peer, friend, 'sender')}>
+                  {t('Передать текст этого диалога')}</Button>
+                <Button type="button" disabled={busy} onClick={() => queueTextTransfer(peer, friend, 'recipient')}>
+                  {t('Принять текст этого диалога')}</Button>
+              </div>
+            </li>)}</ul>)}
+          {friends && friends.status !== 'ready' && <p role="status">{t('Список диалогов сейчас недоступен.')}</p>}
+        </div>}
       </li>;
     })}</ul>}
     {listContacts && approveContact && <>

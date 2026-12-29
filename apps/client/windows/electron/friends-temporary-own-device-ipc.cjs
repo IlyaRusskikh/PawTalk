@@ -4,9 +4,14 @@ const { createHash } = require('node:crypto');
 const { loadFriendsDeviceName } = require('./friends-device-names.cjs');
 const { acquireTemporaryRoomRoute } = require('./friends-local-relay-route.cjs');
 const { createNativeTemporaryOwnDeviceConsentControl } = require('./friends-native-temporary-own-device-consent.cjs');
+const { captureFriendsHistoryTextReview } = require('./friends-history-transfer.cjs');
+const { FriendsPairStore } = require('./friends-pair-store.cjs');
+const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
+const { enqueueOwnTransferJobFromTransaction } = require('./friends-own-transfer-jobs.cjs');
 const { readOwnDeviceRelayRoster } = require('./friends-own-device-relay-choice.cjs');
 const { readTemporaryOwnDeviceChoice, beginTemporaryOwnDeviceChoice, settleTemporaryOwnDeviceChoice,
-  closeTemporaryOwnDeviceChoice, readTemporaryOwnDeviceSelection, acknowledgeTemporaryOwnDeviceRevocation } =
+  closeTemporaryOwnDeviceChoice, readTemporaryOwnDeviceSelection, acquireTemporaryOwnDeviceApproval,
+  acknowledgeTemporaryOwnDeviceRevocation } =
   require('./friends-temporary-own-device-choice.cjs');
 
 const unavailable = Object.freeze({ status: 'unavailable' });
@@ -14,7 +19,7 @@ const locked = Object.freeze({ status: 'locked' });
 const hex = (value, size) => typeof value === 'string' && value.length === size && !/[^0-9a-f]/.test(value);
 
 function registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain, authorized, captureDocument, captureForeground,
-  withSelectionAccess, identity, devices, rosters, membership, deviceNames, confirmChoice, onChanged,
+  withSelectionAccess, identity, devices, rosters, membership, deviceNames, confirmChoice, confirmTransfer, onChanged,
   clock = Date.now, acquireRoom = acquireTemporaryRoomRoute, createControl = createNativeTemporaryOwnDeviceConsentControl }) {
   let applying = false;
   const deps = { identity, devices, rosters, membership, clock };
@@ -160,6 +165,90 @@ function registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain, authorized, capture
       // after the exact original document and system access are verified.
       const foreground = captureForeground();
       const result = await withAccess(document, foreground, scope => commit(scope, prepared, peerDeviceId, action));
+      document();
+      foreground();
+      return result ?? unavailable;
+    } catch { return locked; }
+    finally { applying = false; }
+  });
+
+  async function prepareTransfer(scope, serverId, peerDeviceId, peerId, role) {
+    const info = await inspect(scope, serverId, peerDeviceId);
+    if (!info) return null;
+    const selected = await readTemporaryOwnDeviceSelection(baseScope(scope, peerDeviceId));
+    if (selected?.temporaryRoom.serverId !== serverId || selected.choice.status !== 'active' ||
+        selected.choice.approval?.category !== 'text-history' ||
+        selected.choice.approval.rosterHead !== info.roster.rosterHead) return null;
+    const lease = await acquireTemporaryOwnDeviceApproval({ ...baseScope(scope, peerDeviceId),
+      temporaryRoom: selected.temporaryRoom }, { expectedRevision: selected.choice.revision, clock });
+    if (!lease) return null;
+    try {
+      const current = () => scope.requireCurrent() && lease.requireCurrent();
+      const snapshot = await scope.storage.transaction(tx => new FriendsPairStore({ storage: scope.storage,
+        localProfileId: scope.profileId }).readPairFromTransaction(tx, scope.profileId, peerId));
+      const episodeId = snapshot?.pair && acceptedFriendsEpisode(snapshot.pair, scope.profileId, peerId);
+      if (!current() || !episodeId || snapshot.pair.changedAtMs > clock()) return null;
+      const expiresAtMs = Math.min(clock() + 60_000, lease.permissionExpiresAtMs);
+      if (expiresAtMs <= clock() + 3000) return null;
+      const reviewed = role === 'sender' ? await captureFriendsHistoryTextReview({ storage: scope.storage,
+        profileId: scope.profileId, peerId, expiresAtMs, requireCurrent: current, clock }) : null;
+      if (!current() || role === 'sender' && reviewed?.status !== 'ready') return null;
+      return { serverId, peerDeviceId, peerId, role, episodeId, choiceRevision: selected.choice.revision,
+        digest: lease.digest, rosterHead: lease.rosterHead, temporaryRoom: selected.temporaryRoom,
+        expiresAtMs: role === 'sender' ? reviewed.review.expiresAtMs : lease.permissionExpiresAtMs,
+        ...(reviewed && { reviewedText: { ...reviewed.review, selectedKeys: reviewed.selectedKeys } }),
+        rowCount: reviewed?.review.rowCount ?? null };
+    } finally { lease.release(); }
+  }
+
+  async function commitTransfer(scope, prepared) {
+    const { serverId, peerDeviceId, peerId, role, episodeId, choiceRevision } = prepared;
+    const selected = await readTemporaryOwnDeviceSelection(baseScope(scope, peerDeviceId));
+    if (selected?.temporaryRoom.serverId !== serverId ||
+        JSON.stringify(selected.temporaryRoom) !== JSON.stringify(prepared.temporaryRoom) ||
+        selected.choice.revision !== choiceRevision ||
+        selected.choice.status !== 'active' || selected.choice.approval?.category !== 'text-history' ||
+        selected.choice.digest !== prepared.digest || selected.choice.approval.rosterHead !== prepared.rosterHead) return unavailable;
+    const lease = await acquireTemporaryOwnDeviceApproval({ ...baseScope(scope, peerDeviceId),
+      temporaryRoom: selected.temporaryRoom }, { expectedRevision: choiceRevision, clock });
+    if (!lease) return unavailable;
+    try {
+      const current = () => scope.requireCurrent() && lease.requireCurrent();
+      const reviewed = role === 'sender' ? await captureFriendsHistoryTextReview({ storage: scope.storage,
+        profileId: scope.profileId, peerId, expiresAtMs: prepared.expiresAtMs,
+        selectedKeys: prepared.reviewedText.selectedKeys, requireCurrent: current, clock }) : null;
+      if (!current() || role === 'sender' && (reviewed?.status !== 'ready' ||
+          reviewed.review.snapshotDigest !== prepared.reviewedText.snapshotDigest ||
+          reviewed.review.rowCount !== prepared.reviewedText.rowCount)) return unavailable;
+      const approval = { profileId: scope.profileId, deviceId: scope.localDeviceId, peerDeviceId,
+        category: 'text-history', consentDigest: lease.digest, rosterHead: lease.rosterHead,
+        relayId: lease.temporaryRoom.relayId, generationId: lease.temporaryRoom.generationId,
+        expiresAtMs: lease.permissionExpiresAtMs };
+      const job = await lease.withCurrent(() => scope.storage.transaction(tx => current()
+        ? enqueueOwnTransferJobFromTransaction(tx, { storage: scope.storage, approval, role, peerId, expectedEpisodeId: episodeId,
+          nowMs: clock(), expiresAtMs: prepared.expiresAtMs,
+          ...(reviewed && { reviewedText: { ...reviewed.review, selectedKeys: reviewed.selectedKeys } }) }) : null));
+      if (!current() || job?.episodeId !== episodeId) return unavailable;
+      onChanged?.(peerDeviceId);
+      return { status: 'queued' };
+    } finally { lease.release(); }
+  }
+
+  ipcMain.handle('friends-temporary-own-device-text-transfer', async (event, serverId, peerDeviceId, peerId, role, ...extra) => {
+    authorized(event);
+    if (applying || extra.length || !hex(serverId, 32) || !hex(peerDeviceId, 64) || !hex(peerId, 64) ||
+        !['sender', 'recipient'].includes(role) || typeof confirmTransfer !== 'function') return unavailable;
+    applying = true;
+    try {
+      const document = captureDocument(event);
+      const prepared = await withAccess(document, captureForeground(), scope =>
+        prepareTransfer(scope, serverId, peerDeviceId, peerId, role));
+      if (!prepared) return unavailable;
+      document();
+      if (await confirmTransfer(prepared) !== true) return { status: 'cancelled' };
+      document();
+      const foreground = captureForeground();
+      const result = await withAccess(document, foreground, scope => commitTransfer(scope, prepared));
       document();
       foreground();
       return result ?? unavailable;

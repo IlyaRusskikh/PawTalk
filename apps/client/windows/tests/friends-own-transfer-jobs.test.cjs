@@ -1,0 +1,140 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { generateKeyPairSync } = require('node:crypto');
+const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
+const { acceptedFriendsEpisode } = require('../electron/friends-accepted-episode.cjs');
+const { friendsProfileIdForRoot } = require('../electron/friends-root-public.cjs');
+const { enqueueOwnTransferJobFromTransaction, listCurrentOwnTransferJobsFromTransaction } =
+  require('../electron/friends-own-transfer-jobs.cjs');
+const { ownTransferOfferFromJob, acceptOwnTransferOfferFromTransaction,
+  readAcceptedOwnTransferOfferFromTransaction } = require('../electron/friends-own-transfer-jobs.cjs');
+
+const id = digit => digit.repeat(64);
+const profileId = id('1');
+const peerRoot = generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x;
+const peerId = friendsProfileIdForRoot(peerRoot);
+const approval = Object.freeze({ profileId, deviceId: id('3'), peerDeviceId: id('4'), category: 'text-history',
+  consentDigest: id('5'), rosterHead: id('6'), relayId: id('7'), generationId: id('8'), expiresAtMs: 20000 });
+
+function store() {
+  const rows = new Map();
+  const tx = {
+    async getState(space, key) { const row = rows.get(`${space}.${key}`); return row ? Buffer.from(row) : null; },
+    async putState(space, key, bytes) { rows.set(`${space}.${key}`, Buffer.from(bytes)); },
+    async insertState(space, key, bytes) {
+      assert(!rows.has(`${space}.${key}`)); rows.set(`${space}.${key}`, Buffer.from(bytes));
+    },
+    async removeState(space, key) { rows.delete(`${space}.${key}`); },
+    async readInboxActivityHead() { return null; },
+  };
+  return { transaction: work => work(tx), tx, rows };
+}
+
+function pair(revision = 1, blocked = false) {
+  return { localProfileId: profileId, peerProfileId: peerId, revision, blocked, closedThroughMs: 0,
+    friendSinceMs: blocked ? null : 1000, changedAtMs: revision === 1 ? 1000 : 1200,
+    requests: [{ requestId: id('9'), requestDigest: id('a'), senderProfileId: profileId,
+      recipientProfileId: peerId, issuedAtMs: 500, expiresAtMs: 10000, status: blocked ? 'closed' : 'accepted' }] };
+}
+
+test('own transfer job is tied to current consent, device pair, category, dialogue and episode', async () => {
+  const storage = store();
+  const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+  const first = { peerRoot, peerTrust: 'tofu', pair: pair() };
+  assert.equal(await pairs.compareAndSetPair(profileId, peerId, null, first), true);
+  const reviewedText = { snapshotDigest: id('c'), rowCount: 1, expiresAtMs: 9000,
+    selectedKeys: [`incoming.${id('d')}`] };
+  const input = { storage, approval, role: 'sender', peerId, reviewedText, nowMs: 2000, expiresAtMs: 9000 };
+  const job = await storage.transaction(tx => enqueueOwnTransferJobFromTransaction(tx, input));
+  assert.equal(job.episodeId, acceptedFriendsEpisode(first.pair, profileId, peerId));
+  const list = (current = approval) => storage.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,
+    { storage, approval: current, nowMs: 3000 }));
+  assert.deepEqual(await list(), [job]);
+  assert.deepEqual(await list({ ...approval, consentDigest: id('e') }), []);
+  assert.deepEqual(await list({ ...approval, peerDeviceId: id('e') }), []);
+  assert.deepEqual(await list({ ...approval, category: 'thumbnail' }), []);
+  assert.deepEqual(await list({ ...approval, relayId: id('e') }), []);
+  assert.equal(await storage.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
+    { ...input, reviewedText: { ...reviewedText, snapshotDigest: id('e') } })), null);
+  assert.equal(await storage.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
+    { ...input, peerId: id('e') })), null);
+  assert.equal(await storage.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
+    { ...input, expectedEpisodeId: id('e') })), null, 'a stale dialogue episode cannot create a job');
+  const changed = { ...first, pair: { ...first.pair, revision: 2, changedAtMs: 2500 } };
+  assert.equal(await pairs.compareAndSetPair(profileId, peerId, first, changed), true);
+  assert.deepEqual(await list(), [], 'later pair revision retires the grant');
+  assert.equal(await pairs.compareAndSetPair(profileId, peerId, changed,
+    { ...changed, pair: { ...changed.pair, revision: 3, blocked: true, friendSinceMs: null,
+      closedThroughMs: 2600, changedAtMs: 2600,
+      requests: changed.pair.requests.map(row => ({ ...row, status: 'closed' })) } }), true);
+  assert.deepEqual(await list(), [], 'block cannot restore an old job');
+  assert.deepEqual(await list({ ...approval, expiresAtMs: 2000 }), [], 'expired consent cannot list jobs');
+});
+
+test('own transfer job storage rejects conflicting or corrupt protected rows', async () => {
+  const storage = store();
+  const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+  await pairs.compareAndSetPair(profileId, peerId, null, { peerRoot, peerTrust: 'tofu', pair: pair() });
+  await assert.rejects(() => storage.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
+    { storage, approval: { ...approval, category: 'poll' }, peerId, nowMs: 2000, expiresAtMs: 9000 })),
+  { code: 'DM_OWN_TRANSFER_JOB_INVALID' });
+  const thumbnail = { ...approval, category: 'thumbnail' };
+  await storage.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
+    { storage, approval: thumbnail, role: 'sender', peerId, messageId: id('f'), nowMs: 2000, expiresAtMs: 9000 }));
+  const key = `friends-own-transfer-jobs.${profileId}`;
+  const corrupt = JSON.parse(storage.rows.get(key).toString('utf8'));
+  corrupt.jobs[0].operationId = 'e'.repeat(32);
+  storage.rows.set(key, Buffer.from(JSON.stringify(corrupt)));
+  await assert.rejects(() => storage.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,
+    { storage, approval: thumbnail, nowMs: 3000 })), { code: 'DM_OWN_TRANSFER_JOB_INVALID' });
+});
+
+test('reviewed text offer is accepted only for an exact recipient job and survives store reopen', async () => {
+  const sender = store();
+  const recipient = store();
+  const snapshot = { peerRoot, peerTrust: 'tofu', pair: pair() };
+  for (const storage of [sender, recipient]) {
+    const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+    await pairs.compareAndSetPair(profileId, peerId, null, snapshot);
+  }
+  const reviewedText = { snapshotDigest: id('c'), rowCount: 1, expiresAtMs: 9000,
+    selectedKeys: [`incoming.${id('d')}`] };
+  const sendJob = await sender.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
+    { storage: sender, approval, role: 'sender', peerId, reviewedText, nowMs: 2000, expiresAtMs: 9000 }));
+  const reverse = { ...approval, deviceId: approval.peerDeviceId, peerDeviceId: approval.deviceId };
+  await recipient.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
+    { storage: recipient, approval: reverse, role: 'recipient', peerId, nowMs: 2000, expiresAtMs: 9000 }));
+  const offer = ownTransferOfferFromJob(sendJob, 1);
+  const accept = (binding, proposal = offer, revision = 1) => recipient.transaction(tx => acceptOwnTransferOfferFromTransaction(tx,
+    { storage: recipient, approval: binding, offer: proposal, expiresAtMs: 9000, revision, nowMs: 3000 }));
+  assert.equal(await accept(reverse, { ...offer, episodeId: id('e') }), null);
+  assert.equal(await accept({ ...reverse, consentDigest: id('e') }), null);
+  assert.equal(await accept(reverse), 'applied');
+  assert.equal(await accept(reverse), 'duplicate');
+  assert.equal(await accept(reverse, { ...offer, snapshotDigest: id('e') }), null,
+    'same revision cannot replace a different reviewed snapshot');
+  const newer = { ...offer, transferId: ownTransferOfferFromJob(sendJob, 2).transferId,
+    snapshotDigest: id('e') };
+  assert.equal(await accept(reverse, newer, 2), 'applied');
+  assert.equal(await accept(reverse, offer, 1), null, 'older offer cannot roll back accepted review');
+  assert.equal(await accept(reverse, offer, 2), null, 'same revision cannot fork accepted review');
+  assert.deepEqual(await recipient.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,
+    { storage: recipient, approval: { ...reverse, expiresAtMs: 9000 }, nowMs: 3000 })), [],
+  'packet deadline must not replace the exact consent expiry in the protected approval');
+  const reopened = { ...recipient, transaction: work => work(recipient.tx) };
+  const accepted = await reopened.transaction(tx => readAcceptedOwnTransferOfferFromTransaction(tx,
+    { storage: reopened, approval: reverse, peerId, nowMs: 3000 }));
+  assert.deepEqual(accepted.reviewedText, { snapshotDigest: newer.snapshotDigest, rowCount: 1, expiresAtMs: 9000 });
+  assert.equal(accepted.transferId, newer.transferId);
+  assert.notEqual(ownTransferOfferFromJob(sendJob, 2).transferId, offer.transferId,
+    'a newer offer cannot authorize an older transfer ID');
+  assert.notEqual(accepted.reviewedText.snapshotDigest, reviewedText.snapshotDigest,
+    'an older in-flight history page no longer matches the current accepted offer');
+  const pairs = new FriendsPairStore({ storage: recipient, localProfileId: profileId });
+  await pairs.compareAndSetPair(profileId, peerId, snapshot,
+    { ...snapshot, pair: { ...snapshot.pair, revision: 2, changedAtMs: 4000 } });
+  assert.equal(await recipient.transaction(tx => readAcceptedOwnTransferOfferFromTransaction(tx,
+    { storage: recipient, approval: reverse, peerId, nowMs: 5000 })), null);
+});

@@ -368,6 +368,8 @@ interface Window {
       { status: 'unavailable' | 'locked' }>;
     changeTemporaryFriendsOwnDeviceSync?(serverId: string, peerDeviceId: string, action: 'approve' | 'approve-friendship' | 'approve-text-history' | 'approve-thumbnail' | 'revoke'): Promise<
       { status: 'waiting' | 'approved' | 'closing' | 'closed' | 'unavailable' | 'locked' | 'cancelled' }>;
+    queueTemporaryFriendsOwnDeviceTextTransfer?(serverId: string, peerDeviceId: string, peerId: string,
+      role: 'sender' | 'recipient'): Promise<{ status: 'queued' | 'unavailable' | 'locked' | 'cancelled' }>;
     listTemporaryFriendsRelationships?(serverId: string): Promise<
       { status: 'ready'; contacts: { peerId: string; sourceDeviceId: string }[] } | { status: 'unavailable' }>;
     approveTemporaryFriendsRelationship?(serverId: string, sourceDeviceId: string, peerId: string): Promise<

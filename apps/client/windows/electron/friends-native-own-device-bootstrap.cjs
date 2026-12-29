@@ -7,6 +7,7 @@ const { createDMOwnDeviceBootstrap } = require('./dm-own-device-bootstrap.cjs');
 const { runApprovedOwnSharedPin } = require('./friends-own-shared-pin-provider.cjs');
 const { dispatchFriendsOwnRelationship } = require('./friends-own-relationship-dispatch.cjs');
 const { dispatchFriendsOwnSharedUnpin } = require('./friends-own-shared-unpin-dispatch.cjs');
+const { dispatchFriendsOwnTextTransfer } = require('./friends-own-transfer-dispatch.cjs');
 const { openOwnDeviceRelayMailbox } = require('./dm-own-device-relay-mailbox.cjs');
 const { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority } = require('./friends-own-device-sync-authority.cjs');
 const { createAdmittedOwnDeviceSyncPermissionReader } = require('./friends-native-own-device-permission.cjs');
@@ -155,6 +156,21 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
               return awaitingPermission;
             }
             closeChannels(session);
+          }
+        }
+      }
+      if (temporary?.transferChoice?.category === 'text-history') {
+        const progress = temporary.relationshipProgress.textTransfer ??= {};
+        try {
+          await dispatchFriendsOwnTextTransfer({ api, storage,
+            sender: localInitiates ? session.forward : session.reverse,
+            recipient: localInitiates ? session.reverse : session.forward,
+            choice: temporary.transferChoice, openTransport,
+            requireCurrent: () => live() && session === active, signal, progress, clock });
+        } catch (error) {
+          if (error?.code === 'DM_RELAY_MAILBOX_DENIED') {
+            disconnect();
+            return awaitingPermission;
           }
         }
       }

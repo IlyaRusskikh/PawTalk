@@ -14,6 +14,8 @@ const { CredentialStore } = require('../electron/credentials.cjs');
 const { openOwnDeviceRelayMailbox } = require('../electron/dm-own-device-relay-mailbox.cjs');
 const { createDMOwnDeviceSync } = require('../electron/dm-own-device-sync.cjs');
 const { captureFriendsHistoryTextReview } = require('../electron/friends-history-transfer.cjs');
+const { listCurrentOwnTransferJobsFromTransaction, readAcceptedOwnTransferOfferFromTransaction } =
+  require('../electron/friends-own-transfer-jobs.cjs');
 const { listStagedOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
 const { listPendingFriendsTextFromTransaction } = require('../electron/friends-pending-text.cjs');
 const { createFriendsOwnPresencePolicy } = require('../electron/presence/friends-own-presence-policy.cjs');
@@ -667,6 +669,12 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
         decisions.push([active.local.deviceId, selection.action]);
         return true;
       },
+      confirmTransfer(selection) {
+        assert.equal(selection.peerDeviceId, other(active).local.deviceId);
+        assert.equal(selection.temporaryRoom.serverId, serverId);
+        assert.match(selection.episodeId, /^[a-f0-9]{64}$/);
+        return true;
+      },
       onChanged(peer) { runtimes.get(active).wake(peer); },
     });
     let seenCandidate;
@@ -776,6 +784,28 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     const review = await captureFriendsHistoryTextReview({ storage: writer.storage, profileId: profile.profileId,
       peerId: historyPeer, expiresAtMs: historyExpiresAtMs, requireCurrent, clock });
     assert.equal(review.status, 'ready');
+    const encryptedOffer = { category: 'text-history', peerId: historyPeer, episodeId, transferId,
+      snapshotDigest: review.review.snapshotDigest, rowCount: review.review.rowCount };
+    let offered = null;
+    const offerSender = createDMOwnDeviceSync({ api, storage: writer.storage, capability: textSender.capability, clock,
+      offer: { requireCurrent, capture: async () => encryptedOffer } });
+    const offerReceiver = createDMOwnDeviceSync({ api, storage: replica.storage, capability: textReceiver.capability, clock,
+      offer: { requireCurrent, apply: async (_tx, value, deadline) => {
+        assert.deepEqual(value, encryptedOffer);
+        assert.equal(deadline, historyExpiresAtMs);
+        offered = value;
+        return 'applied';
+      } } });
+    assert.deepEqual(await offerSender.stageOffer({ operationId: randomBytes(16).toString('hex'), expectedRevision: 0,
+      expiresAtMs: historyExpiresAtMs }),
+      { status: 'staged', revision: 1 });
+    assert.deepEqual(await offerSender.sendPending({ transport: textSender.mailbox, signal }),
+      { status: 'relay-accepted', revision: 1 });
+    const offeredPending = (await textReceiver.mailbox.pending()).items;
+    assert.equal(offeredPending.length, 1);
+    assert.deepEqual(await offerReceiver.receive({ reference: offeredPending[0], transport: textReceiver.mailbox, signal }),
+      { status: 'applied', acknowledged: true });
+    assert.deepEqual(offered, encryptedOffer);
     let historyAuthorized = true;
     const historyOptions = { peerId: historyPeer, episodeId, transferId, requireCurrent: scope =>
       historyAuthorized && requireCurrent() && scope.episodeId === episodeId && scope.peerId === historyPeer };
@@ -804,6 +834,102 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     textSender.mailbox.close();
     textReceiver.mailbox.close();
     console.log('PASS native text category crosses pinned Go Relay with exact episode and no new delivery sequence');
+    const stockRoot = { deviceKey: generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x };
+    const stockPeerId = friendsProfileIdForRoot(stockRoot.deviceKey);
+    const stockAt = clock();
+    const stockPair = { localProfileId: profile.profileId, peerProfileId: stockPeerId, revision: 1,
+      blocked: false, closedThroughMs: 0, friendSinceMs: stockAt - 1000, changedAtMs: stockAt - 1000,
+      requests: [{ requestId: id(), requestDigest: id(), senderProfileId: profile.profileId,
+        recipientProfileId: stockPeerId, issuedAtMs: stockAt - 1500, expiresAtMs: stockAt + 20_000,
+        status: 'accepted' }] };
+    for (const party of [writer, replica]) {
+      assert.equal(await new FriendsPairStore({ storage: party.storage, localProfileId: profile.profileId })
+        .compareAndSetPair(profile.profileId, stockPeerId, null,
+          { peerRoot: stockRoot.deviceKey, peerTrust: 'tofu', pair: stockPair }), true);
+    }
+    const stockMessage = id();
+    await writer.storage.transaction(tx => tx.saveIncoming({ senderProfileId: stockPeerId, senderDeviceId: id(),
+      recipientProfileId: profile.profileId, recipientDeviceId: writer.local.deviceId, envelopeId: id() },
+    { messageId: stockMessage, text: 'Stock reviewed dialogue', digest: id(), receipt: Buffer.of(1) }));
+    const queueStock = async (party, role) => {
+      active = party;
+      const args = [serverId, other(party).local.deviceId, stockPeerId, role].map(value => JSON.stringify(value));
+      return panel.webContents.executeJavaScript(`window.desktop.queueTemporaryFriendsOwnDeviceTextTransfer(${args.join(',')})`);
+    };
+    assert.deepEqual(await queueStock(replica, 'recipient'), { status: 'queued' });
+    assert.deepEqual(await queueStock(writer, 'sender'), { status: 'queued' });
+    const stockDeadline = clock() + 18_000;
+    let stockImported = false;
+    do {
+      const page = await replica.storage.transaction(tx => tx.readConversationTimeline({ profileId: profile.profileId,
+        peerId: stockPeerId, nowMs: clock(), limit: 25, localOnly: true }));
+      stockImported = (page?.items ?? []).some(row => row.messageId === stockMessage && row.historyImported === true);
+      if (stockImported) break;
+      await delay(100, undefined, { signal });
+    } while (requireCurrent() && clock() < stockDeadline);
+    if (!stockImported) {
+      async function approvalFor(party) {
+        const selected = await readTemporaryOwnDeviceSelection(choiceScope(party));
+        return { profileId: profile.profileId, deviceId: party.local.deviceId,
+          peerDeviceId: other(party).local.deviceId, category: 'text-history',
+          consentDigest: selected.choice.digest, rosterHead: selected.choice.approval.rosterHead,
+          relayId, generationId, expiresAtMs: selected.choice.approval.permissionExpiresAtMs };
+      }
+      const senderApproval = await approvalFor(writer);
+      const recipientApproval = await approvalFor(replica);
+      const senderJobs = await writer.storage.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,
+        { storage: writer.storage, approval: senderApproval, nowMs: clock() }));
+      const recipientJobs = await replica.storage.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,
+        { storage: replica.storage, approval: recipientApproval, nowMs: clock() }));
+      const accepted = await replica.storage.transaction(tx => readAcceptedOwnTransferOfferFromTransaction(tx,
+        { storage: replica.storage, approval: recipientApproval, peerId: stockPeerId, nowMs: clock() }));
+      const stockProgress = senderJobs[0] && await createDMOwnDeviceSync({ api, storage: writer.storage,
+        capability: textSender.capability, clock, history: { peerId: stockPeerId,
+          episodeId: senderJobs[0].episodeId, transferId: senderJobs[0].operationId,
+          reviewedText: { ...senderJobs[0].reviewedText,
+            expiresAtMs: Math.min(senderJobs[0].expiresAtMs, textSender.capability.context.expiresAtMs) },
+          requireCurrent } }).readHistoryProgress();
+      console.log('STOCK_DIAGNOSTIC', JSON.stringify({ senderJobs: senderJobs.length, recipientJobs: recipientJobs.length,
+        accepted: Boolean(accepted), stockProgress, senderCapabilityMs: textSender.capability.context.expiresAtMs - clock(),
+        senderJobMs: senderJobs[0]?.expiresAtMs - clock() }));
+    }
+    assert.equal(stockImported, true, 'stock protected jobs must move the reviewed text without a manual engine');
+    console.log('PASS stock scoped text job and reviewed offer import through both native workers');
+    const gapSend = await openSync(writer, 'sender', 'text-history');
+    const gapReceive = await openSync(replica, 'recipient', 'text-history');
+    let gapValue = { category: 'text-history', peerId: id(), episodeId: id(),
+      transferId: randomBytes(16).toString('hex'), snapshotDigest: id(), rowCount: 1 };
+    const gapSender = createDMOwnDeviceSync({ api, storage: writer.storage, capability: gapSend.capability, clock,
+      offer: { requireCurrent, capture: async () => gapValue } });
+    const gapReceiver = createDMOwnDeviceSync({ api, storage: replica.storage, capability: gapReceive.capability, clock,
+      offer: { requireCurrent, apply: async () => 'applied' } });
+    async function sendGapOffer() {
+      const progress = await gapSender.readOfferProgress();
+      assert.equal(progress.status, 'progress');
+      const request = { operationId: randomBytes(16).toString('hex'), expectedRevision: progress.revision,
+        expiresAtMs: Math.min(clock() + 10_000, gapSend.capability.context.expiresAtMs) };
+      assert.deepEqual(await gapSender.stageOffer(request), { status: 'staged', revision: progress.revision + 1 });
+      assert.deepEqual(await gapSender.sendPending({ transport: gapSend.mailbox, signal }),
+        { status: 'relay-accepted', revision: progress.revision + 1 });
+    }
+    await sendGapOffer();
+    const firstGap = (await gapReceive.mailbox.pending()).items;
+    assert.equal(firstGap.length, 1);
+    gapValue = { ...gapValue, transferId: randomBytes(16).toString('hex'), snapshotDigest: id() };
+    await sendGapOffer();
+    const gapPending = (await gapReceive.mailbox.pending()).items;
+    assert.equal(gapPending.length, 2);
+    const newerGap = gapPending.find(item => item.address.envelopeId !== firstGap[0].address.envelopeId);
+    assert.ok(newerGap);
+    assert.deepEqual(await gapReceiver.receive({ reference: newerGap, transport: gapReceive.mailbox, signal }),
+      { status: 'retry' }, 'a missing encrypted offer revision cannot jump the recipient head');
+    assert.deepEqual(await gapReceiver.receive({ reference: firstGap[0], transport: gapReceive.mailbox, signal }),
+      { status: 'applied', acknowledged: true });
+    assert.deepEqual(await gapReceiver.receive({ reference: newerGap, transport: gapReceive.mailbox, signal }),
+      { status: 'applied', acknowledged: true });
+    gapSend.mailbox.close();
+    gapReceive.mailbox.close();
+    console.log('PASS authenticated offer revisions reject a gap and converge in order');
     assert.deepEqual(await action(writer, 'approve-thumbnail'), { status: 'waiting' });
     assert.deepEqual(await action(replica, 'approve-thumbnail'), { status: 'approved' });
     const previewWait = clock() + 38_000;
