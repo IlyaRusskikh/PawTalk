@@ -1,6 +1,13 @@
 # Friends and DM Relay: delivery plan for separate chats
 
-Updated: 25 December 2026. This document is the **single tracked task queue** for continuing work in new chats. It does not declare the release ready and does not replace `plans/friends-dm/PAWTALK-DM-SPEC.md`, `plans/friends-dm/PAWTALK-DEVELOPMENT-STANDARD.md`, owner decisions, or code. The `plans/` directory exists in this working copy but is excluded from Git; supply those source files separately if a new chat uses another checkout. The [short status](friends-dm-execution-status.en.md) records verified milestones. The [requirements table](friends-dm-requirements.tsv) still has stale status fields.
+Updated: 29 December 2026. This document is the **single tracked task queue** for continuing work in new chats. It does not declare the release ready and does not replace `plans/friends-dm/PAWTALK-DM-SPEC.md`, `plans/friends-dm/PAWTALK-DEVELOPMENT-STANDARD.md`, owner decisions, or code. The `plans/` directory exists in this working copy but is excluded from Git; supply those source files separately if a new chat uses another checkout. The [short status](friends-dm-execution-status.en.md) records verified milestones. The [requirements table](friends-dm-requirements.tsv) still has stale status fields.
+
+## Current integration snapshot — 29 December
+
+- Working branch `rename-me-before-pr`, verified code SHA `c4bee30e`. At this SHA, full `npm test` passed with 2232 passes and 63 conditional skips; full Server `go test ./...`, Windows Manager, Linux Manager, and targeted Linux Go checks passed. The Client build passed on the preceding `d4b2d6e7`.
+- [CI 52446286685](https://github.com/IlyaRusskikh/PawTalk/actions/runs/52446286685) passed at the earlier `0be26086`, including installed Friends QA with two profiles and a preview before original download. It does not verify later changes. Installed update/downgrade and source-built Signal checks were skipped in that run.
+- DM-03/EAR-08: the protected original-event transfer and freshness foundation is integrated with stock activation off. A positive native scenario with replies from every required device remains open. DM-01: a new signed operator plan enables previews only by explicit opt-in; old plans remain disabled. The combined SHA still needs CI.
+- DM-04 typing and DM-10 remote withdrawal remain off. A separate Sender Key passed an isolated native typing probe, but its security tradeoff needs a decision and stock acceptance. Withdrawal needs a precise privacy boundary for the full Relay-visible transcript. Finish UI and matrix acceptance after the respective transport decisions.
 
 ## Working one item at a time
 
