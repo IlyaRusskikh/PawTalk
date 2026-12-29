@@ -343,3 +343,53 @@ test('valid withdrawal commits local closure and encrypted receipt in one writer
     });
   } finally { await f.db.close(); }
 });
+
+test('shorten and withdraw retain the same bounded forward/reverse transport continuation', async () => {
+  const traces = [];
+  for (const kind of ['shorten', 'withdraw']) {
+    const f = await fixture();
+    try {
+      const eventId = id('8');
+      const event = f.makeEvent(kind === 'shorten' ? f.shorten : f.withdraw, eventId);
+      const pending = { senderId: f.scope.peerProfileId, senderDeviceId: f.scope.peerDeviceId,
+        requestId: f.scope.requestId, eventId, expiresAtMs: at + 60_000 };
+      const trace = [];
+      let opens = 0;
+      const handoff = guard => guard.withSend(() => {});
+      const mailbox = { supportsPreacceptEvents: true,
+        async fetchOpaqueFriendEvent(input, guard) {
+          await handoff(guard);
+          trace.push(['fetch', Object.keys(input).sort()]);
+          return { ciphertext: Buffer.from([2, 8]), expiresAtMs: pending.expiresAtMs };
+        },
+        async submitOpaqueFriendReceipt(packet, guard) {
+          await handoff(guard);
+          trace.push(['submit-reverse', Object.keys(packet).sort(), packet.ciphertext.length]);
+          return '1';
+        },
+        async ackOpaqueFriendEvent(input, guard) {
+          await handoff(guard);
+          trace.push(['ack-forward', Object.keys(input).sort()]);
+        },
+      };
+      const input = { mailbox, pending, storage: f.db, scope: f.scope,
+        localRoot: f.localRoot, senderRoot: f.senderRoot,
+        devices: { usePreacceptReceiptSigner({ work }) { return work({ localDeviceKey: f.localDeviceKey,
+          signReceipt: frame => sign(null, frame, f.device.privateKey).toString('base64url') }); } },
+        requireCurrent: () => true, withCurrent: work => work(() => true),
+        policy: 'community-members', maximumRequests: 8, now: () => at + 2,
+        openAndSeal: async ({ tx, plaintext }) => {
+          opens++;
+          await tx.putState('fixture-signal', 'session', Buffer.from([opens]));
+          await plaintext(Buffer.from(event));
+          return Buffer.concat([Buffer.of(2), Buffer.alloc(2100, 7)]);
+        },
+      };
+      assert.equal((await receiveExactPreacceptEvent(input)).status, 'committed');
+      assert.equal((await receiveExactPreacceptEvent(input)).status, 'already-committed');
+      assert.equal(opens, 1);
+      traces.push(trace);
+    } finally { f.db.close(); }
+  }
+  assert.deepEqual(traces[0], traces[1]);
+});
