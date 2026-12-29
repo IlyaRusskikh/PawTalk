@@ -48,13 +48,13 @@ async function openTypingCompositePair({ openSend, openReceive, requireCurrent,
       async publish() {
         if (!valid() || !send) throw new Error('Typing pair authority expired');
         const result = await send.publish();
-        if (!valid() || !receive) throw new Error('Typing pair authority expired');
+        if (!valid() || !send) throw new Error('Typing pair authority expired');
         return result;
       },
       async receiveOnce() {
-        if (!valid()) throw new Error('Typing pair authority expired');
+        if (!valid() || !receive) throw new Error('Typing pair authority expired');
         const result = await receive.receiveOnce();
-        if (!valid()) throw new Error('Typing pair authority expired');
+        if (!valid() || !receive) throw new Error('Typing pair authority expired');
         return result;
       },
       close });

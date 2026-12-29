@@ -69,4 +69,11 @@ test('one qualified direction remains bounded to its expected base and cannot us
     expectedSendBase: { ...f.options.expectedSendBase, recipientDeviceId: id('4') } });
   await assert.rejects(openTypingCompositePair(bad.options), /directions changed/);
   assert.deepEqual(bad.closeCount, [1, 0]);
+  const sending = fixture({ openReceive: async () => null });
+  const sendPair = await openTypingCompositePair(sending.options);
+  const published = sendPair.publish();
+  sending.finishSend();
+  assert.equal(await published, true, 'a qualified send-only pair acknowledges its own pulse');
+  await assert.rejects(sendPair.receiveOnce(), /authority expired/);
+  sendPair.close();
 });
