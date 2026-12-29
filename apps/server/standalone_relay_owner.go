@@ -541,6 +541,19 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 	stopMaintenance := startStandaloneRelayMaintenance(runtimeCtx, mailbox, relayMaintenanceInterval, activityInterval)
 	handler := newRelayMailboxHTTPHandler(mailbox, policy.maxInFlight).(*relayMailboxHTTPHandler)
 	handler.enrollment = policy.enrollment
+	// This separate gate stays closed until the installed two-client typing
+	// qualification passes on the exact Server and Client bytes. A signed Host
+	// plan alone is not evidence that Signal session isolation is qualified.
+	if relayStockTypingNativeQualified && policy.qualifiedCapacity != nil &&
+		policy.qualifiedCapacity.typingEnabled {
+		capacity := policy.qualifiedCapacity
+		typing, ok := newRelayTypingHTTPHandlerWithBudget(mailbox, handler.slots, handler.requestRate,
+			int(capacity.maxTypingWaiters), int(capacity.maxTypingConnections)).(*relayTypingHTTPHandler)
+		if !ok {
+			return nil, nil, errRelayCapacityApplication
+		}
+		handler.typing = typing
+	}
 	ready = true
 	return handler, func() {
 		stopRuntimeStatus()

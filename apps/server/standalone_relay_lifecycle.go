@@ -66,7 +66,7 @@ func relayLifecycleBoundRequest(r *http.Request) bool {
 }
 
 func relayLifecycleRelayOnlyRequest(name string) bool {
-	return relayCapabilityHTTPNamespace(name) || name == relayMailboxHTTPPath || name == relayInvitationUsePath ||
+	return relayCapabilityHTTPNamespace(name) || name == relayMailboxHTTPPath || name == relayTypingHTTPPath || name == relayInvitationUsePath ||
 		relayEnrollmentHTTPNamespace(name) || relayOperatorHTTPNamespace(name)
 }
 

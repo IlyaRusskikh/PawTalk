@@ -107,6 +107,27 @@ func TestLinuxCapacityOperatorPolicyUsesExactPlan(t *testing.T) {
 	}
 }
 
+func TestLinuxCapacityTypingRequiresExactHostOperatorPlan(t *testing.T) {
+	_, launch := testLinuxCapacityOperatorLaunch(t)
+	launch.plan["typing"] = map[string]any{"typingEnabled": "1", "maxWaiters": "2", "maxConnections": "3"}
+	proof := &relayCapacityProofContent{record: map[string]any{"minimumRelayCapacityProtocol": "2"}, limits: launch.limits}
+	if !launch.matchesHost(proof, launch.plan) {
+		t.Fatal("exact Host typing plan rejected")
+	}
+	budget, err := relayCapacityTypingBudgetFromPlan(launch.plan, proof.limits)
+	if err != nil || !budget.enabled || budget.waiters != 2 || budget.connections != 3 {
+		t.Fatalf("exact Host budget rejected: %+v %v", budget, err)
+	}
+	foreign := make(map[string]any, len(launch.plan))
+	for name, value := range launch.plan {
+		foreign[name] = value
+	}
+	foreign["typing"] = map[string]any{"typingEnabled": "1", "maxWaiters": "2", "maxConnections": "4"}
+	if launch.matchesHost(proof, foreign) {
+		t.Fatal("different Host typing budget accepted")
+	}
+}
+
 func TestLinuxCapacityInvitationHonorsTightSignedBounds(t *testing.T) {
 	scope, launch := testLinuxCapacityOperatorLaunch(t)
 	plan := launch.plan

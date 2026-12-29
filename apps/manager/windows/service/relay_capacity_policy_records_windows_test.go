@@ -29,6 +29,13 @@ func TestWindowsRelayTypingOperatorPlanV3IsSeparateAndBounded(t *testing.T) {
 	if got := windowsRelayCapacityRecordDigest(windowsRelayCapacityOperatorPlanDomain(plan), planRaw); got != "1470a90ee371f4e08e946e1405849c26804e69f2df94d9dbc0ac5da7fa0ac9c4" {
 		t.Fatalf("typing plan differs from Linux reference: %s", got)
 	}
+	policy["operatorPlanDigest"] = windowsRelayCapacityRecordDigest(windowsRelayCapacityOperatorPlanDomain(plan), planRaw)
+	payload, _ := windowsRelayCapacityRecordPayload(policy, "policyDigest", "policyMAC")
+	policy["policyDigest"] = windowsRelayCapacityRecordDigest("pawtalk/relay-capacity/policy/v2", payload)
+	policy["policyMAC"] = windowsRelayCapacityRecordMAC(key, "pawtalk/relay-capacity/policy/v2", payload)
+	if windowsRelayCapacityVerifyPolicy(policy, key) != nil {
+		t.Fatal("v2 Host policy with separately signed typing plan rejected")
+	}
 	plan["typing"] = map[string]any{"typingEnabled": "1", "maxWaiters": "2", "maxConnections": "2"}
 	if windowsRelayCapacityValidateOperatorPlan(plan, limits) == nil {
 		t.Fatal("accepted typing plan without short-request slot")

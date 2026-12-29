@@ -71,6 +71,14 @@ class OperatorPlanTest(unittest.TestCase):
         self.assertEqual(operator_plan_digest(enabled, LIMITS),
                          '1470a90ee371f4e08e946e1405849c26804e69f2df94d9dbc0ac5da7fa0ac9c4')
         self.assertEqual(validate_operator_plan(enabled, LIMITS)['typing'], enabled['typing'])
+        protected = make_policy(CONTEXT, LIMITS, '1', ZERO_DIGEST, '6' * 64,
+                                KEY, operator_plan=enabled)
+        self.assertEqual(protected['schemaVersion'], '2')
+        verify_policy(protected, KEY)
+        altered = copy.deepcopy(protected)
+        altered['operatorPlan']['typing']['maxConnections'] = '4'
+        with self.assertRaises(CapacityRecordError):
+            verify_policy(altered, KEY)
         for invalid in ({'typingEnabled': '0', 'maxWaiters': '2', 'maxConnections': '3'},
                         {'typingEnabled': '1', 'maxWaiters': '2', 'maxConnections': '2'},
                         {'typingEnabled': '1', 'maxWaiters': '1025', 'maxConnections': '1026'},

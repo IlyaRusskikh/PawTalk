@@ -27,6 +27,7 @@ var relayCapacityProofFields = []string{
 type relayCapacityProofContent struct {
 	record map[string]any
 	limits map[string]any
+	typing *relayCapacityTypingBudget // assigned only after exact Host operator-plan comparison
 }
 
 func decodeRelayCapacityProofContent(raw []byte, command *relayCapacityCommand,

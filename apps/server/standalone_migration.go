@@ -233,7 +233,7 @@ func protectedStandaloneHTTPHandlerWithCommunity(runtime *protectedRuntime, comm
 			relay.serveCapabilities(w, r)
 			return
 		}
-		if r.URL.Path == relayMailboxHTTPPath {
+		if r.URL.Path == relayMailboxHTTPPath || r.URL.Path == relayTypingHTTPPath {
 			relay.ServeHTTP(w, r)
 			return
 		}

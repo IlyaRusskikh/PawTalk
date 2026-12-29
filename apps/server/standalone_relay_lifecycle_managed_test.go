@@ -75,7 +75,8 @@ func TestManagedRelayLifecycleRetainsDrainUntilNewCommand(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("managed DRAIN did not reach owner release")
 	}
-	if request("/healthz") != http.StatusNoContent || request(relayMailboxHTTPPath) != http.StatusServiceUnavailable {
+	if request("/healthz") != http.StatusNoContent || request(relayMailboxHTTPPath) != http.StatusServiceUnavailable ||
+		request(relayTypingHTTPPath) != http.StatusServiceUnavailable {
 		t.Fatal("Community stopped or Relay admitted traffic during drain")
 	}
 	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 3, second, commandDigest, persist); err == nil {

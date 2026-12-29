@@ -76,6 +76,11 @@ func runWindowsRelayCapacityManaged(ctx context.Context, runtime *protectedRunti
 					relayWindowsCapacityLaunchPlanDigest(launch, session.binding) {
 				return errRelayCapacityLifecycle
 			}
+			budget, err := relayCapacityTypingBudgetFromPlan(fresh.plan, proof.limits)
+			if err != nil {
+				return errRelayCapacityLifecycle
+			}
+			proof.typing = &budget
 		}
 		return nil
 	}

@@ -56,7 +56,7 @@ func windowsRelayCapacityValidateOperatorPlan(plan map[string]any, limits map[st
 		if !waitersOK || !connectionsOK ||
 			!(enabled == "0" && waiters == 0 && connections == 0 ||
 				enabled == "1" && waiters >= 1 && waiters <= 1024 &&
-					connections > waiters && connections <= limits["maxConnections"]) {
+					connections > waiters && connections <= 1025 && connections <= limits["maxConnections"]) {
 			return errWindowsRelayCapacityPolicyRecord
 		}
 	}

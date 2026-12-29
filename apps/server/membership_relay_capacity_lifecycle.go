@@ -352,11 +352,14 @@ func (driver *relayCapacityManagedDriver) retainOpen(ctx context.Context, comman
 func (driver *relayCapacityManagedDriver) openConfirmedProjection(ctx context.Context,
 	command *relayCapacityCommand, localF relayHostAuthorityHead,
 	prior relayCapacityStoredProjection, proof *relayCapacityProofContent) error {
+	if driver.qualify(ctx, command, proof, localF) != nil {
+		return errRelayCapacityLifecycle
+	}
 	projection, err := relayCapacityProjectionFromProof(proof)
 	if err != nil || !bytes.Equal(projection, prior.projection) {
 		return errRelayCapacityLifecycle
 	}
-	snapshot, err := relayCapacitySnapshotFromPolicy(proof.record)
+	snapshot, err := relayCapacitySnapshotFromQualifiedProof(proof)
 	if err != nil || snapshot.relayID != driver.scope.RelayID || snapshot.generation != driver.scope.GenerationID {
 		return errRelayCapacityLifecycle
 	}
@@ -403,7 +406,7 @@ func (driver *relayCapacityManagedDriver) open(ctx context.Context, command *rel
 	if err != nil {
 		return err
 	}
-	snapshot, err := relayCapacitySnapshotFromPolicy(proof.record)
+	snapshot, err := relayCapacitySnapshotFromQualifiedProof(proof)
 	if err != nil || snapshot.relayID != driver.scope.RelayID || snapshot.generation != driver.scope.GenerationID {
 		return errRelayCapacityLifecycle
 	}

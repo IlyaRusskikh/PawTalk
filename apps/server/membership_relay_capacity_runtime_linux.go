@@ -347,6 +347,11 @@ func installedRelayCapacityStarterWithPlan(base standaloneRelayPolicy, launch *r
 					if err != nil || !launch.matchesHost(proof, hostPlan) {
 						return errRelayCapacityLifecycle
 					}
+					budget, err := relayCapacityTypingBudgetFromPlan(hostPlan, proof.limits)
+					if err != nil {
+						return errRelayCapacityLifecycle
+					}
+					proof.typing = &budget
 				}
 			}
 			return nil

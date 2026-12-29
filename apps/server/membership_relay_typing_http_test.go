@@ -60,7 +60,7 @@ func TestRelayTypingStrictPrivateWire(t *testing.T) {
 func TestRelayTypingPrivatePinnedTLSOneShot(t *testing.T) {
 	scope := relaypolicy.FriendCodeScope{RelayID: strings.Repeat("a", 64), GenerationID: strings.Repeat("b", 64)}
 	handler := &relayTypingHTTPHandler{scope: scope, lane: relaypolicy.NewTypingLane(1, time.Now),
-		shortSlots: make(chan struct{}, 2), waitSlots: make(chan struct{}, 1),
+		shortSlots: make(chan struct{}, 2), waitSlots: make(chan struct{}, 1), typingSlots: make(chan struct{}, 2),
 		rate: newRelayRequestRate(standardRelayRequestRateLimits(), time.Now)}
 	credential := relaySessionTokenPrefix + base64.RawURLEncoding.EncodeToString(make([]byte, 32))
 	handler.authorize = func(ctx context.Context, binding [32]byte, token string,
@@ -105,6 +105,13 @@ func TestRelayTypingPrivatePinnedTLSOneShot(t *testing.T) {
 		}
 		return response.StatusCode, value, nil
 	}
+	handler.typingSlots <- struct{}{}
+	handler.typingSlots <- struct{}{}
+	if status, _, err := post(typingHTTPRequest("challenge"), credential); err != nil || status != http.StatusServiceUnavailable {
+		t.Fatalf("typing connection budget did not close: %d %v", status, err)
+	}
+	<-handler.typingSlots
+	<-handler.typingSlots
 	if status, _, err := post(typingHTTPRequest("challenge"), credential); err != nil || status != http.StatusForbidden {
 		t.Fatalf("challenge without waiter: %d %v", status, err)
 	}

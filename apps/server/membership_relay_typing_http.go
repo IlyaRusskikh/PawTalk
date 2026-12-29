@@ -15,17 +15,19 @@ import (
 )
 
 const relayTypingHTTPPath = "/api/dm/v1/typing"
+const relayStockTypingNativeQualified = false
 
 // This private handler is deliberately not registered on a stock listener.
 // Registration requires a separately qualified connection budget, current
 // Host authority and an installed two-client typing acceptance test.
 type relayTypingHTTPHandler struct {
-	mailbox    relayDeviceMailbox
-	scope      relaypolicy.FriendCodeScope
-	lane       *relaypolicy.TypingLane
-	shortSlots chan struct{}
-	waitSlots  chan struct{}
-	rate       *relayRequestRate
+	mailbox     relayDeviceMailbox
+	scope       relaypolicy.FriendCodeScope
+	lane        *relaypolicy.TypingLane
+	shortSlots  chan struct{}
+	waitSlots   chan struct{}
+	typingSlots chan struct{}
+	rate        *relayRequestRate
 	// Only the constructor binds production authorization. Tests can exercise
 	// the strict wire and one-shot lane with a private authenticated fixture.
 	authorize func(context.Context, [32]byte, string, relaypolicy.TypingAddress, bool, func() error) error
@@ -33,14 +35,20 @@ type relayTypingHTTPHandler struct {
 
 func newRelayTypingHTTPHandler(mailbox relayDeviceMailbox, sharedShortSlots chan struct{},
 	sharedRate *relayRequestRate, maxWaiters int) http.Handler {
+	return newRelayTypingHTTPHandlerWithBudget(mailbox, sharedShortSlots, sharedRate, maxWaiters, maxWaiters+1)
+}
+
+func newRelayTypingHTTPHandlerWithBudget(mailbox relayDeviceMailbox, sharedShortSlots chan struct{},
+	sharedRate *relayRequestRate, maxWaiters, maxConnections int) http.Handler {
 	if mailbox.gate == nil || mailbox.authorize == nil || mailbox.ownDeviceRevision != 0 ||
 		sharedShortSlots == nil || cap(sharedShortSlots) < 1 || sharedRate == nil ||
-		maxWaiters <= 0 || maxWaiters > 1024 {
+		maxWaiters <= 0 || maxWaiters > 1024 || maxConnections <= maxWaiters ||
+		maxConnections > 1025 {
 		return http.NotFoundHandler()
 	}
 	handler := &relayTypingHTTPHandler{mailbox: mailbox, scope: mailbox.gate.authority.scope,
 		lane: relaypolicy.NewTypingLane(maxWaiters, time.Now), shortSlots: sharedShortSlots,
-		waitSlots: make(chan struct{}, maxWaiters), rate: sharedRate}
+		waitSlots: make(chan struct{}, maxWaiters), typingSlots: make(chan struct{}, maxConnections), rate: sharedRate}
 	handler.authorize = mailbox.withAuthorizedTypingEffect
 	return handler
 }
@@ -195,6 +203,13 @@ func (handler *relayTypingHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.
 		return
 	}
 	if err = handler.rate.admitAuthentication(r.RemoteAddr); err != nil {
+		write(http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+		return
+	}
+	select {
+	case handler.typingSlots <- struct{}{}:
+		defer func() { <-handler.typingSlots }()
+	default:
 		write(http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
 		return
 	}

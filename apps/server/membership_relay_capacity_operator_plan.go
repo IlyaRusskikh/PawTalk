@@ -79,7 +79,7 @@ func validateRelayCapacityOperatorPlan(plan, limits map[string]any) error {
 		c, _ := strconv.ParseUint(connections, 10, 64)
 		maximum, _ := strconv.ParseUint(relayCapacityString(limits, "maxConnections"), 10, 64)
 		if !(enabled == "0" && w == 0 && c == 0 ||
-			enabled == "1" && w >= 1 && w <= 1024 && c > w && c <= maximum) {
+			enabled == "1" && w >= 1 && w <= 1024 && c > w && c <= 1025 && c <= maximum) {
 			return errRelayCapacityRecord
 		}
 	}

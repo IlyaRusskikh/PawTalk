@@ -402,6 +402,7 @@ func TestTemporaryRelayLimitsIngressToLAN(t *testing.T) {
 		{"127.0.0.1:7777", relayCapabilityPath, http.StatusAccepted},
 		{"10.20.30.40:7777", relayEnrollmentCommitPath, http.StatusAccepted},
 		{"192.0.2.1:7777", relayMailboxHTTPPath, http.StatusNotFound},
+		{"192.0.2.1:7777", relayTypingHTTPPath, http.StatusNotFound},
 		{"[fc00::1]:7777", relayCapabilityPath, http.StatusNotFound},
 		{"192.0.2.1:7777", "/api/config", http.StatusAccepted},
 	} {

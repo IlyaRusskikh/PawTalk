@@ -51,6 +51,29 @@ func TestRelayCapacitySnapshotRequiresEveryLimit(t *testing.T) {
 	}
 }
 
+func TestRelayCapacityTypingBudgetFromQualifiedOperatorPlan(t *testing.T) {
+	plan, limits := testRelayCapacityOperatorPlan()
+	legacy, err := relayCapacityTypingBudgetFromPlan(plan, limits)
+	if err != nil || legacy.enabled || legacy.waiters != 0 || legacy.connections != 0 {
+		t.Fatalf("legacy plan acquired typing: %+v %v", legacy, err)
+	}
+	plan["typing"] = map[string]any{"typingEnabled": "1", "maxWaiters": "2", "maxConnections": "3"}
+	budget, err := relayCapacityTypingBudgetFromPlan(plan, limits)
+	if err != nil || !budget.enabled || budget.waiters != 2 || budget.connections != 3 {
+		t.Fatalf("qualified typing budget rejected: %+v %v", budget, err)
+	}
+	policy := capacityApplicationPolicy()
+	proof := &relayCapacityProofContent{record: policy, limits: policy["limits"].(map[string]any), typing: &budget}
+	snapshot, err := relayCapacitySnapshotFromQualifiedProof(proof)
+	if err != nil || !snapshot.typingEnabled || snapshot.maxTypingWaiters != 2 || snapshot.maxTypingConnections != 3 {
+		t.Fatalf("qualified proof lost typing budget: %+v %v", snapshot, err)
+	}
+	plan["typing"] = map[string]any{"typingEnabled": "1", "maxWaiters": "2", "maxConnections": "2"}
+	if _, err := relayCapacityTypingBudgetFromPlan(plan, limits); err == nil {
+		t.Fatal("accepted typing budget with no short request capacity")
+	}
+}
+
 func TestRelayCapacitySnapshotNarrowsExistingSafetyPolicy(t *testing.T) {
 	snapshot, err := relayCapacitySnapshotFromPolicy(capacityApplicationPolicy())
 	if err != nil {

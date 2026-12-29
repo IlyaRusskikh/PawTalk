@@ -59,7 +59,7 @@ def validate_operator_plan(plan, limits):
         connections = decimal(typing['maxConnections'])
         if not ((enabled == '0' and waiters == connections == 0) or
                 (enabled == '1' and 1 <= waiters <= 1024 and
-                 waiters + 1 <= connections <= int(limits['maxConnections']))):
+                 waiters + 1 <= connections <= min(1025, int(limits['maxConnections'])))):
             raise CapacityRecordError('Invalid Host typing budget')
         result['typing'] = dict(typing)
     for section, fields in SECTIONS.items():

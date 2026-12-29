@@ -99,6 +99,7 @@ func TestProtectedStandaloneRelaySharesRoomWriterAndKeepsCommunityRoutes(t *test
 			}
 			// GET reaches the exact Relay route only with the matching writer.
 			request(relayMailboxHTTPPath, test.wantMailboxCode, nil)
+			request(relayTypingHTTPPath, http.StatusNotFound, nil)
 			request(relayMailboxHTTPPath+"?extra=value", http.StatusNotFound, nil)
 			request("/api/dm/v1/%6Dailbox", http.StatusNotFound, nil)
 		})

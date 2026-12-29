@@ -15,11 +15,54 @@ import (
 // below checks selected fields and bounds only: the caller must first verify
 // the complete policy, including all required P fields and Host authenticity.
 type relayCapacitySnapshot struct {
-	relayID, generation, policyDigest  string
-	revision                           int64
-	maxProfiles, maxConnections        int64
-	maxAttachmentBytes, maxQueuedBytes int64
-	messageTTL                         time.Duration
+	relayID, generation, policyDigest      string
+	revision                               int64
+	maxProfiles, maxConnections            int64
+	maxAttachmentBytes, maxQueuedBytes     int64
+	messageTTL                             time.Duration
+	typingEnabled                          bool
+	maxTypingWaiters, maxTypingConnections int64
+}
+
+type relayCapacityTypingBudget struct {
+	enabled              bool
+	waiters, connections int64
+}
+
+// Only an exact Host-authenticated operator plan may populate this budget.
+// Absence in a legacy plan keeps typing unavailable.
+func relayCapacityTypingBudgetFromPlan(plan, limits map[string]any) (relayCapacityTypingBudget, error) {
+	if validateRelayCapacityOperatorPlan(plan, limits) != nil {
+		return relayCapacityTypingBudget{}, errRelayCapacityApplication
+	}
+	section, present := plan["typing"]
+	if !present {
+		return relayCapacityTypingBudget{}, nil
+	}
+	typing := section.(map[string]any)
+	waiters, errWaiters := strconv.ParseInt(relayCapacityString(typing, "maxWaiters"), 10, 64)
+	connections, errConnections := strconv.ParseInt(relayCapacityString(typing, "maxConnections"), 10, 64)
+	if errWaiters != nil || errConnections != nil {
+		return relayCapacityTypingBudget{}, errRelayCapacityApplication
+	}
+	return relayCapacityTypingBudget{enabled: relayCapacityString(typing, "typingEnabled") == "1",
+		waiters: waiters, connections: connections}, nil
+}
+
+func relayCapacitySnapshotFromQualifiedProof(proof *relayCapacityProofContent) (relayCapacitySnapshot, error) {
+	if proof == nil {
+		return relayCapacitySnapshot{}, errRelayCapacityApplication
+	}
+	snapshot, err := relayCapacitySnapshotFromPolicy(proof.record)
+	if err != nil {
+		return snapshot, err
+	}
+	if proof.typing != nil {
+		snapshot.typingEnabled = proof.typing.enabled
+		snapshot.maxTypingWaiters = proof.typing.waiters
+		snapshot.maxTypingConnections = proof.typing.connections
+	}
+	return snapshot, nil
 }
 
 var errRelayCapacityApplication = errors.New("invalid qualified Relay capacity")
@@ -121,7 +164,11 @@ func (s relayCapacitySnapshot) retentionForNewMessage(base time.Duration) (time.
 // Existing broker budgets are physical ceilings and are never repinned here.
 func (policy standaloneRelayPolicy) withQualifiedCapacity(s relayCapacitySnapshot) (standaloneRelayPolicy, error) {
 	if policy.volatileBroker || s.maxQueuedBytes <= 0 || s.maxAttachmentBytes <= 0 ||
-		s.relayID == "" || s.generation == "" {
+		s.relayID == "" || s.generation == "" ||
+		!(s.typingEnabled && s.maxTypingWaiters >= 1 && s.maxTypingWaiters <= 1024 &&
+			s.maxTypingConnections > s.maxTypingWaiters && s.maxTypingConnections <= 1025 &&
+			s.maxTypingConnections <= s.maxConnections ||
+			!s.typingEnabled && s.maxTypingWaiters == 0 && s.maxTypingConnections == 0) {
 		return standaloneRelayPolicy{}, errRelayCapacityApplication
 	}
 	var err error

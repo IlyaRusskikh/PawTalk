@@ -32,6 +32,7 @@ type relayMailboxCredentialWithMaxAge struct {
 
 type relayMailboxHTTPHandler struct {
 	mailbox                    relayDeviceMailbox
+	typing                     http.Handler // nil until Host capability and native qualification
 	requestRate                *relayRequestRate
 	enrollment                 *relayEnrollmentHTTPPolicy
 	slots                      chan struct{}
@@ -448,6 +449,14 @@ func writeRelayMailboxHTTP(w http.ResponseWriter, status int, value any) error {
 }
 
 func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == relayTypingHTTPPath {
+		if handler.typing == nil {
+			http.NotFound(w, r)
+			return
+		}
+		handler.typing.ServeHTTP(w, r)
+		return
+	}
 	if r.URL.Path != relayMailboxHTTPPath || r.URL.IsAbs() || r.URL.RawPath != "" || r.URL.RawQuery != "" || r.URL.ForceQuery {
 		http.NotFound(w, r)
 		return

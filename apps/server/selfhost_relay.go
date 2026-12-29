@@ -20,7 +20,7 @@ import (
 func restrictTemporarySelfhostRelay(handler http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name := path.Clean(r.URL.Path)
-		if name == relayMailboxHTTPPath || name == relayCapabilityPath || name == relayInvitationUsePath ||
+		if name == relayMailboxHTTPPath || name == relayTypingHTTPPath || name == relayCapabilityPath || name == relayInvitationUsePath ||
 			relayEnrollmentHTTPNamespace(name) || relayOperatorHTTPNamespace(name) {
 			remote, _, err := net.SplitHostPort(r.RemoteAddr)
 			ip := net.ParseIP(remote)
