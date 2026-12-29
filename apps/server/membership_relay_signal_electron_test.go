@@ -102,6 +102,13 @@ func TestRelayFriendsOriginalProofStagingElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, "", "embedded-live")
 }
 
+func TestRelayFriendsPostAcceptCandidateElectronNativeHTTPS(t *testing.T) {
+	t.Setenv("PAWTALK_QUALIFY_FIRST_CONTACT_OWN_BOOTSTRAP", "1")
+	t.Setenv("PAWTALK_QUALIFY_FIRST_CONTACT_COMPOSITION", "1")
+	t.Setenv("PAWTALK_QUALIFY_POST_ACCEPT_CANDIDATE", "1")
+	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, "", "embedded-live")
+}
+
 func TestRelayFriendsPostBlockClosureElectronNativeHTTPS(t *testing.T) {
 	electron := nativeRelayElectron(t)
 	t.Setenv("PAWTALK_QUALIFY_PEER_CLOSURE", "1")

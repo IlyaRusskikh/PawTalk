@@ -171,6 +171,12 @@ func prepareFirstContactOwnTemporaryRoom(t *testing.T, ctx context.Context, writ
 	}
 	readRelayAttachmentHTTPTestResponse(t, publisher.post(t, ctx, map[string]any{"op": "publishRoster", "grantId": grant.GrantID,
 		"roster": proof, "signature": b64.EncodeToString(ed25519.Sign(writer, frame))}), http.StatusOK, nil)
+	senderFrame, err := relayRosterPublicationFrame(scope, senderGrant.GrantID, senderRoster.head, binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readRelayAttachmentHTTPTestResponse(t, publisher.post(t, ctx, map[string]any{"op": "publishRoster", "grantId": senderGrant.GrantID,
+		"roster": senderProof, "signature": b64.EncodeToString(ed25519.Sign(sender, senderFrame))}), http.StatusOK, nil)
 	independent := enroll(siblingSession, siblingCommunity, sibling, proof, roster)
 	if independent.GrantID != grant.GrantID || independent.ExpiresAtMS != grant.ExpiresAtMS || !independent.Reused {
 		t.Fatal("secondary room did not retain one exact Friends grant across both Community device enrollments")

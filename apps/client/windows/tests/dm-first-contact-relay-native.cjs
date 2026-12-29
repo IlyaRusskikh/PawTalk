@@ -1886,6 +1886,51 @@ async function qualifyTemporaryOwnFriendship({ room, branded, roomTLS, api, reci
       relayId: lease.route.relayId, generationId: lease.route.generationId }));
     lease.release();
   }
+  if (process.env.PAWTALK_QUALIFY_POST_ACCEPT_CANDIDATE === '1') {
+    const sessions = [];
+    try {
+      for (const party of [recipient, sender]) {
+        const lease = await acquireTemporaryRoomRoute({ identity: party.identity, devices: party.devices,
+          rosters: party.rosters, membership, storage: party.storage,
+          profileId: party.local.profileId, deviceId: party.local.deviceId,
+          serverId, expected: rooms.get(party), expectedRosterHead: party.expected.rosterHead,
+          signal, requireCurrent: current, openTLS: roomTLS, clock });
+        assert.ok(lease, 'both exact Friends devices must hold their independent room admission');
+        const mailbox = await openRelayMailbox({ origin: lease.route.origin, expected: {
+          profileId: party.local.profileId, deviceId: party.local.deviceId,
+          relayId, generationId, fingerprint: tlsFingerprint, rosterHead: lease.rosterHead, scopes: 4 | 8,
+        }, signal: lease.signal, openTLS: lease.openTLS, signChallenge: lease.signChallenge });
+        assert.equal(mailbox.supportsRouteCandidateConsent, true,
+          'temporary room must advertise the existing bilateral candidate protocol');
+        sessions.push({ party, lease, mailbox, guard: { signal: lease.signal,
+          withSend: start => lease.withAuthority(requireAuthority => {
+            if (current() && requireAuthority()) start();
+          }) } });
+      }
+      const [first, second] = sessions;
+      const rendezvousId = randomBytes(32).toString('hex');
+      const expiresAtMs = clock() + 15_000;
+      const join = (actor, peer) => actor.mailbox.joinRouteCandidateConsent({ rendezvousId, expiresAtMs,
+        peerProfileId: peer.party.local.profileId, peerDeviceId: peer.party.local.deviceId }, actor.guard);
+      assert.deepEqual(await join(first, second), { status: 'waiting' });
+      const ready = await join(second, first);
+      assert.equal(ready?.status, 'ready');
+      assert.match(ready.digest, /^[a-f0-9]{64}$/);
+      assert.equal((await join(first, second)).digest, ready.digest, 'retry must resolve the exact same candidate offer');
+      assert.equal((await first.mailbox.confirmDirectConsent({ digest: ready.digest }, first.guard)).committed, false,
+        'the first vote records consent but cannot activate a one-sided route');
+      assert.equal((await first.mailbox.lookupDirectConsent({ digest: ready.digest }, first.guard)).active, false,
+        'one confirmation must not authorize delivery');
+      assert.equal((await second.mailbox.confirmDirectConsent({ digest: ready.digest }, second.guard)).committed, true);
+      for (const actor of sessions) {
+        const active = await actor.mailbox.lookupDirectConsent({ digest: ready.digest }, actor.guard);
+        assert.equal(active.active, true, 'the exact two votes must authorize both directed routes');
+        assert.ok(active.sendRevision > 0 && active.receiveRevision > 0 && active.expiresAtMs > clock());
+      }
+    } finally {
+      for (const { mailbox, lease } of sessions.reverse()) { mailbox.close(); lease.release(); }
+    }
+  }
   // The accepted first-contact resolution belongs to the original Relay. A
   // newly selected room must not infer a friend route from its own-device
   // grant, or accept an old request ID as authority for the foreign pair.
