@@ -13,6 +13,8 @@ import pairs from '../electron/friends-pair-store.cjs';
 import v1 from '../electron/friends-first-contact-inbox.cjs';
 import proofService from '../electron/friends-proof-service.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
+import requestV2 from '../electron/friends-request-v2.cjs';
+import withdrawalV2 from '../electron/friends-preaccept-withdraw-v2.cjs';
 
 const { stageOpaqueWithdrawal, commitOpaqueWithdrawalPair, commitOpaqueWithdrawalAfterRequest } = v2;
 const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = requests;
@@ -90,6 +92,112 @@ function mockOpen(fixture, fail = false) {
     return Buffer.from(fixture.withdrawal);
   } };
 }
+
+test('v2 opaque event arriving first closes the exact signed request after paired decrypt', async () => {
+  const f = await fixture();
+  const senderDevice = generateKeyPairSync('ed25519');
+  const localDevice = generateKeyPairSync('ed25519');
+  const senderDeviceKey = senderDevice.publicKey.export({ format: 'jwk' }).x;
+  const localDeviceKey = localDevice.publicKey.export({ format: 'jwk' }).x;
+  const deviceId = key => createHash('sha256').update(Buffer.from(key, 'base64url')).digest('hex');
+  f.input.senderDeviceId = deviceId(senderDeviceKey);
+  f.input.localDeviceId = deviceId(localDeviceKey);
+  f.input.relayId = id(5);
+  f.input.generationId = id(6);
+  f.input.requestId = f.requestEventId;
+  const fields = { requestId: f.requestEventId,
+    senderProfileId: f.sender.profileId, senderRoot: f.sender.root,
+    recipientProfileId: f.local.profileId,
+    senderDeviceId: f.input.senderDeviceId, senderDeviceKey,
+    senderRosterHead: id(7), recipientDeviceId: f.input.localDeviceId,
+    recipientDeviceKey: localDeviceKey,
+    issuedAtMs: nowMs - 2000, expiresAtMs: nowMs + 60_000 };
+  const deviceSignature = sign(null, requestV2.preparePrivateFriendRequestDeviceV2(fields),
+    senderDevice.privateKey).toString('base64url');
+  const prepared = requestV2.preparePrivateFriendRequestV2({ ...fields, deviceSignature });
+  const requestProof = { ...prepared.proof,
+    signature: sign(null, prepared.frame, f.sender.privateKey).toString('base64url') };
+  f.input.verifySenderDevice = () => ({ authoritative: true,
+    deviceId: f.input.senderDeviceId, deviceKey: senderDeviceKey,
+    rosterHead: fields.senderRosterHead });
+  f.input.verifyRecipientDevice = () => ({ authoritative: true,
+    deviceId: f.input.localDeviceId, deviceKey: localDeviceKey });
+  const checked = await requestV2.verifyPrivateFriendRequestV2({ proof: requestProof,
+    expectedSenderProfileId: f.sender.profileId,
+    expectedRecipientProfileId: f.local.profileId,
+    pinnedSenderRoot: f.sender.root, nowMs,
+    verifySenderDevice: f.input.verifySenderDevice,
+    verifyRecipientDevice: f.input.verifyRecipientDevice });
+  assert.equal(checked.status, 'verified');
+  const preparedWithdrawal = withdrawalV2.preparePreacceptWithdrawalV2({
+    request: checked.request, issuedAtMs: nowMs - 1000,
+    deviceSignature: sign(null,
+      withdrawalV2.preparePreacceptWithdrawalDeviceV2({ request: checked.request,
+        issuedAtMs: nowMs - 1000 }), senderDevice.privateKey).toString('base64url') });
+  const withdrawalProof = { ...preparedWithdrawal.proof,
+    signature: sign(null, preparedWithdrawal.frame, f.sender.privateKey).toString('base64url') };
+  f.input.eventId = id(9);
+  const card = JSON.parse(f.request).senderCard;
+  f.request = Buffer.from(JSON.stringify({ version: 2, kind: 'friend-request', proof: requestProof,
+    senderCard: card }));
+  const raw = Buffer.from(JSON.stringify({ version: 1, type: 'preaccept-event',
+    relayId: f.input.relayId, generationId: f.input.generationId,
+    senderId: f.sender.profileId, senderDeviceId: f.input.senderDeviceId,
+    recipientId: f.local.profileId, recipientDeviceId: f.input.localDeviceId,
+    requestId: f.requestEventId, envelopeId: f.input.eventId, proof: withdrawalProof }));
+  assert.ok(raw.length < 2048);
+  f.withdrawal = Buffer.alloc(2048, 0x20);
+  raw.copy(f.withdrawal);
+  const home = mkdtempSync(join(tmpdir(), 'pawtalk-opaque-v2-device-'));
+  const file = join(home, 'protected.db');
+  let store = openStore(file, f.local.profileId);
+  try {
+    assert.equal((await stageOpaqueWithdrawal({ ...f.input, storage: store,
+      ciphertext: Buffer.from([2, 8]) })).status, 'staged');
+    await store.close();
+    store = openStore(file, f.local.profileId);
+    assert.deepEqual(await commitFirstContactPacket({ storage: store,
+      localProfileId: f.input.localProfileId, localRoot: f.input.localRoot,
+      localDeviceId: f.input.localDeviceId, localDeviceKey,
+      senderProfileId: f.input.senderProfileId, senderDeviceId: f.input.senderDeviceId,
+      senderDeviceKey, senderRosterHead: fields.senderRosterHead,
+      senderRoot: f.input.senderRoot, requestId: f.requestEventId,
+      expiresAtMs: f.input.expiresAtMs, ciphertext: Buffer.from([1, 7]),
+      requireCurrent: () => true, now: () => nowMs, deferOnOpaqueStage: true,
+      openPacket() { assert.fail('staged control must fence request visibility'); },
+    }), { status: 'opaque-stage-pending' });
+    const validControl = Buffer.from(f.withdrawal);
+    const damaged = JSON.parse(f.withdrawal.toString('utf8'));
+    damaged.proof.signature = 'A'.repeat(86);
+    f.withdrawal.fill(0x20);
+    Buffer.from(JSON.stringify(damaged)).copy(f.withdrawal);
+    await assert.rejects(commitOpaqueWithdrawalPair({ ...f.input, storage: store,
+      requestEventId: f.requestEventId, requestCiphertext: Buffer.from([1, 7]),
+      openPacket: mockOpen(f).openPacket }), /Invalid opaque v2 withdrawal proof/);
+    await store.transaction(async tx => assert.equal(await tx.getState('fixture-signal', 'session'), null));
+    validControl.copy(f.withdrawal);
+    const opened = mockOpen(f);
+    assert.deepEqual(await commitOpaqueWithdrawalPair({ ...f.input, storage: store,
+      requestEventId: f.requestEventId, requestCiphertext: Buffer.from([1, 7]),
+      openPacket: opened.openPacket }), { status: 'committed', decision: 'tombstoned' });
+    assert.equal(opened.calls(), 2);
+    assert.equal(await new FriendsPairStore({ storage: store, localProfileId: f.local.profileId })
+      .readPair(f.local.profileId, f.sender.profileId), null);
+    await store.close();
+    store = openStore(file, f.local.profileId);
+    assert.deepEqual(await commitFirstContactPacket({ storage: store,
+      localProfileId: f.input.localProfileId, localRoot: f.input.localRoot,
+      localDeviceId: f.input.localDeviceId, localDeviceKey,
+      senderProfileId: f.input.senderProfileId, senderDeviceId: f.input.senderDeviceId,
+      senderDeviceKey, senderRosterHead: fields.senderRosterHead,
+      senderRoot: f.input.senderRoot, requestId: f.requestEventId,
+      expiresAtMs: f.input.expiresAtMs, ciphertext: Buffer.from([1, 7]),
+      requireCurrent: () => true, now: () => nowMs, openPacket: async () => Buffer.from(f.request),
+    }), { status: 'committed', decision: 'withdrawn' });
+    assert.equal(await new FriendsPairStore({ storage: store, localProfileId: f.local.profileId })
+      .readPair(f.local.profileId, f.sender.profileId), null);
+  } finally { await store.close(); rmSync(home, { recursive: true, force: true }); }
+});
 
 test('unopened Signal packet survives restart; request and withdrawal commit without a visible request', async t => {
   const f = await fixture();

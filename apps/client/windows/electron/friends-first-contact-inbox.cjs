@@ -177,6 +177,13 @@ async function commitFirstContactPacket({
           packet.proof.recipientDeviceKey !== localDeviceKey)) {
         throw new RejectedFirstContactPacket({ status: 'wrong-recipient-device' });
       }
+      if (packet.proof.version === 2 && await require('./friends-first-contact-v2-inbox.cjs')
+        .readV2TombstoneFromTransaction(tx, { localProfileId, localDeviceId,
+          senderProfileId, senderDeviceId }, packet.proof, requireLive())) {
+        await tx.insertState(namespace, key, encodeReceipt({ localDeviceId, senderDeviceId, digest, temporaryScope }));
+        requireLive();
+        return { status: 'committed', decision: 'withdrawn' };
+      }
       const withdrawal = await readReceivedFriendWithdrawalFromTransaction(tx, { localProfileId,
         senderProfileId, senderRoot, requestProof: packet.proof, nowMs: requireLive() });
       if (withdrawal) {

@@ -6,11 +6,18 @@ const { createHash } = require('node:crypto');
 const { readPacket } = require('./friends-first-contact-inbox.cjs');
 const { rememberReceivedFriendWithdrawalFromTransaction } = require('./friends-request-withdraw-pending.cjs');
 const { verifyPrivateFriendRequest } = require('./friends-request-proof.cjs');
+const { verifyVersionedRequest } = require('./friends-request-versioned.cjs');
+const { verifyPreacceptWithdrawalV2 } = require('./friends-preaccept-withdraw-v2.cjs');
+const { decodePaddedEvent } = require('./friends-preaccept-receive.cjs');
 const { readFriendsRelationshipRequestFromTransaction } = require('./friends-relationship-proof.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
+const { FriendsPairStore } = require('./friends-pair-store.cjs');
 
 const stagedNamespace = 'friends-first-contact-v2-stage';
 const receiptNamespace = 'friends-first-contact-v2-receipt';
+const tombstoneV2Namespace = 'friends-preaccept-v2-tomb-v1';
+const tombstoneV2IndexNamespace = 'friends-preaccept-v2-index-v1';
+const maximumV2Tombstones = 32;
 const indexNamespace = 'friends-first-contact-v2-index';
 const maximumStagedSenders = 8;
 const maximumCiphertextBytes = 40 * 1024;
@@ -106,6 +113,71 @@ function readWithdrawal(plaintext) {
   } catch { return null; }
 }
 function receiptKey(input, eventId) { return scope(input) + '.' + eventId; }
+function tombstoneV2Key(input, requestId) {
+  return digest(Buffer.from(JSON.stringify([input.localProfileId, input.localDeviceId,
+    input.senderProfileId, input.senderDeviceId, requestId])));
+}
+function tombstoneV2IndexKey(input) {
+  return digest(Buffer.from(JSON.stringify([input.localProfileId, input.localDeviceId,
+    input.senderProfileId, input.senderDeviceId])));
+}
+function readV2TombstoneIndex(raw) {
+  if (raw === null) return [];
+  const value = readCanonical(raw, ['version', 'entries'], 4096);
+  if (value.version !== 1 || !Array.isArray(value.entries) ||
+      value.entries.length > maximumV2Tombstones ||
+      value.entries.some((entry, n) => !exact(entry, ['requestId', 'expiresAtMs']) ||
+        !id(entry.requestId) || !time(entry.expiresAtMs) ||
+        (n > 0 && value.entries[n - 1].requestId >= entry.requestId))) {
+    throw new Error('Invalid protected v2 withdrawal index');
+  }
+  return value.entries;
+}
+async function insertV2Tombstone(tx, input, requestProof, eventDigest, observedAtMs) {
+  const indexKey = tombstoneV2IndexKey(input);
+  const current = readV2TombstoneIndex(await tx.getState(tombstoneV2IndexNamespace, indexKey));
+  const live = [];
+  for (const entry of current) {
+    if (entry.expiresAtMs <= observedAtMs) {
+      await tx.removeState(tombstoneV2Namespace, tombstoneV2Key(input, entry.requestId));
+    } else live.push(entry);
+  }
+  if (live.length >= maximumV2Tombstones ||
+      live.some(entry => entry.requestId === requestProof.requestId)) {
+    throw new Error('Protected v2 withdrawal capacity exceeded');
+  }
+  const record = Buffer.from(JSON.stringify({ version: 1,
+    requestDigest: digest(Buffer.from(JSON.stringify(requestProof))),
+    eventDigest, observedAtMs, expiresAtMs: requestProof.expiresAtMs }));
+  try { await tx.insertState(tombstoneV2Namespace,
+    tombstoneV2Key(input, requestProof.requestId), record); }
+  finally { record.fill(0); }
+  const entries = [...live, { requestId: requestProof.requestId,
+    expiresAtMs: requestProof.expiresAtMs }].sort((a, b) => a.requestId.localeCompare(b.requestId));
+  const encoded = Buffer.from(JSON.stringify({ version: 1, entries }));
+  try { await tx.putState(tombstoneV2IndexNamespace, indexKey, encoded); }
+  finally { encoded.fill(0); }
+}
+async function readV2TombstoneFromTransaction(tx, input, requestProof, nowMs) {
+  if (requestProof?.version !== 2 || !id(requestProof.requestId)) return false;
+  const index = readV2TombstoneIndex(await tx.getState(tombstoneV2IndexNamespace,
+    tombstoneV2IndexKey(input)));
+  const listed = index.some(entry => entry.requestId === requestProof.requestId &&
+    entry.expiresAtMs === requestProof.expiresAtMs);
+  const raw = await tx.getState(tombstoneV2Namespace, tombstoneV2Key(input, requestProof.requestId));
+  if (raw === null) {
+    if (listed) throw new Error('Incomplete protected v2 withdrawal index');
+    return false;
+  }
+  if (!listed) throw new Error('Unindexed protected v2 withdrawal');
+  const value = readCanonical(raw, ['version', 'requestDigest', 'eventDigest',
+    'observedAtMs', 'expiresAtMs'], 256);
+  if (value.version !== 1 || !id(value.requestDigest) || !id(value.eventDigest) ||
+      !time(value.observedAtMs) || !time(value.expiresAtMs) ||
+      nowMs < value.observedAtMs || value.requestDigest !== digest(Buffer.from(JSON.stringify(requestProof))) ||
+      value.expiresAtMs !== requestProof.expiresAtMs) throw new Error('Invalid protected v2 withdrawal tombstone');
+  return nowMs < value.expiresAtMs;
+}
 function readReceipt(raw) {
   if (raw === null) return null;
   const value = readCanonical(raw, ['version', 'digest'], 96);
@@ -214,24 +286,66 @@ async function commitOpaqueWithdrawalPair({ storage, requestCiphertext, requestE
           if (!parsed || parsed.proof.requestId !== requestEventId || parsed.proof.senderRoot !== input.senderRoot ||
               parsed.senderCard.profileRoot !== input.senderRoot) throw new Error('Invalid opaque request proof');
           withdrawn = await openPacket({ tx, address: address(stage.eventId), ciphertext: stage.ciphertext });
-          const control = readWithdrawal(withdrawn);
-          if (!control || JSON.stringify(control.requestProof) !== JSON.stringify(parsed.proof)) {
-            throw new Error('Invalid opaque withdrawal binding');
+          let result;
+          if (parsed.proof.version === 2) {
+            if (![input.relayId, input.generationId, input.requestId].every(id) ||
+                input.requestId !== requestEventId ||
+                typeof input.verifySenderDevice !== 'function' ||
+                typeof input.verifyRecipientDevice !== 'function') {
+              throw new Error('V2 opaque authority unavailable');
+            }
+            const event = decodePaddedEvent(withdrawn, {
+              localProfileId: input.localProfileId, localDeviceId: input.localDeviceId,
+              peerProfileId: input.senderProfileId, peerDeviceId: input.senderDeviceId,
+              relayId: input.relayId, generationId: input.generationId,
+              requestId: requestEventId }, stage.eventId);
+            if (!event || event.proof?.version !== 2 || event.proof.kind !== 'withdraw') {
+              throw new Error('Invalid opaque v2 withdrawal envelope');
+            }
+            const original = await verifyVersionedRequest({ proof: parsed.proof,
+              expectedSenderProfileId: input.senderProfileId,
+              expectedRecipientProfileId: input.localProfileId,
+              pinnedSenderRoot: input.senderRoot,
+              nowMs: requireLive(input, observedAtMs),
+              verifySenderDevice: input.verifySenderDevice,
+              verifyRecipientDevice: input.verifyRecipientDevice });
+            if (original.status !== 'verified' || original.request.recipientDeviceId !== input.localDeviceId ||
+                original.request.senderDeviceId !== input.senderDeviceId) {
+              throw new Error('Invalid opaque v2 request proof');
+            }
+            const checked = await verifyPreacceptWithdrawalV2({ request: original.request,
+              proof: event.proof, pinnedSenderRoot: input.senderRoot,
+              nowMs: requireLive(input, observedAtMs),
+              verifySenderDevice: input.verifySenderDevice });
+            if (checked.status !== 'verified') throw new Error('Invalid opaque v2 withdrawal proof');
+            const pair = await new FriendsPairStore({
+              storage, localProfileId: input.localProfileId }).readPairFromTransaction(tx,
+              input.localProfileId, input.senderProfileId);
+            if (pair?.pair.blocked || pair?.pair.friendSinceMs != null ||
+                pair?.pair.requests.some(row => row.requestId === requestEventId)) {
+              throw new Error('Opaque v2 withdrawal conflicts with protected pair');
+            }
+            await insertV2Tombstone(tx, input, parsed.proof, stage.digest, observedAtMs);
+            result = { status: 'tombstoned' };
+          } else {
+            const control = readWithdrawal(withdrawn);
+            if (!control || JSON.stringify(control.requestProof) !== JSON.stringify(parsed.proof)) {
+              throw new Error('Invalid opaque withdrawal binding');
+            }
+            // The legacy packet binds its ID to the exact signed proof.
+            if (stage.eventId !== digest(Buffer.from(JSON.stringify(control.withdrawalProof)))) {
+              throw new Error('Invalid opaque withdrawal event ID');
+            }
+            const verified = await verifyPrivateFriendRequest({ proof: parsed.proof,
+              expectedSenderProfileId: input.senderProfileId, expectedRecipientProfileId: input.localProfileId,
+              pinnedSenderRoot: input.senderRoot, nowMs: requireLive(input, observedAtMs) });
+            if (verified.status !== 'verified') throw new Error('Invalid opaque request signature');
+            result = await rememberReceivedFriendWithdrawalFromTransaction(tx, { storage,
+              localProfileId: input.localProfileId, localRoot: input.localRoot, senderProfileId: input.senderProfileId,
+              senderRoot: input.senderRoot, requestProof: parsed.proof, withdrawalProof: control.withdrawalProof,
+              nowMs: requireLive(input, observedAtMs), policy: input.policy,
+              maximumRequests: input.maximumRequests });
           }
-          // A Relay may replay a valid ciphertext under another outer ID.
-          // Derive the opaque event ID from the exact signed proof bytes so
-          // only one addressed event can settle this control packet.
-          if (stage.eventId !== digest(Buffer.from(JSON.stringify(control.withdrawalProof)))) {
-            throw new Error('Invalid opaque withdrawal event ID');
-          }
-          const verified = await verifyPrivateFriendRequest({ proof: parsed.proof,
-            expectedSenderProfileId: input.senderProfileId, expectedRecipientProfileId: input.localProfileId,
-            pinnedSenderRoot: input.senderRoot, nowMs: requireLive(input, observedAtMs) });
-          if (verified.status !== 'verified') throw new Error('Invalid opaque request signature');
-          const result = await rememberReceivedFriendWithdrawalFromTransaction(tx, { storage,
-            localProfileId: input.localProfileId, localRoot: input.localRoot, senderProfileId: input.senderProfileId,
-            senderRoot: input.senderRoot, requestProof: parsed.proof, withdrawalProof: control.withdrawalProof,
-            nowMs: requireLive(input, observedAtMs), policy: input.policy, maximumRequests: input.maximumRequests });
           if (!['tombstoned', 'withdrawn-locally', 'duplicate', 'accepted'].includes(result.status)) {
             throw new Error('Opaque withdrawal rejected: ' + result.status);
           }
@@ -309,4 +423,5 @@ async function commitOpaqueWithdrawalAfterRequest({ storage, requestEventId, cip
 // Used only by the opt-in v2 request writer. Invalid protected state is never
 // treated as an expired event or silently discarded.
 module.exports = { stageOpaqueWithdrawal, commitOpaqueWithdrawalPair,
-  commitOpaqueWithdrawalAfterRequest, readStage, pruneStages };
+  commitOpaqueWithdrawalAfterRequest, readV2TombstoneFromTransaction,
+  readStage, pruneStages };

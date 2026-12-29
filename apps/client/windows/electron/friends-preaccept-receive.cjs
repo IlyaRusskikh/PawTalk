@@ -582,4 +582,4 @@ async function commitPreacceptHandoffAckAndReceipt({ storage, scope, eventId, ex
 module.exports = { createPreacceptSignalReceiver, commitPreacceptEventAndReceipt,
   commitPreacceptHandoffAckAndReceipt,
   readPreacceptDeadlineFromTransaction, readCommittedPreacceptReceiptFromTransaction,
-  plaintextBytes, maxCiphertextBytes };
+  decodePaddedEvent, plaintextBytes, maxCiphertextBytes };
