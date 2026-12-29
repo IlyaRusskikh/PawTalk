@@ -400,6 +400,10 @@ interface Window {
       { status: 'waiting' | 'committed' | 'unavailable' | 'cancelled' }>;
     previewFriendsRelayChoices?(text: string): Promise<FriendsRelayChoicePreview>;
     listFriendsRelaySelections?(cursor?: string | null): Promise<FriendsRelaySelectionPage>;
+    readFriendsCommonCommunityHostPin?(peerId: string, bundle: string): Promise<
+      { status: 'ready'; issuerKeyId: string | null } | { status: 'unavailable' }>;
+    installFriendsCommonCommunityHostPin?(peerId: string, bundle: string, fingerprint: string): Promise<
+      { status: 'ready'; issuerKeyId: string } | { status: 'unavailable' }>;
     listFriendsRelayCandidates?(peerId: string): Promise<FriendsRelayCandidateList>;
     offerFriendsRelayCandidate?(peerId: string, token: string): Promise<{ status: 'queued' | 'submitted' } | FriendsRelayCandidateError>;
     checkFriendsRelayCandidate?(peerId: string, token: string): Promise<FriendsRelayCandidateCheck>;

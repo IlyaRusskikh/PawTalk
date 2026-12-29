@@ -72,6 +72,8 @@ contextBridge.exposeInMainWorld('desktop', {
   revokeFriendsOwnInvite: token => ipcRenderer.invoke('friends-own-invite-revoke', token),
   previewFriendsRelayChoices: text => ipcRenderer.invoke('friends-relay-choice-preview', text),
   listFriendsRelaySelections: (cursor = null) => ipcRenderer.invoke('friends-relay-selections-list', cursor),
+  readFriendsCommonCommunityHostPin: (peerId, bundle) => ipcRenderer.invoke('friends-common-community-host-pin-read', peerId, bundle),
+  installFriendsCommonCommunityHostPin: (peerId, bundle, fingerprint) => ipcRenderer.invoke('friends-common-community-host-pin-install', peerId, bundle, fingerprint),
   readFriendsRelayDenylist: () => ipcRenderer.invoke('friends-relay-denylist-read'),
   changeFriendsRelayDenylist: input => ipcRenderer.invoke('friends-relay-denylist-change', input),
   setFriendsRelayAutoAdd: enabled => ipcRenderer.invoke('friends-relay-auto-add-set', enabled),

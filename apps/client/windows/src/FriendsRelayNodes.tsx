@@ -13,6 +13,10 @@ type Desktop = NonNullable<Window['desktop']>;
 type CopyReport = NonNullable<Desktop['copyFriendsRelayReport']>;
 export type FriendsRelayDenylistAccess = { read: NonNullable<Desktop['readFriendsRelayDenylist']>;
   change: NonNullable<Desktop['changeFriendsRelayDenylist']>; setAutoAdd?: Desktop['setFriendsRelayAutoAdd'] };
+export type FriendsCommunityHostPinAccess = {
+  read: NonNullable<Desktop['readFriendsCommonCommunityHostPin']>;
+  install: NonNullable<Desktop['installFriendsCommonCommunityHostPin']>;
+};
 type Ready = Extract<FriendsRelaySelectionPage, { status: 'ready' }>;
 type Probe = { row: FriendsRelaySelectionRow; result: FriendsRelaySelectionProbeResult; expiresAt: number; retryAtExpiry: boolean };
 const probeFreshnessMs = 60_000;
@@ -31,7 +35,7 @@ function retainedProbes(previous: Map<string, Probe>, page: Ready, replace: bool
   return updated;
 }
 
-export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, copyReport, invitation, candidates, onClear, onBack }: {
+export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, copyReport, invitation, candidates, hostPin, onClear, onBack }: {
   list: ListRoutes;
   inspect?: NonNullable<NonNullable<Window['desktop']>['inspectFriendsContactCard']>;
   choices?: FriendsRelayChoiceAccess;
@@ -40,6 +44,7 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
   copyReport?: CopyReport;
   invitation?: FriendsRelayInvitationAccess;
   candidates?: FriendsRelayCandidateAccess;
+  hostPin?: FriendsCommunityHostPinAccess;
   onClear(callback: () => void): () => void;
   onBack?(): void;
 }) {
@@ -50,6 +55,7 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
   const [showInvitation, setShowInvitation] = useState(false);
   const [report, setReport] = useState<{ row: FriendsRelaySelectionRow; trigger: HTMLButtonElement }>();
   const [candidateDialog, setCandidateDialog] = useState<{ row: FriendsRelaySelectionRow; trigger: HTMLButtonElement }>();
+  const [hostPinDialog, setHostPinDialog] = useState<{ row: FriendsRelaySelectionRow; trigger: HTMLButtonElement }>();
   const [observations, setObservations] = useState(() => new Map<string, Probe>());
   const [checking, setChecking] = useState<string>();
   const [deniedRelayIds, setDeniedRelayIds] = useState<string[]>();
@@ -63,6 +69,7 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
   const restoreAddFocus = useRef(false);
   const restoreReportFocus = useRef<HTMLButtonElement>(null);
   const restoreCandidateFocus = useRef<HTMLButtonElement>(null);
+  const restoreHostPinFocus = useRef<HTMLButtonElement>(null);
   const readDenylist = denylist?.read;
   const overview = useRef<HTMLDivElement>(null);
   const focusAfterOperation = useRef<HTMLElement | null>(null);
@@ -127,6 +134,7 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
       restoreInviteFocus.current = false;
       setReport(undefined);
       setCandidateDialog(undefined);
+      setHostPinDialog(undefined);
       setObservations(new Map());
       setChecking(undefined);
       setDeniedRelayIds(undefined);
@@ -135,6 +143,7 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
       restoreAddFocus.current = false;
       restoreReportFocus.current = null;
       restoreCandidateFocus.current = null;
+      restoreHostPinFocus.current = null;
     }
     function focus() {
       if (document.hidden || !document.hasFocus() || access.current) return;
@@ -181,6 +190,12 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
     if (!document.hidden && document.hasFocus()) restoreCandidateFocus.current.focus();
     restoreCandidateFocus.current = null;
   }, [candidateDialog]);
+
+  useLayoutEffect(() => {
+    if (hostPinDialog || !restoreHostPinFocus.current) return;
+    if (!document.hidden && document.hasFocus()) restoreHostPinFocus.current.focus();
+    restoreHostPinFocus.current = null;
+  }, [hostPinDialog]);
 
   useLayoutEffect(() => {
     if (candidateDialog && (!candidates || autoAdd === false || !page?.items.some(row => row.peerProfileId === candidateDialog.row.peerProfileId &&
@@ -237,7 +252,7 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
       const now = performance.now();
       const expired = [...observations.values()].filter(observation => observation.expiresAt <= now);
       setObservations(previous => new Map([...previous].filter(([, observation]) => observation.expiresAt > now)));
-      if (access.current !== currentAccess || showCard || showInvitation || report || candidateDialog) return;
+      if (access.current !== currentAccess || showCard || showInvitation || report || candidateDialog || hostPinDialog) return;
       const retries = expired.filter(observation => observation.retryAtExpiry && page?.items.some(row =>
         !row.blocked && row.peerProfileId === observation.row.peerProfileId && sameRelayRoute(row.route, observation.row.route)));
       if (retries.length) void operate(async mayDisplay => {
@@ -247,7 +262,7 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
       });
     }, Math.max(0, Math.ceil(deadline - performance.now())));
     return () => window.clearTimeout(timer);
-  }, [observations, page, showCard, showInvitation, report, candidateDialog, operate, measureRoute]);
+  }, [observations, page, showCard, showInvitation, report, candidateDialog, hostPinDialog, operate, measureRoute]);
 
   function checkRoute(row: FriendsRelaySelectionRow) {
     void operate(async mayDisplay => { await measureRoute(row, mayDisplay); });
@@ -335,14 +350,14 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
     {rows.length ? <table>
       <thead><tr><th scope="col">{t('Доступность Relay')}</th><th scope="col">{t('Узел доставки')}</th>
         <th scope="col">{t('Контакт')}</th>
-        {(probe || choices || denylist || copyReport || candidates) && <th scope="col">{t('Действия')}</th>}</tr></thead>
+        {(probe || choices || denylist || copyReport || candidates || hostPin) && <th scope="col">{t('Действия')}</th>}</tr></thead>
       <tbody>{measured.map(({ row, result, availability }) =>
         <tr key={row.peerProfileId}>
           <td><span role="status" className="friends-relay-availability" data-availability={availability}>
             {row.blocked ? t('Заблокирован на этом устройстве') : probe ? probeLabel(result, checking === row.peerProfileId) : t('Проверка недоступна')}
           </span></td>
           <td><bdi>{row.route.origin}</bdi></td><td><bdi>{row.alias ?? row.peerProfileId}</bdi></td>
-          {(probe || choices || denylist || copyReport || candidates) && <td><div className="friends-relay-node-actions">
+          {(probe || choices || denylist || copyReport || candidates || hostPin) && <td><div className="friends-relay-node-actions">
             {probe && !row.blocked && <Button type="button" aria-disabled={working || undefined} onClick={() => checkRoute(row)}>
               {t('Проверить связь')}
             </Button>}
@@ -359,6 +374,8 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
               onClick={event => setReport({ row, trigger: event.currentTarget })}>{t('Подготовить жалобу')}</Button>}
             {candidates && autoAdd !== false && !row.blocked && <Button type="button" aria-haspopup="dialog" disabled={working}
               onClick={event => setCandidateDialog({ row, trigger: event.currentTarget })}>{t('Предложения Relay')}</Button>}
+            {hostPin && !row.blocked && <Button type="button" aria-haspopup="dialog" disabled={working}
+              onClick={event => setHostPinDialog({ row, trigger: event.currentTarget })}>{t('Подтвердить ключ общих Community')}</Button>}
           </div></td>}
         </tr>)}</tbody>
     </table> : page && next === null && <p role="status">{t('Для подтверждённых контактов пока не выбраны узлы.')}</p>}
@@ -387,7 +404,61 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
       restoreCandidateFocus.current = candidateDialog.trigger;
       setCandidateDialog(undefined);
     }}/>}
+    {hostPinDialog && hostPin && <CommunityHostPinDialog row={hostPinDialog.row} access={hostPin} onClose={() => {
+      restoreHostPinFocus.current = hostPinDialog.trigger;
+      setHostPinDialog(undefined);
+    }}/>}
   </div>;
+}
+
+function CommunityHostPinDialog({ row, access, onClose }: {
+  row: FriendsRelaySelectionRow; access: FriendsCommunityHostPinAccess; onClose(): void;
+}) {
+  const [bundle, setBundle] = useState('');
+  const [fingerprint, setFingerprint] = useState('');
+  const [status, setStatus] = useState<'idle' | 'working' | 'installed' | 'unavailable'>('idle');
+  const [pinned, setPinned] = useState<string | null>();
+  async function inspect() {
+    if (!bundle.trim() || !document.hasFocus() || document.hidden) return;
+    setStatus('working');
+    const result = await access.read(row.peerProfileId, bundle).catch(() => ({ status: 'unavailable' as const }));
+    if (document.hidden || !document.hasFocus()) return;
+    setPinned(result.status === 'ready' ? result.issuerKeyId : undefined);
+    setStatus(result.status === 'ready' ? 'idle' : 'unavailable');
+  }
+  async function install() {
+    if (!bundle.trim() || !fingerprint.trim() || !document.hasFocus() || document.hidden) return;
+    setStatus('working');
+    const result = await access.install(row.peerProfileId, bundle, fingerprint.trim())
+      .catch(() => ({ status: 'unavailable' as const }));
+    if (document.hidden || !document.hasFocus()) return;
+    setPinned(result.status === 'ready' ? result.issuerKeyId : undefined);
+    setStatus(result.status === 'ready' ? 'installed' : 'unavailable');
+  }
+  return <Modal title={t('Ключ Host для общих Community')} onClose={onClose}
+    error={status === 'unavailable' ? t('Не удалось подтвердить ключ. Проверьте маршрут и отпечаток у оператора.') : undefined}>
+    <p>{t('Получите пакет ключа и его отпечаток у оператора Manager по независимому каналу. Введите отпечаток вручную.')}</p>
+    <p><bdi>{row.route.origin}</bdi></p>
+    <div className="form-fields">
+      <label>{t('Пакет публичного ключа Manager')}
+        <textarea autoFocus rows={5} maxLength={8192} value={bundle} disabled={status === 'working' || status === 'installed'}
+          onChange={event => { setBundle(event.currentTarget.value); setPinned(undefined); setStatus('idle'); }}/>
+      </label>
+      <label>{t('Отпечаток ключа, подтверждённый у оператора')}
+        <input type="text" autoComplete="off" spellCheck={false} maxLength={64} value={fingerprint}
+          disabled={status === 'working' || status === 'installed'}
+          onChange={event => { setFingerprint(event.currentTarget.value); setStatus('idle'); }}/>
+      </label>
+    </div>
+    {pinned && <p role="status">{t('Сохранённый отпечаток')}: <bdi>{pinned}</bdi></p>}
+    {status === 'installed' && <p role="status">{t('Ключ подтверждён на этом устройстве.')}</p>}
+    <div className="modal-actions">
+      <Button type="button" onClick={onClose}>{t('Закрыть')}</Button>
+      <Button type="button" disabled={!bundle.trim() || status === 'working'} onClick={() => void inspect()}>{t('Проверить сохранённый ключ')}</Button>
+      <Button type="button" variant="primary" disabled={!bundle.trim() || !fingerprint.trim() || status === 'working' || status === 'installed'}
+        onClick={() => void install()}>{t('Подтвердить ключ')}</Button>
+    </div>
+  </Modal>;
 }
 
 function RelayReportDialog({ row, copy, onClose }: { row: FriendsRelaySelectionRow; copy: CopyReport; onClose(): void }) {
