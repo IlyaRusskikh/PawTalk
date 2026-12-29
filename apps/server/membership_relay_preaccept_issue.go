@@ -101,7 +101,8 @@ func (mailbox relayDeviceMailbox) issueOpaqueFriendCapability(ctx context.Contex
 		expiry = requestedExpiry
 		return relaypolicy.RecordOpaqueFriendPrototypeCapability(ctx, tx, gate.authority.scope, now,
 			*mailbox.opaqueFriendLimits, relaypolicy.OpaqueFriendCapability{
-				SenderID: basis.RequesterID, SenderDeviceID: basis.RequesterDeviceID,
+				RequestID: requestID,
+				SenderID:  basis.RequesterID, SenderDeviceID: basis.RequesterDeviceID,
 				SenderGrantID: basis.RequesterGrantID, RecipientID: basis.RecipientID,
 				RecipientDeviceID: basis.RecipientDeviceID, RecipientGrantID: basis.RecipientGrantID,
 				SecretDigest: digest, ExpiresAt: expiry,

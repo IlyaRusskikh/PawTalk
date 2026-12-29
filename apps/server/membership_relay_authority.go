@@ -210,7 +210,7 @@ const relayOpaqueFriendEventTable = "relay_friend_opaque_events"
 // broker sequences and transport ACKs are payload/queue state, reconciled by
 // their own checkpoint and never used to mint authority from a restored DB.
 var relayOpaqueFriendAuthorityProjection = []relayAuthorityRows{
-	{"preaccept-capabilities", `SELECT json_array(hex(secret_digest),sender_id,sender_device_id,sender_grant_id,
+	{"preaccept-capabilities", `SELECT json_array(hex(secret_digest),request_id,sender_id,sender_device_id,sender_grant_id,
 		recipient_id,recipient_device_id,recipient_grant_id,issued_at_ms,expires_at_ms,revoked_at_ms)
 		FROM main.relay_friend_opaque_capabilities WHERE relay_id=? AND generation_id=?
 		ORDER BY secret_digest`, true},

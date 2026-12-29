@@ -14,10 +14,11 @@ const OpaqueFriendPrototypePageLimit = 16
 const opaqueFriendPrototypeScanLimit = 64
 
 type OpaqueFriendPrototypeInboxItem struct {
-	SenderID  string
-	EventID   string
-	Sequence  uint64
-	ExpiresAt time.Time
+	SenderID       string
+	SenderDeviceID string
+	EventID        string
+	Sequence       uint64
+	ExpiresAt      time.Time
 }
 
 type OpaqueFriendPrototypeCursor struct {
@@ -41,7 +42,7 @@ func ListOpaqueFriendPrototypeEventsForDevice(ctx context.Context, tx *sql.Tx, s
 	if err != nil {
 		return nil, nil, ErrOpaqueFriendDenied
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT e.event_id,e.broker_sequence,c.sender_id,c.sender_grant_id
+	rows, err := tx.QueryContext(ctx, `SELECT e.event_id,e.broker_sequence,c.sender_id,c.sender_device_id,c.sender_grant_id
 		FROM relay_friend_opaque_events e
 		JOIN relay_friend_opaque_capabilities c USING (relay_id,generation_id,secret_digest)
 		WHERE e.relay_id=? AND e.generation_id=? AND e.recipient_id=? AND e.recipient_device_id=?
@@ -57,14 +58,14 @@ func ListOpaqueFriendPrototypeEventsForDevice(ctx context.Context, tx *sql.Tx, s
 		return nil, nil, err
 	}
 	type candidate struct {
-		cursor                  OpaqueFriendPrototypeCursor
-		senderID, senderGrantID string
+		cursor                                  OpaqueFriendPrototypeCursor
+		senderID, senderDeviceID, senderGrantID string
 	}
 	var candidates []candidate
 	for rows.Next() {
 		var entry candidate
 		if err := rows.Scan(&entry.cursor.EventID, &entry.cursor.Sequence,
-			&entry.senderID, &entry.senderGrantID); err != nil {
+			&entry.senderID, &entry.senderDeviceID, &entry.senderGrantID); err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
@@ -85,7 +86,7 @@ func ListOpaqueFriendPrototypeEventsForDevice(ctx context.Context, tx *sql.Tx, s
 		row, err := readOpaqueFriendRecord(ctx, tx, scope, entry.cursor.EventID)
 		if err != nil || row.RecipientID != recipientID || row.RecipientDeviceID != recipientDeviceID ||
 			row.Sequence != entry.cursor.Sequence || row.Acknowledged || !row.ExpiresAt.After(now) ||
-			row.SenderID != entry.senderID {
+			row.SenderID != entry.senderID || row.SenderDeviceID != entry.senderDeviceID {
 			return nil, nil, ErrOpaqueFriendJournal
 		}
 		// A revoked or shortened sender grant makes only this event
@@ -105,7 +106,8 @@ func ListOpaqueFriendPrototypeEventsForDevice(ctx context.Context, tx *sql.Tx, s
 			return nil, nil, err
 		}
 		items = append(items, OpaqueFriendPrototypeInboxItem{SenderID: row.SenderID,
-			EventID: entry.cursor.EventID, Sequence: row.Sequence, ExpiresAt: row.ExpiresAt})
+			SenderDeviceID: row.SenderDeviceID,
+			EventID:        entry.cursor.EventID, Sequence: row.Sequence, ExpiresAt: row.ExpiresAt})
 	}
 	var next *OpaqueFriendPrototypeCursor
 	if processed > 0 && processed < len(candidates) {

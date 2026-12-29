@@ -34,6 +34,7 @@ type OpaqueFriendLimits struct {
 }
 
 type OpaqueFriendCapability struct {
+	RequestID                                        string
 	SenderID, SenderDeviceID, SenderGrantID          string
 	RecipientID, RecipientDeviceID, RecipientGrantID string
 	SecretDigest                                     [32]byte
@@ -43,6 +44,7 @@ type OpaqueFriendCapability struct {
 // The same envelope is used for every opaque semantic kind. Neither the
 // journal nor the broker key contains request/withdraw or any plaintext kind.
 type OpaqueFriendEnvelope struct {
+	RequestID                               string
 	SenderID, SenderDeviceID, SenderGrantID string
 	RecipientID, RecipientDeviceID          string
 	EventID                                 string
@@ -71,6 +73,7 @@ func InstallOpaqueFriendPrototypeSchema(ctx context.Context, tx *sql.Tx) error {
 	_, err := tx.ExecContext(ctx, `
 		CREATE TABLE relay_friend_opaque_capabilities (
 			relay_id TEXT NOT NULL, generation_id TEXT NOT NULL, secret_digest BLOB NOT NULL,
+			request_id TEXT NOT NULL,
 			sender_id TEXT NOT NULL, sender_device_id TEXT NOT NULL, sender_grant_id TEXT NOT NULL,
 			recipient_id TEXT NOT NULL, recipient_device_id TEXT NOT NULL, recipient_grant_id TEXT NOT NULL,
 			issued_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
@@ -143,8 +146,9 @@ func RecordOpaqueFriendPrototypeCapability(ctx context.Context, tx *sql.Tx, scop
 	now time.Time, limits OpaqueFriendLimits, capability OpaqueFriendCapability) error {
 	nowMS, expiresMS := now.UnixMilli(), capability.ExpiresAt.UnixMilli()
 	if tx == nil || !scope.valid() || !validOpaqueFriendLimits(limits) || nowMS <= 0 ||
-		capability.SecretDigest == [32]byte{} || !validOpaqueFriendPair(capability.SenderID,
-		capability.SenderDeviceID, capability.RecipientID, capability.RecipientDeviceID) ||
+		capability.SecretDigest == [32]byte{} || !validGrantID(capability.RequestID) ||
+		!validOpaqueFriendPair(capability.SenderID, capability.SenderDeviceID,
+			capability.RecipientID, capability.RecipientDeviceID) ||
 		!validGrantID(capability.SenderGrantID) || !validGrantID(capability.RecipientGrantID) ||
 		expiresMS <= nowMS || expiresMS-nowMS > limits.MaxLifetime.Milliseconds() {
 		return ErrOpaqueFriendDenied
@@ -158,17 +162,17 @@ func RecordOpaqueFriendPrototypeCapability(ctx context.Context, tx *sql.Tx, scop
 	}
 	var existing OpaqueFriendCapability
 	var existingExpiry, revokedMS int64
-	err := tx.QueryRowContext(ctx, `SELECT sender_id,sender_device_id,sender_grant_id,
+	err := tx.QueryRowContext(ctx, `SELECT request_id,sender_id,sender_device_id,sender_grant_id,
 		recipient_id,recipient_device_id,recipient_grant_id,expires_at_ms,revoked_at_ms
 		FROM relay_friend_opaque_capabilities WHERE relay_id=? AND generation_id=? AND secret_digest=?`,
-		scope.RelayID, scope.GenerationID, capability.SecretDigest[:]).Scan(&existing.SenderID,
+		scope.RelayID, scope.GenerationID, capability.SecretDigest[:]).Scan(&existing.RequestID, &existing.SenderID,
 		&existing.SenderDeviceID, &existing.SenderGrantID, &existing.RecipientID,
 		&existing.RecipientDeviceID, &existing.RecipientGrantID, &existingExpiry, &revokedMS)
 	if err == nil {
 		if revokedMS != 0 {
 			return ErrOpaqueFriendDenied
 		}
-		if existing.SenderID != capability.SenderID || existing.SenderDeviceID != capability.SenderDeviceID ||
+		if existing.RequestID != capability.RequestID || existing.SenderID != capability.SenderID || existing.SenderDeviceID != capability.SenderDeviceID ||
 			existing.SenderGrantID != capability.SenderGrantID || existing.RecipientID != capability.RecipientID ||
 			existing.RecipientDeviceID != capability.RecipientDeviceID ||
 			existing.RecipientGrantID != capability.RecipientGrantID || existingExpiry != expiresMS {
@@ -188,10 +192,10 @@ func RecordOpaqueFriendPrototypeCapability(ctx context.Context, tx *sql.Tx, scop
 		return ErrOpaqueFriendCapacity
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO relay_friend_opaque_capabilities
-		(relay_id,generation_id,secret_digest,sender_id,sender_device_id,sender_grant_id,
+		(relay_id,generation_id,secret_digest,request_id,sender_id,sender_device_id,sender_grant_id,
 		recipient_id,recipient_device_id,recipient_grant_id,issued_at_ms,expires_at_ms)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-		scope.RelayID, scope.GenerationID, capability.SecretDigest[:], capability.SenderID,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		scope.RelayID, scope.GenerationID, capability.SecretDigest[:], capability.RequestID, capability.SenderID,
 		capability.SenderDeviceID, capability.SenderGrantID, capability.RecipientID,
 		capability.RecipientDeviceID, capability.RecipientGrantID, nowMS, expiresMS)
 	return err
@@ -203,6 +207,7 @@ func RecordOpaqueFriendPrototypeCapability(ctx context.Context, tx *sql.Tx, scop
 func RevokeOpaqueFriendPrototypeCapability(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
 	now time.Time, capability OpaqueFriendCapability) (bool, error) {
 	if tx == nil || !scope.valid() || now.UnixMilli() <= 0 || capability.SecretDigest == [32]byte{} ||
+		!validGrantID(capability.RequestID) ||
 		!validOpaqueFriendPair(capability.SenderID, capability.SenderDeviceID,
 			capability.RecipientID, capability.RecipientDeviceID) {
 		return false, ErrOpaqueFriendDenied
@@ -211,8 +216,8 @@ func RevokeOpaqueFriendPrototypeCapability(ctx context.Context, tx *sql.Tx, scop
 	var revokedMS int64
 	err := tx.QueryRowContext(ctx, `SELECT sender_grant_id,recipient_grant_id,revoked_at_ms
 		FROM relay_friend_opaque_capabilities WHERE relay_id=? AND generation_id=? AND secret_digest=?
-		AND sender_id=? AND sender_device_id=? AND recipient_id=? AND recipient_device_id=?`,
-		scope.RelayID, scope.GenerationID, capability.SecretDigest[:], capability.SenderID,
+		AND request_id=? AND sender_id=? AND sender_device_id=? AND recipient_id=? AND recipient_device_id=?`,
+		scope.RelayID, scope.GenerationID, capability.SecretDigest[:], capability.RequestID, capability.SenderID,
 		capability.SenderDeviceID, capability.RecipientID, capability.RecipientDeviceID).
 		Scan(&senderGrant, &recipientGrant, &revokedMS)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -287,7 +292,8 @@ func ReserveOpaqueFriendPrototypeEvent(ctx context.Context, tx *sql.Tx, scope Fr
 	if tx == nil || !scope.valid() || !validOpaqueFriendLimits(limits) || nowMS <= 0 ||
 		!validOpaqueFriendPair(envelope.SenderID, envelope.SenderDeviceID,
 			envelope.RecipientID, envelope.RecipientDeviceID) || !validGrantID(envelope.SenderGrantID) ||
-		!validGrantID(envelope.EventID) || size <= 0 || expiresMS <= nowMS ||
+		!validGrantID(envelope.EventID) || !validGrantID(envelope.RequestID) ||
+		size <= 0 || expiresMS <= nowMS ||
 		expiresMS-nowMS > limits.MaxLifetime.Milliseconds() {
 		return OpaqueFriendRecord{}, false, ErrOpaqueFriendDenied
 	}
@@ -300,10 +306,10 @@ func ReserveOpaqueFriendPrototypeEvent(ctx context.Context, tx *sql.Tx, scope Fr
 	}
 	var cap OpaqueFriendCapability
 	var issuedMS, capExpiresMS, revokedMS int64
-	err = tx.QueryRowContext(ctx, `SELECT sender_id,sender_device_id,sender_grant_id,recipient_id,
+	err = tx.QueryRowContext(ctx, `SELECT request_id,sender_id,sender_device_id,sender_grant_id,recipient_id,
 		recipient_device_id,recipient_grant_id,issued_at_ms,expires_at_ms,revoked_at_ms
 		FROM relay_friend_opaque_capabilities WHERE relay_id=? AND generation_id=? AND secret_digest=?`,
-		scope.RelayID, scope.GenerationID, secret[:]).Scan(&cap.SenderID, &cap.SenderDeviceID,
+		scope.RelayID, scope.GenerationID, secret[:]).Scan(&cap.RequestID, &cap.SenderID, &cap.SenderDeviceID,
 		&cap.SenderGrantID, &cap.RecipientID, &cap.RecipientDeviceID, &cap.RecipientGrantID,
 		&issuedMS, &capExpiresMS, &revokedMS)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -312,7 +318,7 @@ func ReserveOpaqueFriendPrototypeEvent(ctx context.Context, tx *sql.Tx, scope Fr
 	if err != nil {
 		return OpaqueFriendRecord{}, false, err
 	}
-	if cap.SenderID != envelope.SenderID || cap.SenderDeviceID != envelope.SenderDeviceID ||
+	if cap.RequestID != envelope.RequestID || cap.SenderID != envelope.SenderID || cap.SenderDeviceID != envelope.SenderDeviceID ||
 		cap.SenderGrantID != envelope.SenderGrantID || cap.RecipientID != envelope.RecipientID ||
 		cap.RecipientDeviceID != envelope.RecipientDeviceID || nowMS < issuedMS || expiresMS > capExpiresMS ||
 		revokedMS != 0 {

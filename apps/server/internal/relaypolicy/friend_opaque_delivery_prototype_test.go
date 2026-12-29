@@ -239,7 +239,7 @@ func TestOpaqueFriendPrototypeInboxAdvancesPastRevokedSenderWithoutHidingLaterEv
 	second.Capability = base64.RawURLEncoding.EncodeToString(secret)
 	second.EventID = "b-valid"
 	second.Ciphertext = []byte("opaque Signal packet b")
-	cap := OpaqueFriendCapability{SenderID: second.SenderID, SenderDeviceID: second.SenderDeviceID,
+	cap := OpaqueFriendCapability{RequestID: second.RequestID, SenderID: second.SenderID, SenderDeviceID: second.SenderDeviceID,
 		SenderGrantID: second.SenderGrantID, RecipientID: second.RecipientID,
 		RecipientDeviceID: second.RecipientDeviceID, RecipientGrantID: "recipient-grant",
 		SecretDigest: sha256.Sum256(secret), ExpiresAt: now.Add(30 * time.Minute)}

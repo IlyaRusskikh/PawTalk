@@ -55,7 +55,7 @@ func opaquePrototypeFixture(t *testing.T) (*sql.DB, time.Time, FriendCodeScope, 
 	}
 	secret := []byte("0123456789abcdef0123456789abcdef")
 	bearer := base64.RawURLEncoding.EncodeToString(secret)
-	cap := OpaqueFriendCapability{SenderID: "sender", SenderDeviceID: opaqueDevice('a'), SenderGrantID: "sender-grant",
+	cap := OpaqueFriendCapability{RequestID: "original-request", SenderID: "sender", SenderDeviceID: opaqueDevice('a'), SenderGrantID: "sender-grant",
 		RecipientID: "recipient", RecipientDeviceID: opaqueDevice('b'), RecipientGrantID: "recipient-grant",
 		SecretDigest: sha256.Sum256(secret), ExpiresAt: now.Add(30 * time.Minute)}
 	if err := grantTxn(t.Context(), db, func(tx *sql.Tx) error {
@@ -63,7 +63,7 @@ func opaquePrototypeFixture(t *testing.T) (*sql.DB, time.Time, FriendCodeScope, 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	env := OpaqueFriendEnvelope{SenderID: cap.SenderID, SenderDeviceID: cap.SenderDeviceID,
+	env := OpaqueFriendEnvelope{RequestID: cap.RequestID, SenderID: cap.SenderID, SenderDeviceID: cap.SenderDeviceID,
 		SenderGrantID: cap.SenderGrantID, RecipientID: cap.RecipientID, RecipientDeviceID: cap.RecipientDeviceID,
 		EventID: "opaque-event-1", Capability: bearer, ExpiresAt: now.Add(20 * time.Minute),
 		Ciphertext: []byte("opaque Signal packet one")}
@@ -156,6 +156,7 @@ func TestOpaqueFriendPrototypeRejectsWrongScopeRevocationAndExpiry(t *testing.T)
 	db, now, scope, limits, env := opaquePrototypeFixture(t)
 	for name, mutate := range map[string]func(*OpaqueFriendEnvelope){
 		"bearer":   func(e *OpaqueFriendEnvelope) { e.Capability = "not-a-bearer" },
+		"request":  func(e *OpaqueFriendEnvelope) { e.RequestID = "other-request" },
 		"device":   func(e *OpaqueFriendEnvelope) { e.RecipientDeviceID = opaqueDevice('c') },
 		"pair":     func(e *OpaqueFriendEnvelope) { e.RecipientID = "other" },
 		"grant":    func(e *OpaqueFriendEnvelope) { e.SenderGrantID = "other-grant" },
@@ -217,7 +218,7 @@ func TestOpaqueFriendPrototypeCapabilityRetryAndExplicitRevocation(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cap := OpaqueFriendCapability{SenderID: env.SenderID, SenderDeviceID: env.SenderDeviceID,
+	cap := OpaqueFriendCapability{RequestID: env.RequestID, SenderID: env.SenderID, SenderDeviceID: env.SenderDeviceID,
 		SenderGrantID: env.SenderGrantID, RecipientID: env.RecipientID,
 		RecipientDeviceID: env.RecipientDeviceID, RecipientGrantID: "recipient-grant",
 		SecretDigest: sha256.Sum256(secret), ExpiresAt: now.Add(30 * time.Minute)}
@@ -235,6 +236,13 @@ func TestOpaqueFriendPrototypeCapabilityRetryAndExplicitRevocation(t *testing.T)
 		return RecordOpaqueFriendPrototypeCapability(t.Context(), tx, scope, now.Add(time.Second), limits, changed)
 	}); !errors.Is(err, ErrOpaqueFriendConflict) {
 		t.Fatalf("same bearer for changed pair=%v", err)
+	}
+	changed = cap
+	changed.RequestID = "other-request"
+	if err := grantTxn(t.Context(), db, func(tx *sql.Tx) error {
+		return RecordOpaqueFriendPrototypeCapability(t.Context(), tx, scope, now.Add(time.Second), limits, changed)
+	}); !errors.Is(err, ErrOpaqueFriendConflict) {
+		t.Fatalf("same bearer for changed request=%v", err)
 	}
 	if _, _, err := reserveOpaqueFixture(t, db, scope, now, limits, env); err != nil {
 		t.Fatal(err)
@@ -371,7 +379,7 @@ func TestOpaqueFriendPrototypePublishRechecksFreshTimeAndPublishedRetryAuthority
 		if err != nil {
 			t.Fatal(err)
 		}
-		cap := OpaqueFriendCapability{SenderID: env.SenderID, SenderDeviceID: env.SenderDeviceID,
+		cap := OpaqueFriendCapability{RequestID: env.RequestID, SenderID: env.SenderID, SenderDeviceID: env.SenderDeviceID,
 			SenderGrantID: env.SenderGrantID, RecipientID: env.RecipientID,
 			RecipientDeviceID: env.RecipientDeviceID, RecipientGrantID: "recipient-grant",
 			SecretDigest: sha256.Sum256(secret), ExpiresAt: now.Add(30 * time.Minute)}
