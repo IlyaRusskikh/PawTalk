@@ -14,22 +14,24 @@ import (
 // caller must first check the complete projection and begin the Host runtime
 // before registering this guard on the Community DB.
 type communityDisclosureLedgerGuard struct {
-	scope    relayCommunityAuthorityScope
-	mu       sync.Mutex
-	expected relayCommunityAuthorityHead
-	dirty    bool
-	prepare  func(context.Context, relayCommunityAuthorityHead, int64, string) error
-	finalize func(context.Context, relayCommunityAuthorityHead, relayCommunityAuthorityHead) error
+	scope          relayCommunityAuthorityScope
+	mu             sync.Mutex
+	expected       relayCommunityAuthorityHead
+	expectedSerial int64
+	dirty          bool
+	prepare        func(context.Context, relayCommunityAuthorityHead, int64, string) error
+	finalize       func(context.Context, relayCommunityAuthorityHead, relayCommunityAuthorityHead) error
 }
 
-func newCommunityDisclosureLedgerGuard(scope relayCommunityAuthorityScope, verified relayCommunityAuthorityHead,
+func newCommunityDisclosureLedgerGuard(scope relayCommunityAuthorityScope, verified relayCommunityAuthorityHead, verifiedSerial int64,
 	prepare func(context.Context, relayCommunityAuthorityHead, int64, string) error,
 	finalize func(context.Context, relayCommunityAuthorityHead, relayCommunityAuthorityHead) error,
 ) (*communityDisclosureLedgerGuard, error) {
-	if !scope.valid() || !verified.valid() || prepare == nil || finalize == nil {
+	if !scope.valid() || !verified.valid() || verifiedSerial < 0 || prepare == nil || finalize == nil {
 		return nil, errCommunityDisclosureHead
 	}
-	return &communityDisclosureLedgerGuard{scope: scope, expected: verified, prepare: prepare, finalize: finalize}, nil
+	return &communityDisclosureLedgerGuard{scope: scope, expected: verified, expectedSerial: verifiedSerial,
+		prepare: prepare, finalize: finalize}, nil
 }
 
 func (guard *communityDisclosureLedgerGuard) UnobservedCommit(error) {
@@ -44,8 +46,17 @@ func (guard *communityDisclosureLedgerGuard) AtBegin(ctx context.Context, tx *sq
 	if guard.dirty {
 		return errCommunityDisclosureHead
 	}
-	current, err := readCommunityDisclosureHead(ctx, tx, guard.scope, true)
+	if !communityDisclosureTriggersPresent(ctx, tx) {
+		guard.dirty = true
+		return errCommunityDisclosureHead
+	}
+	current, err := readCommunityDisclosureHead(ctx, tx, guard.scope, false)
 	if err != nil || current != guard.expected {
+		guard.dirty = true
+		return errors.Join(errCommunityDisclosureHead, err)
+	}
+	headSerial, markerSerial, err := readCommunityDisclosureSerials(ctx, tx)
+	if err != nil || headSerial != guard.expectedSerial || markerSerial != headSerial {
 		guard.dirty = true
 		return errors.Join(errCommunityDisclosureHead, err)
 	}
@@ -63,17 +74,39 @@ func (guard *communityDisclosureLedgerGuard) BeforeCommit(ctx context.Context, t
 		guard.mu.Unlock()
 		return nil, errCommunityDisclosureHead
 	}
+	if !communityDisclosureTriggersPresent(ctx, tx) {
+		return unlockDenied(errCommunityDisclosureHead)
+	}
 	previous, err := readCommunityDisclosureHead(ctx, tx, guard.scope, false)
 	if err != nil || previous != guard.expected {
 		return unlockDenied(err)
+	}
+	headSerial, markerSerial, err := readCommunityDisclosureSerials(ctx, tx)
+	if err != nil || headSerial != guard.expectedSerial || markerSerial < headSerial {
+		return unlockDenied(err)
+	}
+	if markerSerial == headSerial {
+		guard.mu.Unlock()
+		return nil, nil
 	}
 	digest, err := communityDisclosureAuthorityDigest(ctx, tx)
 	if err != nil {
 		return unlockDenied(err)
 	}
 	if digest == previous.AuthorityDigest {
-		guard.mu.Unlock()
-		return nil, nil
+		if _, err := tx.ExecContext(ctx, `UPDATE main.community_disclosure_authority SET mutation_serial=?
+			WHERE id=1 AND mutation_serial=?`, markerSerial, headSerial); err != nil {
+			return unlockDenied(err)
+		}
+		return func(_ context.Context, committed bool) error {
+			defer guard.mu.Unlock()
+			if !committed {
+				guard.dirty = true
+				return errCommunityDisclosureHead
+			}
+			guard.expectedSerial = markerSerial
+			return nil
+		}, nil
 	}
 	if previous.Sequence >= relayHostSafeInteger {
 		return unlockDenied(errCommunityDisclosureHead)
@@ -89,9 +122,9 @@ func (guard *communityDisclosureLedgerGuard) BeforeCommit(ctx context.Context, t
 		return unlockDenied(err)
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE main.community_disclosure_authority
-		SET sequence=?,operation_id=?,authority_digest=? WHERE id=1 AND sequence=?
-		AND operation_id=? AND authority_digest=?`, successor.Sequence, successor.OperationID,
-		successor.AuthorityDigest, previous.Sequence, previous.OperationID, previous.AuthorityDigest)
+		SET sequence=?,operation_id=?,authority_digest=?,mutation_serial=? WHERE id=1 AND sequence=?
+		AND operation_id=? AND authority_digest=? AND mutation_serial=?`, successor.Sequence, successor.OperationID,
+		successor.AuthorityDigest, markerSerial, previous.Sequence, previous.OperationID, previous.AuthorityDigest, headSerial)
 	if err != nil {
 		return unlockDenied(err)
 	}
@@ -110,6 +143,7 @@ func (guard *communityDisclosureLedgerGuard) BeforeCommit(ctx context.Context, t
 			return errors.Join(errCommunityDisclosureHead, err)
 		}
 		guard.expected = successor
+		guard.expectedSerial = markerSerial
 		return nil
 	}, nil
 }

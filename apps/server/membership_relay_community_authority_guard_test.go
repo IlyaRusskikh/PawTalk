@@ -38,8 +38,8 @@ func TestCommunityDisclosureGuardTracksProtectedAndMembershipWriters(t *testing.
 				t.Fatal(err)
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO community_disclosure_authority
-				(id,project,server_id,cutover_digest,relay_id,generation_id,sequence,operation_id,authority_digest)
-				VALUES(1,?,?,?,?,?,?,?,?)`, scope.Project, scope.ServerID, scope.CutoverDigest,
+				(id,project,server_id,cutover_digest,relay_id,generation_id,sequence,operation_id,authority_digest,mutation_serial)
+				VALUES(1,?,?,?,?,?,?,?,?,0)`, scope.Project, scope.ServerID, scope.CutoverDigest,
 				scope.RelayID, scope.GenerationID, genesis.Sequence, genesis.OperationID, genesis.AuthorityDigest); err != nil {
 				t.Fatal(err)
 			}
@@ -47,7 +47,7 @@ func TestCommunityDisclosureGuardTracksProtectedAndMembershipWriters(t *testing.
 				t.Fatal(err)
 			}
 			prepares, finalizes := 0, 0
-			guard, err := newCommunityDisclosureLedgerGuard(scope, genesis,
+			guard, err := newCommunityDisclosureLedgerGuard(scope, genesis, 0,
 				func(_ context.Context, predecessor relayCommunityAuthorityHead, next int64, operation string) error {
 					prepares++
 					if predecessor.Sequence != int64(prepares) || next != predecessor.Sequence+1 || !validHexID(operation, 64) ||
@@ -128,6 +128,20 @@ func TestCommunityDisclosureGuardTracksProtectedAndMembershipWriters(t *testing.
 			if prepares != 2 || finalizes != 2 || guard.expected.Sequence != 3 || guard.dirty {
 				t.Fatalf("membership transition: prepares=%d finalizes=%d expected=%+v dirty=%v",
 					prepares, finalizes, guard.expected, guard.dirty)
+			}
+			noChange, err := store.begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer noChange.Rollback()
+			if _, err := noChange.ExecContext(ctx, `UPDATE relay_admission_profile_bans SET banned=1 WHERE profile_id=?`, fixture.member.ProfileID); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.commit(ctx, noChange); err != nil {
+				t.Fatal(err)
+			}
+			if prepares != 2 || finalizes != 2 || guard.expectedSerial <= 0 || guard.dirty {
+				t.Fatal("marker-only commit incorrectly requested Host transition")
 			}
 			// Simulate a missed direct writer and a later normal writer that
 			// restores the same bytes. The earlier unobserved transition must

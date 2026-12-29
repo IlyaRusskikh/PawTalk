@@ -14,6 +14,17 @@ it sends `FINALIZE(predecessor,successor)`. Any ambiguity closes V38 while an
 ordinary Community operation may still succeed. A Relay generation reset or
 wipe invalidates the old Host scope and closes V38.
 
+A durable SQLite marker is advanced by triggers on the projection tables.
+Its serial is bound into the SQLite head. At the start of a guarded writer,
+the Server compares marker and head, so a skipped direct writer is detected
+even if the next write restores the previous row bytes. The full digest is
+recomputed after a transaction only when the marker advanced. If the marker
+advanced but the digest did not change, only the SQLite head marker is updated;
+no new Host transition is needed. Missing triggers, an old head format, or a
+marker mismatch close V38. Activation and recovery still compare the full
+digest with the independent Host head. Matching local marker values alone do
+not prove backup freshness.
+
 To issue a proof, the Server holds that same SQLite writer transaction until
 the response handoff. It recomputes the projection, verifies the exact head,
 and sends the Host an `observe` request containing
@@ -39,3 +50,9 @@ Activation still requires the signed client artifact and freshness checks,
 complete writer and restore audits, installed Server and Manager tests, power
 loss tests, and an external pinned HTTPS scenario. Synthetic Host callbacks
 and unit tests do not replace those checks.
+
+On a local Windows Go/SQLite fixture with 10,000 grants and 1,000 rosters,
+10 full projections took 436.3 ms (43.6 ms each). With the marker, 100 guarded
+transactions without authority changes took 31.8 ms (0.32 ms each). These are
+warm-cache measurements without Host IPC, network load, or power loss; they
+are not a production performance guarantee.

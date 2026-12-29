@@ -30,8 +30,8 @@ func TestCommunityDisclosurePreparedHeadBindsFullProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO community_disclosure_authority
-		(id,project,server_id,cutover_digest,relay_id,generation_id,sequence,operation_id,authority_digest)
-		VALUES(1,?,?,?,?,?,?,?,?)`, scope.Project, scope.ServerID, scope.CutoverDigest,
+		(id,project,server_id,cutover_digest,relay_id,generation_id,sequence,operation_id,authority_digest,mutation_serial)
+		VALUES(1,?,?,?,?,?,?,?,?,0)`, scope.Project, scope.ServerID, scope.CutoverDigest,
 		scope.RelayID, scope.GenerationID, genesis.Sequence, genesis.OperationID, genesis.AuthorityDigest); err != nil {
 		t.Fatal(err)
 	}
@@ -130,5 +130,11 @@ func TestCommunityDisclosurePreparedHeadBindsFullProjection(t *testing.T) {
 	}
 	if observed, err := read(false); err != nil || observed != next {
 		t.Fatalf("stored head changed: %+v %v", observed, err)
+	}
+	if _, err := store.db.ExecContext(ctx, `DROP TRIGGER community_disclosure_relay_admission_grants_update`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := read(true); !errors.Is(err, errCommunityDisclosureHead) {
+		t.Fatal("downgraded schema without marker trigger was trusted")
 	}
 }

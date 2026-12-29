@@ -41,14 +41,36 @@ func (head relayCommunityAuthorityHead) valid() bool {
 // This table is only installed by a separately authorized Host genesis. A
 // restored Community database must never create its own trusted head.
 func ensureCommunityDisclosureHeadSchema(ctx context.Context, tx *sql.Tx) error {
-	_, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS main.community_disclosure_authority (
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE main.community_disclosure_mutation_marker (
+		id INTEGER PRIMARY KEY CHECK(id=1), serial INTEGER NOT NULL
+		CHECK(serial BETWEEN 0 AND 9007199254740991)
+	) STRICT;
+	INSERT INTO main.community_disclosure_mutation_marker(id,serial) VALUES(1,0);
+	CREATE TABLE main.community_disclosure_authority (
 		id INTEGER PRIMARY KEY CHECK(id=1),
 		project TEXT NOT NULL, server_id TEXT NOT NULL, cutover_digest TEXT NOT NULL,
 		relay_id TEXT NOT NULL, generation_id TEXT NOT NULL,
 		sequence INTEGER NOT NULL CHECK(sequence>0), operation_id TEXT NOT NULL,
-		authority_digest TEXT NOT NULL
-	) STRICT`)
-	return err
+		authority_digest TEXT NOT NULL,
+		mutation_serial INTEGER NOT NULL CHECK(mutation_serial BETWEEN 0 AND 9007199254740991)
+	) STRICT`); err != nil {
+		return err
+	}
+	return installCommunityDisclosureMutationTriggers(ctx, tx)
+}
+
+func readCommunityDisclosureSerials(ctx context.Context, tx *sql.Tx) (int64, int64, error) {
+	var headSerial, currentSerial int64
+	if err := tx.QueryRowContext(ctx, `SELECT mutation_serial FROM main.community_disclosure_authority WHERE id=1`).Scan(&headSerial); err != nil {
+		return 0, 0, errors.Join(errCommunityDisclosureHead, err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT serial FROM main.community_disclosure_mutation_marker WHERE id=1`).Scan(&currentSerial); err != nil {
+		return 0, 0, errors.Join(errCommunityDisclosureHead, err)
+	}
+	if headSerial < 0 || currentSerial < 0 || currentSerial > relayHostSafeInteger {
+		return 0, 0, errCommunityDisclosureHead
+	}
+	return headSerial, currentSerial, nil
 }
 
 func readCommunityDisclosureHead(ctx context.Context, tx *sql.Tx,
@@ -68,6 +90,13 @@ func readCommunityDisclosureHead(ctx context.Context, tx *sql.Tx,
 		return denied, errors.Join(errCommunityDisclosureHead, err)
 	}
 	if verifyProjection {
+		if !communityDisclosureTriggersPresent(ctx, tx) {
+			return denied, errCommunityDisclosureHead
+		}
+		headSerial, currentSerial, err := readCommunityDisclosureSerials(ctx, tx)
+		if err != nil || headSerial != currentSerial {
+			return denied, errors.Join(errCommunityDisclosureHead, err)
+		}
 		digest, err := communityDisclosureAuthorityDigest(ctx, tx)
 		if err != nil || digest != head.AuthorityDigest {
 			return denied, errors.Join(errCommunityDisclosureHead, err)
@@ -113,9 +142,13 @@ func commitPreparedCommunityDisclosure(ctx context.Context, db *sql.DB,
 	}
 	next := relayCommunityAuthorityHead{Sequence: nextSequence, OperationID: operationID,
 		AuthorityDigest: digest}
+	_, serial, err := readCommunityDisclosureSerials(ctx, tx)
+	if err != nil {
+		return denied, err
+	}
 	result, err := tx.ExecContext(ctx, `UPDATE main.community_disclosure_authority
-		SET sequence=?,operation_id=?,authority_digest=? WHERE id=1 AND sequence=?
-		AND operation_id=? AND authority_digest=?`, next.Sequence, next.OperationID, next.AuthorityDigest,
+		SET sequence=?,operation_id=?,authority_digest=?,mutation_serial=? WHERE id=1 AND sequence=?
+		AND operation_id=? AND authority_digest=?`, next.Sequence, next.OperationID, next.AuthorityDigest, serial,
 		predecessor.Sequence, predecessor.OperationID, predecessor.AuthorityDigest)
 	if err != nil {
 		return denied, err
