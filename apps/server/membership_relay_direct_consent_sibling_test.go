@@ -181,3 +181,60 @@ func TestRelayDirectConsentExistingFriendSiblingKeepsExactBilateralAuthority(t *
 	newlyAdded.RosterHead = original.RosterHead
 	deny(retained, newlyAdded, "9") // Presenting the old head cannot keep the anchor active.
 }
+
+func TestRelayCandidateSiblingAnchorRequiresCurrentExactPolicyAndGrant(t *testing.T) {
+	ctx := t.Context()
+	publisher, anchor, _, fixture := newDirectConsentPublisherFixture(t)
+	publisher.limits.maxPairs = 2
+	mailbox := relayDeviceMailbox{gate: publisher.gate, authorize: authorizeStoredRelayDirectRoute,
+		directConsent: &relayDirectConsentHTTPPolicy{limits: publisher.limits, maxOffers: 2,
+			candidate: &relayCandidateConsentPolicy{maxPending: 2, maxPendingPerProfile: 1,
+				maxOffers: 2, ttl: time.Minute}}}
+	retained, original := anchor.route.First, anchor.route.Second
+	if original.Device.ProfileID != fixture.permission.RecipientID {
+		retained, original = original, retained
+	}
+	offer := testDirectConsentOffer(t, publisher, anchor)
+	offer.Key.RequestID = relayCandidateConsentOfferPrefix + strings.Repeat("a", 64)
+	changeTestDirectConsentOffer(t, publisher, fixture, offer, strings.Repeat("b", 64))
+	for index, participant := range []relayDirectRoutePairParticipant{retained, original} {
+		committed, err := publisher.confirm(ctx, anchor, participant.Device, directConsentTestActor(participant))
+		if err != nil || committed != (index == 1) {
+			t.Fatalf("candidate vote %d: committed=%t err=%v", index, committed, err)
+		}
+	}
+	check := func(actor relayDirectRoutePairParticipant, siblingID string) bool {
+		t.Helper()
+		var allowed bool
+		if err := publisher.gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			peer, expires, err := mailbox.verifySiblingConsentAnchor(ctx, tx, fixture.now, offer.Digest, actor, siblingID)
+			allowed = err == nil && peer == original && expires.After(fixture.now)
+			if err != nil && !errors.Is(err, errRelayDirectRouteDenied) {
+				return err
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return allowed
+	}
+	if !check(retained, fixture.sibling) || check(original, fixture.sibling) ||
+		check(retained, strings.Repeat("f", 64)) {
+		t.Fatal("candidate sibling anchor did not bind the exact current contact and target roster device")
+	}
+	mailbox.directConsent.candidate = nil
+	if check(retained, fixture.sibling) {
+		t.Fatal("candidate anchor remained usable after its policy was disabled")
+	}
+	mailbox.directConsent.candidate = &relayCandidateConsentPolicy{maxPending: 2, maxPendingPerProfile: 1,
+		maxOffers: 2, ttl: time.Minute}
+	if _, err := publisher.gate.change(ctx, strings.Repeat("c", 64), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := relaypolicy.RevokeGrantLineage(ctx, tx, fixture.now, retained.GrantID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if check(retained, fixture.sibling) {
+		t.Fatal("candidate anchor survived revocation of its exact participant grant")
+	}
+}

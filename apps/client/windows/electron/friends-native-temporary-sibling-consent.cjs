@@ -169,7 +169,10 @@ function createNativeTemporarySiblingConsent({ identity, devices, rosters, membe
       const anchorDigest = lease.routeBinding.digest;
       const current = () => readTime() !== null && lease.requireCurrent() === true;
       const guard = { signal: lease.signal, withSend: start => lease.withCurrent(async current => {
-        if (current() && equal(await storage.transaction(readEpisode), episode) && current()) start();
+        if (current() && equal(await storage.transaction(readEpisode), episode) && current()) {
+          if (typeof lease.withHandoff === 'function') await lease.withHandoff(start);
+          else start();
+        }
       }) };
       const local = await identity.get();
       if (local?.profileId !== localProfileId || !await publishLocalSignalIdentity({ storage, profileId: localProfileId,

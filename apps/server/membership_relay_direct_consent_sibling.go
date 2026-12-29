@@ -66,7 +66,10 @@ func (mailbox relayDeviceMailbox) verifySiblingConsentAnchor(ctx context.Context
 	denied := relayDirectRoutePairParticipant{}
 	scope := mailbox.gate.authority.scope
 	anchor, err := loadRelayDirectConsentOfferByDigest(ctx, tx, scope, anchorDigest)
-	if err != nil || !validHexID(anchor.Key.RequestID, 64) {
+	requestID := anchor.Key.RequestID
+	candidate := strings.HasPrefix(requestID, relayCandidateConsentOfferPrefix) &&
+		validHexID(strings.TrimPrefix(requestID, relayCandidateConsentOfferPrefix), 64) && mailbox.candidateConsentEnabled()
+	if err != nil || (!validHexID(requestID, 64) && !candidate) {
 		return denied, time.Time{}, errRelayDirectRouteDenied
 	}
 	first, opposite := anchor.Terms.route.First, anchor.Terms.route.Second

@@ -767,6 +767,9 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		if candidateRelay != nil {
 			wantSubmits++
 		}
+		if os.Getenv("PAWTALK_QUALIFY_POST_ACCEPT_CANDIDATE") == "1" {
+			wantSubmits++
+		}
 		wantPackets += wantSubmits
 		sender := fixture["sender"].(relayMailboxHTTPClientDevice).Expected
 		recipient := fixture["recipient"].(relayMailboxHTTPClientDevice).Expected
@@ -795,6 +798,14 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 				t.Fatal("expected one addressed profile packet under the established consent")
 			}
 			t.Log("native Paw exchanged the exact protected profile without altering recipient history or unread state")
+		}
+		if os.Getenv("PAWTALK_QUALIFY_POST_ACCEPT_CANDIDATE") == "1" {
+			proposal := historyPackets[2]
+			if !validHexID(proposal.envelopeID, 64) || proposal.envelopeID == message.envelopeID ||
+				proposal.routeRevision != 1 || proposal.recipientID != recipient.ProfileID ||
+				proposal.recipientDeviceID != recipient.DeviceID || countRelayPacketDigest(packets, proposal.digest) != 1 {
+				t.Fatal("expected one private-room rendezvous over the existing exact E2EE carrier")
+			}
 		}
 		if lost.historyProfile == "profile-incomplete" {
 			t.Log("native Paw did not publish a profile while a current roster device lacked consent")

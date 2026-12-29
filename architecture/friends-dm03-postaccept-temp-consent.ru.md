@@ -15,3 +15,11 @@
 5. Не менять смысл `issueDirectConsent` и не переносить first-contact resolution между Relay. Использовать текущие квоты, ограниченный TTL, идемпотентность и recovery/restore candidate consent. Проверить, что временная комната публикует capability `PawTalk-Route-Candidate-Consent`, и проверить restart/restore для этой конфигурации.
 
 После реализации клиентского выбора и E2EE-согласования нативная проверка должна пройти на трёх SQLCipher-профилях: настоящий first-contact и accept, два выбора, два Host-подтверждения, оригинальные proof на sibling, точный reply/closure, отказ после revoke и старого снимка. Нельзя заменить это `seedPair` или `seedConsent`.
+
+## Проверенный следующий шаг
+
+`TestRelayFriendsPostAcceptSiblingElectronNativeHTTPS` использует три независимых SQLCipher-профиля и два Relay. Автор исходного запроса подписывает отдельный `friends-temporary-route-rendezvous` для точной пары, текущего accepted episode, авторизации старого маршрута и идентичности выбранной временной комнаты. Пакет идёт как Signal Whisper через прежний Relay; получатель проверяет подпись, эпизод и выбранную комнату до записи в SQLCipher. Публичный `friends-relay-route-proposal-v2` по-прежнему отвергает LAN/loopback origin. В новом пакете нет origin или TLS pin: эти значения каждое устройство получает из своей актуальной Community/room admission. Поэтому подпись не создаёт новый источник доверия к адресу или Host-допуску.
+
+После двух подтверждений candidate новый Relay принимает `requestSiblingConsent` только для активного `candidate:<64 hex>` anchor при включённой candidate policy. Его обычная проверка `readDirectConsentStatus` всё ещё требует текущие grants, roster heads, точные разрешения и revisions. Тест переносит исходные подписи дружбы через own-device Signal, получает отдельное согласие отправителя и sibling и устанавливает тот же эпизод на sibling. Отзыв candidate запрещает новый запрос sibling, но сохраняет локальную дружбу.
+
+Это **не завершение DM-03**: начальный кандидат и его исходящая постановка пока управляются нативным fixture; штатный Main/UX, долговременный точный outbox, восстановление после падения, все негативные сценарии старого снимка и обычный reply/closure на новой паре ещё требуют реализации и приёмки.

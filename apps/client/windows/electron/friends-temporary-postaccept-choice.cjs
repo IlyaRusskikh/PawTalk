@@ -141,14 +141,17 @@ function createNativeTemporaryPostAcceptChoice({ identity, devices, rosters, mem
     return scoped(input, context => selectedCurrent(input, context));
   }
 
-  // Start one network handoff while the protected writer, current peer roster,
-  // Community authority and exact room grant are held. No response is awaited
-  // under those locks. A revoke racing this handoff is serialized by SQLCipher.
+  // Only begin a previously prepared exact HTTPS request. This read-only
+  // transaction does not commit new plaintext or cryptographic state. The
+  // synchronous start happens while the protected writer and current room,
+  // roster and grant gates are held; the network response is awaited later.
+  // A local revoke racing the start is serialized by the protected writer.
   async function withCurrentHandoff(input, start) {
-    if (typeof start !== 'function') return false;
+    if (typeof start !== 'function' || start.constructor?.name === 'AsyncFunction') return false;
     return await scoped(input, context => {
       if (!selectedCurrent(input, context) || !context.current()) return false;
-      start();
+      const result = start();
+      if (result !== undefined) throw invalid();
       return context.current();
     }) === true;
   }

@@ -375,6 +375,18 @@ class FriendsIdentity {
     return Object.freeze({ ...prepared.proof, signature: sign(null, prepared.frame, root.privateKey).toString('base64url') });
   }
 
+  async issueTemporaryRouteRendezvous({ expectedProfileId, claim, requireCurrent }) {
+    if (typeof requireCurrent !== 'function' || requireCurrent() !== true ||
+        claim?.address?.senderProfileId !== expectedProfileId) return null;
+    const root = await this.#loadBoundRoot(expectedProfileId);
+    if (!root.privateKey || root.recovered || requireCurrent() !== true) return null;
+    const { prepareTemporaryRouteRendezvous } = require('./friends-temporary-route-rendezvous.cjs');
+    const prepared = prepareTemporaryRouteRendezvous({ ...claim, root: root.profileKey });
+    if (!prepared) return null;
+    return Object.freeze({ ...prepared.proof,
+      signature: sign(null, prepared.frame, root.privateKey).toString('base64url') });
+  }
+
   async issuePrivateFriendResolution({ expectedProfileId, request, kind, issuedAtMs }) {
     const root = await this.#loadBoundRoot(expectedProfileId);
     if (root.status) return root;
