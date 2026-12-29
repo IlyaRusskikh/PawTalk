@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { verifyFriendsRootSignature } = require('./friends-root-public.cjs');
+const { commitRequesterChoice } = require('./friends-preaccept-requester-choice.cjs');
 
 const names = ['version', 'kind', 'requestId', 'requestDigest', 'intentDigest',
   'fromEpoch', 'toEpoch', 'fromDeviceId', 'toDeviceId', 'predecessor', 'issuedAtMs', 'signature'];
@@ -37,6 +38,7 @@ function shape(request, intent, proof) {
     createHash('sha256').update(Buffer.from(intent.toDeviceKey, 'base64url')).digest('hex') === intent.toDeviceId &&
     proof.predecessor === intent.predecessor &&
     Number.isSafeInteger(proof.issuedAtMs) && proof.issuedAtMs >= intent.issuedAtMs &&
+    proof.issuedAtMs >= request.issuedAtMs &&
     proof.issuedAtMs < intent.expiresAtMs && proof.issuedAtMs < request.expiresAtMs;
 }
 function canonical32(value) {
@@ -70,6 +72,7 @@ async function verifyPreacceptDecisionAck({ request, intent, proof, nowMs, verif
   // signed transfer and a current independent decision-head checkpoint.
   if (!shape(request, intent, proof) || !canonical64(proof.signature) ||
       !Number.isSafeInteger(nowMs) || proof.issuedAtMs > nowMs ||
+      nowMs >= intent.expiresAtMs || nowMs >= request.expiresAtMs ||
       typeof verifyIntent !== 'function') return { status: 'malformed' };
   if (!verifyFriendsRootSignature(request.senderRoot, frame(proof), canonical64(proof.signature))) {
     return { status: 'invalid-signature' };
@@ -78,4 +81,20 @@ async function verifyPreacceptDecisionAck({ request, intent, proof, nowMs, verif
   return matchesAuthority(authority, proof) ? { status: 'verified' } :
     { status: 'decision-head-unverified' };
 }
-module.exports = { preparePreacceptDecisionAck, verifyPreacceptDecisionAck, matchesAuthority };
+async function commitPreacceptDecisionAck({ storage, request, intent, proof, nowMs,
+  verifyIntent, requireCurrent, buildWire }) {
+  if (typeof requireCurrent !== 'function' || typeof buildWire !== 'function' ||
+      requireCurrent() !== true) return { status: 'unavailable' };
+  const verified = await verifyPreacceptDecisionAck({ request, intent, proof, nowMs, verifyIntent });
+  if (verified.status !== 'verified' || requireCurrent() !== true) return verified;
+  const scope = { localProfileId: request.senderProfileId,
+    peerProfileId: request.recipientProfileId, requestId: proof.requestId,
+    requestDigest: proof.requestDigest };
+  return commitRequesterChoice({ storage, scope, kind: 'transfer-ack',
+    epoch: proof.fromEpoch, head: proof.predecessor,
+    proofDigest: createHash('sha256').update(JSON.stringify(proof)).digest('hex'),
+    // The caller builds one protected Signal packet in the same transaction.
+    buildWire: tx => buildWire(tx, proof), requireCurrent });
+}
+module.exports = { preparePreacceptDecisionAck, verifyPreacceptDecisionAck,
+  commitPreacceptDecisionAck, matchesAuthority };
