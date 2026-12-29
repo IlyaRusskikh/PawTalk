@@ -72,8 +72,8 @@ class CommunityDisclosureVerifyTests(unittest.TestCase):
 
     def test_exact_pinned_process_and_independent_worker(self):
         self.assertIs(self.verify(), True)
-        self.assertEqual(self.process.checks, 3)
-        self.assertEqual(self.runtime.volume_checks, 1)
+        self.assertEqual(self.process.checks, 4)
+        self.assertEqual(self.runtime.volume_checks, 2)
         self.assertEqual(self.calls[1][:5], ('exec', '-i', 'a' * 64, '/pawtalk', 'serve'))
 
     def test_wrong_scope_epoch_image_or_volume_never_reaches_worker(self):
@@ -104,6 +104,32 @@ class CommunityDisclosureVerifyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'response changed'):
                 verify_live_projection(self.runtime, self.state, {}, self.process,
                                        self.binding, self.scope, self.head, 'observe')
+
+    def test_restart_or_mount_change_after_worker_fails_closed(self):
+        original = self.runtime.container
+        for mutation in ({'Id': 'c' * 64}, {'Image': 'sha256:' + 'c' * 64},
+                         {'Mounts': [{'Destination': '/data', 'Type': 'volume', 'Name': 'wrong'}]}):
+            calls = 0
+            def container(state, config):
+                nonlocal calls
+                calls += 1
+                current = original(state, config)
+                return current if calls == 1 else {**current, **mutation}
+            self.runtime.container = container
+            with self.assertRaisesRegex(ValueError, 'process changed'):
+                self.verify()
+            self.assertEqual(calls, 2)
+        self.runtime.container = original
+
+    def test_pinned_server_exits_after_worker_fails_closed(self):
+        original = self.process.require_live
+        def exit_after_worker():
+            original()
+            if self.process.checks == 3:
+                raise ValueError('Relay Server process exited')
+        self.process.require_live = exit_after_worker
+        with self.assertRaisesRegex(ValueError, 'exited'):
+            self.verify()
 
 
 if __name__ == '__main__':

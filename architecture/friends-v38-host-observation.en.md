@@ -56,8 +56,9 @@ a network partition is not claimed.
 
 The threat model explicitly trusts the **Server binary and pinned process**;
 it does not cover a malicious Server or OS administrator. The Host accepts a
-projection calculation only from that process in its authenticated runtime
-session. A Server-signed head copied from a cache or another SQLite
+projection calculation only through a read-only worker in that pinned
+container and image while the Server process stays live in its authenticated
+runtime session. A Server-signed head copied from a cache or another SQLite
 transaction is not a live proof. The Host anchor is outside the Server backup.
 A rollback of every local state without an independent witness, and cloning
 the whole host, remain limits of the v1 model.
@@ -67,8 +68,11 @@ one transaction. Tests reject a mismatched projection, invalid nonce or TTL,
 and Host refusal. A separate Server CLI recomputes the full projection in a
 read-only SQLite snapshot and rejects a different head, scope, marker or trigger
 definition. Linux Manager calls it only through the pinned process, image and
-volume. The Server still does not open a stock Host session or populate the
-HTTP proof providers.
+volume. Container identity, image, mount and process liveness are checked
+again after the worker replies. A separate bounded Server client now verifies
+the Host replies to begin/prepare/finalize/end; it is not connected to the
+stock lifecycle yet. The Server still does not open a stock Host session or
+populate the HTTP proof providers.
 Activation still requires the signed client artifact and freshness checks,
 complete writer and restore audits, installed Server and Manager tests, power
 loss tests, and an external pinned HTTPS scenario. Synthetic Host callbacks

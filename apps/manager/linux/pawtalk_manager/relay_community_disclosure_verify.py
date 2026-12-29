@@ -42,18 +42,20 @@ def verify_live_projection(runtime, state, config, process, binding, scope, head
     image = runtime.pinned_image(state)
     image_id = _docker_run('image', 'inspect', '--format', '{{.Id}}', image,
                            timeout=3).decode('ascii').strip()
-    info = runtime.container(state, config)
-    running = info.get('State') or {}
-    mounts = [entry for entry in info.get('Mounts') or []
-              if entry.get('Destination') == '/data']
     epoch = getattr(process, 'compose_epoch', None)
-    if (not _IMAGE.fullmatch(image_id) or type(epoch) is not tuple or len(epoch) != 3
-            or info.get('Id') != epoch[0] or running.get('Pid') != epoch[1]
-            or running.get('StartedAt') != epoch[2] or info.get('Image') != image_id
-            or running.get('Running') is not True or running.get('Restarting') is not False
-            or running.get('Paused') is not False or len(mounts) != 1
-            or mounts[0].get('Type') != 'volume' or mounts[0].get('Name') != state['volume']):
-        raise ValueError('Community disclosure verifier process changed')
+    def require_exact_container():
+        info = runtime.container(state, config)
+        running = info.get('State') or {}
+        mounts = [entry for entry in info.get('Mounts') or []
+                  if entry.get('Destination') == '/data']
+        if (not _IMAGE.fullmatch(image_id) or type(epoch) is not tuple or len(epoch) != 3
+                or info.get('Id') != epoch[0] or running.get('Pid') != epoch[1]
+                or running.get('StartedAt') != epoch[2] or info.get('Image') != image_id
+                or running.get('Running') is not True or running.get('Restarting') is not False
+                or running.get('Paused') is not False or len(mounts) != 1
+                or mounts[0].get('Type') != 'volume' or mounts[0].get('Name') != state['volume']):
+            raise ValueError('Community disclosure verifier process changed')
+    require_exact_container()
     process.require_live()
     nonce = secrets.token_hex(32)
     request = json.dumps({'scope': scope, 'head': head, 'nonce': nonce},
@@ -66,6 +68,9 @@ def verify_live_projection(runtime, state, config, process, binding, scope, head
     if len(result) > 1024:
         raise ValueError('Community disclosure verifier response too large')
     response = json.loads(result, object_pairs_hook=_unique_pairs)
+    process.require_live()
+    runtime.check_volume(state)
+    require_exact_container()
     process.require_live()
     if (type(response) is not dict or set(response) != {'schema', 'nonce', 'head'}
             or type(response['schema']) is not int or response['schema'] != 1

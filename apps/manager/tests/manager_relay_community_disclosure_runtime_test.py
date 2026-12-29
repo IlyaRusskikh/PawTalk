@@ -6,6 +6,7 @@ import json
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager.config import save
@@ -148,6 +149,32 @@ class CommunityDisclosureRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'runtime identity'):
             RelayRecoveryAuthority(self.root).handle_runtime_request(
                 frame, self.binding, self.secret, time.monotonic() + 2)
+
+    def test_expired_begin_and_prepare_never_return_host_success(self):
+        begin = self.request('beginRuntime', head=self.prior)
+        with patch('pawtalk_manager.relay_community_disclosure_runtime.time.time_ns',
+                   return_value=begin['expiresAtMs'] * 1_000_000):
+            with self.assertRaisesRegex(ValueError, 'expired'):
+                handle_disclosure_runtime(self.root, self.binding, begin, self.secret,
+                                          begin['issuedAtMs'] + 1, lambda *_: True, lambda: None)
+        # A timed-out begin is deliberately ambiguous; it cannot start a
+        # second runtime or silently return to the previous clean state.
+        with self.assertRaisesRegex(ValueError, 'verified recovery'):
+            self.exchange(self.request('beginRuntime', head=self.prior))
+
+        save(self.root / FILE, {'schema': 2, 'scope': self.scope, 'phase': 'clean',
+             'committed': self.prior, 'pending': None, 'runtimeId': None})
+        self.exchange(self.request('beginRuntime', head=self.prior))
+        prepare = self.request('prepare', predecessor=self.prior,
+                               nextSequence=8, operationId=self.next['operationId'])
+        with patch('pawtalk_manager.relay_community_disclosure_runtime.time.time_ns',
+                   return_value=prepare['expiresAtMs'] * 1_000_000):
+            with self.assertRaisesRegex(ValueError, 'expired'):
+                handle_disclosure_runtime(self.root, self.binding, prepare, self.secret,
+                                          prepare['issuedAtMs'] + 1, lambda *_: True, lambda: None)
+        with self.assertRaisesRegex(ValueError, 'not current'):
+            self.exchange(self.request('observe', head=self.prior,
+                                       requestDigest='c' * 64, proofNonce='d' * 64))
 
 
 if __name__ == '__main__':
