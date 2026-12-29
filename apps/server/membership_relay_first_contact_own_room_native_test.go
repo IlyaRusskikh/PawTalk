@@ -14,14 +14,16 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"pawtalk/server/internal/access"
 )
 
 // prepareFirstContactOwnTemporaryRoom starts a second real, volatile Relay for
 // the same Friends roster as the first-contact fixture. The two Community
 // devices are independently enrolled; the room grants no own-device delivery
 // permission before both exact Friends devices vote through HTTPS.
-func prepareFirstContactOwnTemporaryRoom(t *testing.T, ctx context.Context, writer, sibling ed25519.PrivateKey,
-	proof relayRosterProof) map[string]any {
+func prepareFirstContactOwnTemporaryRoom(t *testing.T, ctx context.Context, writer, sibling, sender ed25519.PrivateKey,
+	proof, senderProof relayRosterProof) map[string]any {
 	t.Helper()
 	store := testMembershipStore(t)
 	certificate, fingerprint, err := roomCertificate(nil)
@@ -86,13 +88,43 @@ func prepareFirstContactOwnTemporaryRoom(t *testing.T, ctx context.Context, writ
 		return session
 	}
 	primarySession := openCommunity(community.device)
+	deviceID := func(key ed25519.PrivateKey) string { return publicKeyID(key.Public().(ed25519.PublicKey)) }
+	signature := func(key ed25519.PrivateKey, frame []byte) string { return b64.EncodeToString(ed25519.Sign(key, frame)) }
+	// The sender joins as a separate Community profile and enrolls its own
+	// Friends device. Sharing the owner's admission would skip Host authority.
+	senderCommunity := newTestMemberSigner(76)
+	inviteKey := newTestMemberSigner(77).device
+	invite := access.InviteCreate{ID: strings.Repeat("6", 32), TokenHash: deviceID(inviteKey), PolicyDigest: ready.AnchorDigest}
+	inviteFrame, err := protectedInvitationFrame(ready.ServerID, access.Principal{ProfileID: primarySession.ProfileID,
+		DeviceID: primarySession.DeviceID}, invite, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invite.Signature = ed25519.Sign(community.device, inviteFrame)
+	request(http.MethodPost, "/api/v3/invites", primarySession.Token, invite, http.StatusOK, nil)
+	redeem := access.InviteRedeem{InviteID: invite.ID, OperationID: strings.Repeat("7", 32), Nickname: "Sender",
+		InvitePublicKey:  b64.EncodeToString(inviteKey.Public().(ed25519.PublicKey)),
+		ProfilePublicKey: b64.EncodeToString(senderCommunity.root.Public().(ed25519.PublicKey)),
+		DevicePublicKey:  b64.EncodeToString(senderCommunity.device.Public().(ed25519.PublicKey)), AgreementKey: testRecipientKey(t, 32)}
+	redeemFrame, err := protectedInviteRedemptionFrame(ready.ServerID, ready.CutoverDigest, redeem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redeem.ProfileSignature, redeem.DeviceSignature, redeem.InviteSignature = signature(senderCommunity.root, redeemFrame),
+		signature(senderCommunity.device, redeemFrame), signature(inviteKey, redeemFrame)
+	request(http.MethodPost, "/api/v3/invites/redeem", "", redeem, http.StatusOK, nil)
+	senderSession := openCommunity(senderCommunity.device)
 	siblingCommunityID := bindTemporaryOwnDeviceHTTPSFixture(t, request, primarySession, community.device, siblingCommunity)
 	siblingSession := openCommunity(siblingCommunity)
+	if senderSession.ProfileID == primarySession.ProfileID {
+		t.Fatal("sender must have an independent Community identity")
+	}
 	if primarySession.ProfileID != siblingSession.ProfileID || siblingSession.DeviceID != siblingCommunityID {
 		t.Fatal("secondary room did not enroll two independent Community devices")
 	}
 	roster := verifiedTestRelayRoster(t, proof)
-	enroll := func(session protectedSessionReceipt, communityKey, friendsKey ed25519.PrivateKey) relayProtectedEnrollmentGrant {
+	enroll := func(session protectedSessionReceipt, communityKey, friendsKey ed25519.PrivateKey,
+		proof relayRosterProof, roster verifiedRelayRoster) relayProtectedEnrollmentGrant {
 		t.Helper()
 		var prepared struct{ Intent relayEnrollmentIntent }
 		request(http.MethodPost, relayEnrollmentPreparePath, session.Token, map[string]string{"relayAudience": scope.RelayID,
@@ -108,7 +140,12 @@ func prepareFirstContactOwnTemporaryRoom(t *testing.T, ctx context.Context, writ
 			"friendsSignature":   b64.EncodeToString(ed25519.Sign(friendsKey, frame))}, http.StatusOK, &result)
 		return result
 	}
-	grant := enroll(primarySession, community.device, writer)
+	grant := enroll(primarySession, community.device, writer, proof, roster)
+	senderRoster := verifiedTestRelayRoster(t, senderProof)
+	senderGrant := enroll(senderSession, senderCommunity.device, sender, senderProof, senderRoster)
+	if senderGrant.GrantID == grant.GrantID {
+		t.Fatal("sender reused recipient grant")
+	}
 	config := client.Transport.(*http.Transport).TLSClientConfig.Clone()
 	config.ServerName, config.NextProtos = "127.0.0.1", []string{"http/1.1"}
 	dialer := tls.Dialer{NetDialer: &net.Dialer{}, Config: config}
@@ -134,7 +171,7 @@ func prepareFirstContactOwnTemporaryRoom(t *testing.T, ctx context.Context, writ
 	}
 	readRelayAttachmentHTTPTestResponse(t, publisher.post(t, ctx, map[string]any{"op": "publishRoster", "grantId": grant.GrantID,
 		"roster": proof, "signature": b64.EncodeToString(ed25519.Sign(writer, frame))}), http.StatusOK, nil)
-	independent := enroll(siblingSession, siblingCommunity, sibling)
+	independent := enroll(siblingSession, siblingCommunity, sibling, proof, roster)
 	if independent.GrantID != grant.GrantID || independent.ExpiresAtMS != grant.ExpiresAtMS || !independent.Reused {
 		t.Fatal("secondary room did not retain one exact Friends grant across both Community device enrollments")
 	}
@@ -148,6 +185,7 @@ func prepareFirstContactOwnTemporaryRoom(t *testing.T, ctx context.Context, writ
 		"relayId": scope.RelayID, "generationId": scope.GenerationID, "roster": proof, "profileId": roster.profileID,
 		"rosterHead": roster.head, "grantId": grant.GrantID, "expiresAtMs": grant.ExpiresAtMS,
 		"writerCommunityDeviceId": primarySession.DeviceID, "replicaCommunityDeviceId": siblingSession.DeviceID,
-		"communityProfileId": primarySession.ProfileID,
+		"communityProfileId": primarySession.ProfileID, "senderCommunityProfileId": senderSession.ProfileID,
+		"senderGrantId": senderGrant.GrantID, "senderRosterHead": senderRoster.head,
 	}
 }

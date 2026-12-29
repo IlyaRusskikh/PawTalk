@@ -479,7 +479,8 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			ownSiblingAuthority = relayFriendCodeClientAuthority{
 				GrantID: recipientGrantID, GrantExpiresAtMS: now.Add(time.Hour).UnixMilli(), Roster: recipientProof, RootKey: recipientRootKey,
 			}
-			ownTemporaryRoom = prepareFirstContactOwnTemporaryRoom(t, ctx, recipient.device, sibling, recipientProof)
+			ownTemporaryRoom = prepareFirstContactOwnTemporaryRoom(t, ctx, recipient.device, sibling, sender.device,
+				recipientProof, senderProof)
 		}
 		runRelayFirstContactElectronNativeHTTPS(t, ctx, electron, nativeBroker, lostFirstContact, map[string]any{
 			"origin": testServer.URL, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),

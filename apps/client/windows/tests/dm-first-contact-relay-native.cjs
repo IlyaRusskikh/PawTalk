@@ -1858,24 +1858,26 @@ async function exercise(fixture, api, native, { afterAccepted } = {}) {
   }
 }
 
-async function qualifyTemporaryOwnFriendship({ room, branded, roomTLS, api, recipient, sibling, sender, signal }) {
+async function qualifyTemporaryOwnFriendship({ room, branded, roomTLS, api, recipient, sibling, sender, requestId, signal }) {
   const { serverId, origin, tlsFingerprint, cutoverDigest, anchorDigest, relayId, generationId, grantId, expiresAtMs } = room;
   const community = Object.freeze({ serverId, origin, tlsFingerprint, cutoverDigest, anchorDigest });
   const current = () => !signal.aborted && clock() < Math.min(expiresAtMs, room.roster.record.expiresAtMs);
   const membership = { findJoinedFriendsLocalRelayCommunity: async wanted => wanted === serverId && current() ? community : null,
     withCurrentFriendsLocalRelayCommunity: (approved, work) => approved === community && current() ? work() : null };
   const parties = [recipient, sibling];
+  const admitted = [...parties, sender];
   const other = party => party === recipient ? sibling : recipient;
-  for (const party of parties) {
+  for (const party of admitted) {
     const admission = createLocalRelayEnrollmentAdmissions({ storage: party.storage, profileId: party.local.profileId,
       deviceId: party.local.deviceId, community, route: branded, clock,
       withCurrentCommunity: work => membership.withCurrentFriendsLocalRelayCommunity(community, work) });
     assert.deepEqual(await admission.save({ result: { origin, fingerprint: tlsFingerprint, relayId, generationId,
-      grantId, expiresAtMs, profileId: party.local.profileId, deviceId: party.local.deviceId },
+      grantId: party === sender ? room.senderGrantId : grantId, expiresAtMs,
+      profileId: party.local.profileId, deviceId: party.local.deviceId },
     expectedRevision: 0, requireCurrent: current, signal }), { status: 'saved' });
   }
   const rooms = new Map();
-  for (const party of parties) {
+  for (const party of admitted) {
     const lease = await acquireTemporaryRoomRoute({ identity: party.identity, devices: party.devices, rosters: party.rosters,
       membership, storage: party.storage, profileId: party.local.profileId, deviceId: party.local.deviceId,
       serverId, expectedRosterHead: party.expected.rosterHead, signal, requireCurrent: current, openTLS: roomTLS, clock });
@@ -1883,6 +1885,35 @@ async function qualifyTemporaryOwnFriendship({ room, branded, roomTLS, api, reci
     rooms.set(party, Object.freeze({ serverId, authorityId: lease.authorityId,
       relayId: lease.route.relayId, generationId: lease.route.generationId }));
     lease.release();
+  }
+  // The accepted first-contact resolution belongs to the original Relay. A
+  // newly selected room must not infer a friend route from its own-device
+  // grant, or accept an old request ID as authority for the foreign pair.
+  {
+    const lease = await acquireTemporaryRoomRoute({ identity: recipient.identity, devices: recipient.devices,
+      rosters: recipient.rosters, membership, storage: recipient.storage,
+      profileId: recipient.local.profileId, deviceId: recipient.local.deviceId,
+      serverId, expected: rooms.get(recipient), expectedRosterHead: recipient.expected.rosterHead,
+      signal, requireCurrent: current, openTLS: roomTLS, clock });
+    assert.ok(lease, 'the current recipient must retain its exact room admission');
+    let mailbox;
+    try {
+      mailbox = await openRelayMailbox({ origin: lease.route.origin, expected: {
+        profileId: recipient.local.profileId, deviceId: recipient.local.deviceId,
+        relayId, generationId, fingerprint: tlsFingerprint, rosterHead: lease.rosterHead, scopes: 4 | 8,
+      }, signal: lease.signal, openTLS: lease.openTLS, signChallenge: lease.signChallenge });
+      assert.equal(mailbox.supportsDirectConsentIssue, true, 'the room must expose the current direct-consent issuer');
+      let denied;
+      try {
+        denied = await mailbox.issueDirectConsent({ requesterId: sender.local.profileId,
+          requestId, includeRouteExpiry: true }, { signal: lease.signal,
+          withSend: start => lease.withAuthority(requireAuthority => {
+            if (current() && requireAuthority()) start();
+          }) });
+      } catch (error) { denied = error; }
+      assert.equal(denied?.code, 'DM_RELAY_MAILBOX_DENIED',
+        `a separate room cannot manufacture a direct route from another Relay (${denied?.code ?? typeof denied})`);
+    } finally { mailbox?.close(); lease.release(); }
   }
   const scopeFor = party => ({ storage: party.storage, profileId: party.local.profileId,
     deviceId: party.local.deviceId, peerDeviceId: other(party).local.deviceId,
@@ -2143,7 +2174,8 @@ async function runDirectly() {
         assert.equal(await new FriendsPairStore({ storage: sibling.storage,
           localProfileId: sibling.local.profileId }).readPair(sibling.local.profileId, sender.local.profileId), null,
         'Signal bootstrap without a selected friendship category must not import or synthesize the pair');
-        const approved = await qualifyTemporaryOwnFriendship({ room, branded, roomTLS, api, recipient, sibling, sender, signal });
+        const approved = await qualifyTemporaryOwnFriendship({ room, branded, roomTLS, api, recipient, sibling, sender,
+          requestId, signal });
         await transferOriginalFriendshipToSibling({ room, roomTLS, api, recipient, sibling, sender, signal, approved });
       }
     } : undefined;
