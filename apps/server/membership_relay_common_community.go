@@ -25,6 +25,12 @@ type relayCommunityPolicyFloor struct {
 	Digest                  string
 }
 
+// The friendship reducer and its accepted request transcript are private to
+// the Clients. A Relay route or grant cannot attest that an episode is still
+// accepted. Production must supply a verifier of the original signed request
+// and acceptance evidence plus current, bilateral episode state.
+type relayFriendshipEpisodeVerifier func(context.Context, relayCommonCommunityRequest) error
+
 type relayCommunityDisclosureParty struct {
 	FriendsProfileID, FriendsDeviceID, FriendsRosterHead, GrantID string
 	CommunityProfileID, CommunityDeviceID                         string
@@ -71,10 +77,11 @@ func (proof relayCommonCommunityProof) matchesRequest(request relayCommonCommuni
 // observation and the Community policy witness have different jobs: the former
 // fences Relay operations, while the latter detects Community rollback.
 func (gate *relayAuthorityGate) commonCommunityProof(ctx context.Context,
-	witness func(context.Context) (relayCommunityPolicyFloor, error), request relayCommonCommunityRequest,
+	witness func(context.Context) (relayCommunityPolicyFloor, error),
+	verifyEpisode relayFriendshipEpisodeVerifier, request relayCommonCommunityRequest,
 ) (relayCommonCommunityProof, error) {
 	denied := relayCommonCommunityProof{}
-	if gate == nil || gate.runtime == nil || gate.clock == nil || witness == nil {
+	if gate == nil || gate.runtime == nil || gate.clock == nil || witness == nil || verifyEpisode == nil {
 		return denied, errRelayCommonCommunityDenied
 	}
 	held, observation, release, err := gate.holdCurrent(ctx)
@@ -82,6 +89,9 @@ func (gate *relayAuthorityGate) commonCommunityProof(ctx context.Context,
 		return denied, errRelayCommonCommunityDenied
 	}
 	defer release()
+	if verifyEpisode(held, request) != nil || held.Err() != nil {
+		return denied, errRelayCommonCommunityDenied
+	}
 	floor, err := witness(held)
 	if err != nil {
 		return denied, errRelayCommonCommunityDenied
@@ -136,7 +146,11 @@ func (store *membershipStore) verifyRelayCommonCommunity(ctx context.Context, tx
 	request relayCommonCommunityRequest,
 ) (relayCommonCommunityProof, error) {
 	denied := relayCommonCommunityProof{}
-	if store == nil || tx == nil || floor.Revision < 1 || request.PolicyRevision < floor.Revision ||
+	// An older floor is insufficient even when its digest is present in the
+	// restored database. The independent authority must witness this exact
+	// current head before a disclosure can proceed.
+	if store == nil || tx == nil || floor.Revision < 1 || request.PolicyRevision != floor.Revision ||
+		request.PolicyDigest != floor.Digest ||
 		!validHexID(request.ServerID, 32) || !validHexID(request.CutoverDigest, 64) ||
 		!validHexID(request.RelayID, 64) || !validHexID(request.GenerationID, 64) ||
 		!validHexID(request.FriendshipEpisode, 64) ||

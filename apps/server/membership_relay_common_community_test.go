@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"errors"
 	"strings"
@@ -100,6 +101,9 @@ func TestCommonCommunityDisclosureRequiresIndependentFreshnessAndTwoExactConsent
 	stale = floor
 	stale.Revision++
 	deny("restored policy precedes external floor", stale, request)
+	stale = floor
+	stale.Revision = 0
+	deny("unwitnessed policy head", stale, request)
 	changed := request
 	changed.Second.CommunityProfileID = request.First.CommunityProfileID
 	deny("same Community profile twice", floor, changed)
@@ -115,9 +119,17 @@ func TestCommonCommunityDisclosureRequiresIndependentFreshnessAndTwoExactConsent
 	changed = request
 	changed.GenerationID = strings.Repeat("7", 64)
 	deny("other Relay generation", floor, changed)
-	if proof, err := fixture.gate.commonCommunityProof(ctx, nil, request); proof != (relayCommonCommunityProof{}) ||
+	if proof, err := fixture.gate.commonCommunityProof(ctx, nil, nil, request); proof != (relayCommonCommunityProof{}) ||
 		!errors.Is(err, errRelayCommonCommunityDenied) {
 		t.Fatalf("missing Host-independent witness: %+v, %v", proof, err)
+	}
+	called := false
+	if proof, err := fixture.gate.commonCommunityProof(ctx, func(context.Context) (relayCommunityPolicyFloor, error) {
+		called = true
+		return floor, nil
+	}, nil, request); proof != (relayCommonCommunityProof{}) ||
+		!errors.Is(err, errRelayCommonCommunityDenied) || called {
+		t.Fatalf("missing signed friendship provenance: %+v, %v; witness called: %v", proof, err, called)
 	}
 	// Neither the owner's valid Community signature nor an active Relay gate
 	// makes the invented second membership a common Community.
