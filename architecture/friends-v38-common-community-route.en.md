@@ -45,9 +45,11 @@ Windows Manager has a bounded read-only invocation of the installed Server
 worker through the pinned image, volume path, and live SCM process. A separate
 protected Host journal accepts only sequential records; the handler on that
 same pinned local channel checks the exact MAC, runtime, expiry, and projection
-before transitions. Stock Windows arming, the Server writer guard, a public
-proof issuer key, restore checks, and installed SCM acceptance are still
-missing. The Windows public B38 route remains closed.
+before transitions. The stock Windows Relay now attempts to register the
+Server writer guard only for an existing clean Host record and the exact
+protected projection; failure quarantines the independent B38 lane. Windows
+arming and genesis, a public proof issuer key, restore checks, and installed
+SCM acceptance are still missing. The Windows public B38 route remains closed.
 
 Activation requires the full Host transition, Client friendship and consent
 checks, revoke/restore/rollback denials, installed Server and Manager tests,

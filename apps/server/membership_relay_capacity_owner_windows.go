@@ -4,6 +4,9 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"log"
+	"time"
 
 	"golang.org/x/sys/windows"
 	"pawtalk/server/internal/relaypolicy"
@@ -76,8 +79,82 @@ func windowsRelayCapacityOwnerFactory(store *membershipStore,
 				checkpointPipe: resources.checkpointPipe, checkpointStage: resources.checkpointStage,
 				brokerDirectory: resources.broker,
 			}
-			return prepareScopedWindowsInstalledRelay(ctx, writer, root, room, owner,
+			handler, release, err := prepareScopedWindowsInstalledRelay(ctx, writer, root, room, owner,
 				session.binding, "", policy, bootstrap, checkpoint, session.client.transport)
+			if err != nil {
+				return nil, nil, err
+			}
+			closeGuard, err := openWindowsCommunityDisclosureOwnerGuard(ctx, writer, session)
+			if err != nil {
+				// The independent disclosure lane is quarantined. The ordinary
+				// installed Relay remains available under its own Host policy.
+				return handler, release, nil
+			}
+			return handler, func() {
+				release()
+				if err := closeGuard(context.Background()); err != nil {
+					log.Printf("Community disclosure Windows Host runtime close failed: %v", err)
+				}
+			}, nil
 		}, nil
 	}, nil
+}
+
+// Only the pinned native Host session may bridge the exact installed SQLite
+// writer to the independent disclosure journal. An existing clean Host record
+// is required; this path never self-arms or creates a genesis authority head.
+func openWindowsCommunityDisclosureOwnerGuard(ctx context.Context, store *membershipStore,
+	session *relayWindowsOrdinaryAuthoritySession) (func(context.Context) error, error) {
+	if ctx == nil || ctx.Err() != nil || store == nil || store.db == nil || session == nil ||
+		!session.native || session.client == nil || !session.client.discovery.current() ||
+		session.secret == [32]byte{} || !session.binding.valid() {
+		return nil, errCommunityDisclosureHead
+	}
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, errCommunityDisclosureHead
+	}
+	defer tx.Rollback()
+	scope, err := windowsCommunityDisclosureInstalledScope(ctx, tx, session.binding)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Rollback(); err != nil {
+		return nil, errCommunityDisclosureHead
+	}
+	client := communityDisclosureHostRuntimeClient{scope: scope, runtimeID: session.binding.RuntimeID,
+		secret: session.secret, clock: time.Now, exchange: session.client.exchangeFrame}
+	return openCommunityDisclosureGuard(ctx, store.db, scope, client)
+}
+
+func windowsCommunityDisclosureInstalledScope(ctx context.Context, tx *sql.Tx,
+	binding relayHostBinding) (relayCommunityAuthorityScope, error) {
+	var denied relayCommunityAuthorityScope
+	if ctx == nil || ctx.Err() != nil || tx == nil || !binding.valid() {
+		return denied, errCommunityDisclosureHead
+	}
+	var serverID string
+	var schema int
+	projectionStore := &membershipStore{}
+	if tx.QueryRowContext(ctx, `SELECT server_id FROM main.server_state WHERE id=1`).Scan(&serverID) != nil ||
+		tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&schema) != nil {
+		return denied, errCommunityDisclosureHead
+	}
+	if schema == protectedStandaloneSchemaVersion {
+		if tx.QueryRowContext(ctx, `SELECT json_extract(receipt,'$.binding')
+			FROM main.protected_standalone_bootstrap WHERE id=1`).Scan(&projectionStore.protectedBinding) != nil ||
+			!validHexID(projectionStore.protectedBinding, 64) {
+			return denied, errCommunityDisclosureHead
+		}
+	}
+	cutover, err := projectionStore.readProtectedRelayCutover(ctx, tx, schema, serverID)
+	if err != nil {
+		return denied, errCommunityDisclosureHead
+	}
+	scope := relayCommunityAuthorityScope{Project: binding.Project, ServerID: serverID,
+		CutoverDigest: cutover, RelayID: binding.RelayID, GenerationID: binding.Generation}
+	if verifyCommunityDisclosureScopeSnapshot(ctx, tx, scope) != nil {
+		return denied, errCommunityDisclosureHead
+	}
+	return scope, nil
 }
