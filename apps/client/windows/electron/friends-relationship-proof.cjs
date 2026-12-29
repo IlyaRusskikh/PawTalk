@@ -95,7 +95,8 @@ async function matchesRequest(proof, row, at) {
 }
 
 async function matchesAcceptance(proof, row, nowMs) {
-  if (proof?.kind !== 'accept' || !row || row.status !== 'accepted' || proof.issuedAtMs > nowMs) return false;
+  if (proof?.kind !== 'accept' || !row || row.decisionFloor === 'decision-epoch-v2' ||
+      row.status !== 'accepted' || proof.issuedAtMs > nowMs) return false;
   const verified = await verifyPrivateFriendResolution({ proof, request: row, pinnedActorRoot: proof.actorRoot, nowMs: proof.issuedAtMs });
   return verified.status === 'verified';
 }
@@ -171,7 +172,8 @@ function readEvidenceShape(input) {
     if (!exact(entry, hasAcceptance ? ['request', 'acceptance'] : ['request'])) return null;
     const request = snapshotVersionedRequestProof(entry.request);
     const acceptance = hasAcceptance ? snapshot(entry.acceptance, acceptanceFields) : undefined;
-    if (!request || (hasAcceptance && acceptance?.kind !== 'accept') ||
+    if (!request || (request.version === 2 && hasAcceptance) ||
+        (hasAcceptance && acceptance?.kind !== 'accept') ||
         (requests.length && requests[0].request.requestId >= request.requestId)) return null;
     requests.push(Object.freeze({ request, ...(acceptance && { acceptance }) }));
   }

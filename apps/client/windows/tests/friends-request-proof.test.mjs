@@ -430,6 +430,9 @@ test('relationship import requires exact roots, signatures and historical timing
         signature: Buffer.alloc(64).toString('base64url') } }] },
       { ...outbound.evidence, requests: [{ ...signedRequest, acceptance: { ...acceptance, actorRoot: local.root } }] },
       { ...outbound.evidence, requests: [{ ...signedRequest, unexpectedField: true }] },
+      { ...outbound.evidence, requests: [{ request: { ...signedRequest.request,
+        version: 2, recipientDeviceId: 'e'.repeat(64), recipientDeviceKey: peer.root,
+        decisionFloor: 'decision-epoch-v2' }, acceptance }] },
       future.evidence,
     ];
     for (const evidence of malformed) {
