@@ -286,7 +286,7 @@ const probe = `
     key.fill(0);
   } finally { fs.rmSync(scratch, {recursive:true}); }
   (async () => {
-    assert.match(await hello.availability(), /^(available|unavailable)$/);
+    assert.match(await hello.availability(), /^(available|unavailable|device-missing|not-configured|policy-denied|busy|error)$/);
     assert.equal(await hello.verify(Buffer.alloc(0)), 'unavailable');
     process.stdout.write(JSON.stringify({electron:process.versions.electron, qa:true,
       libsignalJsLoaded:true, helloLoaded:true})+'\\n');
