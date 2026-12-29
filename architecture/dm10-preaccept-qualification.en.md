@@ -31,6 +31,8 @@ For each addressed device the Relay sees credential issuance, identities and gra
 
 The last row is conditional. Revision must be independently available without a publicly observable trigger and have identical authority, lifetime, errors, receipt, ordering and packet-size distributions. Actual libsignal wire types, multi-device effects, retries, blocks and accepted-state transitions need comparison. The synthetic test only compares whole-episode structure; it does not establish cryptographic or installed Relay equality. Probabilistic timing/volume analysis is outside the strict deterministic criterion. No cover traffic is proposed.
 
+The structural comparison stops at transport ACK. In the current Client, acceptance later uses visible `submitFriendResolution`; there is no corresponding same-shaped irreversible no-accept application response after withdrawal. The regression test exhibits this unequal ordinary continuation for a sole recipient device. Acceptance races may produce other traces, so this is a failed equality proof rather than a claim that every trace identifies the kind. A live route must define the paired response and continued polling before its transcript can pass.
+
 ## Exact later integration contract, after DM-01
 
 1. Implement the approved user action that monotonically shortens expiry and changes recipient display and decision. Bind original request ID/digest, revision, new expiry and recipient. Do not extend expiry or mint a new invitation. Public rules must allow revision in exactly the state where withdrawal is allowed, without a visible prerequisite. Even with this decision, the privacy gate stays closed until end-to-end verification.

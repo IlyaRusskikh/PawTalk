@@ -54,6 +54,20 @@ test('a genuine optional revision could share the full observable skeleton, if s
   // This is a necessary structural test, not a ciphertext or live Relay proof.
 });
 
+test('current acceptance continuation has no equal withdrawal response', () => {
+  const revision = episode('revision', { allowRevision: true }).transcript;
+  const withdrawal = episode('withdraw', { allowRevision: true }).transcript;
+  // The current Client uses a visible submitFriendResolution operation for
+  // acceptance. After this sole device applies the second event, acceptance
+  // remains possible following shortening but withdrawal has no paired
+  // same-shaped no-accept response. This demonstrates a missing equality
+  // contract, not classification of every racing transcript.
+  revision.push({ op: 'submitFriendResolution', sender: 'B/1', outcome: 'opaque', queue: 3 });
+  assert.notDeepEqual(observableShape(revision), observableShape(withdrawal));
+  // Equal transport ACKs do not repair a differing later application trace.
+  assert.equal(revision.at(-2).op, withdrawal.at(-1).op);
+});
+
 class EpisodeModel {
   constructor(devices) {
     this.devices = new Map(devices.map(device => [device, { queue: [], seen: new Map(), terminal: null }]));
