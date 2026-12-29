@@ -9,11 +9,11 @@ const { permitsEstablishedOwnDeviceSync } = require('./dm-own-device-bootstrap.c
 const { saveTemporarySiblingRouteFromTransaction } = require('./friends-temporary-sibling-route-store.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { verifyPrivateFriendRequest, verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
+const { snapshotVersionedRequestProof, verifyVersionedRequest } = require('./friends-request-versioned.cjs');
 
 const namespace = 'friends-relationship-proof';
 const stagingNamespace = 'friends-relationship-staging';
 const maximumStagedPeers = 16;
-const requestFields = ['requestId', 'senderProfileId', 'senderRoot', 'recipientProfileId', 'issuedAtMs', 'expiresAtMs', 'signature'];
 const acceptanceFields = ['kind', 'actorProfileId', 'actorRoot', 'requestId', 'requestDigest', 'issuedAtMs', 'signature'];
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -52,7 +52,7 @@ async function readEntries(tx, key) {
     const record = JSON.parse(raw.toString('utf8'));
     if (!Array.isArray(record?.entries) || record.entries.length < 1 || record.entries.length > 2) throw invalid();
     const entries = record.entries.map(entry => {
-      const request = snapshot(entry.request, requestFields);
+      const request = snapshotVersionedRequestProof(entry.request);
       const acceptance = entry.acceptance === undefined ? undefined : snapshot(entry.acceptance, acceptanceFields);
       if (!request || acceptance === null || (acceptance &&
           (acceptance.kind !== 'accept' || acceptance.requestId !== request.requestId))) throw invalid();
@@ -86,8 +86,11 @@ function liveRows(pair, localProfileId, peerProfileId, nowMs) {
 async function matchesRequest(proof, row, at) {
   if (!proof || !row || proof.requestId !== row.requestId || proof.issuedAtMs !== row.issuedAtMs ||
       proof.expiresAtMs < row.expiresAtMs || at >= row.expiresAtMs) return false;
-  const verified = await verifyPrivateFriendRequest({ proof, expectedSenderProfileId: row.senderProfileId,
-    expectedRecipientProfileId: row.recipientProfileId, pinnedSenderRoot: proof.senderRoot, nowMs: at });
+  const verified = await verifyVersionedRequest({ proof, expectedSenderProfileId: row.senderProfileId,
+    expectedRecipientProfileId: row.recipientProfileId, pinnedSenderRoot: proof.senderRoot, nowMs: at,
+    verifyRecipientDevice: proof.version === 2 && row.decisionFloor === 'decision-epoch-v2' &&
+      row.recipientDeviceId === proof.recipientDeviceId ? () => ({ authoritative: true,
+        deviceId: row.recipientDeviceId, deviceKey: proof.recipientDeviceKey }) : undefined });
   return verified.status === 'verified' && verified.request.requestDigest === row.requestDigest;
 }
 
@@ -102,7 +105,7 @@ async function matchesAcceptance(proof, row, nowMs) {
 async function saveFriendsRelationshipRequestFromTransaction(tx, { localProfileId, peerProfileId, pair, proof, nowMs }) {
   const key = scopeKey(localProfileId, peerProfileId);
   const rows = liveRows(pair, localProfileId, peerProfileId, nowMs);
-  const request = snapshot(proof, requestFields);
+  const request = snapshotVersionedRequestProof(proof);
   if (!request || !rows || !await matchesRequest(request, rows.find(row => row.requestId === request.requestId), nowMs)) return false;
   const entries = (await readEntries(tx, key)).filter(entry => rows.some(row => row.requestId === entry.request.requestId));
   const existing = entries.find(entry => entry.request.requestId === request.requestId);
@@ -166,7 +169,7 @@ function readEvidenceShape(input) {
   for (const entry of input.requests) {
     const hasAcceptance = Boolean(entry && Object.hasOwn(entry, 'acceptance'));
     if (!exact(entry, hasAcceptance ? ['request', 'acceptance'] : ['request'])) return null;
-    const request = snapshot(entry.request, requestFields);
+    const request = snapshotVersionedRequestProof(entry.request);
     const acceptance = hasAcceptance ? snapshot(entry.acceptance, acceptanceFields) : undefined;
     if (!request || (hasAcceptance && acceptance?.kind !== 'accept') ||
         (requests.length && requests[0].request.requestId >= request.requestId)) return null;

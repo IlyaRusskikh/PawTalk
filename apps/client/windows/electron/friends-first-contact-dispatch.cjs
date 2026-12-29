@@ -40,7 +40,7 @@ function retryId({ profileId, localDeviceId, peerProfileId, route, friendCode, t
 }
 
 function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwnDevice, inspectTemporaryRoute, now = Date.now,
-  diagnose }) {
+  diagnose, enableV2 = false }) {
   if (typeof identity?.issuePrivateFriendRequest !== 'function' || typeof resolveAdmission !== 'function' || typeof now !== 'function' ||
       (readOwnDevice !== undefined && typeof readOwnDevice !== 'function') ||
       (inspectTemporaryRoute !== undefined && typeof inspectTemporaryRoute !== 'function') ||
@@ -231,7 +231,14 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
       const issuedAtMs = check(deadline);
       if (issuedNotBeforeMs > issuedAtMs) throw unavailable();
       stage = 'sign';
-      const issued = await identity.issuePrivateFriendRequest({ expectedProfileId: profileId, recipientProfileId: peerProfileId,
+      const issued = enableV2 ? await (async () => {
+        const root = await identity.get();
+        return root?.profileId === profileId && typeof root.profileKey === 'string' ?
+          { status: 'issued-request', proof: { version: 2, requestId,
+            senderProfileId: profileId, senderRoot: root.profileKey,
+            recipientProfileId: peerProfileId, decisionFloor: 'decision-epoch-v2',
+            issuedAtMs, expiresAtMs: deadline } } : { status: 'identity-required' };
+      })() : await identity.issuePrivateFriendRequest({ expectedProfileId: profileId, recipientProfileId: peerProfileId,
         requestId, issuedAtMs, expiresAtMs: deadline });
       if (issued?.status !== 'issued-request' || issued.proof?.requestId !== requestId || issued.proof.issuedAtMs !== issuedAtMs ||
           issued.proof.expiresAtMs !== deadline) throw unavailable();

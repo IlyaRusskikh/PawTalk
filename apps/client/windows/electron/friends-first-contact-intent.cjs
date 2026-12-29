@@ -16,6 +16,8 @@ const intentFields = [
   'friendCode', 'proof', 'peerCard', 'expectedPairRevision', 'admissionExpiresAtMs', 'issuedNotBeforeMs',
 ];
 const proofFields = ['requestId', 'senderProfileId', 'senderRoot', 'recipientProfileId', 'issuedAtMs', 'expiresAtMs', 'signature'];
+const draftFields = ['version', 'requestId', 'senderProfileId', 'senderRoot', 'recipientProfileId',
+  'decisionFloor', 'issuedAtMs', 'expiresAtMs'];
 const cardFields = ['version', 'profileId', 'profileRoot', 'issuedAtMs', 'expiresAtMs', 'purpose', 'routes', 'signature'];
 const temporaryFields = [...intentFields, 'temporaryRoom'];
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
@@ -41,6 +43,13 @@ function isEncodedBytes(value, length) {
 }
 
 function readProof(value, localProfileId, peerProfileId) {
+  if (hasExactFields(value, draftFields) && value.version === 2 &&
+      value.decisionFloor === 'decision-epoch-v2' && value.senderProfileId === localProfileId &&
+      value.recipientProfileId === peerProfileId && friendsProfileIdForRoot(value.senderRoot) === localProfileId &&
+      isId(value.requestId) && isTime(value.issuedAtMs) && isTime(value.expiresAtMs) &&
+      value.expiresAtMs > value.issuedAtMs && value.expiresAtMs - value.issuedAtMs <= 30 * 24 * 60 * 60 * 1000) {
+    return Object.freeze({ ...value });
+  }
   if (!hasExactFields(value, proofFields)) throw invalidIntent();
   const { signature, ...fields } = value;
   const prepared = preparePrivateFriendRequest(fields);

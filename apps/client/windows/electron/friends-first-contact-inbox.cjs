@@ -10,12 +10,11 @@ const { planPrivateFriendProof } = require('./friends-proof-service.cjs');
 const { readReceivedFriendWithdrawalFromTransaction } = require('./friends-request-withdraw-pending.cjs');
 const { readCrossedRequestDeadline } = require('./friends-crossed-request-authority.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
+const { snapshotVersionedRequestProof } = require('./friends-request-versioned.cjs');
 
 const namespace = 'friends-first-contact-inbox';
 const maxCiphertextBytes = 256 * 1024;
 const maxPlaintextBytes = 2048;
-const requestFields = ['requestId', 'senderProfileId', 'senderRoot', 'recipientProfileId',
-  'issuedAtMs', 'expiresAtMs', 'signature'];
 const cardFields = ['version', 'profileId', 'profileRoot', 'issuedAtMs', 'expiresAtMs', 'purpose', 'routes', 'signature'];
 const temporaryRoomFields = ['serverId', 'authorityId', 'relayId', 'generationId'];
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -47,12 +46,13 @@ function readPacket(plaintext) {
   try {
     const packet = JSON.parse(utf8.decode(plaintext));
     if (!exactSnapshot(packet, ['version', 'kind', 'proof', 'senderCard']) ||
-        packet.version !== 1 || packet.kind !== 'friend-request') return null;
-    const proof = exactSnapshot(packet.proof, requestFields);
+        ![1, 2].includes(packet.version) || packet.kind !== 'friend-request') return null;
+    const proof = snapshotVersionedRequestProof(packet.proof);
     const senderCard = exactSnapshot(packet.senderCard, cardFields);
-    if (!proof || !senderCard || senderCard.purpose !== 'identity-only' ||
+    if (!proof || (proof.version === 2 ? packet.version !== 2 : packet.version !== 1) ||
+        !senderCard || senderCard.purpose !== 'identity-only' ||
         !Array.isArray(senderCard.routes) || senderCard.routes.length !== 0) return null;
-    const canonical = Buffer.from(JSON.stringify({ version: 1, kind: 'friend-request', proof, senderCard }));
+    const canonical = Buffer.from(JSON.stringify({ version: packet.version, kind: 'friend-request', proof, senderCard }));
     try {
       return plaintext.equals(canonical) ? { proof, senderCard } : null;
     } finally {
@@ -88,7 +88,7 @@ function readReceipt(raw) {
 // same transaction. They may read local state, but must not open a nested
 // writer or await network I/O. The receipt is a replay guard in protected storage.
 async function commitFirstContactPacket({
-  storage, localProfileId, localRoot, localDeviceId, senderProfileId, senderDeviceId, senderRoot,
+  storage, localProfileId, localRoot, localDeviceId, localDeviceKey, senderProfileId, senderDeviceId, senderRoot,
   requestId, expiresAtMs, ciphertext, openPacket, requireCurrent, now = Date.now, policy, maximumRequests, authorizePending,
   returnRoute, temporaryRoom: requestedRoom, peerSignalPublicKey, establishedPacket = false,
   deferOnOpaqueStage = false,
@@ -172,6 +172,10 @@ async function commitFirstContactPacket({
           packet.senderCard.profileRoot !== senderRoot) {
         throw new RejectedFirstContactPacket({ status: 'invalid-packet' });
       }
+      if (packet.proof.version === 2 && (packet.proof.recipientDeviceId !== localDeviceId ||
+          packet.proof.recipientDeviceKey !== localDeviceKey)) {
+        throw new RejectedFirstContactPacket({ status: 'wrong-recipient-device' });
+      }
       const withdrawal = await readReceivedFriendWithdrawalFromTransaction(tx, { localProfileId,
         senderProfileId, senderRoot, requestProof: packet.proof, nowMs: requireLive() });
       if (withdrawal) {
@@ -200,6 +204,8 @@ async function commitFirstContactPacket({
         nowMs: observedAt, policy, maximumRequests,
         authorizePending: authorizeCrossing,
         type: 'request', proof: packet.proof,
+        verifyRecipientDevice: packet.proof.version === 2 ? () => ({ authoritative: true,
+          deviceId: localDeviceId, deviceKey: localDeviceKey }) : undefined,
         historicalIdentityCard: true, admission: { proofKind: 'targeted-friend-code', senderProfileId,
           recipientProfileId: localProfileId, issuedNotBeforeMs: 1, expiresAtMs },
       });

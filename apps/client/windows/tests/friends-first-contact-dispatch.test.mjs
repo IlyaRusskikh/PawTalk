@@ -69,6 +69,7 @@ async function fixture(t, native) {
   const admission = { peerDeviceId: id(11), issuedNotBeforeMs: validAt - 100, expiresAtMs: validAt + 20_000 };
   const friendCode = Buffer.alloc(32, 42).toString('base64url');
   const provider = {
+    get: () => identity.get(),
     async issuePrivateFriendRequest(input) { signing++; return identity.issuePrivateFriendRequest(input); },
   };
   const scope = () => ({ profileId, localDeviceId, requireCurrent: () => allowed,
@@ -140,6 +141,21 @@ async function fixture(t, native) {
     async reopen() { await storage.close(); storage = open('open'); },
   };
 }
+
+test('gated v2 dispatch retains unsigned intent across restart before recipient roster lookup', async t => {
+  const f = await fixture(t);
+  await f.select();
+  const api = f.dispatch(undefined, { enableV2: true });
+  const preview = await f.preview(api);
+  assert.equal(preview.status, 'ready');
+  const queued = await f.queue(api, preview.draft);
+  assert.equal(queued.status, 'queued');
+  const saved = await f.load(queued.requestId);
+  assert.equal(saved.proof.version, 2);
+  assert.equal(saved.proof.signature, undefined);
+  await f.reopen();
+  assert.deepEqual(await f.load(queued.requestId), saved);
+});
 
 test('preview verifies only locally and requires the exact already selected signed route', async t => {
   const f = await fixture(t);

@@ -83,7 +83,7 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
   }
 
   requireLive();
-  const localProof = recordLifecycleOrigin && localRosterHead && await rosters.readStoredProof({
+  const localProof = localRosterHead && await rosters.readStoredProof({
     localProfileId: receiver.profileId, pinnedRoot: localRoot, nowMs: readTime() }).catch(() => null);
   const localDevice = localProof && readSignedRosterDevice({ pinnedRoot: localRoot, proof: localProof,
     deviceId: receiver.deviceId, nowMs: readTime() });
@@ -190,6 +190,7 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
 
     const result = await underPeer(requireAuthority => commitFirstContactPacket({
       storage, localProfileId: receiver.profileId, localDeviceId: receiver.deviceId,
+      localDeviceKey: localDevice && localDevice.rosterHead === localRosterHead ? localDevice.deviceKey : null,
       recordLifecycleOrigin: captureOrigin,
       localRoot, senderProfileId: senderId, senderDeviceId, senderRoot, requestId, expiresAtMs, ciphertext,
       now: readTime, requireCurrent: requireAuthority, policy, maximumRequests, authorizePending,

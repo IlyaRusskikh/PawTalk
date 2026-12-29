@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { mkdtempSync, rmdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +15,7 @@ import { stagePendingFriendWithdrawal, readPendingWithdrawalFromTransaction } fr
 import { readOutgoingFriendPacket } from '../electron/friends-proof-outbox.cjs';
 import admissionStore from '../electron/friends-relay-admissions.cjs';
 import requestProtocol from '../electron/friends-request-proof.cjs';
+import requestV2 from '../electron/friends-request-v2.cjs';
 import publicIdentity from '../electron/friends-root-public.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
@@ -296,6 +297,35 @@ function transport(setup, native = false, injectedPriorAuthority = true) {
     beforeSenderProof(callback) { beforeSenderProof = callback; },
     setTime(value) { time = value; } };
 }
+
+test('v2 intent signs only after roster verification and reuses exact packet after lost reply', async t => {
+  const setup = example();
+  const deviceId = createHash('sha256').update(Buffer.from(setup.device.deviceKey, 'base64url')).digest('hex');
+  setup.device.deviceId = deviceId;
+  setup.intent.peerDeviceId = deviceId;
+  const { signature, ...unsigned } = setup.intent.proof;
+  setup.intent.proof = { version: 2, requestId: unsigned.requestId,
+    senderProfileId: unsigned.senderProfileId, senderRoot: unsigned.senderRoot,
+    recipientProfileId: unsigned.recipientProfileId, decisionFloor: 'decision-epoch-v2',
+    issuedAtMs: unsigned.issuedAtMs, expiresAtMs: unsigned.expiresAtMs };
+  const storage = openStorage(setup.intent.localProfileId, ':memory:');
+  t.after(() => storage.close());
+  assert.equal((await queueFirstContactRequest({ storage, intent: setup.intent, now: () => now + 1 })).status, 'saved');
+  const channel = transport(setup);
+  const worker = channel.worker(storage, { issueRequestV2(input) {
+    const prepared = requestV2.preparePrivateFriendRequestV2({ ...input,
+      senderProfileId: setup.local.profileId, senderRoot: setup.intent.proof.senderRoot });
+    return { status: 'issued-request', proof: { ...prepared.proof,
+      signature: sign(null, prepared.frame, setup.senderPrivateKey).toString('base64url') } };
+  } });
+  channel.publish();
+  channel.loseAck();
+  await assert.rejects(worker.resume({ requestId: setup.intent.proof.requestId }), /lost Relay acknowledgment/);
+  channel.restoreAck();
+  assert.equal((await worker.resume({ requestId: setup.intent.proof.requestId })).status, 'relay-accepted');
+  assert.equal(channel.counts.seal, 1);
+  assert.equal(channel.counts.submit, 2);
+});
 
 test('a temporary request uses only its explicit route lease and preserves the exact retry', async t => {
   const setup = example(true);

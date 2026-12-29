@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { mkdtempSync, rmdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +12,7 @@ import admissions from '../electron/friends-relay-admissions.cjs';
 import selections from '../electron/friends-relay-selections.cjs';
 import service from '../electron/friends-proof-service.cjs';
 import requests from '../electron/friends-request-proof.cjs';
+import requestV2 from '../electron/friends-request-v2.cjs';
 import returnState from '../electron/friends-first-contact-return.cjs';
 import { readFriendsRelationshipRequestFromTransaction } from '../electron/friends-relationship-proof.cjs';
 import withdrawalState from '../electron/friends-request-withdraw-pending.cjs';
@@ -141,6 +142,35 @@ async function assertEmpty(storage, input) {
     assert.equal(await readFriendsRelationshipRequestFromTransaction(tx, returnScope(input)), null);
   });
 }
+
+test('v2 first contact pins the exact recipient device and retains the decision floor', async t => {
+  const base = fixture();
+  const keys = generateKeyPairSync('ed25519');
+  const deviceKey = keys.publicKey.export({ format: 'jwk' }).x;
+  const localDeviceId = createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex');
+  const input = { ...base.input, localDeviceId, localDeviceKey: deviceKey };
+  const prepared = requestV2.preparePrivateFriendRequestV2({ requestId: input.requestId,
+    senderProfileId: input.senderProfileId, senderRoot: input.senderRoot,
+    recipientProfileId: input.localProfileId, recipientDeviceId: localDeviceId,
+    recipientDeviceKey: deviceKey, issuedAtMs: nowMs - 2 * day, expiresAtMs: nowMs + 60_000 });
+  const proof = { ...prepared.proof,
+    signature: sign(null, prepared.frame, base.senderPrivateKey).toString('base64url') };
+  const packet = { ...base.packet, version: 2, proof };
+  const { storage } = storeFixture(t, input.localProfileId);
+  const opened = () => Buffer.from(JSON.stringify(packet));
+  const wrong = await commitFirstContactPacket({ ...input, localDeviceKey: null, storage,
+    openPacket: opened, returnRoute, peerSignalPublicKey });
+  assert.deepEqual(wrong, { status: 'wrong-recipient-device' });
+  const result = await commitFirstContactPacket({ ...input, storage, openPacket: opened,
+    returnRoute, peerSignalPublicKey });
+  assert.deepEqual(result, { status: 'committed', decision: 'pending' });
+  const pair = await new FriendsPairStore({ storage, localProfileId: input.localProfileId })
+    .readPair(input.localProfileId, input.senderProfileId);
+  assert.equal(pair.pair.requests[0].decisionFloor, 'decision-epoch-v2');
+  assert.equal(pair.pair.requests[0].recipientDeviceId, localDeviceId);
+  assert.deepEqual(await commitFirstContactPacket({ ...input, storage, openPacket() {
+    assert.fail('replay entered decryption'); }, returnRoute, peerSignalPublicKey }), { status: 'duplicate' });
+});
 
 test('a delayed sender card authenticates the queued request and exact replay survives SQLite reopen', async t => {
   const { packet, input } = fixture();
