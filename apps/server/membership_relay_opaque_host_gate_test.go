@@ -1,21 +1,48 @@
 package main
 
 import (
+	"errors"
 	"testing"
 
 	"pawtalk/server/internal/relaypolicy"
 )
 
-// This negative regression keeps the experimental v2 listener disabled until
-// the Host projection has a versioned migration covering both v2 tables.
-func TestRelayOpaquePrototypeIsNotCoveredByCurrentHostAuthority(t *testing.T) {
+// Old v3 Host authority must close when a pre-accept ledger appears. The v4
+// projection covers every retained capability and event byte that can affect
+// replay or admission, including revocation and application settlement.
+func TestRelayOpaqueLedgerRequiresVersionedHostAuthority(t *testing.T) {
 	fixture := newRelayRosterTestFixture(t)
 	authority := relayAuthorityDatabase{db: fixture.store.db, scope: fixture.scope, maxRows: 128}
-	before := testRelayAuthorityDigest(t, fixture, authority, nil)
+	testRelayAuthorityDigest(t, fixture, authority, nil)
 	tx := fixture.tx(t)
 	if err := relaypolicy.InstallOpaqueFriendPrototypeSchema(t.Context(), tx); err != nil {
 		t.Fatal(err)
 	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	testRelayAuthorityDigest(t, fixture, authority, errRelayServerAuthorityMismatch)
+	check := fixture.tx(t)
+	if _, err := authority.authorityDigestForProtocol(t.Context(), check, 4); !errors.Is(err, errRelayServerAuthorityMismatch) {
+		t.Fatalf("v4 accepted a v1 schema: %v", err)
+	}
+	check.Rollback()
+	if _, err := fixture.store.db.ExecContext(t.Context(),
+		`UPDATE relay_policy_schema SET version=2 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	v4 := func() string {
+		t.Helper()
+		check := fixture.tx(t)
+		defer check.Rollback()
+		digest, err := authority.authorityDigestForProtocol(t.Context(), check, 4)
+		if err != nil || len(digest) != 64 {
+			t.Fatalf("v4 projection: %q, %v", digest, err)
+		}
+		return digest
+	}
+	before := v4()
+	tx = fixture.tx(t)
 	if _, err := tx.ExecContext(t.Context(), `INSERT INTO relay_friend_opaque_capabilities
 		(relay_id,generation_id,secret_digest,sender_id,sender_device_id,sender_grant_id,
 		 recipient_id,recipient_device_id,recipient_grant_id,issued_at_ms,expires_at_ms)
@@ -35,14 +62,57 @@ func TestRelayOpaquePrototypeIsNotCoveredByCurrentHostAuthority(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	after := testRelayAuthorityDigest(t, fixture, authority, nil)
-	if before != after {
-		t.Fatalf("current Host projection unexpectedly covers experimental v2; audit migration before enabling")
+	after := v4()
+	if before == after {
+		t.Fatal("v4 did not cover capability and event rows")
 	}
-	var count int
-	check := fixture.tx(t)
-	defer check.Rollback()
-	if err := check.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM relay_friend_opaque_events`).Scan(&count); err != nil || count != 1 {
-		t.Fatalf("negative fixture did not persist v2 row: count=%d err=%v", count, err)
+	if _, err := fixture.store.db.ExecContext(t.Context(), `UPDATE relay_friend_opaque_capabilities
+		SET revoked_at_ms=1900 WHERE relay_id=? AND generation_id=?`,
+		fixture.scope.RelayID, fixture.scope.GenerationID); err != nil {
+		t.Fatal(err)
+	}
+	revoked := v4()
+	if revoked == after {
+		t.Fatal("v4 did not cover revocation")
+	}
+	if _, err := fixture.store.db.ExecContext(t.Context(), `UPDATE relay_friend_opaque_events
+		SET acknowledged=1,broker_sequence=5 WHERE relay_id=? AND generation_id=?`,
+		fixture.scope.RelayID, fixture.scope.GenerationID); err != nil {
+		t.Fatal(err)
+	}
+	if v4() == revoked {
+		t.Fatal("v4 did not cover event settlement")
+	}
+	testRelayAuthorityDigest(t, fixture, authority, errRelayServerAuthorityMismatch)
+}
+
+func TestRelayOpaqueAuthorityRejectsPartialOrUntrustedMainSchema(t *testing.T) {
+	fixture := newRelayRosterTestFixture(t)
+	authority := relayAuthorityDatabase{db: fixture.store.db, scope: fixture.scope, maxRows: 128}
+	tx := fixture.tx(t)
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(t.Context(), `CREATE TEMP TABLE relay_friend_opaque_capabilities (id INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	if present, err := relayOpaqueAuthorityTables(t.Context(), tx); err != nil || present {
+		t.Fatalf("temp table became Host authority: present=%v err=%v", present, err)
+	}
+	if _, err := tx.ExecContext(t.Context(), `CREATE TABLE main.relay_friend_opaque_capabilities (id INTEGER) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authority.authorityDigest(t.Context(), tx); !errors.Is(err, errRelayServerAuthorityMismatch) {
+		t.Fatalf("partial pre-accept schema accepted by v3: %v", err)
+	}
+	if _, err := authority.authorityDigestForProtocol(t.Context(), tx, 4); !errors.Is(err, errRelayServerAuthorityMismatch) {
+		t.Fatalf("partial pre-accept schema accepted by v4: %v", err)
+	}
+	if _, err := tx.ExecContext(t.Context(), `DROP TABLE main.relay_friend_opaque_capabilities`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(t.Context(), `CREATE TABLE main.relay_friend_opaque_capabilities (id INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authority.authorityDigest(t.Context(), tx); !errors.Is(err, errRelayServerAuthorityMismatch) {
+		t.Fatalf("non-strict pre-accept schema accepted: %v", err)
 	}
 }

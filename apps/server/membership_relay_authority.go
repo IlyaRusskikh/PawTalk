@@ -198,6 +198,53 @@ var relayOptionalAuthorityProjection = []struct {
 		SELECT json_array(max_lifetime_ms) FROM main.relay_grant_lifetime_policy WHERE relay_id=? AND generation_id=?`, true}},
 }
 
+// These tables require a new Host authority projection. A v3 runtime must
+// reject their presence even when empty: otherwise an older Server could
+// reopen a restored volume and authorize from a digest that omitted them.
+const relayOpaqueFriendCapabilityTable = "relay_friend_opaque_capabilities"
+const relayOpaqueFriendEventTable = "relay_friend_opaque_events"
+
+var relayOpaqueFriendAuthorityProjection = []relayAuthorityRows{
+	{"preaccept-capabilities", `SELECT json_array(hex(secret_digest),sender_id,sender_device_id,sender_grant_id,
+		recipient_id,recipient_device_id,recipient_grant_id,issued_at_ms,expires_at_ms,revoked_at_ms)
+		FROM main.relay_friend_opaque_capabilities WHERE relay_id=? AND generation_id=?
+		ORDER BY secret_digest`, true},
+	{"preaccept-events", `SELECT json_array(event_id,hex(secret_digest),sender_id,sender_device_id,
+		recipient_id,recipient_device_id,hex(ciphertext_digest),ciphertext_bytes,expires_at_ms,
+		broker_sequence,acknowledged)
+		FROM main.relay_friend_opaque_events WHERE relay_id=? AND generation_id=?
+		ORDER BY event_id`, true},
+}
+
+func relayOpaqueAuthorityTables(ctx context.Context, tx *sql.Tx) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT lower(name),type,strict FROM pragma_table_list
+		WHERE schema='main' AND name COLLATE NOCASE IN (?,?)`,
+		relayOpaqueFriendCapabilityTable, relayOpaqueFriendEventTable)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	present := make(map[string]bool, 2)
+	for rows.Next() {
+		var name, kind string
+		var strict bool
+		if err := rows.Scan(&name, &kind, &strict); err != nil {
+			return false, err
+		}
+		if kind != "table" || !strict {
+			return false, errRelayServerAuthorityMismatch
+		}
+		present[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if present[relayOpaqueFriendCapabilityTable] != present[relayOpaqueFriendEventTable] {
+		return false, errRelayServerAuthorityMismatch
+	}
+	return present[relayOpaqueFriendCapabilityTable], nil
+}
+
 func relayOptionalAuthorityTables(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
 	args := make([]any, 0, len(relayOptionalAuthorityProjection))
 	for _, projection := range relayOptionalAuthorityProjection {
@@ -227,8 +274,29 @@ func relayOptionalAuthorityTables(ctx context.Context, tx *sql.Tx) (map[string]b
 }
 
 func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx *sql.Tx) (string, error) {
+	return authority.authorityDigestForProtocol(ctx, tx, 3)
+}
+
+// The v4 projection is reserved for a future exact Host floor transition.
+// No live issuer or mailbox selects it until both Host implementations and
+// installed Server artifacts can reject v3 downgrades.
+func (authority relayAuthorityDatabase) authorityDigestForProtocol(ctx context.Context, tx *sql.Tx,
+	protocol int) (string, error) {
 	if !authority.valid() || tx == nil {
 		return "", errRelayServerAuthorityMismatch
+	}
+	if protocol != 3 && protocol != 4 {
+		return "", errRelayServerAuthorityMismatch
+	}
+	opaque, err := relayOpaqueAuthorityTables(ctx, tx)
+	if err != nil || opaque != (protocol == 4) {
+		return "", errors.Join(errRelayServerAuthorityMismatch, err)
+	}
+	if protocol == 4 {
+		var schema int
+		if err := tx.QueryRowContext(ctx, `SELECT version FROM relay_policy_schema WHERE id=1`).Scan(&schema); err != nil || schema != 2 {
+			return "", errors.Join(errRelayServerAuthorityMismatch, err)
+		}
 	}
 	digest := sha256.New()
 	writeFrame := func(fields ...string) error {
@@ -238,7 +306,11 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 		}
 		return err
 	}
-	if err := writeFrame("pawtalk-relay-server-authority-prototype-v1", authority.scope.RelayID, authority.scope.GenerationID); err != nil {
+	domain := "pawtalk-relay-server-authority-prototype-v1"
+	if protocol == 4 {
+		domain = "pawtalk-relay-server-authority-preaccept-v2"
+	}
+	if err := writeFrame(domain, authority.scope.RelayID, authority.scope.GenerationID); err != nil {
 		return "", err
 	}
 	remaining := authority.maxRows
@@ -324,6 +396,13 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 				return "", errors.Join(errRelayServerAuthorityMismatch, err)
 			}
 			remaining -= int(needed)
+		}
+	}
+	if protocol == 4 {
+		for _, projection := range relayOpaqueFriendAuthorityProjection {
+			if err := project(projection, true, &remaining); err != nil {
+				return "", err
+			}
 		}
 	}
 	return hex.EncodeToString(digest.Sum(nil)), nil
