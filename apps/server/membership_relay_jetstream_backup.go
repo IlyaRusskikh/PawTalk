@@ -308,10 +308,48 @@ func (lease *embeddedRelaySnapshotLease) verifySnapshot(ctx context.Context, led
 		}
 		count += firstContactCount
 	}
+	if opaque, err := qualifiedOpaqueSnapshotPolicy(ctx, ledger, lease.broker.backupOpaqueFriend); err != nil {
+		return err
+	} else if opaque {
+		policy := lease.broker.backupOpaqueFriend
+		opaqueCount, err := relaypolicy.VerifyOpaqueFriendBrokerCheckpoint(ctx, ledger, lease.scope, *policy, lookup)
+		if err != nil || opaqueCount > info.State.Msgs-count {
+			return fmt.Errorf("reconcile restored pre-accept stream with SQLite: %w",
+				errors.Join(errRelayAggregateCheckpointInvalid, err))
+		}
+		count += opaqueCount
+	}
 	if count != info.State.Msgs {
 		return errRelayAggregateCheckpointInvalid
 	}
 	return lease.requireCurrent(ctx)
+}
+
+func qualifiedOpaqueSnapshotPolicy(ctx context.Context, ledger *sql.Tx,
+	policy *relaypolicy.OpaqueFriendLimits) (bool, error) {
+	if ledger == nil {
+		return false, errRelayAggregateCheckpointInvalid
+	}
+	var schema int
+	var hasSchema bool
+	if err := ledger.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+		WHERE type='table' AND name='relay_policy_schema')`).Scan(&hasSchema); err != nil {
+		return false, errRelayAggregateCheckpointInvalid
+	}
+	if hasSchema {
+		if err := ledger.QueryRowContext(ctx, `SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&schema); err != nil {
+			return false, errRelayAggregateCheckpointInvalid
+		}
+	}
+	if schema == 0 || schema == 1 {
+		return false, nil
+	}
+	if schema != 2 || policy == nil {
+		// A matching authority head does not establish freshness or even
+		// consistency of mutable event/broker payload state.
+		return false, errRelayAggregateCheckpointInvalid
+	}
+	return true, nil
 }
 
 func restoreEmbeddedRelaySnapshot(ctx context.Context, conn *nats.Conn, stream string,

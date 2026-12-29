@@ -51,6 +51,7 @@ type embeddedRelayBroker struct {
 	backupDeviceMaxBytes int64
 	backupMaxStoreBytes  int64
 	backupFirstContact   *relaypolicy.FirstContactBrokerBudget
+	backupOpaqueFriend   *relaypolicy.OpaqueFriendLimits // nil until v4 capacity and event recovery qualify
 }
 
 var (
