@@ -531,7 +531,7 @@ func runWindowsResetFixtureManager(t *testing.T, root, room, python, manager, se
 		return nil, err
 	}
 	verify := func() (string, error) { return lease.verify(ctx) }
-	if raw, err := readWindowsResetFixtureVerifiedHost(hostIn, hostOut, verify); err != nil || !bytes.Equal(raw, []byte(`{"operation":"prepared"}`)) {
+	if raw, checks, err := readWindowsRelayResetVerifiedHost(hostIn, hostOut, verify); err != nil || checks == 0 || !bytes.Equal(raw, []byte(`{"operation":"prepared"}`)) {
 		return nil, fmt.Errorf("prepare stopped exact worker: %s: %w", raw, err)
 	}
 	image, err := openWindowsRelayVerifiedImage(server, serverDigest)
@@ -555,7 +555,13 @@ func runWindowsResetFixtureManager(t *testing.T, root, room, python, manager, se
 	if _, err := serverIn.Write(append(wire, '\n')); err != nil {
 		return nil, err
 	}
-	operations, err := bridgeWindowsResetFixture(hostIn, hostOut, serverIn, serverOut, verify, cut == "finalize")
+	operations, err := bridgeWindowsRelayResetPeersWithHook(hostIn, hostOut, serverIn, serverOut, verify,
+		func(count int, operation string, response []byte) error {
+			if cut == "finalize" && count == 3 && operation == "reset" && bytes.HasPrefix(response, []byte(`{"mac":`)) {
+				return errWindowsFixtureLostResetFinalization
+			}
+			return nil
+		})
 	if cut == "finalize" && errors.Is(err, errWindowsFixtureLostResetFinalization) && strings.Join(operations, ",") == "isolated,reset,reset" {
 		waitForFixtureManagerDeath(ctx, cut)
 	}
@@ -614,80 +620,4 @@ func writeWindowsResetFixtureFrame(output io.Writer, value any) error {
 		return err
 	}
 	return writeWindowsRelayWorkerFrame(output, raw)
-}
-
-func readWindowsResetFixtureVerifiedHost(hostIn io.Writer, hostOut io.Reader, verify func() (string, error)) ([]byte, error) {
-	for range 12 {
-		raw, err := readWindowsRelayWorkerFrame(hostOut)
-		if err != nil || !bytes.Equal(raw, []byte(`{"operation":"verify-retirement"}`)) {
-			return raw, err
-		}
-		digest, err := verify()
-		if err != nil {
-			return nil, err
-		}
-		if err := writeWindowsResetFixtureFrame(hostIn, map[string]string{"retirementDigest": digest}); err != nil {
-			return nil, err
-		}
-	}
-	return nil, errors.New("too many retirement checks in a single reset exchange")
-}
-
-func bridgeWindowsResetFixture(hostIn io.Writer, hostOut io.Reader, serverIn io.Writer, serverOut io.Reader,
-	verify func() (string, error), loseFinalize bool) ([]string, error) {
-	input := bufio.NewReaderSize(serverOut, 4097)
-	var operations []string
-	verified := 0
-	observeVerification := func() (string, error) {
-		digest, err := verify()
-		if err == nil {
-			verified++
-		}
-		return digest, err
-	}
-	for range 6 {
-		line, err := input.ReadSlice('\n')
-		if err != nil || len(line) > 4096 {
-			return operations, fmt.Errorf("read Server reset frame: %w", err)
-		}
-		var frame struct {
-			Operation string `json:"operation"`
-		}
-		if err := json.Unmarshal(line, &frame); err != nil {
-			return operations, err
-		}
-		operations = append(operations, frame.Operation)
-		if err := writeWindowsRelayWorkerFrame(hostIn, line[:len(line)-1]); err != nil {
-			return operations, err
-		}
-		if frame.Operation == "complete" {
-			if extra, err := input.ReadSlice('\n'); len(extra) != 0 || !errors.Is(err, io.EOF) {
-				return operations, fmt.Errorf("Server reset completion had trailing output: %w", err)
-			}
-			if err := writeWindowsResetFixtureFrame(hostIn, map[string]string{"operation": "server-eof"}); err != nil {
-				return operations, err
-			}
-			verified = 0
-			raw, err := readWindowsResetFixtureVerifiedHost(hostIn, hostOut, observeVerification)
-			if err != nil || verified == 0 || !bytes.Equal(raw, []byte(`{"operation":"completed"}`)) {
-				return operations, fmt.Errorf("confirm complete Host reset: %s: %w", raw, err)
-			}
-			return operations, nil
-		}
-		verified = 0
-		raw, err := readWindowsResetFixtureVerifiedHost(hostIn, hostOut, observeVerification)
-		if err != nil {
-			return operations, err
-		}
-		if bytes.HasPrefix(raw, []byte(`{"mac":`)) && verified < 2 {
-			return operations, fmt.Errorf("Host %s omitted its before-and-after native verification", frame.Operation)
-		}
-		if loseFinalize && len(operations) == 3 && frame.Operation == "reset" && bytes.HasPrefix(raw, []byte(`{"mac":`)) {
-			return operations, errWindowsFixtureLostResetFinalization
-		}
-		if _, err := serverIn.Write(append(raw, '\n')); err != nil {
-			return operations, err
-		}
-	}
-	return operations, errors.New("too many Server reset exchanges")
 }
