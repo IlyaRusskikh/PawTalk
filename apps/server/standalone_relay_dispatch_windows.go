@@ -173,6 +173,11 @@ func preflightWindowsRelayDispatchCapabilities(snapshot *windowsRelayInstalledSn
 
 func pinWindowsRelayDispatchArtifacts(snapshot *windowsRelayInstalledSnapshot, root string,
 	authorize func(windows.Handle, bool) bool) (_ *windowsRelayInstalledSnapshot, result error) {
+	return pinWindowsRelayDispatchArtifactsForLaunch(snapshot, root, os.Getenv("PAWTALK_LIVEKIT_EXECUTABLE"), authorize)
+}
+
+func pinWindowsRelayDispatchArtifactsForLaunch(snapshot *windowsRelayInstalledSnapshot, root, liveKitExecutable string,
+	authorize func(windows.Handle, bool) bool) (_ *windowsRelayInstalledSnapshot, result error) {
 	var version string
 	var manifest struct {
 		SHA256 string `json:"sha256"`
@@ -184,7 +189,7 @@ func pinWindowsRelayDispatchArtifacts(snapshot *windowsRelayInstalledSnapshot, r
 	workDir := filepath.Join(root, "opt", "pawtalk-server", version)
 	executable, err := os.Executable()
 	if err != nil || !strings.EqualFold(executable, filepath.Join(workDir, "pawtalk-server.exe")) ||
-		!strings.EqualFold(os.Getenv("PAWTALK_LIVEKIT_EXECUTABLE"), filepath.Join(workDir, "livekit-server.exe")) {
+		!strings.EqualFold(liveKitExecutable, filepath.Join(workDir, "livekit-server.exe")) {
 		return nil, errRelayHostObservationDenied
 	}
 	artifacts := &windowsRelayInstalledSnapshot{}

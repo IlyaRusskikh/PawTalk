@@ -16,8 +16,9 @@ import (
 
 // The private offline caller must hold the stopped Windows writer fence and
 // supply the pinned, exact installed room. The host checks both retired
-// namespaces again before every permission for the SQLite worker. This is
-// deliberately not wired to a stock Windows command or interactive token.
+// namespaces again before every permission for the SQLite worker. The stock
+// one-shot command first authenticates the Manager parent and exact installed
+// bytes; interactive tokens cannot reach this writer.
 func runWindowsRelayResetWorker(ctx context.Context, root, room, stateBinding string, volume windows.Handle,
 	authorize func(windows.Handle, bool) bool, input io.Reader, output io.Writer) error {
 	wire := relayResetWorkerPipe{input: bufio.NewReaderSize(input, relayResetWorkerLimit+1), output: output}
