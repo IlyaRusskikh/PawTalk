@@ -32,6 +32,18 @@ type OpaqueFriendReceiptRecord struct {
 	Acknowledged                                             bool
 }
 
+type OpaqueFriendReceiptCursor struct {
+	Sequence  uint64
+	ReceiptID string
+}
+
+type OpaqueFriendReceiptInboxItem struct {
+	EventID, ReceiptID       string
+	SenderID, SenderDeviceID string
+	Sequence                 uint64
+	ExpiresAt                time.Time
+}
+
 func readOpaqueFriendReceipt(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
 	eventID string) (OpaqueFriendReceiptRecord, error) {
 	var row OpaqueFriendReceiptRecord
@@ -256,4 +268,131 @@ func PublishOpaqueFriendReceipt(ctx context.Context, db *sql.DB, broker FriendRe
 		return 0, ErrOpaqueFriendDenied
 	}
 	return stored.Sequence, nil
+}
+
+// ReadOpaqueFriendReceiptForDevice binds the reverse item to the original
+// requester device and its current grant. A caller must supply that identity
+// from its authenticated device session, never from untrusted JSON alone.
+func ReadOpaqueFriendReceiptForDevice(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	now time.Time, requesterID, requesterDeviceID, requesterGrantID, eventID string) (OpaqueFriendReceiptRecord, error) {
+	if tx == nil || !scope.valid() || now.UnixMilli() <= 0 || !validGrantID(requesterID) ||
+		!validFriendRequestDeviceID(requesterDeviceID) || !validGrantID(requesterGrantID) ||
+		!validGrantID(eventID) {
+		return OpaqueFriendReceiptRecord{}, ErrOpaqueFriendDenied
+	}
+	row, err := readOpaqueFriendReceipt(ctx, tx, scope, eventID)
+	if err != nil || row.RecipientID != requesterID || row.RecipientDeviceID != requesterDeviceID ||
+		row.Sequence == 0 || !row.ExpiresAt.After(now) {
+		return OpaqueFriendReceiptRecord{}, ErrOpaqueFriendDenied
+	}
+	var senderGrant, recipientGrant string
+	err = tx.QueryRowContext(ctx, `SELECT c.sender_grant_id,c.recipient_grant_id
+		FROM main.relay_friend_opaque_events AS e
+		JOIN main.relay_friend_opaque_capabilities AS c USING (relay_id,generation_id,secret_digest)
+		WHERE e.relay_id=? AND e.generation_id=? AND e.event_id=?`,
+		scope.RelayID, scope.GenerationID, eventID).Scan(&senderGrant, &recipientGrant)
+	if err != nil || senderGrant != requesterGrantID ||
+		opaqueFriendReceiptAuthorized(ctx, tx, scope, now, row, recipientGrant) != nil {
+		return OpaqueFriendReceiptRecord{}, ErrOpaqueFriendDenied
+	}
+	return row, nil
+}
+
+// ListOpaqueFriendReceiptsForDevice is a bounded reverse inbox. Its public
+// shape is independent of the encrypted shorten/withdraw event kind.
+func ListOpaqueFriendReceiptsForDevice(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	now time.Time, requesterID, requesterDeviceID, requesterGrantID string,
+	after OpaqueFriendReceiptCursor) ([]OpaqueFriendReceiptInboxItem, *OpaqueFriendReceiptCursor, error) {
+	if tx == nil || !scope.valid() || now.UnixMilli() <= 0 || !validGrantID(requesterID) ||
+		!validFriendRequestDeviceID(requesterDeviceID) || !validGrantID(requesterGrantID) ||
+		((after.ReceiptID == "") != (after.Sequence == 0)) ||
+		(after.ReceiptID != "" && !validGrantID(after.ReceiptID)) {
+		return nil, nil, ErrOpaqueFriendDenied
+	}
+	if _, err := ActiveGrantExpiry(ctx, tx, now.UnixMilli(), requesterID, requesterGrantID); err != nil {
+		return nil, nil, ErrOpaqueFriendDenied
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT r.event_id,r.receipt_id,r.broker_sequence
+		FROM main.relay_friend_opaque_receipts AS r
+		JOIN main.relay_friend_opaque_events AS e USING (relay_id,generation_id,event_id)
+		JOIN main.relay_friend_opaque_capabilities AS c USING (relay_id,generation_id,secret_digest)
+		WHERE r.relay_id=? AND r.generation_id=? AND r.recipient_id=? AND r.recipient_device_id=?
+		AND c.sender_grant_id=? AND r.broker_sequence>0 AND r.acknowledged=0
+		AND r.expires_at_ms>? AND c.expires_at_ms>? AND c.revoked_at_ms=0
+		AND (r.broker_sequence>? OR (r.broker_sequence=? AND r.receipt_id>?))
+		ORDER BY r.broker_sequence,r.receipt_id LIMIT ?`, scope.RelayID, scope.GenerationID,
+		requesterID, requesterDeviceID, requesterGrantID, now.UnixMilli(), now.UnixMilli(),
+		after.Sequence, after.Sequence, after.ReceiptID, opaqueFriendPrototypeScanLimit+1)
+	if err != nil {
+		return nil, nil, err
+	}
+	type candidate struct {
+		eventID, receiptID string
+		sequence           uint64
+	}
+	var candidates []candidate
+	for rows.Next() {
+		var entry candidate
+		if err := rows.Scan(&entry.eventID, &entry.receiptID, &entry.sequence); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		candidates = append(candidates, entry)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, nil, err
+	}
+	items := make([]OpaqueFriendReceiptInboxItem, 0, OpaqueFriendPrototypePageLimit)
+	processed := 0
+	for _, entry := range candidates {
+		if processed == opaqueFriendPrototypeScanLimit || len(items) == OpaqueFriendPrototypePageLimit {
+			break
+		}
+		processed++
+		row, err := ReadOpaqueFriendReceiptForDevice(ctx, tx, scope, now,
+			requesterID, requesterDeviceID, requesterGrantID, entry.eventID)
+		if errors.Is(err, ErrOpaqueFriendDenied) {
+			continue
+		}
+		if err != nil || row.ReceiptID != entry.receiptID || row.Sequence != entry.sequence ||
+			row.Acknowledged {
+			return nil, nil, ErrOpaqueFriendJournal
+		}
+		items = append(items, OpaqueFriendReceiptInboxItem{EventID: row.EventID,
+			ReceiptID: row.ReceiptID, SenderID: row.SenderID,
+			SenderDeviceID: row.SenderDeviceID, Sequence: row.Sequence, ExpiresAt: row.ExpiresAt})
+	}
+	var next *OpaqueFriendReceiptCursor
+	if processed > 0 && processed < len(candidates) {
+		next = &OpaqueFriendReceiptCursor{Sequence: candidates[processed-1].sequence,
+			ReceiptID: candidates[processed-1].receiptID}
+	}
+	return items, next, nil
+}
+
+// AcknowledgeOpaqueFriendReceiptTransport marks only local ciphertext intake.
+// The requesting Client still verifies the E2EE application receipt.
+func AcknowledgeOpaqueFriendReceiptTransport(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	now time.Time, requesterID, requesterDeviceID, requesterGrantID, eventID string,
+	digest [32]byte) error {
+	row, err := ReadOpaqueFriendReceiptForDevice(ctx, tx, scope, now,
+		requesterID, requesterDeviceID, requesterGrantID, eventID)
+	if err != nil || row.Digest != digest || digest == [32]byte{} {
+		return ErrOpaqueFriendDenied
+	}
+	if row.Acknowledged {
+		return nil
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE main.relay_friend_opaque_receipts SET acknowledged=1
+		WHERE relay_id=? AND generation_id=? AND event_id=? AND acknowledged=0`,
+		scope.RelayID, scope.GenerationID, eventID)
+	if err != nil {
+		return err
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+		return ErrOpaqueFriendJournal
+	}
+	return nil
 }

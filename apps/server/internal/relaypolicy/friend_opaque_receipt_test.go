@@ -97,9 +97,34 @@ func TestOpaqueFriendReceiptSeparateExactReverseLedgerAndCheckpoint(t *testing.T
 		opaqueFixedClock(now), event.EventID, receipt.SenderGrantID, receipt.Ciphertext); err != nil || sequence != 41 || receiptBroker.puts != 1 {
 		t.Fatalf("published retry: sequence=%d puts=%d err=%v", sequence, receiptBroker.puts, err)
 	}
-	if _, err := db.ExecContext(t.Context(), `UPDATE main.relay_friend_opaque_receipts SET acknowledged=1
-		WHERE relay_id=? AND generation_id=? AND event_id=?`, scope.RelayID, scope.GenerationID, event.EventID); err != nil {
+	if err := grantTxn(t.Context(), db, func(tx *sql.Tx) error {
+		items, _, err := ListOpaqueFriendReceiptsForDevice(t.Context(), tx, scope, now,
+			event.SenderID, event.SenderDeviceID, "sender-grant", OpaqueFriendReceiptCursor{})
+		if err != nil || len(items) != 1 || items[0].ReceiptID != receipt.ReceiptID {
+			t.Fatalf("reverse inbox: %+v err=%v", items, err)
+		}
+		if err := AcknowledgeOpaqueFriendReceiptTransport(t.Context(), tx, scope, now,
+			event.SenderID, event.SenderDeviceID, "sender-grant", event.EventID,
+			sha256.Sum256([]byte("wrong bytes"))); !errors.Is(err, ErrOpaqueFriendDenied) {
+			t.Fatalf("wrong transport digest accepted: %v", err)
+		}
+		return AcknowledgeOpaqueFriendReceiptTransport(t.Context(), tx, scope, now,
+			event.SenderID, event.SenderDeviceID, "sender-grant", event.EventID,
+			sha256.Sum256(receipt.Ciphertext))
+	}); err != nil {
 		t.Fatal(err)
+	}
+	if err := grantTxn(t.Context(), db, func(tx *sql.Tx) error {
+		items, _, err := ListOpaqueFriendReceiptsForDevice(t.Context(), tx, scope, now,
+			event.SenderID, event.SenderDeviceID, "sender-grant", OpaqueFriendReceiptCursor{})
+		if err != nil || len(items) != 0 {
+			t.Fatalf("transport ACK did not clear reverse inbox: %+v err=%v", items, err)
+		}
+		return AcknowledgeOpaqueFriendReceiptTransport(t.Context(), tx, scope, now,
+			event.SenderID, event.SenderDeviceID, "sender-grant", event.EventID,
+			sha256.Sum256(receipt.Ciphertext))
+	}); err != nil {
+		t.Fatalf("ACK retry: %v", err)
 	}
 	if count, err := verify(); err != nil || count != 2 {
 		t.Fatalf("transport ACK released receipt storage: count=%d err=%v", count, err)
@@ -137,5 +162,18 @@ func TestOpaqueFriendReceiptRequiresPublishedOriginalAndCurrentGrant(t *testing.
 	receipt.SenderGrantID = "sender-grant"
 	if err := try(); !errors.Is(err, ErrOpaqueFriendDenied) {
 		t.Fatalf("wrong recipient grant accepted: %v", err)
+	}
+	receipt.SenderGrantID = "recipient-grant"
+	if err := try(); err != nil {
+		t.Fatalf("valid reserve: %v", err)
+	}
+	if _, err := db.ExecContext(t.Context(), `UPDATE main.relay_friend_opaque_capabilities
+		SET revoked_at_ms=? WHERE relay_id=? AND generation_id=?`,
+		now.UnixMilli(), scope.RelayID, scope.GenerationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PublishOpaqueFriendReceipt(t.Context(), db, &publicationTestBroker{}, scope,
+		opaqueFixedClock(now), event.EventID, receipt.SenderGrantID, receipt.Ciphertext); !errors.Is(err, ErrOpaqueFriendDenied) {
+		t.Fatalf("revoked capability published a reply: %v", err)
 	}
 }

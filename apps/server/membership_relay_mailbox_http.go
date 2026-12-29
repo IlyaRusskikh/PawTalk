@@ -43,6 +43,7 @@ type relayMailboxHTTPHandler struct {
 	ownDeviceCursors           relayInboxCursors[relaypolicy.DeviceEnvelopeKey]
 	friendCursors              relayInboxCursors[relaypolicy.FriendRequestInboxKey]
 	opaqueFriendCursors        relayInboxCursors[relaypolicy.OpaqueFriendPrototypeCursor]
+	opaqueFriendReceiptCursors relayInboxCursors[relaypolicy.OpaqueFriendReceiptCursor]
 }
 
 // The caller must register this only for a qualified, supervised Relay. Slots
@@ -247,6 +248,20 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"senderId", "envelopeId"}
 	case "ackOpaqueFriendEvent":
 		expected = []string{"senderId", "envelopeId", "digest"}
+	case "submitOpaqueFriendReceipt":
+		if nullTargetField || !validHexID(request.recipientID, 64) ||
+			!validHexID(request.recipientDeviceID, 64) || !validHexID(request.requestID, 64) ||
+			!validHexID(request.envelopeID, 64) || request.expiresAtMS <= 0 ||
+			request.expiresAtMS > relayHostSafeInteger {
+			return request, errRelaySessionDenied
+		}
+		expected = []string{"recipientId", "recipientDeviceId", "requestId", "envelopeId", "expiresAtMs", "ciphertext"}
+	case "pendingOpaqueFriendReceipt":
+		expected = []string{"cursor"}
+	case "fetchOpaqueFriendReceipt":
+		expected = []string{"senderId", "requestId", "envelopeId"}
+	case "ackOpaqueFriendReceipt":
+		expected = []string{"senderId", "requestId", "envelopeId", "digest"}
 	case "submitFriend":
 		expected = []string{"recipientId", "requestId", "friendCode", "expiresAtMs", "ciphertext"}
 	case "submitDeviceFriend":
@@ -718,6 +733,8 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		return mailbox.issueOpaqueFriendCapabilityHTTP(ctx, request, binding, credential, reply)
 	case "submitOpaqueFriendEvent", "pendingOpaqueFriendEvent", "fetchOpaqueFriendEvent", "ackOpaqueFriendEvent":
 		return handler.handleOpaqueFriendEventHTTP(ctx, controller, request, binding, credential, reply)
+	case "submitOpaqueFriendReceipt", "pendingOpaqueFriendReceipt", "fetchOpaqueFriendReceipt", "ackOpaqueFriendReceipt":
+		return handler.handleOpaqueFriendReceiptHTTP(ctx, controller, request, binding, credential, reply)
 	case "proveCommonCommunity":
 		return mailbox.proveCommonCommunityHTTP(ctx, controller, request.commonCommunity, binding, credential, reply)
 	case "prepareTemporaryOwnDeviceConsent", "confirmTemporaryOwnDeviceConsent", "revokeTemporaryOwnDeviceConsent":
