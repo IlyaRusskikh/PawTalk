@@ -34,9 +34,12 @@ contains the exact ordinary installer tested with source-built Friends natives,
 its checksum and license archive, a same-run native-stage receipt, and source
 qualification receipts. It is not the normal `pawtalk-windows` release input:
 that artifact is still built on Windows 2025 without Friends. The unpublished
-candidate receipt explicitly marks release eligibility false. A future Release
-Candidate Preflight must separately verify source, notices, installed behavior,
-the exact candidate origin and upgrade/downgrade before using these bytes.
+candidate receipt explicitly marks release eligibility false. Release Candidate
+Preflight has a separate `friends_native_candidate` option: it rebuilds and tests
+source-qualified bytes on the exact `main` SHA, rejects PR artifact reuse, embeds
+the native receipt in the Client license archive and checks it before signing.
+The unpublished artifact is not promoted directly. Installed upgrade/downgrade,
+interactive Hello and final dependency/notices review remain separate gates.
 
 For a source and notice audit without MSVC, run
 `pwsh -NoProfile -File apps/client/windows/native/dm-storage/tests/qualify-msvc.ps1 -WorkRoot <absolute-disposable-path> -VerifySourcesOnly`

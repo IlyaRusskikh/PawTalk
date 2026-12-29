@@ -53,6 +53,10 @@ on:
         description: Component to package; all for PR verification
         type: string
         default: all
+      friends_native_candidate:
+        description: Build exact source-qualified Friends natives into a Client Preflight candidate
+        type: boolean
+        default: false
       skip-infrastructure:
         type: boolean
         default: false
@@ -453,7 +457,7 @@ jobs:
           node apps/client/windows/scripts/friends-dpapi-msvc-smoke.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Qualify pinned Friends SQLCipher and OpenSSL with MSVC
-        if: github.event_name == 'workflow_dispatch' && inputs.component == 'client'
+        if: (github.event_name == 'workflow_dispatch' && inputs.component == 'client') || (inputs.candidate && inputs.friends_native_candidate && matrix.runner == 'windows-2025')
         shell: cmd
         timeout-minutes: 90
         run: |
@@ -463,7 +467,7 @@ jobs:
           if errorlevel 1 exit /b 1
           pwsh -NoProfile -File apps/client/windows/native/dm-storage/tests/qualify-msvc.ps1 -WorkRoot "%RUNNER_TEMP%\pawtalk-friends-native"
       - name: Install tools for optional Signal link inventory
-        if: github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022'
+        if: (github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (inputs.candidate && inputs.friends_native_candidate && matrix.runner == 'windows-2025')
         shell: pwsh
         run: |
           rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
@@ -471,7 +475,7 @@ jobs:
           choco install nasm protoc --yes --no-progress
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Capture optional Signal Windows link evidence
-        if: github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022'
+        if: (github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (inputs.candidate && inputs.friends_native_candidate && matrix.runner == 'windows-2025')
         shell: cmd
         timeout-minutes: 100
         run: |
@@ -481,7 +485,7 @@ jobs:
           if errorlevel 1 exit /b 1
           pwsh -NoProfile -File apps/client/windows/native/dm-storage/tests/inspect-signal-link-msvc.ps1 -EvidenceDir "%RUNNER_TEMP%\signal-link-evidence"
       - name: Preserve optional Signal link evidence, including failed builds
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022'
+        if: always() && ((github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (inputs.candidate && inputs.friends_native_candidate && matrix.runner == 'windows-2025'))
         uses: actions/upload-artifact@v7
         with:
           name: friends-signal-link-evidence
@@ -659,7 +663,7 @@ jobs:
           PAWTALK_EAR17_INTERACTIVE: '0'
         run: node apps/client/windows/scripts/friends-installed-msvc-qa.mjs
       - name: Qualify source-built Friends natives in the ordinary installer
-        if: github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022'
+        if: (github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (inputs.candidate && inputs.friends_native_candidate && matrix.runner == 'windows-2025')
         timeout-minutes: 45
         env:
           PAWTALK_FRIENDS_PRODUCTION_STAGE: prepared-source-native
@@ -693,7 +697,7 @@ jobs:
           node apps/client/windows/scripts/qualify-friends-stock-installer.mjs | Tee-Object -FilePath "${{ runner.temp }}\signal-link-evidence\source-active-result.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Preserve source-built ordinary installer composition evidence
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022'
+        if: always() && ((github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022') || (inputs.candidate && inputs.friends_native_candidate && matrix.runner == 'windows-2025'))
         uses: actions/upload-artifact@v7
         with:
           name: friends-ordinary-native-composition-evidence
@@ -708,6 +712,8 @@ jobs:
       - name: Prepare release files
         if: steps.scope.outputs.client == 'true'
         shell: pwsh
+        env:
+          PAWTALK_FRIENDS_NATIVE_RECEIPT: ${{ ((inputs.candidate && inputs.friends_native_candidate && matrix.runner == 'windows-2025') || (github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022')) && '1' || '0' }}
         run: |
           $version = (Get-Content apps/client/windows/package.json -Raw | ConvertFrom-Json).version
           $installer = "release/PawTalk Setup $version.exe"
@@ -717,6 +723,9 @@ jobs:
           "$hash  PawTalk.Setup.$version.exe" | Set-Content -Encoding utf8NoBOM release/SHA256SUMS.txt
           Copy-Item LICENSE,THIRD_PARTY_NOTICES.md -Destination release
           Copy-Item licenses -Destination release -Recurse -Force
+          if ($env:PAWTALK_FRIENDS_NATIVE_RECEIPT -eq '1') {
+            Copy-Item -LiteralPath 'release/friends-production-stage/friends-native-receipt.json' -Destination 'release/licenses/friends-native-receipt.json'
+          }
           $licenseFiles = @((Resolve-Path release/LICENSE).Path, (Resolve-Path release/THIRD_PARTY_NOTICES.md).Path, (Resolve-Path release/licenses).Path)
           Compress-Archive -LiteralPath $licenseFiles -DestinationPath "release/PawTalk.Licenses.$version.zip" -CompressionLevel Optimal
       - name: Record unpublished source-built Friends candidate

@@ -135,14 +135,18 @@ test('Signal link experiment is an isolated manual Client step in the registered
   assert.equal(check.on.workflow_call.inputs.friends_signal_link_qa, undefined);
   assert.equal(check.jobs['friends-signal-link-inventory'], undefined);
   const guard = "github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022'";
+  const nativeCandidate = "inputs.candidate && inputs.friends_native_candidate && matrix.runner == 'windows-2025'";
+  const combined = `(${guard}) || (${nativeCandidate})`;
+  assert.equal(check.on.workflow_call.inputs.friends_native_candidate.default, false);
+  assert.equal(release.on.workflow_dispatch.inputs.friends_native_candidate.default, false);
   for (const name of ['Install tools for optional Signal link inventory',
     'Capture optional Signal Windows link evidence']) {
-    assert.equal(clientWindows.steps.find(step => step.name === name).if, guard);
+    assert.equal(clientWindows.steps.find(step => step.name === name).if, combined);
   }
   const capture = clientWindows.steps.find(step => step.name === 'Capture optional Signal Windows link evidence');
   assert.match(capture.run, /inspect-signal-link-msvc\.ps1/u);
   assert.equal(clientWindows.steps.find(step => step.name === 'Preserve optional Signal link evidence, including failed builds').if,
-    `always() && ${guard}`);
+    `always() && (${combined})`);
   const steps = clientWindows.steps;
   const sourceIndex = steps.findIndex(step => step.name === 'Qualify source-built Signal in unpublished installed Friends QA');
   assert.ok(sourceIndex > steps.findIndex(step => step.name === 'Verify packaged Client, shared core and receipt'));
@@ -168,7 +172,7 @@ test('Signal link experiment is an isolated manual Client step in the registered
     step.name === 'Qualify isolated installed Friends QA Client with MSVC modules'));
   assert.ok(ordinaryIndex < steps.findIndex(step => step.name === 'Prepare release files'));
   const ordinary = steps[ordinaryIndex];
-  assert.equal(ordinary.if, guard);
+  assert.equal(ordinary.if, combined);
   assert.equal(ordinary.env.PAWTALK_FRIENDS_PRODUCTION_STAGE, 'prepared-source-native');
   assert.match(ordinary.run, /prepare-friends-production-stage\.mjs/u);
   assert.match(ordinary.run, /electron-builder\.cjs --win nsis --x64 --publish never/u);
@@ -176,9 +180,12 @@ test('Signal link experiment is an isolated manual Client step in the registered
   assert.match(ordinary.run, /verify-friends-production-installer\.mjs/u);
   const ordinaryEvidence = steps.find(step =>
     step.name === 'Preserve source-built ordinary installer composition evidence');
-  assert.equal(ordinaryEvidence.if, `always() && ${guard}`);
+  assert.equal(ordinaryEvidence.if, `always() && (${combined})`);
   assert.equal(ordinaryEvidence.with.name, 'friends-ordinary-native-composition-evidence');
   assert.match(ordinaryEvidence.with.path, /friends-native-receipt\.json/u);
+  const releaseFiles = steps.find(step => step.name === 'Prepare release files');
+  assert.match(releaseFiles.run, /Copy-Item -LiteralPath 'release\/friends-production-stage\/friends-native-receipt\.json'/u);
+  assert.match(releaseFiles.env.PAWTALK_FRIENDS_NATIVE_RECEIPT, /inputs\.friends_native_candidate/u);
   const record = steps.find(step => step.name === 'Record unpublished source-built Friends candidate');
   const upload = steps.find(step => step.name === 'Preserve unpublished source-built Friends candidate');
   assert.ok(steps.indexOf(record) > steps.findIndex(step => step.name === 'Prepare release files'));
@@ -195,6 +202,19 @@ test('Signal link experiment is an isolated manual Client step in the registered
   }
   assert.ok(!JSON.stringify(release.jobs).includes('friends-source-candidate-unpublished'),
     'Release Preflight must not consume unreviewed unpublished Friends bytes');
+  const preflight = release.jobs.verify.with;
+  assert.equal(preflight.friends_native_candidate,
+    "${{ inputs.friends_native_candidate && matrix.component == 'client' }}");
+  assert.equal(release.jobs['reuse-pr'].steps.find(step => step.id === 'import').if,
+    '!inputs.friends_native_candidate');
+  assert.ok(release.jobs.plan.steps.some(step =>
+    step.name === 'Require independent Friends native Preflight verification' &&
+    step.if === 'inputs.friends_native_candidate' &&
+    step.run.includes('PR_RUN_ID')));
+  const receiptCheck = release.jobs['prepare-client'].steps.find(step =>
+    step.name === 'Verify exact source-built Friends native receipt and notices');
+  assert.equal(receiptCheck.if, 'inputs.friends_native_candidate');
+  assert.match(receiptCheck.run, /verify-friends-native-preflight\.mjs/u);
 });
 
 test('EAR-23 stock Linux Compose recovery is an explicit Manager manual opt-in', () => {

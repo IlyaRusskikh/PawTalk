@@ -15,6 +15,10 @@ name: Release Candidate Preflight
         description: Optional successful PR check run to reuse for Client or Server
         type: string
         required: false
+      friends_native_candidate:
+        description: Build source-qualified Friends natives into the exact Client Preflight candidate
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -52,6 +56,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node tooling/release/release-candidate.mjs plan
+      - name: Require independent Friends native Preflight verification
+        if: inputs.friends_native_candidate
+        env:
+          SELECTED_COMPONENTS: ${{ steps.plan.outputs.components }}
+          PR_RUN_ID: ${{ inputs.pr_run_id }}
+        run: |
+          node -e 'const selected=JSON.parse(process.env.SELECTED_COMPONENTS); if (!selected.includes("client") || process.env.PR_RUN_ID) throw Error("Friends native Preflight requires Client and cannot reuse a Community-only PR artifact")'
   infrastructure:
     needs: plan
     runs-on: ubuntu-latest
@@ -66,7 +77,7 @@ jobs:
       - run: node tooling/ci/check-website.mjs
       - run: >-
           node --test tests/infrastructure/agent-infrastructure.test.mjs tests/release/release-catalog.test.mjs tests/infrastructure/ci-scope.test.mjs
-          tests/release/release-routing.test.mjs tests/release/release-metadata.test.mjs tests/release/release-candidate.test.mjs tests/release/release-notes.test.mjs tests/release/candidate-origin.test.mjs tests/release/relay-qualification.test.mjs
+          tests/release/release-routing.test.mjs tests/release/release-metadata.test.mjs tests/release/release-candidate.test.mjs tests/release/release-notes.test.mjs tests/release/candidate-origin.test.mjs tests/release/relay-qualification.test.mjs tests/release/friends-native-preflight.test.mjs
       - name: Verify prepared OCI digest through isolated local registry
         run: node tooling/ci/release-image-smoke.mjs
       - name: Lint all GitHub Actions workflows
@@ -90,6 +101,7 @@ jobs:
           node-version: 24.22.1
       - id: import
         name: Check PR provenance and import verified Windows packages
+        if: '!inputs.friends_native_candidate'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_RUN_ID: ${{ inputs.pr_run_id }}
@@ -137,6 +149,7 @@ jobs:
       component: ${{ matrix.component }}
       skip-infrastructure: true
       candidate: true
+      friends_native_candidate: ${{ inputs.friends_native_candidate && matrix.component == 'client' }}
   verified:
     needs: [reuse-pr, verify]
     if: >-
@@ -165,11 +178,6 @@ jobs:
         with:
           name: ${{ needs['reuse-pr'].outputs.reused == 'true' && 'pawtalk-reused-client-windows' || 'pawtalk-windows' }}
           path: release/client
-      - name: Sign exact verified Client installer
-        env:
-          PAWTALK_UPDATE_PRIVATE_KEY: ${{ secrets.PAWTALK_UPDATE_PRIVATE_KEY }}
-          PAWTALK_PRERELEASE: ${{ needs.plan.outputs.client_channel == 'preview' && 'true' || 'false' }}
-        run: node tooling/release/sign-update.mjs release/client
       - name: Check complete prepared archives
         env:
           VERSION: ${{ needs.plan.outputs.client_version }}
@@ -178,6 +186,16 @@ jobs:
           unzip -Z1 "release/client/PawTalk.Licenses.$VERSION.zip" | grep -x LICENSE
           unzip -Z1 "release/client/PawTalk.Licenses.$VERSION.zip" | grep -x THIRD_PARTY_NOTICES.md
           unzip -Z1 "release/client/PawTalk.Licenses.$VERSION.zip" | grep '^licenses/'
+      - name: Verify exact source-built Friends native receipt and notices
+        if: inputs.friends_native_candidate
+        env:
+          VERSION: ${{ needs.plan.outputs.client_version }}
+        run: node tooling/release/verify-friends-native-preflight.mjs "release/client/PawTalk.Licenses.$VERSION.zip"
+      - name: Sign exact verified Client installer
+        env:
+          PAWTALK_UPDATE_PRIVATE_KEY: ${{ secrets.PAWTALK_UPDATE_PRIVATE_KEY }}
+          PAWTALK_PRERELEASE: ${{ needs.plan.outputs.client_channel == 'preview' && 'true' || 'false' }}
+        run: node tooling/release/sign-update.mjs release/client
       - id: seal
         name: Verify signatures, completeness and seal source-bound receipt
         run: node tooling/release/release-candidate.mjs seal
