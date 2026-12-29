@@ -53,6 +53,16 @@ const operationFor = (job, transferId, kind, revision) => createHash('sha256')
   .update(JSON.stringify(['pawtalk-own-transfer-operation-v1', job.operationId, transferId, kind, revision]))
   .digest('hex').slice(0, 32);
 
+// The mailbox transfer ID is 128 bits. Lifecycle challenges require a full
+// 256-bit operation digest; passing the mailbox ID directly makes every
+// original-author freshness check fail closed, even for an active episode.
+function interactiveFreshnessOperation(transferId) {
+  if (typeof transferId !== 'string' || !/^[a-f0-9]{32}$/.test(transferId)) {
+    throw new Error('Invalid interactive transfer ID');
+  }
+  return createHash('sha256').update(JSON.stringify(['pawtalk-own-interactive-freshness-v1', transferId])).digest('hex');
+}
+
 async function dispatchInteractive({ api, storage, sender, recipient, choice, openTransport,
   requireCurrent, requestCurrent, requestSignal, signal, progress, packetTTL, clock, authorizeEpisode, requestFreshness, limits, approval }) {
   // The protected author job exists only on the exact original author device.
@@ -65,7 +75,8 @@ async function dispatchInteractive({ api, storage, sender, recipient, choice, op
     readOwnDeviceSyncAuthority(sender)?.current() && readOwnDeviceSyncAuthority(recipient)?.current();
   const route = { relayId: context.temporaryRoom.relayId, generationId: context.temporaryRoom.generationId };
   const freshnessScope = (role, transferId) => ({ profileId: context.profileId, peerId: progress.peerId,
-      episodeId: progress.episodeId, category: choice.category, operationId: transferId,
+      episodeId: progress.episodeId, category: choice.category,
+      operationId: interactiveFreshnessOperation(transferId),
       senderDeviceId: role === 'sender' ? context.senderDeviceId : context.recipientDeviceId,
       recipientDeviceId: role === 'sender' ? context.recipientDeviceId : context.senderDeviceId,
       route, nowMs: clock(), role });
@@ -408,6 +419,6 @@ async function dispatchFriendsOwnTransfer({ api, storage, sender, recipient, cho
 }
 
 module.exports = { dispatchFriendsOwnTransfer, dispatchFriendsOwnTextTransfer: dispatchFriendsOwnTransfer,
-  ownTransferOperationId: operationFor,
+  ownTransferOperationId: operationFor, ownInteractiveFreshnessOperationId: interactiveFreshnessOperation,
   readOwnInteractiveCompletionFromTransaction: readCompletion,
   writeOwnInteractiveCompletionFromTransaction: writeCompletion };
