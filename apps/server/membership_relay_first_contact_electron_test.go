@@ -578,6 +578,7 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 			SignedGenesis        bool `json:"signedGenesis"`
 			BlockedAuthorApplied bool `json:"blockedAuthorApplied"`
 			RestartRetained      bool `json:"restartRetained"`
+			OrdinaryDenied       bool `json:"ordinaryDenied"`
 		} `json:"peerClosure"`
 	}
 	if err := json.Unmarshal(output, &result); err != nil || !validHexID(result.RequestID, 64) ||
@@ -586,7 +587,8 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		t.Fatal("native first-contact receipt did not bind the committed ciphertext")
 	}
 	if os.Getenv("PAWTALK_QUALIFY_PEER_CLOSURE") == "1" {
-		if !result.PeerClosure.SignedGenesis || !result.PeerClosure.BlockedAuthorApplied || !result.PeerClosure.RestartRetained {
+		if !result.PeerClosure.SignedGenesis || !result.PeerClosure.BlockedAuthorApplied ||
+			!result.PeerClosure.RestartRetained || !result.PeerClosure.OrdinaryDenied {
 			t.Fatal("native post-block control did not commit the peer author watermark across SQLCipher reopen")
 		}
 		t.Log("two native profiles imported signed genesis, then a post-block Signal closure crossed the separate pinned Relay ticket and survived protected restart")

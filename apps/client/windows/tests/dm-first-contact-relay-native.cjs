@@ -824,6 +824,14 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
     }
     assert.equal(pending?.length, 1, 'closed pair and signed journal must atomically stage one protected control ticket');
     assert.equal(pending[0].episodeId, episodes.get(recipient));
+    const ordinary = await openRelayMailbox({ origin: publicOrigin, expected: recipient.expected, signal, openTLS,
+      signChallenge: challenge => recipient.devices.signRelayChallenge({ ...challenge, clock }) });
+    try {
+      await assert.rejects(() => ordinary.submit({ recipientId: sender.local.profileId,
+        recipientDeviceId: sender.local.deviceId, envelopeId: randomBytes(32).toString('hex'),
+        expiresAtMs: clock() + 10_000, ciphertext: Buffer.from([api.CiphertextMessageType.Whisper, 1]) }),
+      { code: 'DM_RELAY_MAILBOX_DENIED' }, 'the control ticket cannot reopen ordinary DM after block');
+    } finally { ordinary.close(); }
     const senderPort = peerClosurePorts.get(recipient);
     const receiverPort = peerClosurePorts.get(sender);
     assert.ok(senderPort?.send && receiverPort?.receive);
@@ -851,7 +859,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       localProfileId: sender.local.profileId }).readPair(sender.local.profileId, recipient.local.profileId);
     assert.equal(unchanged?.pair?.blocked, false);
     assert.ok(unchanged?.pair?.friendSinceMs, 'peer closure does not forge a local relationship change');
-    return { signedGenesis: true, blockedAuthorApplied: true, restartRetained: true };
+    return { signedGenesis: true, blockedAuthorApplied: true, restartRetained: true, ordinaryDenied: true };
   }
   let directDigest;
   let historyMessage;

@@ -31,6 +31,34 @@ async function readReceipt(tx, input) {
   finally { raw.fill(0); }
 }
 
+// Keep Signal session advancement, author watermark and application receipt in
+// one protected writer. Any rejection after decryption throws and rolls back
+// the ratchet, leaving the exact Relay ciphertext retryable.
+async function applyEncryptedPeerClosureFromTransaction(tx, { decryptMessage, address, ciphertext,
+  scope, digest, ticket, senderDeviceId, requireCurrent }) {
+  if (typeof decryptMessage !== 'function' || typeof requireCurrent !== 'function' ||
+      !Buffer.isBuffer(ciphertext) || !hex(digest) || !hex(ticket) ||
+      !hex(scope?.profileId) || !hex(scope?.peerId) || !hex(scope?.episodeId) ||
+      !hex(senderDeviceId) || requireCurrent() !== true) return false;
+  let plaintext;
+  try {
+    plaintext = await decryptMessage(address, ciphertext, { requireExistingSession: true });
+    if (!Buffer.isBuffer(plaintext) || plaintext.length > 3072)
+      throw new Error('Invalid lifecycle closure plaintext');
+    const wire = JSON.parse(plaintext.toString('utf8'));
+    if (wire?.kind !== 'friends-lifecycle-evidence' || Object.keys(wire).length !== 3 ||
+        wire.episodeId !== scope.episodeId || wire.evidence?.kind !== 'closure' ||
+        Object.keys(wire.evidence).length !== 2 || requireCurrent() !== true)
+      throw new Error('Invalid lifecycle closure evidence');
+    if (!await recordSignedLifecycleClosureFromTransaction(tx, { scope, entry: wire.evidence.entry }) ||
+        requireCurrent() !== true) throw new Error('Lifecycle closure evidence lost authority');
+    const bytes = Buffer.from(JSON.stringify({ version: 1, digest, episodeId: scope.episodeId, ticket }));
+    try { await tx.insertState(receiptSpace, key(scope.profileId, scope.peerId, senderDeviceId, ticket), bytes); }
+    finally { bytes.fill(0); }
+    return true;
+  } finally { plaintext?.fill(0); }
+}
+
 function createLifecyclePeerClosureReceiver({ api, consent, clock = Date.now }) {
   if (!api || typeof consent?.openClosureControlMailbox !== 'function') throw new TypeError('Trusted peer closure receiver required');
   const active = new Set();
@@ -99,26 +127,9 @@ function createLifecyclePeerClosureReceiver({ api, consent, clock = Date.now }) 
               if (!publicKey || !local || !current()) return false;
               const binding = createDMSignalBinding({ api, local: { profileId, deviceId,
                 registrationId: local.registrationId }, peer: { profileId: peerId, deviceId: peerDeviceId, publicKey } })(tx);
-              let plaintext;
-              try {
-                plaintext = await binding.decryptMessage(address, packet.ciphertext, { requireExistingSession: true });
-                // Decryption advances the Signal session. Invalid evidence
-                // must roll back that state so exact ciphertext can retry.
-                if (!Buffer.isBuffer(plaintext) || plaintext.length > 3072)
-                  throw new Error('Invalid lifecycle closure plaintext');
-                const wire = JSON.parse(plaintext.toString('utf8'));
-                if (wire?.kind !== 'friends-lifecycle-evidence' || Object.keys(wire).length !== 3 ||
-                    wire.episodeId !== scope.episodeId || wire.evidence?.kind !== 'closure' ||
-                    Object.keys(wire.evidence).length !== 2 || !current())
-                  throw new Error('Invalid lifecycle closure evidence');
-                if (!await recordSignedLifecycleClosureFromTransaction(tx, { scope, entry: wire.evidence.entry }) ||
-                    !current()) throw new Error('Lifecycle closure evidence lost authority');
-                const bytes = Buffer.from(JSON.stringify({ version: 1, digest, episodeId: scope.episodeId,
-                  ticket: item.ticket }));
-                try { await tx.insertState(receiptSpace, key(profileId, peerId, peerDeviceId, item.ticket), bytes); }
-                finally { bytes.fill(0); }
-                return true;
-              } finally { plaintext?.fill(0); }
+              return applyEncryptedPeerClosureFromTransaction(tx, { decryptMessage: binding.decryptMessage.bind(binding),
+                address, ciphertext: packet.ciphertext, scope, digest, ticket: item.ticket,
+                senderDeviceId: peerDeviceId, requireCurrent: current });
             }));
             if (!applied) continue;
             // Relay ACK settles only this ciphertext. The protected receipt
@@ -135,4 +146,4 @@ function createLifecyclePeerClosureReceiver({ api, consent, clock = Date.now }) 
   return Object.freeze({ receive });
 }
 
-module.exports = { createLifecyclePeerClosureReceiver };
+module.exports = { createLifecyclePeerClosureReceiver, applyEncryptedPeerClosureFromTransaction };

@@ -16,6 +16,7 @@ import localClosureProof from '../electron/friends-lifecycle-local-closure-proof
 import relationshipClosure from '../electron/friends-relationship-closure.cjs';
 import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
 import peerClosureOutbox from '../electron/friends-lifecycle-peer-closure-outbox.cjs';
+import peerClosureReceiver from '../electron/friends-lifecycle-peer-closure-receive.cjs';
 import revocations from '../electron/friends-consent-revocations.cjs';
 
 const { createLifecycleFreshness, captureLifecycleAuthorsFromTransaction,
@@ -267,6 +268,53 @@ test('post-block peer ticket stages atomically and reuses exact encrypted bytes 
     { profileId, ticket: first.ticket, ciphertextDigest: packetDigest })), true);
   assert.deepEqual(await reopened.transaction(tx => peerClosureOutbox.listPendingPeerClosuresFromTransaction(tx,
     { profileId, nowMs: 202 })), []);
+});
+
+test('invalid peer closure rolls back decrypted Signal state and exact retry survives reopen', async () => {
+  const root = identity(), author = identity();
+  const scope = { profileId: id('a'), peerId: friendsProfileIdForRoot(root.deviceKey), episodeId: id('b') };
+  const roster = signedRoster(root, [author]);
+  const local = storage();
+  assert.equal(await local.transaction(tx => journal.appendLocalSignedLifecycleClosureFromTransaction(tx,
+    { profileId: scope.peerId, peerId: scope.profileId, episodeId: scope.episodeId, action: 'block',
+      pairRevision: 2, changedAtMs: 200, sign: async input => input.preview === true
+        ? { deviceId: author.deviceId, deviceKey: author.deviceKey, rosterHead: roster.head }
+        : { deviceId: author.deviceId, deviceKey: author.deviceKey, rosterHead: roster.head,
+          signature: sign(null, journal.closureFrame(input), author.privateKey).toString('base64url') } })), true);
+  const [entry] = await local.transaction(tx => journal.readSignedLifecycleClosuresFromTransaction(tx,
+    { profileId: scope.peerId, peerId: scope.profileId, deviceId: author.deviceId }));
+  const recipient = storage();
+  assert.equal(await recipient.transaction(tx => captureLifecycleAuthorsFromTransaction(tx,
+    { ...scope, rosterProof: roster.proof, origin: origin(scope, roster, author),
+      expectedRosterHead: roster.head, nowMs: 200, requireCurrent: () => true })), true);
+  const protectedStore = rollbackStorage(recipient);
+  const ticket = id('c'), digest = id('d'), ciphertext = Buffer.from([2, 5]);
+  const input = { address: {}, ciphertext, scope, digest, ticket, senderDeviceId: author.deviceId,
+    requireCurrent: () => true };
+  let wire = { kind: 'friends-lifecycle-evidence', episodeId: id('0'), evidence: { kind: 'closure', entry } };
+  const apply = () => protectedStore.transaction(tx => peerClosureReceiver.applyEncryptedPeerClosureFromTransaction(tx,
+    { ...input, decryptMessage: async () => {
+      await tx.putState('fixture-signal-ratchet', scope.profileId, Buffer.from('advanced'));
+      return Buffer.from(JSON.stringify(wire));
+    } }));
+  await assert.rejects(apply(), /Invalid lifecycle closure evidence/);
+  assert.equal(await protectedStore.transaction(tx => tx.getState('fixture-signal-ratchet', scope.profileId)), null);
+  const receiptKey = [scope.profileId, scope.peerId, author.deviceId, ticket].join('.');
+  assert.equal(await protectedStore.transaction(tx => tx.getState('friends-peer-closure-rcpt-v1', receiptKey)), null);
+  const impostor = identity();
+  wire = { ...wire, episodeId: scope.episodeId, evidence: { kind: 'closure', entry: { ...entry,
+    signature: sign(null, journal.closureFrame(entry), impostor.privateKey).toString('base64url') } } };
+  await assert.rejects(apply(), /lost authority/, 'a different signer cannot claim the captured author device');
+  assert.equal(await protectedStore.transaction(tx => tx.getState('fixture-signal-ratchet', scope.profileId)), null);
+  assert.equal(await protectedStore.transaction(tx => tx.getState('friends-peer-closure-rcpt-v1', receiptKey)), null);
+  wire = { ...wire, evidence: { kind: 'closure', entry } };
+  assert.equal(await apply(), true, 'the same encrypted packet may retry after rollback');
+  const reopened = rollbackStorage(protectedStore);
+  const watermarkKey = [scope.profileId, scope.peerId, scope.episodeId, author.deviceId].join('.');
+  const raw = await reopened.transaction(tx => tx.getState('friends-lifecycle-watermarks-v1', watermarkKey));
+  try { assert.equal(JSON.parse(raw.toString('utf8')).state, 'block'); } finally { raw.fill(0); }
+  assert.ok(await reopened.transaction(tx => tx.getState('friends-peer-closure-rcpt-v1', receiptKey)),
+    'application receipt persists only with the author watermark');
 });
 
 test('all captured lifecycle authors must answer the exact live challenge; closure wins and restart loses positive state', async () => {
