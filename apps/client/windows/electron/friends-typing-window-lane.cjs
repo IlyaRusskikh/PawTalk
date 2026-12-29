@@ -82,7 +82,7 @@ function createFriendsTypingWindowLane({ history, openCurrent, publishEvent, ena
       }
       entry.pair = result;
       publishEvent({ sessionId: entry.id, type: 'connected' });
-      void receive(entry, result);
+      if (result.canReceive !== false) void receive(entry, result);
     } catch {
       if (current(entry)) retry(entry);
       else close(entry);
@@ -98,7 +98,12 @@ function createFriendsTypingWindowLane({ history, openCurrent, publishEvent, ena
     const entry = active;
     if (!entry || (notification && notification.peerId !== entry.peerId)) return;
     if (entry.audience && !current(entry)) return close(entry);
-    if (entry.pair) return;
+    if (entry.pair) {
+      if (entry.pair.canSend !== false && entry.pair.canReceive !== false) return;
+      if (!notification && !requested(entry)) return;
+      entry.pair.close();
+      entry.pair = undefined;
+    }
     clearTimeout(entry.timer);
     if (entry.busy) entry.wakePending = true;
     else void refresh(entry);
@@ -119,12 +124,12 @@ function createFriendsTypingWindowLane({ history, openCurrent, publishEvent, ena
       if (!entry || sessionId !== entry.id || entry.controller.signal.aborted ||
           (entry.audience && !current(entry))) return false;
       entry.requestedUntil = nonempty ? now() + requestLifetimeMs : 0;
-      if (nonempty) wake();
+      if (nonempty && entry.pair?.canSend !== true) wake();
       return true;
     },
     async publish(sessionId) {
       const entry = active;
-      if (!entry || sessionId !== entry.id || !current(entry) ||
+      if (!entry || sessionId !== entry.id || !current(entry) || entry.pair?.canSend === false ||
           entry.pair?.requireCurrent() !== true) return false;
       const pair = entry.pair;
       try { await pair.publish(); return current(entry) && entry.pair === pair && pair.requireCurrent() === true; }

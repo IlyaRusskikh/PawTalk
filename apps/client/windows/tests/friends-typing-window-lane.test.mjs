@@ -110,3 +110,21 @@ test('publish completion after conversation closure is not accepted', async () =
   assert.equal(await sent, false);
   assert.deepEqual(f.events.map(event => event.type), ['connected', 'closed']);
 });
+
+test('inbound control wakes a receive-only pair into a qualified two-way pair', async () => {
+  let ready = false;
+  let closed = 0;
+  const f = fixture({ opener: () => ({ canSend: ready, canReceive: true,
+    close() { closed++; }, requireCurrent: () => true,
+    publish: async () => {}, receiveOnce: () => new Promise(() => {}) }) });
+  const id = f.lane.open({ peerId, token });
+  await tick();
+  assert.equal(await f.lane.publish(id), false);
+  ready = true;
+  f.lane.wake({ peerId });
+  await tick();
+  assert.equal(closed, 1);
+  assert.equal(f.calls.length, 2);
+  assert.equal(await f.lane.publish(id), true);
+  f.lane.dispose();
+});
