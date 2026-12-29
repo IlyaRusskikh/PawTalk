@@ -94,6 +94,7 @@ const { createPawLockSettings } = require('./paw-lock-settings.cjs');
 const { createPawLockProfileMigration } = require('./paw-lock-profile-migration.cjs');
 const { createPawLockNativeAdapter } = require('./paw-lock-native-adapter.cjs');
 const { createPawLockAccess } = require('./paw-lock-access.cjs');
+const { createFriendsProtectedClipboard } = require('./friends-protected-clipboard.cjs');
 const { registerFriendsProfileDetailsIPC, loadFriendsProfileDetails } = require('./friends-profile-details.cjs');
 const { dmProfilePayloadCeiling } = require('./dm-profile-envelope.cjs');
 const { DMStorageKeyProvider, reauthorizedDMStorageId } = require('./dm-storage-keys.cjs');
@@ -335,6 +336,8 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     return !quitting && documentReady && win && !win.isDestroyed() && !contents.isDestroyed() && win.webContents === contents;
   }
   let access;
+  const protectedClipboard = createFriendsProtectedClipboard(clipboard);
+  stage.onAbort(() => protectedClipboard.clearIfUnchanged());
   function publishAccess(state) {
       if (!stage.active()) return;
       try {
@@ -397,7 +400,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
       target.once('focus', settle);
       target.once('closed', settle);
     }),
-    onBlocked() { toasts.clear(); revokeHistory(); },
+    onBlocked() { protectedClipboard.clearIfUnchanged(); toasts.clear(); revokeHistory(); },
     publish: publishAccess,
     onPolicyLoad: stockQADiagnostics ? logStockQAPolicy : ear14PolicyDiagnostics
       ? state => console.error('EAR14_POLICY', JSON.stringify(state)) : undefined,
@@ -666,7 +669,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
           win.isMinimized() || !win.isFocused()) throw new Error('PAW_ACCESS_CLOSED');
     };
   }
-  registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground,
+  registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard: protectedClipboard, captureForeground,
     canQueueFirstContact: Boolean(firstContact), ownInviteCodes,
     onIdentityChanged: () => access.reload() });
   ipcMain.handle('paw-lock-unlock', async (event, ...args) => {
@@ -963,7 +966,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     },
   });
   registerFriendsRecoveryIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
-    captureForeground, identity, readRecoveryClipboard: () => clipboard.readText(),
+    captureForeground, identity, readRecoveryClipboard: () => protectedClipboard.readText(),
     async showRecoveryCode({ code, profileId, requireDocument }) {
       const title = t('Код восстановления Paw');
       const result = await dialog.showMessageBox(win, { type: 'info', title, message: title,
@@ -974,7 +977,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
       await new Promise(resolve => setImmediate(resolve));
       requireDocument();
       captureForeground();
-      clipboard.writeText(code);
+      protectedClipboard.writeText(code);
     },
     async confirmRecovery(profileId) {
       const title = t('Восстановить профиль Paw');
@@ -1114,7 +1117,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     },
   });
   registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument,
-    withSelectionAccess: withRelaySelection, copyReport: text => clipboard.writeText(text),
+    withSelectionAccess: withRelaySelection, copyReport: text => protectedClipboard.writeText(text),
     onPolicyChanged() {
       void history.resumeOutbox();
       ownDeviceRelay?.wake();
@@ -1206,7 +1209,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
       void dialog.showMessageBox(win, { type: 'info', message: t(message) }).catch(() => {});
     },
   });
-  registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard,
+  registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard: protectedClipboard,
     ...(galleryDraft && { captureGalleryDocument(event) {
       const verify = captureCurrentDocument(event);
       return { window: win, document: event.senderFrame, foreground: mayRead, confirm() {

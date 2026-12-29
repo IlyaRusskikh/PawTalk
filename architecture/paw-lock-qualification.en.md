@@ -111,6 +111,17 @@ IPC, protected history/outbox, Relay receiver, drafts, badges, notifications,
 clipboard, tray/taskbar and renderer cache. Community operations must continue.
 Do not treat a visual overlay as authorization.
 
+Friends text copied through Main is tracked by an in-memory SHA-256 digest,
+byte length and clipboard formats; the tracker does not retain plaintext. On Paw Lock, Main
+attempts to clear it only while the OS clipboard still contains the same text
+and formats. A different later clipboard value is left alone; Community copy
+actions use their existing path.
+Unit tests cover manual lock, system restriction, failed copy and replacement.
+This does not erase Windows clipboard history or data already pasted into other
+apps. Electron cannot make the comparison and clear atomic against other
+processes. The installed interactive Hello and system clipboard paths remain
+to be verified.
+
 The common protected history IPC now checks the original access generation
 for every asynchronous reply, including result kinds added later. A revoked
 request returns only `locked`; an unrecognized status cannot carry private
