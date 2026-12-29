@@ -753,6 +753,22 @@ try {
     reply = await sender.call('readFriendsDeliveryStatuses', receiver.identity.profileId, deliveryToken, [sent.messageId]);
     return reply;
   }
+  if (!managed) {
+    // Exercise one foreground handoff before Relay acceptance. Let the
+    // recipient finish any consent work, then restore the sender's protected
+    // publisher. Repeatedly switching windows during one HTTPS handoff would
+    // revoke its lease and test focus churn instead of message delivery.
+    const receiverResumed = await receiver.call('resumeFriendsConversation');
+    assert.ok(!['locked', 'unavailable'].includes(receiverResumed.status));
+    await new Promise(resolve => setTimeout(resolve, 35_000));
+    const senderResumed = await sender.call('resumeFriendsConversation');
+    assert.ok(!['locked', 'unavailable'].includes(senderResumed.status));
+    const retained = await readCurrentDeliveryStatus();
+    assert.equal(retained?.status, 'ready', 'outgoing text must remain readable after foreground handoff');
+    assert.ok(retained.items?.some(item => item.messageId === sent.messageId &&
+      ['queued', 'delivery-uncertain', 'relay-accepted', 'device-delivered', 'read'].includes(item.deliveryStatus)),
+    'foreground handoff lost the exact staged outgoing text');
+  }
   try {
     let nextReceiverWake = 0;
     const published = reply => reply?.status === 'ready' && reply.items?.some(item => item.messageId === sent.messageId &&
@@ -763,16 +779,14 @@ try {
       // Both installed profiles share one Windows desktop. Foreground loss
       // suspends protected work. A managed consent retry can wait up to 30 s,
       // so each side needs an uninterrupted foreground interval to finish it.
-      if (Date.now() >= nextReceiverWake) {
+      if (managed && Date.now() >= nextReceiverWake) {
         const resumed = await receiver.call('resumeFriendsConversation');
         assert.ok(!['locked', 'unavailable'].includes(resumed.status));
-        await new Promise(resolve => setTimeout(resolve, managed ? 35_000 : 5_000));
-        if (managed) {
-          const senderResumed = await sender.call('resumeFriendsConversation');
-          assert.ok(!['locked', 'unavailable'].includes(senderResumed.status));
-          await new Promise(resolve => setTimeout(resolve, 35_000));
-        }
-        nextReceiverWake = Date.now() + (managed ? 5_000 : 12_000);
+        await new Promise(resolve => setTimeout(resolve, 35_000));
+        const senderResumed = await sender.call('resumeFriendsConversation');
+        assert.ok(!['locked', 'unavailable'].includes(senderResumed.status));
+        await new Promise(resolve => setTimeout(resolve, 35_000));
+        nextReceiverWake = Date.now() + 5_000;
       }
       return readCurrentDeliveryStatus();
     },
