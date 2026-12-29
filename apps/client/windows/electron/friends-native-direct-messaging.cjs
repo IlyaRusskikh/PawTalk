@@ -4,6 +4,7 @@ const { createHash, randomBytes } = require('node:crypto');
 const { maxFriendsDirectRoutes, captureFriendsReauthPredecessorFromTransaction, listFriendsConsentRefreshAnchorsFromTransaction, readFriendsConsentReceiptOriginFromTransaction, listFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction,
   retireFriendsDirectRouteFromTransaction, siblingConsentBinding, trackFriendsConsentFromTransaction } = require('./friends-consent-revocations.cjs');
 const { createNativeFriendsDirectInbox } = require('./friends-native-direct-inbox.cjs');
+const { createLifecycleOriginSender } = require('./friends-lifecycle-origin-send.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { createNativeFriendsDirectOutbox } = require('./friends-native-direct-outbox.cjs');
 const { createNativeFriendsDirectFiles } = require('./friends-native-direct-files.cjs');
@@ -106,6 +107,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     return stop;
   }
   const routeProposals = routeDisclosure && createNativeFriendsRouteProposal({ api, devices, acquireRoute, clock, policy: routeDisclosure });
+  const lifecycleOrigins = createLifecycleOriginSender({ api, clock });
   const candidates = probeRelayCandidate && createFriendsRelayCandidates({ acquireCarrier: acquireRoute,
     probe: probeRelayCandidate, readSubmitted: routeProposals?.readSubmitted,
     supportsRendezvous: permission => routeDisclosure?.candidateConsent?.supportsPeer(permission) === true, clock });
@@ -740,6 +742,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     const proposalCheck = typeof routeDisclosure?.publishCapability === 'function' && live()
       ? await pumpProposalCapabilities({ storage, records: await listFriendsDirectRoutes({ storage, localProfileId: profileId, nowMs: clock() }),
         state, signal, live }) : undefined;
+    const originCheck = live() ? await pumpLifecycleOrigins({ storage, records: receiptRoutes, state, signal, live }) : undefined;
     const profilePage = profileOutbox && live()
       ? await profileOutbox.processPage({ storage, profileId, signal, requireCurrent: live, after: state.profileAfter ?? null })
         .catch(() => ({ retry: true, nextAfter: null }))
@@ -754,7 +757,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         .catch(() => ({ retry: true, nextAfter: null }))
       : null;
     if (presencePage && !urgentPresence) state.contactPresenceAfter = presencePage.nextAfter;
-    const checkpoints = [refresh.nextRosterCheckAtMs, readCheck, galleryCheck, previewCheck, proposalCheck, presenceCheck?.nextCheck]
+    const checkpoints = [refresh.nextRosterCheckAtMs, readCheck, galleryCheck, previewCheck, proposalCheck, originCheck, presenceCheck?.nextCheck]
       .filter(Number.isSafeInteger);
     return { activeSnapshots, nextRosterCheckAtMs: checkpoints.length ? Math.min(...checkpoints) : undefined,
       ...(receipts?.recovered && { receiptsRecovered: receipts.recovered }),
@@ -812,6 +815,30 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     }
     return { processPending, urgentPeers,
       nextCheck: peers.size ? Math.max(at + 1000, Math.min(...[...peers.keys()].map(readyAt))) : undefined };
+  }
+
+  async function pumpLifecycleOrigins({ storage, records, state, signal, live }) {
+    const due = state.lifecycleOrigins ??= new Map();
+    const active = records.filter(record => record.active && record.direct?.context);
+    const current = new Set(active.map(record => record.digest));
+    for (const digest of due.keys()) if (!current.has(digest)) due.delete(digest);
+    const at = clock();
+    for (const record of active.filter(item => (due.get(item.digest) ?? 0) <= at).slice(0, 4)) {
+      if (!live()) break;
+      due.set(record.digest, at + 30_000);
+      const { localProfileId: profileId, peerProfileId: peerId, peerDeviceId, route } = record.direct.context;
+      let lease;
+      try {
+        lease = await acquireRoute({ profileId, peerId, peerDeviceId, route,
+          storage, signal, requireCurrent: live });
+        if (!lease || lease.routeBinding?.digest !== record.digest || !live()) continue;
+        const result = await lifecycleOrigins.send({ storage, lease, signal, requireCurrent: live });
+        if (result.status === 'queued') due.set(record.digest, at + 5_000);
+      } catch {
+        // A control delivery failure leaves its exact protected packet for retry.
+      } finally { lease?.release?.(); }
+    }
+    return active.length ? Math.max(at + 1000, Math.min(...active.map(record => due.get(record.digest) ?? at))) : undefined;
   }
 
   async function pumpProposalCapabilities({ storage, records, state, signal, live }) {

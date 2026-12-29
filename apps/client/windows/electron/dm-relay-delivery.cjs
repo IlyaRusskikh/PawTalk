@@ -396,13 +396,14 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
         stage: (tx, address, plaintext, digest) => peer.routeProposal.stage(tx, address, plaintext, digest, reference.expiresAtMs),
         retry: (tx, address, receipt, digest) => peer.routeProposal.retry(tx, address, receipt, digest, reference.expiresAtMs),
       };
+      const lifecycleOrigin = !exact && peer.lifecycleOrigin;
       const reportNotification = !exact && Boolean(peer.notificationPair) && typeof onTextCommitted === 'function';
       const notificationTarget = notification => reportNotification && notification ? {
         peerId: target.senderProfileId, ...notification, ...peer.notificationPair,
       } : undefined;
       const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment, requireExistingAttachment: exact,
         interactive: peer.interactive, recovery, readReceipt, profile: exact ? undefined : peer.profile,
-        textMutation, sharedPin, routeProposal, standby: peer.standby, temporary: peer.temporary, signal, requireCurrent: verifyPacket, reportNewText: true,
+        textMutation, sharedPin, routeProposal, lifecycleOrigin, standby: peer.standby, temporary: peer.temporary, signal, requireCurrent: verifyPacket, reportNewText: true,
         reportNewInteractive: reportNotification,
         ...(peer.readReceiptFriendSinceMs > 0 && peer.readReceiptFriendSinceMs < reference.expiresAtMs && {
           readReceiptContext: { friendSinceMs: peer.readReceiptFriendSinceMs, expiresAtMs: reference.expiresAtMs },

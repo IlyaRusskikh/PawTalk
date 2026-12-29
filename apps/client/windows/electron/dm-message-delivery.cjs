@@ -239,7 +239,7 @@ async function acceptDMReceipt({ address, ciphertext, storage, temporary }) {
 // pair-bound decrypt authenticates that direction once, in the same transaction
 // that records the text or the receipt for the reverse outgoing address.
 async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, recovery, readReceipt, readReceiptContext, profile,
-  textMutation, sharedPin, routeProposal, standby, temporary,
+  textMutation, sharedPin, routeProposal, lifecycleOrigin, standby, temporary,
   reportNewText = false, reportNewInteractive = false,
   signal, requireExistingAttachment = false,
   requireCurrent = () => signal?.throwIfAborted() }) {
@@ -285,11 +285,20 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       textMutationRecord = await require('./dm-text-mutation-receive.cjs').readDMTextMutationReceipt(tx, target);
       sharedPinRecord = await require('./dm-shared-pin-receive.cjs').readDMSharedPinReceipt(tx, target);
       const proposalReceipt = await require('./friends-relay-route-proposals.cjs').readRelayRouteProposalReceipt(tx, target);
+      const originReceipt = await require('./friends-lifecycle-origin-receive.cjs').readLifecycleOriginEnvelopeReceipt(tx, target);
       if (temporaryDigest !== null && (file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord ||
-          textMutationRecord || sharedPinRecord || proposalReceipt)) throw new Error('Temporary text conflicts with another DM envelope');
+          textMutationRecord || sharedPinRecord || proposalReceipt || originReceipt)) throw new Error('Temporary text conflicts with another DM envelope');
+      if (originReceipt !== null) {
+        if (previous || pending || file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord ||
+            textMutationRecord || sharedPinRecord || proposalReceipt || requireExistingAttachment ||
+            !lifecycleOrigin?.isEstablishedPacket(packet)) throw new Error('Conflicting or unavailable lifecycle origin');
+        const result = await lifecycleOrigin.retry(tx, target, originReceipt, packetDigest);
+        requireCurrent();
+        return result;
+      }
       if (proposalReceipt !== null) {
         if (previous || pending || file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord || textMutationRecord ||
-            sharedPinRecord || requireExistingAttachment || !routeProposal?.isEstablishedPacket(packet)) {
+            sharedPinRecord || originReceipt || requireExistingAttachment || !routeProposal?.isEstablishedPacket(packet)) {
           throw new Error('Conflicting or unavailable incoming Friends Relay proposal');
         }
         const result = await routeProposal.retry(tx, target, proposalReceipt, packetDigest);
@@ -429,6 +438,11 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       }
       if (kind === 'friends-relay-route-proposal' && pending === null && routeProposal?.isEstablishedPacket(packet)) {
         const result = await routeProposal.stage(tx, target, plaintext, packetDigest);
+        requireCurrent();
+        return result;
+      }
+      if (kind === 'friends-lifecycle-origin' && pending === null && lifecycleOrigin?.isEstablishedPacket(packet)) {
+        const result = await lifecycleOrigin.stage(tx, target, plaintext, packetDigest);
         requireCurrent();
         return result;
       }

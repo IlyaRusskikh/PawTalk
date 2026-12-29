@@ -8,6 +8,7 @@ import episodes from '../electron/friends-accepted-episode.cjs';
 import roots from '../electron/friends-root-public.cjs';
 import journal from '../electron/friends-lifecycle-journal.cjs';
 import originProvider from '../electron/friends-lifecycle-origin-provider.cjs';
+import originReceive from '../electron/friends-lifecycle-origin-receive.cjs';
 
 const { createLifecycleFreshness, captureLifecycleAuthorsFromTransaction,
   advanceLifecycleAuthorsFromTransaction, readLifecycleAuthorsFromTransaction,
@@ -221,6 +222,21 @@ test('issuer reads its protected pair and closure journal immediately before sig
     authorsDigest: id('0') } }), null);
   assert.equal(await importPacket(stagedOrigin), 'applied', 'historical signed genesis imports after roster expiry');
   assert.equal(await importPacket(stagedOrigin), 'duplicate');
+  const address = { senderProfileId: peerId, senderDeviceId: author.deviceId,
+    recipientProfileId: profileId, recipientDeviceId: id('a'), envelopeId: id('b') };
+  const incoming = originReceive.createLifecycleOriginReceiver({ storage: receiver, address,
+    verifyPair: async () => true, requireCurrent: () => true, clock: () => 150_000 });
+  const wire = Buffer.from(JSON.stringify({ kind: 'friends-lifecycle-origin', packet: stagedOrigin }));
+  assert.deepEqual(await receiver.transaction(tx => incoming.stage(tx, address, wire, id('c'))),
+    { kind: 'friends-lifecycle-origin', duplicate: false });
+  const receipt = await receiver.transaction(tx => originReceive.readLifecycleOriginEnvelopeReceipt(tx, address));
+  assert.equal(receipt.digest, id('c'));
+  assert.deepEqual(await receiver.transaction(tx => incoming.retry(tx, address, receipt, id('c'))),
+    { kind: 'friends-lifecycle-origin', duplicate: true });
+  await assert.rejects(receiver.transaction(tx => incoming.retry(tx, address, receipt, id('d'))));
+  await assert.rejects(receiver.transaction(tx => incoming.stage(tx, address,
+    Buffer.from(JSON.stringify({ kind: 'friends-lifecycle-origin', packet: { ...stagedOrigin,
+      origin: { ...stagedOrigin.origin, authorsDigest: id('0') } } })), id('e'))));
   const rosterHead = id('c');
   const challenge = { id: id('d'), contextDigest: id('e'), rosterHead };
   const signer = async input => input.preview === true ? { ...author, rosterHead } :

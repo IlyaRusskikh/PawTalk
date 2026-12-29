@@ -11,6 +11,7 @@ const { readFriendsSignalIdentity } = require('./friends-signal-local-setup.cjs'
 const { createDMInteractiveReceiver } = require('./dm-interactive-receive.cjs');
 const { createDMProfileReceiver } = require('./dm-profile-receive.cjs');
 const { createFriendsRelayProposalReceiver } = require('./friends-relay-route-proposals.cjs');
+const { createLifecycleOriginReceiver } = require('./friends-lifecycle-origin-receive.cjs');
 const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { siblingBootstrapEnvelopeId } = require('./friends-sibling-bootstrap-id.cjs');
@@ -308,6 +309,17 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         stage(...args) { usedProposal = true; return proposalReceiver.stage(...args); },
         retry(...args) { usedProposal = true; return proposalReceiver.retry(...args); },
       });
+      const originScope = !temporary && !bootstrap && nativeInteractiveScope(lease, false);
+      let usedOrigin = false;
+      const originAllowed = () => current() && Boolean(originScope);
+      const originReceiver = originScope && isId(envelopeId) && typeof lease.verifyPair === 'function' && originAllowed()
+        ? createLifecycleOriginReceiver({ storage, address: { ...address, envelopeId },
+          verifyPair: lease.verifyPair, requireCurrent: originAllowed, clock }) : null;
+      const lifecycleOrigin = originReceiver && Object.freeze({
+        isEstablishedPacket: packet => Buffer.isBuffer(packet) && packet[0] === types.Whisper,
+        stage(...args) { usedOrigin = true; return originReceiver.stage(...args); },
+        retry(...args) { usedOrigin = true; return originReceiver.retry(...args); },
+      });
       const mutationScope = !temporary && textMutations && nativeInteractiveScope(lease, false);
       let usedMutation = false;
       const mutationAllowed = () => current() && textMutations.supportsPeer(mutationScope.permission) === true;
@@ -334,7 +346,8 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         }) : null;
       const peerCurrent = () => current() && (events?.requireCurrent() ?? true) && (!usedProfile || profileAllowed()) &&
         (!usedContactPresence || contactPresenceAllowed()) &&
-        (!usedMutation || mutationAllowed()) && (!usedPin || pinAllowed()) && (!usedProposal || proposalAllowed());
+        (!usedMutation || mutationAllowed()) && (!usedPin || pinAllowed()) && (!usedProposal || proposalAllowed()) &&
+        (!usedOrigin || originAllowed());
       transferred = true;
       return Object.freeze({ storage, receiptRoute: mailbox, receiptRouteRevision: routeBinding?.sendRevision,
         ...(temporary && { temporary: Object.freeze({ temporaryRoom: room, routeBinding }) }),
@@ -345,6 +358,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         ...(events && { interactive: events.interactive }),
         ...(profile && { profile }),
         ...(routeProposal && { routeProposal }),
+        ...(lifecycleOrigin && { lifecycleOrigin }),
         ...(textMutation && { textMutation }),
         ...(sharedPin && { sharedPin }),
         requireCurrent: peerCurrent, withCurrent, release,
