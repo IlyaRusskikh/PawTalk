@@ -1310,11 +1310,15 @@ class RelayRecoveryAuthority:
         _remaining_relay_host_window(deadline, 'host exchange')
         if operation == 'community-disclosure':
             from .relay_community_disclosure_runtime import handle_disclosure_runtime
-            # A bare Server head is not a Host freshness proof. The installed
-            # launcher must supply a pinned-process, same-snapshot verifier;
-            # until then this operation fails closed without affecting Community.
+            verifier = getattr(self, '_community_disclosure_verifier', None)
+            if verifier is not None:
+                # The verifier independently reads the selected SQLite volume
+                # through the exact pinned Server image and process epoch.
+                pinned_verifier = verifier
+                verifier = lambda head, action: pinned_verifier(
+                    request.get('scope') if type(request) is dict else None, head, action)
             response = handle_disclosure_runtime(self.directory, binding, request, secret,
-                time.time_ns() // 1_000_000, getattr(self, '_community_disclosure_verifier', None),
+                time.time_ns() // 1_000_000, verifier,
                 require_live, getattr(self, '_community_disclosure_signer', None))
         elif operation in _DENY_POLICY_REQUEST_FIELDS:
             response = self.deny_policy_runtime(operation, binding, request, secret, deadline, require_live)
@@ -2342,6 +2346,19 @@ class Controller:
                             restart_job = capacity_worker.submit(restart_driver, capacity_cancel)
                             capacity_resources.callback(restart_job.result)
                         capacity_resources.callback(capacity_cancel.set)
+                from .relay_community_disclosure_verify import verify_live_projection
+                from .relay_community_disclosure_attestation import sign_attestation
+                if (getattr(self.relay_recovery, '_community_disclosure_verifier', None) is not None
+                        or getattr(self.relay_recovery, '_community_disclosure_signer', None) is not None):
+                    raise ValueError('Another Community disclosure Host verifier is active')
+                self.relay_recovery._community_disclosure_verifier = lambda scope, head, action: verify_live_projection(
+                    self.runtime, state, config, process, binding, scope, head, action)
+                self.relay_recovery._community_disclosure_signer = lambda scope, head, digest, nonce, expires: sign_attestation(
+                    self.directory, scope, head, digest, nonce, expires)
+                def clear_disclosure():
+                    self.relay_recovery._community_disclosure_verifier = None
+                    self.relay_recovery._community_disclosure_signer = None
+                capacity_resources.callback(clear_disclosure)
                 def serve_authority():
                     if on_ready is not None:
                         process.require_live()

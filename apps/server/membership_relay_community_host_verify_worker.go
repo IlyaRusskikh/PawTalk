@@ -1,0 +1,84 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+var errCommunityDisclosureVerifyWorker = errors.New("Community disclosure snapshot unavailable")
+
+type communityDisclosureVerifyRequest struct {
+	Scope relayCommunityAuthorityScope `json:"scope"`
+	Head  relayCommunityAuthorityHead  `json:"head"`
+	Nonce string                       `json:"nonce"`
+}
+
+type communityDisclosureVerifyReceipt struct {
+	Schema int                         `json:"schema"`
+	Nonce  string                      `json:"nonce"`
+	Head   relayCommunityAuthorityHead `json:"head"`
+}
+
+// Host invokes this helper only from the verified installed Server image, on
+// the exact selected room volume. It independently opens a read-only SQLite
+// snapshot; a Server-supplied cached head is never accepted as freshness.
+// The caller still has to pin the live Server process and coordinate its writer
+// fence. This helper alone never enables common-Community disclosure.
+func verifyCommunityDisclosureSnapshot(ctx context.Context, path string, raw []byte) (communityDisclosureVerifyReceipt, error) {
+	var denied communityDisclosureVerifyReceipt
+	if ctx.Err() != nil || len(raw) == 0 || len(raw) > 2048 {
+		return denied, errCommunityDisclosureVerifyWorker
+	}
+	object, err := decodeRelayDenyPolicyObject(raw, "scope", "head", "nonce")
+	if err != nil {
+		return denied, errCommunityDisclosureVerifyWorker
+	}
+	if _, err = decodeRelayDenyPolicyObject(object["scope"], "project", "serverId", "cutoverDigest", "relayId", "generationId"); err != nil {
+		return denied, errCommunityDisclosureVerifyWorker
+	}
+	if _, err = decodeRelayDenyPolicyObject(object["head"], "sequence", "operationId", "authorityDigest"); err != nil {
+		return denied, errCommunityDisclosureVerifyWorker
+	}
+	var request communityDisclosureVerifyRequest
+	if json.Unmarshal(raw, &request) != nil || !request.Scope.valid() || !request.Head.valid() ||
+		!validHexID(request.Nonce, 64) || path == "" {
+		return denied, errCommunityDisclosureVerifyWorker
+	}
+	db, err := openMembershipReadOnly(path)
+	if err != nil {
+		return denied, errCommunityDisclosureVerifyWorker
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return denied, errCommunityDisclosureVerifyWorker
+	}
+	defer tx.Rollback()
+	observed, err := readCommunityDisclosureHead(ctx, tx, request.Scope, true)
+	if err != nil || observed != request.Head || tx.Commit() != nil || ctx.Err() != nil {
+		return denied, errCommunityDisclosureVerifyWorker
+	}
+	return communityDisclosureVerifyReceipt{Schema: 1, Nonce: request.Nonce, Head: observed}, nil
+}
+
+func runCommunityDisclosureVerifyWorker() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 2049))
+	if err != nil || len(raw) > 2048 {
+		return errCommunityDisclosureVerifyWorker
+	}
+	path := filepath.Join(stateDir(), membershipDatabaseFile)
+	receipt, err := verifyCommunityDisclosureSnapshot(ctx, path, bytes.TrimSpace(raw))
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(receipt)
+}

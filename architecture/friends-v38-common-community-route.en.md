@@ -24,10 +24,11 @@ fixed Go Server and Linux Manager vector. It is not connected to the Community
 card yet and does not verify consent signatures, friendship or the current local episode.
 Stock key pinning and installed Client verification remain open.
 
-The stock Relay has no Community-policy freshness Host witness installed, so
-the route fails closed. The Linux Manager module stores a floor outside the
-Server backup and models `prepare/finalize/close`, but it is not yet attached
-to every Community authority mutation or Host IPC. Copying `protected_policy`
+The stock Relay has no Community-authority freshness Host witness installed, so
+the route fails closed. Linux Manager now has an irreversible first-activation
+marker and a read-only verifier call through the pinned Server process, image
+and volume. It is not yet attached to every Community authority mutation and
+does not create trusted genesis automatically. Copying `protected_policy`
 once would not detect a later mutation and rollback. A matching policy head
 also cannot establish membership/admission freshness because those can change
 without a new policy revision. An authority change must close disclosure until

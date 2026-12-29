@@ -256,6 +256,9 @@ func standaloneWithRelayOwner(args []string, relayOwner standaloneRelayOwner) er
 	if len(args) == 1 && args[0] == "relay-wipe-protocol" {
 		return reportStandaloneRelayWipeProtocol()
 	}
+	if len(args) == 1 && args[0] == "relay-community-disclosure-verify" {
+		return runCommunityDisclosureVerifyWorker()
+	}
 	if len(args) > 0 && args[0] == "relay-recovery-membership-check" {
 		attachments := len(args) == 8 && args[7] == "attachments"
 		if len(args) != 7 && !attachments {

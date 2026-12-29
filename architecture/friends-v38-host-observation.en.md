@@ -43,9 +43,10 @@ fields, three head fields (decimal sequence), `requestDigest`, `proofNonce`,
 decimal `expiresAtMs`, and `issuerKeyId`, which is lowercase SHA-256 of the
 32-byte public key. The 64-byte signature is unpadded base64url. The Server
 and Client verify it against an **independently pinned** Host public key. A
-key supplied in the same response does not authorize itself. Neither the Host
-issuer nor the Client pin is connected to the stock path, so HTTP proof is
-still closed.
+key supplied in the same response does not authorize itself. Linux Manager
+now has a read-only verifier call in the exact pinned container and a signer
+that requires a separately protected key. Stock key provisioning and pinning,
+Server runtime and the Client pin are still absent, so HTTP proof remains closed.
 
 The Host signature is the linearization point for proof issuance. The client
 artifact lives for at most five seconds; the Server checks it again before
@@ -63,7 +64,11 @@ the whole host, remain limits of the v1 model.
 
 `observeCommunityDisclosureHeld` establishes the Server-side check inside
 one transaction. Tests reject a mismatched projection, invalid nonce or TTL,
-and Host refusal. This helper is not connected to the public HTTP response.
+and Host refusal. A separate Server CLI recomputes the full projection in a
+read-only SQLite snapshot and rejects a different head, scope, marker or trigger
+definition. Linux Manager calls it only through the pinned process, image and
+volume. The Server still does not open a stock Host session or populate the
+HTTP proof providers.
 Activation still requires the signed client artifact and freshness checks,
 complete writer and restore audits, installed Server and Manager tests, power
 loss tests, and an external pinned HTTPS scenario. Synthetic Host callbacks
