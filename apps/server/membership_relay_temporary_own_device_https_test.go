@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -77,11 +78,20 @@ func TestTemporaryOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 	testTemporaryOwnDeviceConsentHTTPS(t, nativeRelayElectron(t))
 }
 
+func TestTemporaryOwnDeviceLifecycleClosureNativeElectronHTTPS(t *testing.T) {
+	electron := nativeRelayElectron(t)
+	t.Setenv("PAWTALK_QUALIFY_EAR08_OWN_CLOSURE", "1")
+	testTemporaryOwnDeviceConsentHTTPS(t, electron)
+}
+
 func testTemporaryOwnDeviceConsentHTTPS(t *testing.T, electron string) {
 	t.Helper()
 	timeout := 30 * time.Second
 	if electron != "" {
 		timeout = 100 * time.Second
+	}
+	if os.Getenv("PAWTALK_QUALIFY_EAR08_OWN_CLOSURE") == "1" {
+		timeout = 130 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()

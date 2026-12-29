@@ -50,7 +50,8 @@ const { saveFriendsRelationshipRequestFromTransaction, saveFriendsRelationshipAc
   clearFriendsRelationshipProofFromTransaction } =
   require('../electron/friends-relationship-proof.cjs');
 const { acceptedFriendsEpisode } = require('../electron/friends-accepted-episode.cjs');
-const { recordLocalFriendsClosureFromTransaction } = require('../electron/friends-relationship-closure.cjs');
+const { recordLocalFriendsClosureFromTransaction, readFriendsClosureImportGuardFromTransaction } =
+  require('../electron/friends-relationship-closure.cjs');
 const { newSharedPinChange } = require('../electron/dm-shared-pin.cjs');
 const { readSharedPinWinner, settleSharedPin, stageOwnSharedPin } = require('../electron/dm-shared-pin-state.cjs');
 const { createAdmittedOwnDeviceSyncPermissionReader } = require('../electron/friends-native-own-device-permission.cjs');
@@ -318,7 +319,7 @@ async function establish({ api, writer, replica, clock, exchangePreKey, bootstra
 }
 
 async function exerciseTemporaryRelationship({ api, writer, replica, root, profile, clock, sender, receiver, send, receive, pending,
-  crossed = false, review }) {
+  crossed = false, review, pinnedClosure = false, room }) {
   const { profileId } = profile;
   const peer = identity();
   const peerId = friendsProfileIdForRoot(peer.deviceKey);
@@ -396,14 +397,43 @@ async function exerciseTemporaryRelationship({ api, writer, replica, root, profi
   await writer.storage.transaction(async tx => {
     const previous = await sourcePairs.readPairFromTransaction(tx, profileId, peerId);
     const now = clock();
-    const closed = { ...pair, revision: 2, changedAtMs: now, closedThroughMs: now, blocked: true,
-      friendSinceMs: null, requests: pair.requests.map(row => ({ ...row, status: 'closed' })) };
+    const action = pinnedClosure && crossed ? 'remove' : 'block';
+    const { nextState: closed } = applyFriendshipEvent({ localProfileId: profileId, peerProfileId: peerId,
+      previous: pair, nowMs: now, maximumRequests: 2,
+      event: { kind: action, actorProfileId: profileId, expectedRevision: pair.revision } });
+    assert.ok(closed);
     assert.equal(await sourcePairs.compareAndSetPairFromTransaction(tx, profileId, peerId, previous,
       { ...previous, pair: closed }), true);
+    if (pinnedClosure) assert.deepEqual(await recordLocalFriendsClosureFromTransaction(tx, {
+      localProfileId: profileId, peerProfileId: peerId, previous: pair, next: closed,
+      action, nowMs: now, temporaryRooms: [{ ...room,
+        expiresAtMs: Math.min(sender.context.expiresAtMs, now + 20_000) }],
+    }), { queued: true });
     await clearFriendsRelationshipProofFromTransaction(tx, { localProfileId: profileId, peerProfileId: peerId });
   });
   assert.notEqual((await outgoing.sendPending({ transport: send })).status, 'relay-accepted');
   assert.deepEqual(await pending(), [], 'blocked proof must not leave the sender');
+  if (pinnedClosure) {
+    const episodeId = acceptedFriendsEpisode(pair, profileId, peerId);
+    const closure = createDMOwnDeviceSync({ api, storage: writer.storage, capability: sender, clock,
+      relationship: { peerId, localRoot: profile.profileKey, requireCurrent: () => true,
+        closure: { episodeId, action: crossed ? 'remove' : 'block' }, temporaryRoom: room } });
+    const recipient = createDMOwnDeviceSync({ api, storage: replica.storage, capability: receiver, clock,
+      relationship: { localRoot: profile.profileKey, requireCurrent: () => true } });
+    const plan = await closure.planClosure({ expiresAtMs: Math.min(clock() + 10_000, sender.context.expiresAtMs - 1) });
+    assert.equal(plan.status, 'stage');
+    assert.deepEqual(await closure.stageClosure(plan), { status: 'staged', revision: 1 });
+    assert.deepEqual(await closure.sendPending({ transport: send }), { status: 'relay-accepted', revision: 1 });
+    const [reference] = await pending();
+    assert.ok(reference, 'the pinned Relay must deliver the exact post-block own-device closure');
+    assert.deepEqual(await recipient.receive({ reference, transport: receive }), { status: 'tombstoned', acknowledged: true });
+    assert.deepEqual(await recipient.receive({ reference, transport: receive }), { status: 'duplicate', acknowledged: true });
+    assert.equal(await targetPairs.readPair(profileId, peerId), null);
+    assert.equal(await replica.storage.transaction(async tx => {
+      const allows = await readFriendsClosureImportGuardFromTransaction(tx, { localProfileId: profileId });
+      return allows({ peerProfileId: peerId, episodeId });
+    }), false, 'a delivered closure must prevent later acceptance of the staged episode');
+  }
 }
 
 async function exerciseTemporaryOwnDevice({ api, writer, replica, mainDevice, ownDevice, root, profile, clock }) {
@@ -744,7 +774,7 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
       assert.deepEqual(capability.context.temporaryRoom, { relayId, generationId });
       const mailbox = await openOwnDeviceRelayMailbox({ capability, signal });
       closers.push(mailbox.close);
-      return { mailbox, capability, ...(category === 'nickname' && {
+      return { mailbox, capability, room: selected.temporaryRoom, ...(category === 'nickname' && {
         sync: createDMOwnDeviceSync({ api, storage: party.storage, capability, clock }) }) };
     }
     const sender = await openSync(writer, 'sender');
@@ -1123,6 +1153,7 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     for (const crossed of [false, true]) {
       await exerciseTemporaryRelationship({ api, writer, replica, root, profile, clock, sender: friendSender.capability, receiver: friendReceiver.capability,
         send: friendSender.mailbox, receive: friendReceiver.mailbox, pending: async () => (await friendReceiver.mailbox.pending()).items, crossed,
+        pinnedClosure: process.env.PAWTALK_QUALIFY_EAR08_OWN_CLOSURE === '1', room: friendSender.room,
         review: crossed ? undefined : async peerId => {
           const call = (name, ...args) => panel.webContents.executeJavaScript(`window.desktop.${name}(${args.map(arg => JSON.stringify(arg)).join(',')})`);
           const sourceDeviceId = writer.local.deviceId;
