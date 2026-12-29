@@ -179,6 +179,22 @@ test('Signal link experiment is an isolated manual Client step in the registered
   assert.equal(ordinaryEvidence.if, `always() && ${guard}`);
   assert.equal(ordinaryEvidence.with.name, 'friends-ordinary-native-composition-evidence');
   assert.match(ordinaryEvidence.with.path, /friends-native-receipt\.json/u);
+  const record = steps.find(step => step.name === 'Record unpublished source-built Friends candidate');
+  const upload = steps.find(step => step.name === 'Preserve unpublished source-built Friends candidate');
+  assert.ok(steps.indexOf(record) > steps.findIndex(step => step.name === 'Prepare release files'));
+  assert.ok(steps.indexOf(upload) > steps.indexOf(record));
+  assert.equal(record.if, guard);
+  assert.equal(record.env.PAWTALK_FRIENDS_PRODUCTION_STAGE, 'prepared-source-native');
+  assert.match(record.run, /record-friends-source-candidate\.mjs/u);
+  assert.equal(upload.if, guard);
+  assert.equal(upload.with.name, 'friends-source-candidate-unpublished');
+  for (const file of ['PawTalk.Setup.*.exe', 'SHA256SUMS.txt', 'PawTalk.Licenses.*.zip',
+    'receipt.json', 'signal-source-result.json', 'storage-source-result.json',
+    'friends-native-receipt.json']) {
+    assert.ok(upload.with.path.includes(file), `${file} absent from unpublished candidate`);
+  }
+  assert.ok(!JSON.stringify(release.jobs).includes('friends-source-candidate-unpublished'),
+    'Release Preflight must not consume unreviewed unpublished Friends bytes');
 });
 
 test('EAR-23 stock Linux Compose recovery is an explicit Manager manual opt-in', () => {

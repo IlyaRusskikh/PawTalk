@@ -28,6 +28,16 @@ does not upload a production artifact or activate Friends in the normal Client.
 Its success does not replace installed NSIS, upgrade/downgrade, power-loss or
 two-client delivery qualification.
 
+With `component=client` and `friends_signal_link_qa=true`, the manual Windows
+2022 job also records `friends-source-candidate-unpublished`. This artifact
+contains the exact ordinary installer tested with source-built Friends natives,
+its checksum and license archive, a same-run native-stage receipt, and source
+qualification receipts. It is not the normal `pawtalk-windows` release input:
+that artifact is still built on Windows 2025 without Friends. The unpublished
+candidate receipt explicitly marks release eligibility false. A future Release
+Candidate Preflight must separately verify source, notices, installed behavior,
+the exact candidate origin and upgrade/downgrade before using these bytes.
+
 For a source and notice audit without MSVC, run
 `pwsh -NoProfile -File apps/client/windows/native/dm-storage/tests/qualify-msvc.ps1 -WorkRoot <absolute-disposable-path> -VerifySourcesOnly`
 after `npm ci`. This checks the pinned OpenSSL, SQLCipher and libsignal source
