@@ -169,9 +169,35 @@ func desktopBroker(pipe, token, root string) error {
 					result["value"] = true
 				}
 			} else {
-				allowed := map[string]bool{"snapshot": true, "relay-overview": true, "relay-operations": true, "relay-intake": true, "relay-warning-settings": true, "apply": true, "initial-admin": true, "backup-create": true, "backup-restore": true, "backup-delete": true, "diagnostics": true, "logs": true, "check-updates": true, "check-server-updates": true, "install-manager-update": true, "install-server-update": true, "inspect-server-package": true, "install-server-package": true, "setup-server": true}
+				allowed := map[string]bool{"snapshot": true, "relay-overview": true, "relay-operations": true, "relay-intake": true, "relay-warning-settings": true, "relay-reset-proposal": true, "relay-reset-progress": true, "relay-reset-confirm": true, "apply": true, "initial-admin": true, "backup-create": true, "backup-restore": true, "backup-delete": true, "diagnostics": true, "logs": true, "check-updates": true, "check-server-updates": true, "install-manager-update": true, "install-server-update": true, "inspect-server-package": true, "install-server-package": true, "setup-server": true}
 				if !allowed[request.Action] {
 					result["error"] = "invalid"
+				} else if request.Action == "relay-reset-proposal" || request.Action == "relay-reset-progress" || request.Action == "relay-reset-confirm" {
+					action := windowsRelayReadResetProposal
+					command := ""
+					switch request.Action {
+					case "relay-reset-confirm":
+						action, command = windowsRelayConfirmProtectedReset, string(request.Payload)
+						if _, ok := parseWindowsRelayProtectedResetCommand(command); !ok {
+							result["error"] = "invalid"
+						}
+					case "relay-reset-progress":
+						action = windowsRelayReadProtectedResetProgress
+						fallthrough
+					default:
+						if string(request.Payload) != "{}" {
+							result["error"] = "invalid"
+						}
+					}
+					if result["error"] == nil {
+						response, callErr := requestWindowsRelayRecoveryAction(root, action, command)
+						var value map[string]any
+						if callErr != nil || json.Unmarshal([]byte(response), &value) != nil || value == nil {
+							result["error"] = "failed"
+						} else {
+							result["value"] = value
+						}
+					}
 				} else {
 					limit := 180 * time.Second
 					if request.Action == "check-updates" || request.Action == "check-server-updates" {

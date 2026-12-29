@@ -35,6 +35,47 @@ func resolveWindowsRelayRolloverBytes(active []byte, activeFound bool,
 	return active, nil
 }
 
+type windowsRelayRolloverFileOps struct {
+	readArchive   func(int) ([]byte, bool, error)
+	createArchive func(int, []byte) error
+	removeFixed   func(int) error
+	flush         func() error
+}
+
+// Archive all three exact predecessor records before removing either active
+// consent or scope. The caller has already verified the Host, result and all
+// source bytes. Each step is replayable after process termination.
+func commitWindowsRelayRolloverFiles(active [3][]byte, present [3]bool,
+	ops windowsRelayRolloverFileOps) error {
+	if ops.readArchive == nil || ops.createArchive == nil || ops.removeFixed == nil || ops.flush == nil {
+		return errWindowsRelayProtectedReset
+	}
+	for i := range active {
+		_, exists, err := ops.readArchive(i)
+		if err != nil {
+			return errWindowsRelayProtectedReset
+		}
+		if !exists {
+			if ops.createArchive(i, active[i]) != nil || ops.flush() != nil {
+				return errWindowsRelayProtectedReset
+			}
+		}
+		confirmed, exists, err := ops.readArchive(i)
+		if err != nil || !exists || !bytes.Equal(confirmed, active[i]) {
+			return errWindowsRelayProtectedReset
+		}
+	}
+	if ops.flush() != nil {
+		return errWindowsRelayProtectedReset
+	}
+	for i := 0; i < 2; i++ {
+		if present[i] && (ops.removeFixed(i) != nil || ops.flush() != nil) {
+			return errWindowsRelayProtectedReset
+		}
+	}
+	return nil
+}
+
 func qualifyWindowsRelayPriorResetRollover(record windowsRelayProtectedResetRecord,
 	marker windowsRelayProtectedCommunityHandoff, result windowsRelayProtectedResetResult,
 	project, relayID, currentGeneration, proposal string) bool {
@@ -165,29 +206,17 @@ func rolloverWindowsRelayProtectedResetHeld(ctx context.Context, lease *windowsR
 	if err != nil || !recorded {
 		return errWindowsRelayProtectedReset
 	}
-	for i := range paths {
-		_, exists, readErr := readWindowsRelayRolloverFile(paths[i], windowsRelayRetirementLimit, checks[i])
-		if readErr != nil {
-			return errWindowsRelayProtectedReset
-		}
-		if !exists {
-			if windowsRelayCapacityCreateProtected(paths[i], owner, active[i]) != nil ||
-				windowsRelayCapacityFlushControl(lease) != nil {
+	return commitWindowsRelayRolloverFiles(active, present, windowsRelayRolloverFileOps{
+		readArchive: func(i int) ([]byte, bool, error) {
+			return readWindowsRelayRolloverFile(paths[i], windowsRelayRetirementLimit, checks[i])
+		},
+		createArchive: func(i int, raw []byte) error { return windowsRelayCapacityCreateProtected(paths[i], owner, raw) },
+		removeFixed: func(i int) error {
+			if ctx.Err() != nil {
 				return errWindowsRelayProtectedReset
 			}
-		}
-		confirmed, exists, err := readWindowsRelayRolloverFile(paths[i], windowsRelayRetirementLimit, checks[i])
-		if err != nil || !exists || !bytes.Equal(confirmed, active[i]) {
-			return errWindowsRelayProtectedReset
-		}
-	}
-	for i, path := range []string{consentPath, scopePath} {
-		if !present[i] {
-			continue
-		}
-		if ctx.Err() != nil || os.Remove(path) != nil || windowsRelayCapacityFlushControl(lease) != nil {
-			return errWindowsRelayProtectedReset
-		}
-	}
-	return nil
+			return os.Remove([]string{consentPath, scopePath}[i])
+		},
+		flush: func() error { return windowsRelayCapacityFlushControl(lease) },
+	})
 }

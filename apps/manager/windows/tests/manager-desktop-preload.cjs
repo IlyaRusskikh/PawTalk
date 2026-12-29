@@ -7,6 +7,7 @@ const listeners=new Set(),calls=[];let failure='',hold=false,holdAction='apply',
 let serverUpdate={status:'idle'},backups=[{name:'backup-0123456789ab',created:1794448800}];
 let relayOverview=null,liveRelay=false;
 let relayOperations={currentObservation:'unavailable',windows:[]};
+let resetProgress={status:'none'},resetProposal=null;
 let backupArchiveStatus='community';
 const emit=()=>listeners.forEach(fn=>fn({...view,operations:[...(view.busy?[view.busy]:[]),...(view.operations||[])]}));
 const snapshot=()=>({setupRequired,initialized:view.initialized,values:{...values},serverVersion:'0.10.1',managerVersion:'0.4.0',update:view.update,serverUpdate,backups:backups.map(value=>({...value})),...(backupArchiveStatus===undefined?{}:{backupArchiveStatus})});
@@ -27,6 +28,18 @@ contextBridge.exposeInMainWorld('manager',{
     return relayOverview??{hostState:setupRequired?'not-installed':'not-configured',recovery:{available:true,current:null,lastConfirmed:null}};
    }
    if(action==='relay-operations')return relayOperations;
+   if(action==='relay-reset-progress')return resetProgress;
+   if(action==='relay-reset-proposal'){
+    if(!resetProposal)throw Error('unavailable');
+    return resetProposal;
+   }
+   if(action==='relay-reset-confirm'){
+    const pending=resetProgress.status==='pending';
+    if(payload.action!==(pending?'continue':'confirm') || payload.proposal!==(pending?resetProgress.proposal:resetProposal?.proposal) ||
+       payload.operation!==(pending?resetProgress.operation:''))throw Error('conflict');
+    resetProgress={status:'completed',proposal:payload.proposal,operation:pending?payload.operation:'b'.repeat(64),generation:'c'.repeat(64)};
+    return resetProgress;
+   }
    if(action==='relay-intake'){
     const selected=relayOverview?.intakeControl;
     if(!selected||!Object.keys(selected).every(key=>selected[key]===payload[key]))throw Error('conflict');
@@ -66,6 +79,7 @@ contextBridge.exposeInMainWorld('managerFixture',{
  state:value=>{view={...view,...value};emit();},
  relay:value=>{relayOverview=value;liveRelay=false;},
  relayOperations:value=>{relayOperations=value;},
+ reset:value=>{resetProgress=value.progress;resetProposal=value.proposal??null;},
  liveRelay:value=>{relayOverview=value;liveRelay=true;},
  backupArchive:status=>{backupArchiveStatus=status;},
  failNext:code=>failure=code,

@@ -40,6 +40,29 @@ type IntakeControl = {action: 'pause' | 'resume'; runtimeId: string; headToken: 
 const runtimeIdentity = /^[a-f0-9]{32}$/;
 const headToken = /^[a-f0-9]{64}$/;
 
+type ResetProgress = {status: 'none'} | {status: 'pending' | 'completed'; proposal: string; operation: string; generation: string};
+type ResetProposal = {proposal: string; previousGeneration: string; mode: 'new' | 'resume'};
+
+function resetProgress(value: unknown): ResetProgress | null {
+  if (!value || typeof value !== 'object') return null;
+  const record = value as Record<string, unknown>;
+  if (record.status === 'none' && Object.keys(record).length === 1) return {status: 'none'};
+  if ((record.status !== 'pending' && record.status !== 'completed') || Object.keys(record).length !== 4 ||
+      typeof record.proposal !== 'string' || !headToken.test(record.proposal) ||
+      typeof record.operation !== 'string' || !headToken.test(record.operation) ||
+      typeof record.generation !== 'string' || !headToken.test(record.generation)) return null;
+  return record as ResetProgress;
+}
+
+function resetProposal(value: unknown): ResetProposal | null {
+  if (!value || typeof value !== 'object') return null;
+  const record = value as Record<string, unknown>;
+  if ((record.mode !== 'new' && record.mode !== 'resume') ||
+      typeof record.proposal !== 'string' || !headToken.test(record.proposal) ||
+      typeof record.previousGeneration !== 'string' || !headToken.test(record.previousGeneration)) return null;
+  return record as ResetProposal;
+}
+
 type RelayOverview = {
   hostState: 'not-installed' | 'not-configured' | 'unavailable' | 'quarantined' | 'transition' | 'checkpoint';
   recovery: {available: boolean; current: Checkpoint | null; lastConfirmed: ConfirmedCheckpoint | null};
@@ -54,7 +77,7 @@ type Props = {
   language: 'ru' | 'en';
   t(key: string): string;
   openDiagnostics(): void;
-  confirmIntake(title: string, body: string, run: () => Promise<void>): void;
+  confirmIntake(title: string, body: string, run: () => Promise<void>, details?: string): void;
 };
 
 const hostStatusKeys = {
@@ -91,6 +114,7 @@ function nearWarningThreshold(value: number, limit: number | undefined, percent:
 
 export function RelayOverviewPage({communityStatus, blocked, language, t, openDiagnostics, confirmIntake}: Props) {
   const [intakeResult, setIntakeResult] = useState<'idle' | 'pending' | 'paused' | 'resumed' | 'unconfirmed'>('idle');
+  const [resetState, setResetState] = useState<'idle' | 'reviewing' | 'running' | 'completed' | 'pending' | 'unavailable'>('idle');
   const [snapshot, setSnapshot] = useState<RelayOverview | null>(null);
   const [lastConfirmed, setLastConfirmed] = useState<ConfirmedCheckpoint | null>(null);
   const [attemptedAt, setAttemptedAt] = useState<Date | null>(null);
@@ -235,6 +259,49 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
         await refresh();
       });
   }
+  async function reviewReset() {
+    setResetState('reviewing');
+    try {
+      const progress = resetProgress(await window.manager.perform('relay-reset-progress'));
+      if (!progress) throw new Error('unverified reset progress');
+      let proposal: string;
+      let operation = '';
+      let generation: string;
+      if (progress.status === 'pending') {
+        proposal = progress.proposal;
+        operation = progress.operation;
+        generation = progress.generation;
+      } else {
+        if (record?.hostState !== 'quarantined') {
+          setResetState(progress.status === 'completed' ? 'completed' : 'unavailable');
+          return;
+        }
+        const offer = resetProposal(await window.manager.perform('relay-reset-proposal'));
+        if (!offer || offer.mode !== 'new' || progress.status === 'completed' &&
+            progress.proposal === offer.proposal) throw new Error('unverified reset proposal');
+        proposal = offer.proposal;
+        generation = offer.previousGeneration;
+      }
+      const continuing = operation !== '';
+      const details = `${t(continuing ? 'relayResetContinueBody' : 'relayResetConfirmBody')}\n\n` +
+        `${t('relayResetProposalLabel')}: ${proposal}\n` +
+        `${t(continuing ? 'relayResetOperationLabel' : 'relayResetGenerationLabel')}: ${continuing ? operation : generation}`;
+      setResetState('idle');
+      confirmIntake(continuing ? 'relayResetContinueTitle' : 'relayResetConfirmTitle',
+        continuing ? 'relayResetContinueBody' : 'relayResetConfirmBody', async () => {
+          setResetState('running');
+          try {
+            const reply = resetProgress(await window.manager.perform('relay-reset-confirm', {
+              action: continuing ? 'continue' : 'confirm', proposal, operation,
+            }));
+            setResetState(reply && reply.status !== 'none' && reply.proposal === proposal &&
+              (operation === '' || reply.operation === operation && reply.generation === generation)
+              ? reply.status : 'unavailable');
+          } catch { setResetState('unavailable'); }
+          await refresh();
+        }, details);
+    } catch { setResetState('unavailable'); }
+  }
   const warningSettings = relayWarningValues(snapshot?.warningSettings);
   const warningKeys: string[] = [];
   if (runtime?.health === 'degraded' && runtime.reason === 'broker') warningKeys.push('relayWarningBroker');
@@ -348,7 +415,11 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
       <section className="card" aria-labelledby="relay-host-heading">
         <h2 id="relay-host-heading">{t('relayHostRecord')}</h2>
         <p role="status">{t(hostStatus)}</p>
-        {record?.hostState === 'quarantined' && <p>{t('relayGenerationResetUnavailable')}</p>}
+        {(record?.hostState === 'quarantined' || record?.hostState === 'transition') && <div className="relay-actions">
+          <button type="button" className="secondary" disabled={blocked || resetState === 'reviewing' || resetState === 'running'}
+            onClick={() => void reviewReset()}>{t('relayResetReview')}</button>
+          {resetState !== 'idle' && <p role="status">{t('relayResetStatus' + resetState[0].toUpperCase() + resetState.slice(1))}</p>}
+        </div>}
         {attemptedAt && <dl className="relay-facts">
           <dt>{t('relayAttemptedAt')}</dt>
           <dd><time dateTime={attemptedAt.toISOString()}>{new Intl.DateTimeFormat(language, {dateStyle: 'medium', timeStyle: 'medium'}).format(attemptedAt)}</time></dd>

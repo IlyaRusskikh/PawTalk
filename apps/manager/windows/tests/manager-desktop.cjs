@@ -52,7 +52,39 @@ app.whenReady().then(async()=>{
    await run('window.managerFixture.state({busy:null})');
    await until(relayText('relayQuarantined'),'Relay host quarantine');
    assert.ok(await run(guideIs('relayGuideQuarantine')));
-   assert.ok(await run(relayText('relayGenerationResetUnavailable')),'Windows quarantine explains that generation reset is unavailable');
+   assert.ok(await run(relayText('relayResetReview')),'Windows quarantine offers an exact reset review');
+   const resetProposal='f'.repeat(64),foreignProposal='e'.repeat(64);
+   const resetFixture=proposal=>({progress:{status:'none'},proposal:{mode:'new',proposal,
+    previousGeneration:'c'.repeat(64),wipePreflight:{status:'unavailable'}}});
+   const beforeResetConfirmation=await run(`window.managerFixture.calls().filter(call=>call.action==='relay-reset-confirm').length`);
+   await run(`window.managerFixture.reset(${JSON.stringify(resetFixture(resetProposal))})`);
+   await click(t('relayResetReview'));
+   await until(`document.querySelector('dialog[open]')?.textContent.includes(${JSON.stringify(resetProposal)})`,
+    'exact reset proposal is displayed before confirmation');
+   assert.equal(await run(`window.managerFixture.calls().filter(call=>call.action==='relay-reset-confirm').length`),beforeResetConfirmation,
+    'review alone does not reset Relay');
+   await run(`window.managerFixture.reset(${JSON.stringify(resetFixture(foreignProposal))})`);
+   await click(t('confirm'));
+   await until(relayText('relayResetStatusUnavailable'),'changed proposal is refused');
+   await run(`window.managerFixture.reset(${JSON.stringify(resetFixture(resetProposal))})`);
+   await click(t('relayResetReview'));
+   await until(`document.querySelector('dialog[open]')?.textContent.includes(${JSON.stringify(resetProposal)})`,
+    'new explicit confirmation');
+   await click(t('confirm'));
+   await until(relayText('relayResetStatusCompleted'),'reset result');
+   assert.deepEqual(await run(`window.managerFixture.calls().filter(call=>call.action==='relay-reset-confirm').at(-1).payload`),
+    {action:'confirm',proposal:resetProposal,operation:''});
+   const savedOperation='d'.repeat(64);
+   await run(`window.managerFixture.reset(${JSON.stringify({progress:{status:'pending',proposal:resetProposal,
+    operation:savedOperation,generation:'c'.repeat(64)},proposal:null})})`);
+   await click(t('relayResetReview'));
+   await until(`document.querySelector('dialog[open]')?.textContent.includes(${JSON.stringify(savedOperation)})`,
+    'crash retry names the exact saved operation');
+   await click(t('confirm'));
+   await until(relayText('relayResetStatusCompleted'),'exact continuation result');
+   assert.deepEqual(await run(`window.managerFixture.calls().filter(call=>call.action==='relay-reset-confirm').at(-1).payload`),
+    {action:'continue',proposal:resetProposal,operation:savedOperation});
+   const afterExplicitResetCalls=await run('window.managerFixture.calls().length');
    assert.ok(await run(`document.querySelector('.relay-overview dd').textContent===${JSON.stringify(t('states').stopped)}`),'Community has an independent state');
    assert.ok(await run(relayText('relayDeliveryUnconfirmed')),'host evidence does not prove delivery');
    assert.ok(await run(relayText('relayCurrentOutcomeUnconfirmed')),'another operation does not confirm this outcome');
@@ -120,7 +152,9 @@ app.whenReady().then(async()=>{
    await click(t('refresh'));await until(relayText('relayCheckpointRecorded'),'successful host refresh');
    assert.ok(await run(relayText('relayNoHistory')),'verified empty history replaces stale evidence');
    assert.ok(await run(relayText('relayDeliveryUnconfirmed')),'checkpoint does not prove delivery');
-   assert.deepEqual(await run(`window.managerFixture.calls().slice(${beforeRelay})`),Array.from({length:8},()=>({action:'relay-overview',payload:{}})),'Relay overview only reads its own payload-free endpoint');
+   assert.ok(await run(`window.managerFixture.calls().slice(${afterExplicitResetCalls}).every(call=>
+    call.action==='relay-overview'&&Object.keys(call.payload).length===0)`),
+    'background Relay overview reads only its own payload-free endpoint');
    assert.equal(await run('!!document.querySelector(".relay-warning-preferences")'),false,'an older Manager offers no editor');
    const warnings = {profilePercent:80,loadPercent:90,diskFreeMiB:1};
    await run(`window.managerFixture.relay({hostState:'checkpoint',recovery:{available:true,current:null,lastConfirmed:null},warningSettings:${JSON.stringify(warnings)},runtimeObservation:{observedAtMs:Date.now(),state:{desiredMode:'running',appliedMode:'running',health:'degraded',reason:'broker',pressure:'constrained'},metrics:{profiles:{value:8,limit:10},externalProfiles:{value:4,limit:5},connections:{value:9,limit:10},queueBytes:{value:90,limit:100}},disk:{observedAtMs:Date.now()-1,expiresAtMs:Date.now()+1500,freeBytes:321,minimum:123,recovery:456}}})`);

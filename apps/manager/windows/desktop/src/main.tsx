@@ -62,7 +62,7 @@ function App(){
  }
  async function selectPackage(){try{const pack=await action('select-server-package');if(!pack)return;if(snapshot?.setupRequired){setSetupPackage(pack);return;}setConfirm({title:'installLocalTitle',body:'',details:`${t('packageVersion')}: ${pack.version}. ${pack.verified?t('packageVerified'):t('packageUnverified')} SHA-256: ${pack.sha256}. ${t('packageInstallWarning')}`,run:async()=>{await action('install-server-package',{id:pack.id},'packageInstalled');}});}catch{}}
  const run=(name:string,payload:unknown={},message='')=>void action(name,payload,message).catch(()=>{});
- const ask=(title:string,body:string,run:()=>Promise<void>)=>setConfirm({title,body,run});
+ const ask=(title:string,body:string,run:()=>Promise<void>,details?:string)=>setConfirm({title,body,run,details});
  async function setup(){if(!snapshot)return;setError('');setMessagePage(tab);
   const values=Object.fromEntries(fields.map(key=>[key,draft[key]||''])),ip=values.PAWTALK_PUBLIC_IP.split('.'),port=Number(values.PAWTALK_PORT),limit=Number(values.PAWTALK_CHAT_MAX_MB);
   if(ip.length!==4||ip.some(part=>!(/^(0|[1-9][0-9]{0,2})$/.test(part))||Number(part)>255)||!Number.isInteger(port)||port<1024||port>65532||!Number.isInteger(limit)||limit<0||limit>1048576){setError('invalid');return;}
