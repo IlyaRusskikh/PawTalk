@@ -60,6 +60,13 @@ function prekeys(api, recipient, base) {
     },
     bundle: api.PreKeyBundle.new(recipient.identity.registrationId, 1, base, ec.getPublicKey(),
       base + 1, signedPublic, signedSignature, recipient.publicKey, base + 2, pqPublic, pqSignature),
+    offer: { registrationId: recipient.identity.registrationId,
+      signalPublicKey: Buffer.from(recipient.publicKey.serialize()).toString('base64url'),
+      signedPreKeyId: base + 1, signedPreKeyPublic: Buffer.from(signedPublic.serialize()).toString('base64url'),
+      signedPreKeySignature: Buffer.from(signedSignature).toString('base64url'),
+      ecPreKeyId: base, ecPreKeyPublic: Buffer.from(ec.getPublicKey().serialize()).toString('base64url'),
+      pqPreKeyId: base + 2, pqPreKeyPublic: Buffer.from(pqPublic.serialize()).toString('base64url'),
+      pqPreKeySignature: Buffer.from(pqSignature).toString('base64url'), expiresAtMs: Date.now() + 60_000 },
   };
 }
 
@@ -313,15 +320,37 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       .decryptMessage(backward, ordinaryReply))).toString(), 'ordinary authenticated response');
     const delayedOrdinaryForward = await alice.store.transaction(tx => ordinary(alice, bob)(tx)
       .encryptMessage(forward, Buffer.from('delayed ordinary forward'), { requireWhisper: true }));
-    const keys = prekeys(api, bob, 201);
-    await bob.store.transaction(tx => provisionDMSignalTypingPreKeys(tx, bob.identity, sessionId, keys.records));
     const scope = { sessionId, conversationId, relayId, generationId, ...forward };
     let active = true;
     const writerInput = (local, peer) => ({ api, storage: local.store, scope,
       bindOrdinary: tx => ordinary(local, peer)(tx), bindTyping: tx => bind(local, peer)(tx),
+      pinnedIdentity: peer.publicKey, nowMs: Date.now(), controlExpiresAtMs: Date.now() + 60_000,
       requireCurrent: () => active });
-    const setupRecord = await typingWriter.prepareSetup(writerInput(alice, bob), keys.bundle);
-    assert.deepEqual((await typingWriter.prepareSetup(writerInput(alice, bob), keys.bundle)).ciphertext,
+    await assert.rejects(typingWriter.prepareOffer(writerInput(bob, alice),
+      alice.identity, Date.now()), /authority/);
+    const offerRecord = await typingWriter.prepareOffer(writerInput(bob, alice), bob.identity, Date.now());
+    assert.deepEqual((await typingWriter.prepareOffer(writerInput(bob, alice),
+      bob.identity, Date.now())).ciphertext, offerRecord.ciphertext);
+    const acceptedOffer = await typingWriter.acceptOffer(writerInput(alice, bob),
+      offerRecord.address, offerRecord.ciphertext, bob.publicKey, Date.now());
+    await assert.rejects(typingWriter.acceptOffer({ ...writerInput(alice, bob),
+      controlExpiresAtMs: offerRecord.offer.expiresAtMs - 1 },
+    offerRecord.address, offerRecord.ciphertext, bob.publicKey, Date.now()), /exceeds route/);
+    await assert.rejects(typingWriter.acceptOffer(writerInput(alice, bob),
+      { ...offerRecord.address, envelopeId: id('0') }, offerRecord.ciphertext,
+      bob.publicKey, Date.now()), /Conflicting/);
+    assert.equal(acceptedOffer.offer.signalPublicKey, offerRecord.offer.signalPublicKey);
+    assert.throws(() => control.buildVerifiedTypingBundle(api, acceptedOffer.offer, alice.publicKey, Date.now()));
+    assert.throws(() => control.buildVerifiedTypingBundle(api, acceptedOffer.offer, bob.publicKey,
+      acceptedOffer.offer.expiresAtMs), /Expired/);
+    const setupRecord = await typingWriter.prepareSetup(writerInput(alice, bob));
+    await assert.rejects(typingWriter.prepared({ ...writerInput(alice, bob),
+      controlExpiresAtMs: offerRecord.offer.expiresAtMs - 1 }, 'setup'), /offer/);
+    await assert.rejects(typingWriter.prepared({ ...writerInput(alice, bob),
+      nowMs: offerRecord.offer.expiresAtMs }, 'setup'), /offer/);
+    await assert.rejects(typingWriter.acceptSetup({ ...writerInput(bob, alice),
+      nowMs: offerRecord.offer.expiresAtMs }, setupRecord.outgoingAddress, setupRecord.ciphertext), /offer/);
+    assert.deepEqual((await typingWriter.prepareSetup(writerInput(alice, bob))).ciphertext,
       setupRecord.ciphertext, 'lost setup response reuses the saved ciphertext');
     active = false;
     await assert.rejects(typingWriter.acceptSetup(writerInput(bob, alice),
@@ -364,6 +393,12 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       await party.store.close();
       party.store = party.open('open');
     }
+    assert.deepEqual((await typingWriter.prepareOffer(writerInput(bob, alice),
+      bob.identity, Date.now())).ciphertext, offerRecord.ciphertext,
+    'restart preserves exact prekey offer ciphertext');
+    assert.equal((await typingWriter.acceptOffer(writerInput(alice, bob),
+      offerRecord.address, offerRecord.ciphertext, bob.publicKey, Date.now())).offer.signalPublicKey,
+    offerRecord.offer.signalPublicKey);
     assert.deepEqual((await typingWriter.prepared(writerInput(alice, bob), 'confirm')).ciphertext,
       confirmRecord.ciphertext, 'restart preserves exact confirmation ciphertext');
     assert.equal((await typingWriter.acceptConfirmation(writerInput(bob, alice),
@@ -386,21 +421,20 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       .decryptMessage(forward, laterOrdinary))).toString(), 'ordinary still works');
     const revokedScope = { ...scope, sessionId: id('f') };
     let checks = 0;
-    const revokedInput = { api, storage: alice.store, scope: revokedScope,
-      bindOrdinary: tx => ordinary(alice, bob)(tx),
-      bindTyping: tx => createDMSignalBinding({ api, local: alice.identity,
-        peer: { ...bob.identity, publicKey: bob.publicKey }, isolatedTyping: {
+    const revokedInput = { api, storage: bob.store, scope: revokedScope,
+      bindOrdinary: tx => ordinary(bob, alice)(tx),
+      bindTyping: tx => createDMSignalBinding({ api, local: bob.identity,
+        peer: { ...alice.identity, publicKey: alice.publicKey }, isolatedTyping: {
           sessionId: revokedScope.sessionId, conversationId, phase: 'setup', relayId,
           generationId, qualificationDigest,
         } })(tx),
-      requireCurrent: () => ++checks < 4 };
-    await assert.rejects(typingWriter.prepareSetup(revokedInput, keys.bundle), /authority/);
+      controlExpiresAtMs: Date.now() + 60_000, requireCurrent: () => ++checks < 4 };
+    await assert.rejects(typingWriter.prepareOffer(revokedInput, bob.identity, Date.now()), /authority/);
     assert.equal(checks, 4, 'authority is checked again before the protected commit');
-    assert.equal(await alice.store.transaction(tx => tx.getState('typing-session-id-v1',
-      `${alice.identity.profileId}.${alice.identity.deviceId}:${revokedScope.sessionId}`)), null,
-    'revocation rolled back the one-use session reservation');
-    assert.equal(await typingWriter.prepared({ ...revokedInput, requireCurrent: () => true }, 'setup'), null,
-      'revocation rolled back the exact outbox packet');
+    const offerKey = createHash('sha256').update('pawtalk-typing-control-state-v1\n')
+      .update(JSON.stringify(control.exactScope(revokedScope))).update('\n').update('offer-outbox').digest('hex');
+    assert.equal(await bob.store.transaction(tx => tx.getState('typing-control-offer-v1', offerKey)), null,
+      'revocation rolled back the exact offer outbox');
     for (const name of readdirSync(directory)) {
       const disk = readFileSync(join(directory, name));
       assert.equal(disk.includes(Buffer.from('typing-mutual-v1')), false, 'typing state appears on disk');

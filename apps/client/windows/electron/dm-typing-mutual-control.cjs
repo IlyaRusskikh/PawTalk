@@ -1,6 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
+const { buildVerifiedOrdinaryPreKeyBundle } = require('./friends-signal-prekey-bundle.cjs');
 
 // These controls are plaintext only inside an already authenticated ordinary
 // Friends E2EE packet. They do not create an alternate transport or let a
@@ -11,6 +12,33 @@ const scopeFields = ['sessionId', 'conversationId', 'relayId', 'generationId',
 const maxControlBytes = 8192;
 const maxWireBytes = 4096;
 const controlKind = 'friends-typing-control';
+const prekeyFields = ['registrationId', 'signalPublicKey', 'signedPreKeyId', 'signedPreKeyPublic',
+  'signedPreKeySignature', 'ecPreKeyId', 'ecPreKeyPublic', 'pqPreKeyId', 'pqPreKeyPublic',
+  'pqPreKeySignature', 'expiresAtMs'];
+
+function canonicalBytes(value, length, prefix) {
+  if (typeof value !== 'string' || value.length > Math.ceil(length * 4 / 3) + 1) return false;
+  const bytes = Buffer.from(value, 'base64url');
+  return bytes.length === length && bytes.toString('base64url') === value &&
+    (prefix === undefined || bytes[0] === prefix);
+}
+
+function exactPreKey(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Reflect.ownKeys(value).length !== prekeyFields.length ||
+      !prekeyFields.every(key => Object.hasOwn(value, key)) ||
+      !Number.isInteger(value.registrationId) || value.registrationId < 0 || value.registrationId > 0x3fff ||
+      !['signedPreKeyId', 'ecPreKeyId', 'pqPreKeyId'].every(key =>
+        Number.isInteger(value[key]) && value[key] >= 0 && value[key] <= 0xffffffff) ||
+      !Number.isSafeInteger(value.expiresAtMs) || value.expiresAtMs <= 0 ||
+      !canonicalBytes(value.signalPublicKey, 33, 5) ||
+      !canonicalBytes(value.signedPreKeyPublic, 33, 5) ||
+      !canonicalBytes(value.ecPreKeyPublic, 33, 5) ||
+      !canonicalBytes(value.pqPreKeyPublic, 1569, 8) ||
+      !canonicalBytes(value.signedPreKeySignature, 64) ||
+      !canonicalBytes(value.pqPreKeySignature, 64)) throw new Error('Invalid isolated typing prekey offer');
+  return Object.fromEntries(prekeyFields.map(key => [key, value[key]]));
+}
 
 function exactScope(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
@@ -83,6 +111,27 @@ function encodeSetup(scope, setup) {
     packet: wireBytes(setup).toString('base64url') });
 }
 
+function encodeOffer(scope, prekey) {
+  return encode({ kind: controlKind, version: 1, type: 'offer', scope: exactScope(scope),
+    prekey: exactPreKey(prekey) });
+}
+
+function decodeOffer(scope, bytes) {
+  const { value } = decode(scope, 'offer', bytes);
+  if (Object.keys(value).length !== 5) throw new Error('Invalid isolated typing prekey offer');
+  const prekey = exactPreKey(value.prekey);
+  if (!bytes.equals(encodeOffer(scope, prekey))) throw new Error('Changed isolated typing prekey offer');
+  return prekey;
+}
+
+function buildVerifiedTypingBundle(api, prekey, pinnedIdentity, nowMs) {
+  if (!api?.PublicKey || !(pinnedIdentity instanceof api.PublicKey) ||
+      !Number.isSafeInteger(nowMs) || nowMs <= 0 || exactPreKey(prekey).expiresAtMs <= nowMs) {
+    throw new Error('Expired isolated typing prekey offer');
+  }
+  return buildVerifiedOrdinaryPreKeyBundle(api, prekey, pinnedIdentity).bundle;
+}
+
 function decodeSetup(scope, bytes) {
   const { value } = decode(scope, 'setup', bytes);
   if (Object.keys(value).length !== 5) throw new Error('Invalid typing setup');
@@ -122,5 +171,6 @@ function decodeConfirmation(scope, setup, response, bytes) {
   return qualificationDigest(scope, setup, response);
 }
 
-module.exports = { exactScope, encodeSetup, decodeSetup, encodeResponse, decodeResponse,
+module.exports = { exactScope, encodeOffer, decodeOffer, buildVerifiedTypingBundle,
+  encodeSetup, decodeSetup, encodeResponse, decodeResponse,
   encodeConfirmation, decodeConfirmation, qualificationDigest };

@@ -22,9 +22,12 @@ bytes after restart, rejects a changed retry, and writes the mutual record only
 after the original response or confirmation is decrypted and verified. It
 rechecks current authority immediately before commit. The native test revokes
 authority at that boundary and confirms rollback of both the session ID and
-outbox. This is still a protocol probe: the test supplies the isolated prekey
-bundle directly. Production lacks authenticated key-offer delivery, control
-dispatch through the ordinary mailbox, route/Host authority wiring and the
+outbox. A protected offer step now provisions distinct one-use keys and stores
+the exact ordinary E2EE offer in one transaction. The other device checks the
+offer against its pinned peer identity and current deadline before setup. This
+is still a protocol probe: the native test injects verified ordinary ciphertext
+between two SQLCipher profiles. Production lacks ordinary mailbox dispatch for
+these controls, route/Host authority wiring and the
 qualified live provider. No live HTTPS route or UI activation is open.
 
 The production typing flag stays off. `FriendsTyping.tsx` already provides a

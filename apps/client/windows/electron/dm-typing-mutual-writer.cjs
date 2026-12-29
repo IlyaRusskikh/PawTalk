@@ -3,12 +3,14 @@
 const { createHash, randomBytes } = require('node:crypto');
 const control = require('./dm-typing-mutual-control.cjs');
 const { scopeKey } = require('./dm-typing-isolated-budget.cjs');
+const { provisionDMSignalTypingPreKeys, readDMLocalSignalIdentity } = require('./dm-signal-binding.cjs');
 
 // Protected control state, not a live typing transport. The caller provides
 // currently verified ordinary and isolated Signal bindings for the exact pair.
 // A retry reads committed ciphertext; it never re-encrypts a control packet.
 const stateSpace = 'typing-control-state-v1';
 const mutualSpace = 'typing-mutual-v1';
+const offerSpace = 'typing-control-offer-v1';
 const hex = /^[a-f0-9]{64}$/;
 const maxRecordBytes = 24 * 1024;
 
@@ -159,23 +161,166 @@ function responsePlaintext(scope, setup) {
   return Buffer.from('pawtalk-typing-response-v1\n' + JSON.stringify(control.exactScope(scope)) + '\n' + packetDigest(setup));
 }
 
+async function readOffer(tx, scope, role) {
+  const raw = await tx.getState(offerSpace, stateKey(scope, role));
+  if (raw === null) return null;
+  try {
+    if (!Buffer.isBuffer(raw) || raw.length < 2 || raw.length > maxRecordBytes) {
+      throw new Error('Invalid protected typing offer');
+    }
+    const value = JSON.parse(raw.toString('utf8'));
+    const exact = control.exactScope(scope);
+    if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 7 ||
+        value.version !== 1 || value.role !== role || JSON.stringify(value.scope) !== JSON.stringify(exact) ||
+        !raw.equals(Buffer.from(JSON.stringify(value))) || !hex.test(value.packetDigest ?? '')) {
+      throw new Error('Invalid protected typing offer');
+    }
+    checkAddress(exact, value.address, false);
+    const ciphertext = decoded(value.ciphertext);
+    const canonicalOffer = control.decodeOffer(exact, control.encodeOffer(exact, value.offer));
+    if (packetDigest(ciphertext) !== value.packetDigest ||
+        JSON.stringify(canonicalOffer) !== JSON.stringify(value.offer)) {
+      throw new Error('Changed protected typing offer');
+    }
+    return { ...value, ciphertext };
+  } finally { raw.fill(0); }
+}
+
+async function requireLiveOffer(tx, scope, role, nowMs, boundExpiresAtMs) {
+  if (!Number.isSafeInteger(nowMs) || nowMs <= 0 || !Number.isSafeInteger(boundExpiresAtMs) ||
+      boundExpiresAtMs <= nowMs) throw new Error('Invalid typing offer clock or route');
+  const offer = await readOffer(tx, scope, role);
+  if (!offer || offer.offer.expiresAtMs <= nowMs || offer.offer.expiresAtMs > boundExpiresAtMs) {
+    throw new Error('Typing control offer unavailable');
+  }
+  return offer;
+}
+
+async function writeOffer(tx, scope, role, incomingAddress, ciphertext, offer) {
+  const value = { version: 1, role, scope: control.exactScope(scope), address: incomingAddress,
+    packetDigest: packetDigest(ciphertext), ciphertext: encoded(ciphertext), offer };
+  const raw = Buffer.from(JSON.stringify(value));
+  try {
+    if (raw.length > maxRecordBytes) throw new Error('Oversized protected typing offer');
+    await tx.insertState(offerSpace, stateKey(scope, role), raw);
+  } finally { raw.fill(0); }
+  return { ...value, ciphertext: Buffer.from(ciphertext) };
+}
+
+async function createLocalTypingOffer(api, tx, local, nowMs, controlExpiresAtMs) {
+  const identity = await readDMLocalSignalIdentity(api, tx, local);
+  if (!identity || identity.registrationId !== local.registrationId ||
+      !Number.isSafeInteger(nowMs + 60_000) || !Number.isSafeInteger(controlExpiresAtMs) ||
+      controlExpiresAtMs <= nowMs) throw new Error('Local typing identity or route unavailable');
+  const ids = new Set();
+  while (ids.size < 3) ids.add(randomBytes(4).readUInt32BE());
+  const [ecId, signedId, pqId] = ids;
+  const ec = api.PrivateKey.generate();
+  const signed = api.PrivateKey.generate();
+  const pq = api.KEMKeyPair.generate();
+  const ecPublic = ec.getPublicKey();
+  const signedPublic = signed.getPublicKey();
+  const pqPublic = pq.getPublicKey();
+  const signedSignature = identity.privateKey.sign(signedPublic.serialize());
+  const pqSignature = identity.privateKey.sign(pqPublic.serialize());
+  const records = {
+    ec: api.PreKeyRecord.new(ecId, ecPublic, ec),
+    signed: api.SignedPreKeyRecord.new(signedId, nowMs, signedPublic, signed, signedSignature),
+    kyber: api.KyberPreKeyRecord.new(pqId, nowMs, pq, pqSignature),
+  };
+  const encoded = value => Buffer.from(value.serialize()).toString('base64url');
+  const offer = { registrationId: identity.registrationId, signalPublicKey: identity.signalPublicKey,
+    signedPreKeyId: signedId, signedPreKeyPublic: encoded(signedPublic),
+    signedPreKeySignature: Buffer.from(signedSignature).toString('base64url'),
+    ecPreKeyId: ecId, ecPreKeyPublic: encoded(ecPublic), pqPreKeyId: pqId,
+    pqPreKeyPublic: encoded(pqPublic), pqPreKeySignature: Buffer.from(pqSignature).toString('base64url'),
+    expiresAtMs: Math.min(nowMs + 60_000, controlExpiresAtMs) };
+  return { records, offer };
+}
+
+async function prepareOffer(input, local, nowMs) {
+  const { storage, scope, bindOrdinary, requireCurrent, types } = ensure(input, 'offer-outbox');
+  if (local?.profileId !== scope.recipientProfileId || local?.deviceId !== scope.recipientDeviceId ||
+      !Number.isSafeInteger(nowMs) || nowMs <= 0) throw new Error('Invalid typing offer authority');
+  current(requireCurrent);
+  return storage.transaction(async tx => {
+    current(requireCurrent);
+    const prior = await readOffer(tx, scope, 'offer-outbox');
+    if (prior) {
+      if (prior.offer.expiresAtMs <= nowMs || prior.offer.expiresAtMs > input.controlExpiresAtMs) {
+        throw new Error('Expired isolated typing prekey offer');
+      }
+      if (!await bindOrdinary(tx).hasCurrentSession()) throw new Error('Typing control session retired');
+      return prior;
+    }
+    const generated = await createLocalTypingOffer(input.api, tx, local, nowMs, input.controlExpiresAtMs);
+    const canonicalOffer = control.decodeOffer(scope, control.encodeOffer(scope, generated.offer));
+    const records = generated.records;
+    await provisionDMSignalTypingPreKeys(tx, local, scope.sessionId, records);
+    const outgoing = address(scope, false);
+    const plaintext = control.encodeOffer(scope, canonicalOffer);
+    let ciphertext;
+    try { ciphertext = await bindOrdinary(tx).encryptMessage(outgoing, plaintext, { requireWhisper: true }); }
+    finally { plaintext.fill(0); }
+    if (ciphertext[0] !== types.Whisper) throw new Error('Typing offer requires ordinary Whisper');
+    current(requireCurrent);
+    return writeOffer(tx, scope, 'offer-outbox', outgoing, ciphertext, canonicalOffer);
+  }, () => current(requireCurrent));
+}
+
+async function acceptOffer(input, incomingAddress, incomingCiphertext, pinnedIdentity, nowMs) {
+  const { storage, scope, bindOrdinary, requireCurrent, types } = ensure(input, 'offer-inbox');
+  if (!Number.isSafeInteger(nowMs) || nowMs <= 0 ||
+      !Number.isSafeInteger(input.controlExpiresAtMs) || input.controlExpiresAtMs <= nowMs) {
+    throw new Error('Invalid typing offer clock or route');
+  }
+  checkAddress(scope, incomingAddress, false);
+  const incoming = packetDigest(incomingCiphertext);
+  current(requireCurrent);
+  return storage.transaction(async tx => {
+    current(requireCurrent);
+    const prior = await readOffer(tx, scope, 'offer-inbox');
+    if (prior) {
+      if (prior.packetDigest !== incoming || !sameAddress(prior.address, incomingAddress)) {
+        throw new Error('Conflicting typing offer retry');
+      }
+      if (!await bindOrdinary(tx).hasCurrentSession()) throw new Error('Typing control session retired');
+      if (prior.offer.expiresAtMs > input.controlExpiresAtMs) throw new Error('Typing offer exceeds route');
+      return { ...prior, bundle: control.buildVerifiedTypingBundle(input.api, prior.offer, pinnedIdentity, nowMs) };
+    }
+    if (incomingCiphertext[0] !== types.Whisper) throw new Error('Typing offer requires ordinary Whisper');
+    const plaintext = await bindOrdinary(tx).decryptMessage(incomingAddress, incomingCiphertext,
+      { requireExistingSession: true });
+    let offer;
+    try { offer = control.decodeOffer(scope, plaintext); }
+    finally { plaintext.fill(0); }
+    if (offer.expiresAtMs > input.controlExpiresAtMs) throw new Error('Typing offer exceeds route');
+    const bundle = control.buildVerifiedTypingBundle(input.api, offer, pinnedIdentity, nowMs);
+    current(requireCurrent);
+    return { ...await writeOffer(tx, scope, 'offer-inbox', incomingAddress, incomingCiphertext, offer), bundle };
+  }, () => current(requireCurrent));
+}
+
 async function prepared(input, phase) {
   const { storage, scope, bindOrdinary, bindTyping, requireCurrent } = ensure(input, phase);
   if (!['setup', 'response', 'confirm'].includes(phase)) throw new Error('Invalid typing control phase');
   current(requireCurrent);
   return storage.transaction(async tx => {
     const record = await read(tx, scope, phase);
+    if (record) await requireLiveOffer(tx, scope,
+      phase === 'response' ? 'offer-outbox' : 'offer-inbox', input.nowMs, input.controlExpiresAtMs);
     if (record && (!await bindOrdinary(tx).hasCurrentSession() ||
         !await bindTyping(tx).hasCurrentSession())) throw new Error('Typing control session retired');
     return record;
   }, () => current(requireCurrent));
 }
 
-async function prepareSetup(input, bundle) {
+async function prepareSetup(input) {
   const { storage, scope, bindOrdinary, bindTyping, requireCurrent, types } = ensure(input, 'setup');
   current(requireCurrent);
   return storage.transaction(async tx => {
     current(requireCurrent);
+    const accepted = await requireLiveOffer(tx, scope, 'offer-inbox', input.nowMs, input.controlExpiresAtMs);
     const prior = await read(tx, scope, 'setup');
     if (prior) {
       if (!await bindOrdinary(tx).hasCurrentSession() || !await bindTyping(tx).hasCurrentSession()) {
@@ -183,6 +328,7 @@ async function prepareSetup(input, bundle) {
       }
       return prior;
     }
+    const bundle = control.buildVerifiedTypingBundle(input.api, accepted.offer, input.pinnedIdentity, input.nowMs);
     const outgoing = address(scope, true);
     const typing = bindTyping(tx);
     await typing.prepareSession(bundle);
@@ -208,6 +354,7 @@ async function acceptSetup(input, incomingAddress, incomingCiphertext) {
   current(requireCurrent);
   return storage.transaction(async tx => {
     current(requireCurrent);
+    await requireLiveOffer(tx, scope, 'offer-outbox', input.nowMs, input.controlExpiresAtMs);
     const prior = await read(tx, scope, 'response');
     if (prior) {
       if (prior.incomingDigest !== incoming || !sameAddress(prior.incomingAddress, incomingAddress)) {
@@ -252,6 +399,7 @@ async function acceptResponse(input, incomingAddress, incomingCiphertext) {
   current(requireCurrent);
   return storage.transaction(async tx => {
     current(requireCurrent);
+    await requireLiveOffer(tx, scope, 'offer-inbox', input.nowMs, input.controlExpiresAtMs);
     const prior = await read(tx, scope, 'confirm');
     if (prior) {
       if (prior.incomingDigest !== incoming || !sameAddress(prior.incomingAddress, incomingAddress) ||
@@ -300,6 +448,7 @@ async function acceptConfirmation(input, incomingAddress, incomingCiphertext) {
   current(requireCurrent);
   return storage.transaction(async tx => {
     current(requireCurrent);
+    await requireLiveOffer(tx, scope, 'offer-outbox', input.nowMs, input.controlExpiresAtMs);
     const prior = await read(tx, scope, 'confirmed');
     if (prior) {
       if (prior.incomingDigest !== incoming || !sameAddress(prior.incomingAddress, incomingAddress) ||
@@ -331,4 +480,5 @@ async function acceptConfirmation(input, incomingAddress, incomingCiphertext) {
   }, () => current(requireCurrent));
 }
 
-module.exports = { prepareSetup, acceptSetup, acceptResponse, acceptConfirmation, prepared };
+module.exports = { prepareOffer, acceptOffer, prepareSetup, acceptSetup, acceptResponse,
+  acceptConfirmation, prepared };
