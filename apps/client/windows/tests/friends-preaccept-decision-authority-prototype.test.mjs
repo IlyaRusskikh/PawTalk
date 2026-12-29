@@ -6,15 +6,23 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import prototype from '../electron/friends-preaccept-decision-authority-prototype.cjs';
+import decisionAck from '../electron/friends-preaccept-decision-ack.cjs';
 import state from '../electron/dm-transactional-state.cjs';
+import { signatureFrame } from '../../../../shared/framing.mjs';
 
 const { DMTransactionalState } = state;
 const { prepareShadowDecisionFrame, readShadowDecisionEpoch,
   recordShadowDecisionGenesis, stageShadowDecisionTransfer,
-  confirmShadowDecisionTransfer, closeShadowDecisionEpoch, verifyShadowDecisionAccept } = prototype;
+  applyShadowRequesterDecisionAck, confirmShadowDecisionTransfer,
+  closeShadowDecisionEpoch, verifyShadowDecisionAccept } = prototype;
 const id = character => character.repeat(64);
 const at = 1_800_000_000_000;
-const scope = { localProfileId: id('a'), peerProfileId: id('b'), requestId: id('c'), requestDigest: id('d') };
+const sender = generateKeyPairSync('ed25519');
+const senderRoot = sender.publicKey.export({ format: 'jwk' }).x;
+const senderProfileId = createHash('sha256').update(signatureFrame('pawtalk-friends-profile-id-v1',
+  senderRoot)).digest('hex');
+const scope = { localProfileId: id('a'), peerProfileId: senderProfileId,
+  requestId: id('c'), requestDigest: id('d') };
 
 function device() {
   const keys = generateKeyPairSync('ed25519');
@@ -46,6 +54,12 @@ test('shadow decision epochs persist handoff intent, fence the former holder and
   t.after(async () => { await storage.close(); rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
   const first = device();
   const next = device();
+  const request = { version: 2, decisionFloor: 'decision-epoch-v2',
+    requestId: scope.requestId, requestDigest: scope.requestDigest,
+    senderProfileId: scope.peerProfileId, recipientProfileId: scope.localProfileId,
+    senderRoot,
+    recipientDeviceId: first.deviceId, recipientDeviceKey: first.deviceKey,
+    issuedAtMs: at, expiresAtMs: at + 60_000 };
   const common = { storage, scope, requireCurrent: () => true, now: () => at + 3 };
   const genesis = signed('genesis', { version: 1, scope, holderDeviceId: first.deviceId,
     holderDeviceKey: first.deviceKey, rosterHead: id('e'), issuedAtMs: at,
@@ -80,21 +94,38 @@ test('shadow decision epochs persist handoff intent, fence the former holder and
   storage = openStore(file);
   common.storage = storage;
   assert.equal((await readShadowDecisionEpoch({ storage, scope })).phase, 'transferring');
+  const prepared = decisionAck.preparePreacceptDecisionAck({ request, intent, issuedAtMs: at + 2 });
+  const requesterAck = { ...prepared.proof,
+    signature: sign(null, prepared.frame, sender.privateKey).toString('base64url') };
   const confirmation = signed('confirm', { version: 1, scope,
     transferDigest: createHash('sha256').update(JSON.stringify(intent)).digest('hex'),
+    requesterAckDigest: createHash('sha256').update(JSON.stringify(requesterAck)).digest('hex'),
     deviceId: next.deviceId, issuedAtMs: at + 2 }, next);
-  assert.equal((await confirmShadowDecisionTransfer({ ...common, input: confirmation })).phase, 'active');
-  assert.equal((await confirmShadowDecisionTransfer({ ...common, input: confirmation })).status, 'already-recorded');
+  assert.equal((await confirmShadowDecisionTransfer({ ...common, request, input: confirmation })).status, 'invalid');
+  assert.equal((await applyShadowRequesterDecisionAck({ ...common, request,
+    input: { ...requesterAck, toDeviceId: first.deviceId } })).status, 'invalid');
+  assert.equal((await applyShadowRequesterDecisionAck({ ...common,
+    request: { ...request, requestId: id('1') }, input: requesterAck })).status, 'invalid');
+  assert.equal((await applyShadowRequesterDecisionAck({ ...common, request, input: requesterAck })).status, 'recorded');
+  assert.equal((await applyShadowRequesterDecisionAck({ ...common, request, input: requesterAck })).status, 'already-recorded');
+  await storage.close();
+  storage = openStore(file);
+  common.storage = storage;
+  assert.equal((await confirmShadowDecisionTransfer({ ...common, request, input: confirmation })).phase, 'active');
+  assert.equal((await confirmShadowDecisionTransfer({ ...common, request, input: confirmation })).status, 'already-recorded');
   const successor = await readShadowDecisionEpoch({ storage, scope });
   assert.equal(successor.holderDeviceId, next.deviceId);
   assert.equal(successor.epoch, 2);
   const nextAccept = signed('accept', { version: 1, scope, epoch: 2,
     deviceId: next.deviceId, decisionHead: successor.head, resolutionDigest: id('9'),
     issuedAtMs: at + 3 }, next);
-  assert.deepEqual(await verifyShadowDecisionAccept({ storage, scope, input: nextAccept,
+  assert.deepEqual(await verifyShadowDecisionAccept({ storage, scope, request, input: nextAccept,
     resolutionDigest: id('9'), now: () => at + 3 }),
   { bound: true, epoch: 2, deviceId: next.deviceId, authoritative: false });
-  assert.equal(await verifyShadowDecisionAccept({ storage, scope, input: firstAccept,
+  assert.equal(await verifyShadowDecisionAccept({ storage, scope,
+    request: { ...request, requestDigest: id('1') }, input: nextAccept,
+    resolutionDigest: id('9'), now: () => at + 3 }), null);
+  assert.equal(await verifyShadowDecisionAccept({ storage, scope, request, input: firstAccept,
     resolutionDigest: id('9'), now: () => at + 3 }), null);
   assert.equal((await stageShadowDecisionTransfer({ ...common, input: intent })).status, 'invalid');
   const closure = signed('close', { version: 1, scope, epoch: 2,
@@ -137,6 +168,7 @@ test('portable decision chain binds v2 request and never claims complete audienc
   const request = { version: 2, decisionFloor: 'decision-epoch-v2',
     requestId: scope.requestId, requestDigest: scope.requestDigest,
     senderProfileId: scope.peerProfileId, recipientProfileId: scope.localProfileId,
+    senderRoot,
     recipientDeviceId: first.deviceId, recipientDeviceKey: first.deviceKey,
     issuedAtMs: at, expiresAtMs: at + 60_000 };
   const genesis = signed('genesis', { version: 1, scope,

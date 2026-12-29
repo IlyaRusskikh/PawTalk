@@ -27,7 +27,7 @@ test('v2 acceptance requires independently verified exact device epoch and rejec
     decisionDeviceId: 'c'.repeat(64), decisionHead: 'd'.repeat(64), issuedAtMs: now }), null);
   const proof = { ...prepared.proof, signature: sign(null, prepared.frame, recipient.privateKey).toString('base64url') };
   const input = { request, proof, pinnedActorRoot: recipient.root, nowMs: now };
-  assert.equal((await v1.verifyPrivateFriendResolution(input)).status, 'invalid-signature');
+  assert.equal((await v1.verifyPrivateFriendResolution(input)).status, 'malformed');
   assert.equal((await v2.verifyPrivateFriendAcceptanceV2(input)).status, 'malformed');
   const observed = [];
   const verifyDecisionAuthority = binding => { observed.push(binding); return { bound: true, authoritative: false,

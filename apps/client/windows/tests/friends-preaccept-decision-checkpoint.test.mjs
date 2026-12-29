@@ -3,6 +3,8 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import test from 'node:test';
 import chain from '../electron/friends-preaccept-decision-authority-prototype.cjs';
 import checkpoint from '../electron/friends-preaccept-decision-checkpoint.cjs';
+import decisionAck from '../electron/friends-preaccept-decision-ack.cjs';
+import { signatureFrame } from '../../../../shared/framing.mjs';
 
 const id = c => c.repeat(64);
 function device() {
@@ -17,11 +19,16 @@ function signed(kind, value, signer) {
 }
 test('independent pinned decision head rejects rollback, fork and lost handoff after restart', async () => {
   const a = device(), b = device();
-  const scope = { localProfileId: id('a'), peerProfileId: id('b'),
+  const sender = generateKeyPairSync('ed25519');
+  const senderRoot = sender.publicKey.export({ format: 'jwk' }).x;
+  const senderProfileId = createHash('sha256').update(signatureFrame(
+    'pawtalk-friends-profile-id-v1', senderRoot)).digest('hex');
+  const scope = { localProfileId: id('a'), peerProfileId: senderProfileId,
     requestId: id('c'), requestDigest: id('d') };
   const request = { version: 2, decisionFloor: 'decision-epoch-v2',
     requestId: scope.requestId, requestDigest: scope.requestDigest,
     senderProfileId: scope.peerProfileId, recipientProfileId: scope.localProfileId,
+    senderRoot,
     recipientDeviceId: a.id, recipientDeviceKey: a.key,
     issuedAtMs: 100, expiresAtMs: 100_000 };
   const genesis = signed('genesis', { version: 1, scope, holderDeviceId: a.id,
@@ -33,6 +40,13 @@ test('independent pinned decision head rejects rollback, fork and lost handoff a
     async save(key, value) { saved.set(key, value); } };
   const first = new checkpoint.FriendsPreacceptDecisionCheckpoint(credentials);
   assert.equal((await first.observe({ request, record: original })).decision, 'observed');
+  const [checkpointKey, checkpointValue] = saved.entries().next().value;
+  const legacy = JSON.parse(checkpointValue);
+  legacy.version = 1;
+  delete legacy.ackDigest;
+  saved.set(checkpointKey, JSON.stringify(legacy));
+  assert.equal((await first.observe({ request, record: original })).decision, 'observed');
+  assert.equal(JSON.parse(saved.get(checkpointKey)).version, 2);
   const intent = signed('transfer', { version: 1, scope, fromEpoch: 1, toEpoch: 2,
     fromDeviceId: a.id, toDeviceId: b.id, toDeviceKey: b.key,
     rosterHead: id('f'), predecessor: createHash('sha256').update(JSON.stringify(genesis)).digest('hex'),
@@ -44,10 +58,25 @@ test('independent pinned decision head rejects rollback, fork and lost handoff a
   assert.equal((await reopened.observe({ request, record: { ...pending,
     pending: { ...intent, rosterHead: id('9') } } })).decision, 'invalid-chain');
   assert.equal((await reopened.observe({ request, record: pending })).authoritative, false);
+  const prepared = decisionAck.preparePreacceptDecisionAck({ request, intent, issuedAtMs: 102 });
+  const requesterAck = { ...prepared.proof,
+    signature: sign(null, prepared.frame, sender.privateKey).toString('base64url') };
   const confirmation = signed('confirm', { version: 1, scope,
     transferDigest: createHash('sha256').update(JSON.stringify(intent)).digest('hex'),
+    requesterAckDigest: createHash('sha256').update(JSON.stringify(requesterAck)).digest('hex'),
     deviceId: b.id, issuedAtMs: 102 }, b);
-  const completed = { ...original, transfers: [{ intent, confirmation }] };
+  const acknowledged = { ...original, pending: { intent, requesterAck } };
+  assert.equal((await reopened.observe({ request, record: acknowledged })).phase, 'transferring');
+  assert.equal((await reopened.observe({ request, record: pending })).decision, 'rollback-or-fork');
+  const completed = { ...original, transfers: [{ intent, requesterAck, confirmation }] };
+  assert.equal((await reopened.observe({ request, record: { ...original,
+    transfers: [{ intent, requesterAck: { ...requesterAck, signature: 'invalid' }, confirmation }] } })).decision,
+  'invalid-chain');
+  assert.equal((await reopened.observe({ request, record: { ...original,
+    transfers: [{ intent, requesterAck, confirmation: { ...confirmation,
+      requesterAckDigest: id('9') } }] } })).decision, 'invalid-chain');
+  assert.equal((await reopened.observe({ request, record: { ...original,
+    transfers: [{ intent, confirmation }] } })).decision, 'invalid-chain');
   assert.equal((await reopened.observe({ request, record: completed })).epoch, 2);
   assert.equal((await reopened.observe({ request, record: pending })).decision, 'rollback-or-fork');
 });

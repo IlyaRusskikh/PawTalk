@@ -2,6 +2,8 @@
 
 const { createHash, createPublicKey, verify } = require('node:crypto');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
+const { verifyPreacceptDecisionAckSignature } = require('./friends-preaccept-decision-ack.cjs');
+const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
 // Shadow evidence only. Existing root-signed acceptance does not consume this
 // ledger; no caller may infer an exclusive or globally current decision right.
@@ -18,7 +20,8 @@ const genesisFields = ['version', 'scope', 'holderDeviceId', 'holderDeviceKey', 
   'issuedAtMs', 'expiresAtMs', 'signature'];
 const intentFields = ['version', 'scope', 'fromEpoch', 'toEpoch', 'fromDeviceId', 'toDeviceId',
   'toDeviceKey', 'rosterHead', 'predecessor', 'issuedAtMs', 'expiresAtMs', 'signature'];
-const confirmFields = ['version', 'scope', 'transferDigest', 'deviceId', 'issuedAtMs', 'signature'];
+const confirmFields = ['version', 'scope', 'transferDigest', 'requesterAckDigest',
+  'deviceId', 'issuedAtMs', 'signature'];
 const closeFields = ['version', 'scope', 'epoch', 'deviceId', 'predecessor', 'issuedAtMs', 'signature'];
 const acceptFields = ['version', 'scope', 'epoch', 'deviceId', 'decisionHead',
   'resolutionDigest', 'issuedAtMs', 'signature'];
@@ -75,8 +78,9 @@ function inspectRecord(record, scope) {
   let head = digest(record.genesis);
   let headAtMs = record.genesis.issuedAtMs;
   for (const entry of record.transfers) {
-    if (!exact(entry, ['intent', 'confirmation'])) throw new Error('Invalid protected pending decision transfer');
+    if (!exact(entry, ['intent', 'requesterAck', 'confirmation'])) throw new Error('Invalid protected pending decision transfer');
     const intent = entry.intent;
+    const requesterAck = entry.requesterAck;
     const confirmation = entry.confirmation;
     if (!exact(intent, intentFields) || !sameScope(intent.scope, scope) ||
         intent.fromEpoch !== epoch || intent.toEpoch !== epoch + 1 ||
@@ -87,7 +91,12 @@ function inspectRecord(record, scope) {
         !publicKey(intent.toDeviceKey, intent.toDeviceId) || !verified('transfer', intent, holder.deviceKey) ||
         !exact(confirmation, confirmFields) || !sameScope(confirmation.scope, scope) ||
         confirmation.transferDigest !== digest(intent) || confirmation.deviceId !== intent.toDeviceId ||
+        confirmation.requesterAckDigest !== digest(requesterAck) ||
+        requesterAck?.kind !== 'handoff-ack' || requesterAck.intentDigest !== digest(intent) ||
+        requesterAck.fromEpoch !== intent.fromEpoch || requesterAck.toEpoch !== intent.toEpoch ||
+        requesterAck.predecessor !== intent.predecessor ||
         !tick(confirmation.issuedAtMs) || confirmation.issuedAtMs < intent.issuedAtMs ||
+        confirmation.issuedAtMs < requesterAck.issuedAtMs ||
         confirmation.issuedAtMs >= intent.expiresAtMs ||
         !verified('confirm', confirmation, intent.toDeviceKey)) {
       throw new Error('Invalid protected pending decision transfer');
@@ -98,7 +107,9 @@ function inspectRecord(record, scope) {
     headAtMs = confirmation.issuedAtMs;
   }
   if (record.pending !== null) {
-    const intent = record.pending;
+    const acknowledged = exact(record.pending, ['intent', 'requesterAck']);
+    const intent = acknowledged ? record.pending.intent : record.pending;
+    const requesterAck = acknowledged ? record.pending.requesterAck : null;
     if (record.closure !== null || record.transfers.length >= maxTransfers ||
         !exact(intent, intentFields) || !sameScope(intent.scope, scope) ||
         intent.fromEpoch !== epoch || intent.toEpoch !== epoch + 1 ||
@@ -106,10 +117,13 @@ function inspectRecord(record, scope) {
         intent.predecessor !== head || !hex(intent.rosterHead) || !tick(intent.issuedAtMs) ||
         !tick(intent.expiresAtMs) || intent.issuedAtMs >= intent.expiresAtMs ||
         intent.expiresAtMs > record.genesis.expiresAtMs || intent.issuedAtMs < headAtMs ||
-        !publicKey(intent.toDeviceKey, intent.toDeviceId) || !verified('transfer', intent, holder.deviceKey)) {
+        !publicKey(intent.toDeviceKey, intent.toDeviceId) || !verified('transfer', intent, holder.deviceKey) ||
+        (acknowledged && (requesterAck?.kind !== 'handoff-ack' ||
+          requesterAck.intentDigest !== digest(intent) || requesterAck.fromEpoch !== intent.fromEpoch ||
+          requesterAck.toEpoch !== intent.toEpoch || requesterAck.predecessor !== intent.predecessor))) {
       throw new Error('Invalid protected pending decision handoff');
     }
-    return { phase: 'transferring', holder, epoch, head, intent };
+    return { phase: 'transferring', holder, epoch, head, intent, requesterAck };
   }
   if (record.closure !== null) {
     const closure = record.closure;
@@ -142,7 +156,7 @@ async function save(tx, scope, record, insert) {
     await tx[insert ? 'insertState' : 'putState'](namespace, keyFor(scope), bytes);
   } finally { bytes.fill(0); }
 }
-async function transition({ storage, scope, requireCurrent, now = Date.now, input, kind }) {
+async function transition({ storage, scope, request, requireCurrent, now = Date.now, input, kind }) {
   if (typeof storage?.transaction !== 'function' || typeof requireCurrent !== 'function' ||
       !validScope(scope) || !tick(now()) || !requireCurrent()) return { status: 'unavailable' };
   return storage.transaction(async tx => {
@@ -177,20 +191,36 @@ async function transition({ storage, scope, requireCurrent, now = Date.now, inpu
       await save(tx, scope, next, false);
       return { status: 'recorded', phase: 'transferring', authoritative: false };
     }
+    if (kind === 'ack') {
+      if (state.phase !== 'transferring' || !request ||
+          !inspectShadowDecisionChainForRequest({ request, record }) ||
+          !verifyPreacceptDecisionAckSignature({ request, intent: state.intent, proof: input }) ||
+          input.issuedAtMs > at || at >= state.intent.expiresAtMs) return { status: 'invalid' };
+      if (state.requesterAck) return digest(state.requesterAck) === digest(input) ?
+        { status: 'already-recorded', phase: 'transferring' } : { status: 'conflict' };
+      const next = { ...record, pending: { intent: state.intent, requesterAck: input } };
+      inspectRecord(next, scope);
+      await save(tx, scope, next, false);
+      return { status: 'recorded', phase: 'transferring', authoritative: false };
+    }
     if (kind === 'confirm') {
       const last = record.transfers.at(-1);
-      if (state.phase === 'active' && last && exact(input, confirmFields) &&
+      if (state.phase === 'active' && last &&
+          inspectShadowDecisionChainForRequest({ request, record }) && exact(input, confirmFields) &&
           digest(last.confirmation) === digest(input)) {
         return { status: 'already-recorded', phase: 'active' };
       }
-      if (state.phase !== 'transferring' || !exact(input, confirmFields) ||
+      if (state.phase !== 'transferring' || !state.requesterAck ||
+          !inspectShadowDecisionChainForRequest({ request, record }) ||
+          !exact(input, confirmFields) ||
           !sameScope(input.scope, scope) || input.deviceId !== state.intent.toDeviceId ||
           input.transferDigest !== digest(state.intent) || input.issuedAtMs > at ||
+          input.requesterAckDigest !== digest(state.requesterAck) ||
           at >= state.intent.expiresAtMs || !verified('confirm', input, state.intent.toDeviceKey)) {
         return { status: 'invalid' };
       }
       const next = { ...record, transfers: [...record.transfers,
-        { intent: state.intent, confirmation: input }], pending: null };
+        { intent: state.intent, requesterAck: state.requesterAck, confirmation: input }], pending: null };
       inspectRecord(next, scope);
       await save(tx, scope, next, false);
       return { status: 'recorded', phase: 'active', authoritative: false };
@@ -224,6 +254,7 @@ function inspectShadowDecisionChainForRequest({ request, record }) {
   if (request?.version !== 2 || request.decisionFloor !== 'decision-epoch-v2' ||
       !hex(request.requestId) || !hex(request.requestDigest) ||
       !hex(request.senderProfileId) || !hex(request.recipientProfileId) ||
+      friendsProfileIdForRoot(request.senderRoot) !== request.senderProfileId ||
       !hex(request.recipientDeviceId) || typeof request.recipientDeviceKey !== 'string') return null;
   const scope = { localProfileId: request.recipientProfileId, peerProfileId: request.senderProfileId,
     requestId: request.requestId, requestDigest: request.requestDigest };
@@ -234,16 +265,21 @@ function inspectShadowDecisionChainForRequest({ request, record }) {
         record.genesis.issuedAtMs < request.issuedAtMs ||
         record.genesis.expiresAtMs > request.expiresAtMs) return null;
     const state = inspectRecord(record, scope);
+    if (record.transfers.some(entry => !verifyPreacceptDecisionAckSignature({ request,
+      intent: entry.intent, proof: entry.requesterAck })) ||
+        (state.requesterAck && !verifyPreacceptDecisionAckSignature({ request,
+          intent: state.intent, proof: state.requesterAck }))) return null;
     return Object.freeze({ phase: state.phase, epoch: state.epoch,
       holderDeviceId: state.holder.deviceId, head: state.head, authoritative: false });
   } catch { return null; }
 }
-async function verifyShadowDecisionAccept({ storage, scope, input, resolutionDigest, now = Date.now }) {
+async function verifyShadowDecisionAccept({ storage, scope, request, input, resolutionDigest, now = Date.now }) {
   if (typeof storage?.transaction !== 'function' || !validScope(scope) || !hex(resolutionDigest) ||
       !exact(input, acceptFields) || !sameScope(input.scope, scope) || !tick(now())) return null;
   const current = await storage.transaction(tx => load(tx, scope));
   if (!current || current.state.phase !== 'active') return null;
   const { record, state } = current;
+  if (record.transfers.length && !inspectShadowDecisionChainForRequest({ request, record })) return null;
   const at = now();
   if (!tick(at) || at >= record.genesis.expiresAtMs || input.epoch !== state.epoch ||
       input.deviceId !== state.holder.deviceId || input.decisionHead !== state.head ||
@@ -258,5 +294,6 @@ module.exports = { prepareShadowDecisionFrame: frame, readShadowDecisionEpoch,
   verifyShadowDecisionAccept, inspectShadowDecisionChainForRequest,
   recordShadowDecisionGenesis: input => transition({ ...input, kind: 'genesis' }),
   stageShadowDecisionTransfer: input => transition({ ...input, kind: 'transfer' }),
+  applyShadowRequesterDecisionAck: input => transition({ ...input, kind: 'ack' }),
   confirmShadowDecisionTransfer: input => transition({ ...input, kind: 'confirm' }),
   closeShadowDecisionEpoch: input => transition({ ...input, kind: 'close' }) };

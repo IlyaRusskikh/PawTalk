@@ -2,7 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
-const { verifyFriendsRootSignature } = require('./friends-root-public.cjs');
+const { friendsProfileIdForRoot, verifyFriendsRootSignature } = require('./friends-root-public.cjs');
 const { commitRequesterChoice } = require('./friends-preaccept-requester-choice.cjs');
 
 const names = ['version', 'kind', 'requestId', 'requestDigest', 'intentDigest',
@@ -18,6 +18,7 @@ function canonical64(value) {
 }
 function shape(request, intent, proof) {
   return request?.version === 2 && request.decisionFloor === 'decision-epoch-v2' &&
+    friendsProfileIdForRoot(request.senderRoot) === request.senderProfileId &&
     exact(proof, names) && proof.version === 1 && proof.kind === 'handoff-ack' &&
     [proof.requestId, proof.requestDigest, proof.intentDigest, proof.fromDeviceId,
       proof.toDeviceId, proof.predecessor].every(hex) &&
@@ -67,6 +68,11 @@ function preparePreacceptDecisionAck({ request, intent, issuedAtMs }) {
   const { signature, ...unsigned } = proof;
   return { proof: Object.freeze(unsigned), frame: frame(proof) };
 }
+function verifyPreacceptDecisionAckSignature({ request, intent, proof }) {
+  const signature = canonical64(proof?.signature);
+  return Boolean(shape(request, intent, proof) && signature &&
+    verifyFriendsRootSignature(request.senderRoot, frame(proof), signature));
+}
 async function verifyPreacceptDecisionAck({ request, intent, proof, nowMs, verifyIntent }) {
   // The caller supplies a verified v2 request. verifyIntent must check the
   // signed transfer and a current independent decision-head checkpoint.
@@ -74,7 +80,7 @@ async function verifyPreacceptDecisionAck({ request, intent, proof, nowMs, verif
       !Number.isSafeInteger(nowMs) || proof.issuedAtMs > nowMs ||
       nowMs >= intent.expiresAtMs || nowMs >= request.expiresAtMs ||
       typeof verifyIntent !== 'function') return { status: 'malformed' };
-  if (!verifyFriendsRootSignature(request.senderRoot, frame(proof), canonical64(proof.signature))) {
+  if (!verifyPreacceptDecisionAckSignature({ request, intent, proof })) {
     return { status: 'invalid-signature' };
   }
   const authority = await verifyIntent({ request, intent, proof });
@@ -113,4 +119,4 @@ async function commitPreacceptDecisionAck({ storage, request, intent, proof, now
   });
 }
 module.exports = { preparePreacceptDecisionAck, verifyPreacceptDecisionAck,
-  commitPreacceptDecisionAck, matchesAuthority };
+  verifyPreacceptDecisionAckSignature, commitPreacceptDecisionAck, matchesAuthority };

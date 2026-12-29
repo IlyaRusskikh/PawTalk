@@ -20,18 +20,25 @@ function parse(raw) {
   if (typeof raw !== 'string' || Buffer.byteLength(raw) > 1024) throw new Error('Invalid pinned decision checkpoint');
   let value;
   try { value = JSON.parse(raw); } catch { throw new Error('Invalid pinned decision checkpoint'); }
-  if (!value || Object.keys(value).sort().join(',') !== 'epoch,head,pendingDigest,phase,version' ||
-      value.version !== 1 || !Number.isSafeInteger(value.epoch) || value.epoch < 1 ||
+  const legacy = value?.version === 1 && Object.keys(value).sort().join(',') ===
+    'epoch,head,pendingDigest,phase,version';
+  const current = value?.version === 2 && Object.keys(value).sort().join(',') ===
+    'ackDigest,epoch,head,pendingDigest,phase,version';
+  if ((!legacy && !current) || !Number.isSafeInteger(value.epoch) || value.epoch < 1 ||
       !hex(value.head) || !['active', 'transferring', 'closed'].includes(value.phase) ||
       !(value.pendingDigest === null || hex(value.pendingDigest)) ||
+      (current && !(value.ackDigest === null || hex(value.ackDigest))) ||
+      (current && value.phase !== 'transferring' && value.ackDigest !== null) ||
       (value.phase === 'transferring') !== (value.pendingDigest !== null) ||
       JSON.stringify(value) !== raw) throw new Error('Invalid pinned decision checkpoint');
-  return value;
+  return legacy ? { ...value, ackDigest: null } : value;
 }
 function projection(chain, record) {
-  return { version: 1, epoch: chain.epoch, head: chain.head, phase: chain.phase,
-    pendingDigest: record.pending === null ? null : createHash('sha256').update(
-      JSON.stringify(record.pending)).digest('hex') };
+  const intent = record.pending?.intent ?? record.pending;
+  return { version: 2, epoch: chain.epoch, head: chain.head, phase: chain.phase,
+    pendingDigest: intent === null ? null : createHash('sha256').update(JSON.stringify(intent)).digest('hex'),
+    ackDigest: record.pending?.requesterAck ? createHash('sha256').update(
+      JSON.stringify(record.pending.requesterAck)).digest('hex') : null };
 }
 function extendsPinned(previous, next, record) {
   if (!previous) return true;
@@ -41,7 +48,8 @@ function extendsPinned(previous, next, record) {
   if (next.epoch === previous.epoch) {
     if (next.head !== previous.head) return false;
     if (previous.phase === 'transferring') return next.phase === 'transferring' &&
-      next.pendingDigest === previous.pendingDigest;
+      next.pendingDigest === previous.pendingDigest &&
+      (previous.ackDigest === null || next.ackDigest === previous.ackDigest);
     return next.phase === 'active' || next.phase === 'transferring';
   }
   const priorIndex = previous.epoch - 1;
@@ -51,6 +59,9 @@ function extendsPinned(previous, next, record) {
   if (previous.phase === 'transferring' &&
       createHash('sha256').update(JSON.stringify(record.transfers[priorIndex]?.intent)).digest('hex') !==
       previous.pendingDigest) return false;
+  if (previous.phase === 'transferring' && previous.ackDigest !== null &&
+      createHash('sha256').update(JSON.stringify(record.transfers[priorIndex]?.requesterAck)).digest('hex') !==
+      previous.ackDigest) return false;
   return true;
 }
 class FriendsPreacceptDecisionCheckpoint {
