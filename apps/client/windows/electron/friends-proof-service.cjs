@@ -1,6 +1,7 @@
 'use strict';
 
-const { verifyPrivateFriendRequest, verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
+const { verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
+const { verifyVersionedRequest } = require('./friends-request-versioned.cjs');
 const { verifyPrivateContactCard } = require('./friends-contact-card.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const friendship = import('../../../../shared/dm-friendship.mjs');
@@ -15,6 +16,7 @@ const friendship = import('../../../../shared/dm-friendship.mjs');
 async function planPrivateFriendProof({
   store, localProfileId, localRoot, peerProfileId, peerCard, maxCardLifetimeMs, actorProfileId,
   nowMs, policy, maximumRequests, admission, authorizePending, type, proof, historicalIdentityCard = false,
+  verifyRecipientDevice,
 }) {
   if (localProfileId === peerProfileId
     || (actorProfileId !== localProfileId && actorProfileId !== peerProfileId)) {
@@ -66,10 +68,10 @@ async function planPrivateFriendProof({
       return { status: 'admission-mismatch' };
     }
 
-    const result = await verifyPrivateFriendRequest({
+    const result = await verifyVersionedRequest({
       proof, expectedSenderProfileId: actorProfileId,
       expectedRecipientProfileId: recipientProfileId,
-      pinnedSenderRoot: actorRoot, nowMs,
+      pinnedSenderRoot: actorRoot, nowMs, verifyRecipientDevice,
     });
     if (result.status !== 'verified') return { status: result.status };
     if (result.request.issuedAtMs < admission.issuedNotBeforeMs) return { status: 'admission-mismatch' };

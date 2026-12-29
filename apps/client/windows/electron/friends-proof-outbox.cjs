@@ -10,6 +10,7 @@ const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { planPrivateFriendProof } = require('./friends-proof-service.cjs');
 const { saveFriendsRelationshipAcceptanceFromTransaction } = require('./friends-relationship-proof.cjs');
 const { verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
+const { snapshotVersionedRequestProof } = require('./friends-request-versioned.cjs');
 const { readPendingWithdrawalFromTransaction } = require('./friends-request-withdraw-pending.cjs');
 
 const namespace = 'friends-proof-outbox';
@@ -31,6 +32,11 @@ function outboxKey({ localProfileId, peerProfileId, type, requestId }) {
 }
 
 function exactProof(type, input) {
+  if (type === 'request') {
+    const proof = snapshotVersionedRequestProof(input);
+    if (!proof) throw new Error('Invalid Friends outbox proof');
+    return proof;
+  }
   const fields = Object.hasOwn(proofFields, type) ? proofFields[type] : null;
   if (!fields || !input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid Friends outbox proof');
   const proof = {};

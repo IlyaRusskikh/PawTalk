@@ -2,14 +2,12 @@
 
 const { contactCardLifetimeMs } = require('./friends-contact-exchange.cjs');
 const { verifyPrivateContactCard } = require('./friends-contact-card.cjs');
-const { verifyPrivateFriendRequest } = require('./friends-request-proof.cjs');
+const { snapshotVersionedRequestProof, verifyVersionedRequest } = require('./friends-request-versioned.cjs');
 const { verifyFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
 const { buildVerifiedOrdinaryPreKeyBundle } = require('./friends-signal-prekey-bundle.cjs');
 const { createDMSignalBinding } = require('./dm-signal-binding.cjs');
 
 const maxFirstContactBytes = 2048;
-const requestFields = ['requestId', 'senderProfileId', 'senderRoot', 'recipientProfileId',
-  'issuedAtMs', 'expiresAtMs', 'signature'];
 const identityCardFields = ['version', 'profileId', 'profileRoot', 'issuedAtMs', 'expiresAtMs', 'purpose', 'routes', 'signature'];
 const hexId = /^[0-9a-f]{64}$/;
 
@@ -47,17 +45,20 @@ function createFirstContactSignalSealer({ api, local, device, route, preKeyProof
   // Main calls this only while its current route and roster lease is held.
   // Use the same writer for the session advance, ciphertext and request state.
   async function sealPacket({ tx, localProfileId, peerProfileId, envelopeId, proof, expiresAtMs, crossing = false }) {
-    const request = exactSnapshot(proof, requestFields);
+    const request = snapshotVersionedRequestProof(proof);
     if (!request || localProfileId !== sender.profileId || peerProfileId !== preKey.profileId ||
         request.requestId !== envelopeId || !Number.isSafeInteger(expiresAtMs) ||
         expiresAtMs <= nowMs || expiresAtMs > request.expiresAtMs) throw new Error('Invalid first-contact packet context');
-    const verified = await verifyPrivateFriendRequest({
+    const verified = await verifyVersionedRequest({
       proof: request, expectedSenderProfileId: sender.profileId, expectedRecipientProfileId: preKey.profileId,
       pinnedSenderRoot: card.profileRoot, nowMs,
+      verifyRecipientDevice: () => ({ authoritative: true, deviceId: device.deviceId,
+        deviceKey: device.deviceKey }),
     });
     if (verified.status !== 'verified') throw new Error('Invalid first-contact request proof');
 
-    const plaintext = Buffer.from(JSON.stringify({ version: 1, kind: 'friend-request', proof: request, senderCard: card }));
+    const plaintext = Buffer.from(JSON.stringify({ version: request.version === 2 ? 2 : 1,
+      kind: 'friend-request', proof: request, senderCard: card }));
     try {
       if (plaintext.length > maxFirstContactBytes) throw new Error('First-contact packet exceeds size limit');
       const signal = bind(tx);

@@ -275,6 +275,8 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
             return ciphertext;
           }, input: {
             ...scope, localRoot: intent.proof.senderRoot, peerCard: intent.peerCard, proof: intent.proof,
+            verifyRecipientDevice: () => ({ authoritative: true,
+              deviceId: device.deviceId, deviceKey: device.deviceKey }),
             maxCardLifetimeMs: contactCardLifetimeMs, policy, maximumRequests, authorizePending: temporary ? undefined : verifyPending,
             admission: { proofKind: 'targeted-friend-code', senderProfileId: sender.profileId,
               recipientProfileId: peerProfileId, issuedNotBeforeMs: intent.issuedNotBeforeMs,
