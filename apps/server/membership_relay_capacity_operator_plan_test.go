@@ -64,3 +64,47 @@ func TestRelayCapacityOperatorPlanRejectsIncompleteOrUnboundedChoices(t *testing
 		t.Fatal("accepted missing bound")
 	}
 }
+
+func TestRelayCapacityPreviewRequiresExplicitSignedPlanLeaf(t *testing.T) {
+	plan, limits := testRelayCapacityOperatorPlan()
+	if got := relayCapacityOperatorPlanDomain(plan); got != "pawtalk/relay-capacity/operator-plan/v1" {
+		t.Fatalf("legacy plan domain changed: %s", got)
+	}
+	if relayCapacityPlanNumber(plan, "directConsent", "filePreviewCapability") != 0 {
+		t.Fatal("legacy gallery plan unexpectedly enables preview")
+	}
+	consent := plan["directConsent"].(map[string]any)
+	consent["filePreviewCapability"] = "0"
+	if relayCapacityFields(consent, relayCapacityOperatorSections["directConsent"]) {
+		t.Fatal("new preview plan fits the old exact Server field set")
+	}
+	if got := relayCapacityOperatorPlanDomain(plan); got != "pawtalk/relay-capacity/operator-plan/v2" {
+		t.Fatalf("explicit preview plan domain not selected: %s", got)
+	}
+	if err := validateRelayCapacityOperatorPlan(plan, limits); err != nil {
+		t.Fatalf("explicit preview plan rejected: %v", err)
+	}
+	if relayCapacityPlanNumber(plan, "directConsent", "filePreviewCapability") != 0 {
+		t.Fatal("explicit preview opt-out enabled preview")
+	}
+	consent["filePreviewCapability"] = "1"
+	if err := validateRelayCapacityOperatorPlan(plan, limits); err != nil {
+		t.Fatalf("explicit preview opt-in rejected: %v", err)
+	}
+	for _, invalid := range []string{"2", "01", "false"} {
+		consent["filePreviewCapability"] = invalid
+		if err := validateRelayCapacityOperatorPlan(plan, limits); err == nil {
+			t.Fatalf("accepted noncanonical preview flag %q", invalid)
+		}
+	}
+	consent["filePreviewCapability"] = "1"
+	consent["fileGalleryCapability"] = "0"
+	if err := validateRelayCapacityOperatorPlan(plan, limits); err == nil {
+		t.Fatal("accepted preview without gallery")
+	}
+	consent["fileGalleryCapability"] = "1"
+	consent["unknownPreviewFlag"] = "1"
+	if err := validateRelayCapacityOperatorPlan(plan, limits); err == nil {
+		t.Fatal("accepted unknown preview plan leaf")
+	}
+}

@@ -24,6 +24,14 @@ var windowsRelayCapacityPlanSections = map[string][]string{
 	"grantInactivity":   {"idleMs", "drainMs", "trackGrantActivity"},
 }
 
+func windowsRelayCapacityOperatorPlanDomain(plan map[string]any) string {
+	consent, _ := plan["directConsent"].(map[string]any)
+	if _, present := consent["filePreviewCapability"]; present {
+		return "pawtalk/relay-capacity/operator-plan/v2"
+	}
+	return "pawtalk/relay-capacity/operator-plan/v1"
+}
+
 func windowsRelayCapacityValidateOperatorPlan(plan map[string]any, limits map[string]uint64) error {
 	if len(plan) != len(windowsRelayCapacityPlanSections)+1 ||
 		!windowsRelayCapacityRecordHex(windowsRelayCapacityRecordString(plan, "brokerBudgetDigest"), false) {
@@ -32,6 +40,9 @@ func windowsRelayCapacityValidateOperatorPlan(plan map[string]any, limits map[st
 	numbers := make(map[string]map[string]uint64, len(windowsRelayCapacityPlanSections))
 	for section, fields := range windowsRelayCapacityPlanSections {
 		values, ok := plan[section].(map[string]any)
+		if section == "directConsent" && windowsRelayCapacityOperatorPlanDomain(plan) == "pawtalk/relay-capacity/operator-plan/v2" {
+			fields = append(append([]string{}, fields...), "filePreviewCapability")
+		}
 		if !ok || !windowsRelayCapacityExactFields(values, fields) {
 			return errWindowsRelayCapacityPolicyRecord
 		}
@@ -47,7 +58,7 @@ func windowsRelayCapacityValidateOperatorPlan(plan map[string]any, limits map[st
 			flag := section == "friendRequest" && name == "resolutions" ||
 				section == "checkpoint" && name == "retainUntilRelease" ||
 				section == "grantInactivity" && name == "trackGrantActivity" ||
-				section == "directConsent" && (name == "readReceiptCapability" || name == "standbyCapability" || name == "fileGalleryCapability")
+				section == "directConsent" && (name == "readReceiptCapability" || name == "standbyCapability" || name == "fileGalleryCapability" || name == "filePreviewCapability")
 			if flag && value != "0" && value != "1" {
 				return errWindowsRelayCapacityPolicyRecord
 			}
@@ -63,6 +74,7 @@ func windowsRelayCapacityValidateOperatorPlan(plan map[string]any, limits map[st
 	}
 	get := func(section, field string) uint64 { return numbers[section][field] }
 	if get("admission", "reservedMembers") > limits["maxProfiles"] ||
+		get("directConsent", "filePreviewCapability") > get("directConsent", "fileGalleryCapability") ||
 		get("admission", "activePerProfile") > get("admission", "reservedMembers") ||
 		get("admission", "activePerIssuer") > get("admission", "reservedMembers") ||
 		get("admission", "storedRecords") < get("admission", "reservedMembers") ||

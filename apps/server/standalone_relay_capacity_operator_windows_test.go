@@ -40,6 +40,20 @@ func TestWindowsCapacityOperatorPolicyUsesExactHostPlan(t *testing.T) {
 		policy.attachments.limits.MaxSenderReservedBytes != 10000 {
 		t.Fatalf("Windows exact Host plan did not produce the qualified policy: %v", err)
 	}
+	if policy.directConsent.filePreviewCapability {
+		t.Fatal("existing signed gallery plan silently enabled preview")
+	}
+	plan["directConsent"].(map[string]any)["filePreviewCapability"] = "0"
+	disabled, err := relayCapacityOperatorPolicy(scope, launch, cap)
+	if err != nil || disabled.directConsent.filePreviewCapability {
+		t.Fatalf("explicit preview opt-out changed owner: %v", err)
+	}
+	plan["directConsent"].(map[string]any)["filePreviewCapability"] = "1"
+	preview, err := relayCapacityOperatorPolicy(scope, launch, cap)
+	if err != nil || !preview.directConsent.filePreviewCapability {
+		t.Fatalf("explicit signed preview plan failed: %v", err)
+	}
+	delete(plan["directConsent"].(map[string]any), "filePreviewCapability")
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	fixture.gate.invitePolicy = policy.invitePolicy
 	fixture.gate.operatorAccess = policy.operatorAccess

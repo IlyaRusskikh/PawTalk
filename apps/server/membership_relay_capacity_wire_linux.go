@@ -246,7 +246,7 @@ func (client *relayCapacityNeutralClient) getOperatorPlan(ctx context.Context,
 	}
 	raw, err := json.Marshal(plan)
 	if err != nil || relayCapacityString(response, "operatorPlanDigest") !=
-		relayCapacityDigest("pawtalk/relay-capacity/operator-plan/v1", raw) {
+		relayCapacityDigest(relayCapacityOperatorPlanDomain(plan), raw) {
 		return nil, errRelayCapacityNeutral
 	}
 	return plan, nil

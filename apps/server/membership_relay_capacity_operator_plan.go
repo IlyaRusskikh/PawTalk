@@ -25,6 +25,16 @@ var relayCapacityOperatorSections = map[string][]string{
 	"grantInactivity":   {"idleMs", "drainMs", "trackGrantActivity"},
 }
 
+// An explicit preview leaf selects the next exact operator-plan shape inside
+// the authenticated Host P v2 record. Existing plans retain their old meaning.
+func relayCapacityOperatorPlanDomain(plan map[string]any) string {
+	consent, _ := plan["directConsent"].(map[string]any)
+	if _, present := consent["filePreviewCapability"]; present {
+		return "pawtalk/relay-capacity/operator-plan/v2"
+	}
+	return "pawtalk/relay-capacity/operator-plan/v1"
+}
+
 func relayCapacityPlanNumber(plan map[string]any, section, field string) uint64 {
 	node, _ := plan[section].(map[string]any)
 	value, _ := strconv.ParseUint(relayCapacityString(node, field), 10, 64)
@@ -48,6 +58,9 @@ func validateRelayCapacityOperatorPlan(plan, limits map[string]any) error {
 	}
 	for section, fields := range relayCapacityOperatorSections {
 		node, ok := plan[section].(map[string]any)
+		if section == "directConsent" && relayCapacityOperatorPlanDomain(plan) == "pawtalk/relay-capacity/operator-plan/v2" {
+			fields = append(append([]string{}, fields...), "filePreviewCapability")
+		}
 		if !ok || !relayCapacityFields(node, fields) {
 			return errRelayCapacityRecord
 		}
@@ -61,7 +74,7 @@ func validateRelayCapacityOperatorPlan(plan, limits map[string]any) error {
 			case section == "friendRequest" && field == "resolutions" ||
 				section == "checkpoint" && field == "retainUntilRelease" ||
 				section == "grantInactivity" && field == "trackGrantActivity" ||
-				section == "directConsent" && (field == "readReceiptCapability" || field == "standbyCapability" || field == "fileGalleryCapability"):
+				section == "directConsent" && (field == "readReceiptCapability" || field == "standbyCapability" || field == "fileGalleryCapability" || field == "filePreviewCapability"):
 				if value != "0" && value != "1" {
 					return errRelayCapacityRecord
 				}
@@ -89,6 +102,7 @@ func validateRelayCapacityOperatorPlan(plan, limits map[string]any) error {
 		return errRelayCapacityRecord
 	}
 	if n("admission", "reservedMembers") > l("maxProfiles") ||
+		n("directConsent", "filePreviewCapability") > n("directConsent", "fileGalleryCapability") ||
 		n("sessions", "maxPending") > l("maxConnections") ||
 		n("attachments", "maxFileBytes") > l("maxAttachmentBytes") ||
 		n("attachments", "maxSenderReservedBytes") > l("maxAttachmentBytes") ||

@@ -150,6 +150,84 @@ func TestWindowsRelayCapacityV2RecordCrossLanguageVector(t *testing.T) {
 	}
 }
 
+func TestWindowsRelayCapacityExplicitPreviewPlanKeepsLegacyPolicyClosed(t *testing.T) {
+	var key [32]byte
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	legacy, legacyHead, legacyWitness := testWindowsRelayCapacityV2Records(t, key, false)
+	oldRaw, _ := json.Marshal(legacy)
+	var oldPolicy map[string]any
+	if json.Unmarshal(oldRaw, &oldPolicy) != nil {
+		t.Fatal("legacy policy copy failed")
+	}
+	oldHeadDigest, err := windowsRelayCapacityVerifyHead(legacyHead, oldPolicy, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldWitnessDigest, err := windowsRelayCapacityVerifyWitness(legacyWitness, legacyHead, oldPolicy, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := legacy["operatorPlan"].(map[string]any)
+	limits := legacy["limits"].(map[string]any)
+	validated, err := windowsRelayCapacityVerifyLimits(limits)
+	if err != nil || windowsRelayCapacityOperatorPlanDomain(plan) != "pawtalk/relay-capacity/operator-plan/v1" {
+		t.Fatalf("legacy plan changed: %v", err)
+	}
+	consent := plan["directConsent"].(map[string]any)
+	consent["filePreviewCapability"] = "0"
+	if windowsRelayCapacityExactFields(consent, windowsRelayCapacityPlanSections["directConsent"]) {
+		t.Fatal("new preview plan fits the old exact Manager field set")
+	}
+	if windowsRelayCapacityOperatorPlanDomain(plan) != "pawtalk/relay-capacity/operator-plan/v2" ||
+		windowsRelayCapacityValidateOperatorPlan(plan, validated) != nil {
+		t.Fatal("explicit preview opt-out plan rejected")
+	}
+	consent["filePreviewCapability"] = "1"
+	if windowsRelayCapacityValidateOperatorPlan(plan, validated) != nil {
+		t.Fatal("explicit preview opt-in plan rejected")
+	}
+	if windowsRelayCapacityVerifyPolicy(legacy, key) == nil {
+		t.Fatal("new preview leaf borrowed an old signed policy")
+	}
+	identity := windowsRelayCapacityIdentityRecord{HostAuthorityID: legacy["hostAuthorityID"].(string),
+		AuthorityEpoch: legacy["authorityEpoch"].(string)}
+	updated, err := windowsRelayCapacityMakePolicy(identity, legacy["relayID"].(string),
+		legacy["relayGeneration"].(string), legacy["authorityAnchor"].(string),
+		"2", oldHeadDigest, strings.Repeat("7", 64), limits, plan, key)
+	if err != nil || windowsRelayCapacityVerifyPolicy(updated, key) != nil ||
+		updated["schemaVersion"] != "2" || updated["operatorPlanDigest"] == legacy["operatorPlanDigest"] {
+		t.Fatalf("explicit preview Host policy was not newly authenticated: %v", err)
+	}
+	if got := updated["operatorPlanDigest"]; got != "1d20b012c8f0822716b5c27a81dd8043327371b1304b53813155fc44c8a886bb" {
+		t.Fatalf("preview plan digest differs from Linux Manager: %v", got)
+	}
+	delete(consent, "filePreviewCapability")
+	if windowsRelayCapacityVerifyPolicy(updated, key) == nil {
+		t.Fatal("missing preview leaf retained new signed policy")
+	}
+	consent["filePreviewCapability"] = "1"
+	newHead, err := windowsRelayCapacityMakeHead(updated, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newWitness, err := windowsRelayCapacityMakeWitness(updated, newHead, oldWitnessDigest, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := windowsRelayCapacityVerifyWitness(newWitness, legacyHead, oldPolicy, key); err == nil {
+		t.Fatal("restored old head accepted under preview witness")
+	}
+	if _, err := windowsRelayCapacityVerifyWitness(legacyWitness, newHead, updated, key); err == nil {
+		t.Fatal("restored old witness accepted under preview policy")
+	}
+	consent["fileGalleryCapability"] = "0"
+	if windowsRelayCapacityVerifyPolicy(updated, key) == nil {
+		t.Fatal("preview without gallery survived plan mutation")
+	}
+}
+
 func TestWindowsRelayCapacityV1RecordCrossLanguageVector(t *testing.T) {
 	var key [32]byte
 	for i := range key {

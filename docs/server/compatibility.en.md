@@ -26,6 +26,8 @@ the new Server. This source combination does not change the published catalog.
 
 ## Development feature capabilities
 
+Unpublished DM Relay source accepts both the original exact Host operator plan and an explicit preview plan. Existing signed plans keep file preview disabled. A preview plan adds `directConsent.filePreviewCapability`, requires gallery capability, and must be committed as a new Host policy after draining Relay. An older Server or Manager rejects this new plan and keeps Relay unavailable; Community has a separate startup path. This is a source compatibility rule, not a published feature or installed acceptance result. See [Host capacity recovery](../../architecture/ear23-host-capacity.en.md).
+
 After the device authenticates on the pinned TLS connection, a Relay backed by a verified embedded JetStream stream can return `PawTalk-Relay-Storage: volatile` or `persistent`. Windows Client can display that class for a successful submission on the same connection. Missing, duplicate and unrecognized values leave the existing generic Relay acceptance. The header describes the queue's storage configuration. Delivery still requires an authenticated recipient-device receipt.
 
 The supervised Friends/DM Relay mailbox advertises `PawTalk-Attachments: 1` on authenticated session establishment only when its generation store is enabled for transfers. Clients require that capability for attachment operations. Text-only DM continues to use its existing wire format. This development capability is scoped to the Relay mailbox. See [the Friends and DM Relay contract](../../architecture/friends-dm-implementation.en.md).

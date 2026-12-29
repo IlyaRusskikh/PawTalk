@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock
 
 from pawtalk_manager.relay_capacity_operator_plan import (broker_budget_digest,
-    operator_plan_digest, validate_operator_plan)
+    operator_plan_digest, validate_operator_plan, SECTIONS)
 from pawtalk_manager.relay_capacity_records import (CapacityRecordError, ZERO_DIGEST,
     canonical_bytes, make_head, make_policy, make_witness, verify_head, verify_policy,
     verify_witness)
@@ -62,6 +62,59 @@ def plan(budgets=BUDGETS):
 
 
 class OperatorPlanTest(unittest.TestCase):
+    def test_explicit_preview_plan_requires_new_signed_digest(self):
+        legacy = plan()
+        self.assertEqual(legacy['directConsent']['fileGalleryCapability'], '1')
+        old_digest = operator_plan_digest(legacy, LIMITS)
+        selected = copy.deepcopy(legacy)
+        selected['directConsent']['filePreviewCapability'] = '0'
+        self.assertNotEqual(selected['directConsent'].keys(), SECTIONS['directConsent'])
+        self.assertNotEqual(operator_plan_digest(selected, LIMITS), old_digest)
+        selected['directConsent']['filePreviewCapability'] = '1'
+        self.assertNotEqual(operator_plan_digest(selected, LIMITS), old_digest)
+        self.assertEqual(operator_plan_digest(selected, LIMITS),
+                         '1d20b012c8f0822716b5c27a81dd8043327371b1304b53813155fc44c8a886bb')
+        policy = make_policy(CONTEXT, LIMITS, '1', ZERO_DIGEST, '6' * 64,
+                             KEY, operator_plan=selected)
+        self.assertEqual(policy['schemaVersion'], '2')
+        verify_policy(policy, KEY)
+        changed = copy.deepcopy(policy)
+        changed['operatorPlan']['directConsent']['filePreviewCapability'] = '0'
+        with self.assertRaises(CapacityRecordError):
+            verify_policy(changed, KEY)
+        changed = copy.deepcopy(policy)
+        del changed['operatorPlan']['directConsent']['filePreviewCapability']
+        with self.assertRaises(CapacityRecordError):
+            verify_policy(changed, KEY)
+        selected['directConsent']['fileGalleryCapability'] = '0'
+        with self.assertRaises(CapacityRecordError):
+            validate_operator_plan(selected, LIMITS)
+        selected['directConsent']['fileGalleryCapability'] = '1'
+        selected['directConsent']['filePreviewCapability'] = '2'
+        with self.assertRaises(CapacityRecordError):
+            validate_operator_plan(selected, LIMITS)
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux Host journal only')
+    def test_preview_plan_transition_does_not_trust_restored_old_witness(self):
+        with TemporaryDirectory() as root:
+            control, witness = Path(root) / 'control', Path(root) / 'witness'
+            control.mkdir(mode=0o700)
+            witness.mkdir(mode=0o700)
+            store = CapacityStore.initialize(control, witness)
+            first = store.commit_after_drain(CONTEXT, LIMITS, 0, '6' * 64,
+                lambda: True, operator_plan=plan())
+            old_witness = store.paths['witness'].read_bytes()
+            selected = plan()
+            selected['directConsent']['filePreviewCapability'] = '1'
+            second = store.commit_after_drain(CONTEXT, LIMITS, 1, '7' * 64,
+                lambda: True, operator_plan=selected)
+            self.assertEqual(first['policy']['schemaVersion'], '2')
+            self.assertEqual(second['policy']['schemaVersion'], '2')
+            self.assertNotEqual(first['policy']['operatorPlanDigest'],
+                                second['policy']['operatorPlanDigest'])
+            store.paths['witness'].write_bytes(old_witness)
+            with self.assertRaises(CapacityQuarantined):
+                store.read()
     @unittest.skipUnless(os.name == 'posix', 'Linux Host journal only')
     def test_v2_journal_rollback_and_protocol_floor(self):
         with TemporaryDirectory() as root:

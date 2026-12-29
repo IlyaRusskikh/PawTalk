@@ -53,6 +53,20 @@ func TestLinuxCapacityOperatorPolicyUsesExactPlan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("valid plan rejected: %v", err)
 	}
+	if policy.directConsent.filePreviewCapability {
+		t.Fatal("existing signed gallery plan silently enabled preview")
+	}
+	_, previewLaunch := testLinuxCapacityOperatorLaunch(t)
+	previewLaunch.plan["directConsent"].(map[string]any)["filePreviewCapability"] = "0"
+	disabled, err := relayCapacityOperatorPolicy(scope, previewLaunch, cap)
+	if err != nil || disabled.directConsent.filePreviewCapability {
+		t.Fatalf("explicit preview opt-out changed owner: %v", err)
+	}
+	previewLaunch.plan["directConsent"].(map[string]any)["filePreviewCapability"] = "1"
+	preview, err := relayCapacityOperatorPolicy(scope, previewLaunch, cap)
+	if err != nil || !preview.directConsent.filePreviewCapability {
+		t.Fatalf("explicit signed preview plan failed: %v", err)
+	}
 	if policy.queue.MaxReservedBytes != 10000-2048 || policy.queue.MaxReservations != 10 ||
 		policy.operatorAccess.Capacity.TotalProfiles != 50 || policy.checkpoint.maxBrokerBytes != 2000000 ||
 		policy.invitePolicy == nil || !policy.invitePolicy.valid(relayStartupMaxAuthorityRows) ||

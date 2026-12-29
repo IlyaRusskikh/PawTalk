@@ -282,7 +282,8 @@ func TestRelayCapacityNeutralGetCapacityProofBinding(t *testing.T) {
 }
 
 func TestRelayCapacityNeutralOperatorPlanRejectsTampering(t *testing.T) {
-	for _, mode := range []string{"valid", "plan digest", "budget", "policy digest", "extra field"} {
+	for _, mode := range []string{"valid", "preview valid", "preview old digest", "preview without gallery",
+		"plan digest", "budget", "policy digest", "extra field"} {
 		t.Run(mode, func(t *testing.T) {
 			record, command, _, _ := testRelayCapacityProofContent(t)
 			record["minimumRelayCapacityProtocol"] = "2"
@@ -297,6 +298,12 @@ func TestRelayCapacityNeutralOperatorPlanRejectsTampering(t *testing.T) {
 			}
 			if mode == "extra field" {
 				plan["unapproved"] = "1"
+			}
+			if strings.HasPrefix(mode, "preview ") {
+				plan["directConsent"].(map[string]any)["filePreviewCapability"] = "1"
+				if mode == "preview without gallery" {
+					plan["directConsent"].(map[string]any)["fileGalleryCapability"] = "0"
+				}
 			}
 			var key [32]byte
 			key[0] = 7
@@ -334,7 +341,10 @@ func TestRelayCapacityNeutralOperatorPlanRejectsTampering(t *testing.T) {
 					return
 				}
 				planRaw, _ := json.Marshal(plan)
-				planDigest := relayCapacityDigest("pawtalk/relay-capacity/operator-plan/v1", planRaw)
+				planDigest := relayCapacityDigest(relayCapacityOperatorPlanDomain(plan), planRaw)
+				if mode == "preview old digest" {
+					planDigest = relayCapacityDigest("pawtalk/relay-capacity/operator-plan/v1", planRaw)
+				}
 				policyDigest := relayCapacityString(proof.record, "policyDigest")
 				if mode == "plan digest" {
 					planDigest = strings.Repeat("c", 64)
@@ -355,10 +365,10 @@ func TestRelayCapacityNeutralOperatorPlanRejectsTampering(t *testing.T) {
 				result <- e
 			}()
 			_, err = client.getOperatorPlan(t.Context(), command, proof, strings.Repeat("e", 64), observation)
-			if mode == "valid" && err != nil {
+			if (mode == "valid" || mode == "preview valid") && err != nil {
 				t.Fatalf("valid plan rejected: %v", err)
 			}
-			if mode != "valid" && err == nil {
+			if mode != "valid" && mode != "preview valid" && err == nil {
 				t.Fatal("tampered plan accepted")
 			}
 			if e := <-result; e != nil {

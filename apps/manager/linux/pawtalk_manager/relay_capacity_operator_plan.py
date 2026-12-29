@@ -1,10 +1,11 @@
-"""Exact v2 operator choices; no production defaults or Relay authorization."""
+"""Exact signed operator choices; no production defaults or Relay authorization."""
 
 from .relay_capacity_records import (CapacityRecordError, canonical_bytes, decimal,
                                      digest, hex_id, validate_limits)
 
 
 PLAN_DOMAIN = 'pawtalk/relay-capacity/operator-plan/v1'
+PREVIEW_PLAN_DOMAIN = 'pawtalk/relay-capacity/operator-plan/v2'
 BROKER_BUDGET_DOMAIN = 'pawtalk/relay-capacity/broker-budget/v1'
 PLAN_FIELDS = {'admission', 'sessions', 'attachments', 'friendRequest', 'signalPreKeys',
                'directConsent', 'rosterPublication', 'enrollment', 'checkpoint',
@@ -49,14 +50,16 @@ def validate_operator_plan(plan, limits):
     result = {'brokerBudgetDigest': hex_id(plan['brokerBudgetDigest'])}
     for section, fields in SECTIONS.items():
         values = plan[section]
+        if section == 'directConsent' and type(values) is dict and 'filePreviewCapability' in values:
+            fields = fields | {'filePreviewCapability'}
         if type(values) is not dict or values.keys() != fields:
-            raise CapacityRecordError('Incomplete v2 operator plan section')
+            raise CapacityRecordError('Incomplete operator plan section')
         result[section] = dict(values)
         for name, value in values.items():
             pair = section, name
             if pair in HEX:
                 hex_id(value)
-            elif pair in FLAGS:
+            elif pair in FLAGS or pair == ('directConsent', 'filePreviewCapability'):
                 if value not in ('0', '1') or type(value) is not str:
                     raise CapacityRecordError('Invalid operator plan flag')
             else:
@@ -70,7 +73,8 @@ def validate_operator_plan(plan, limits):
     attachment, friend = numbers['attachments'], numbers['friendRequest']
     consent, enrollment = numbers['directConsent'], numbers['enrollment']
     pressure, checkpoint = numbers['pressure'], numbers['checkpoint']
-    if (admission['reservedMembers'] > int(limits['maxProfiles']) or
+    if (consent.get('filePreviewCapability', 0) > consent['fileGalleryCapability'] or
+            admission['reservedMembers'] > int(limits['maxProfiles']) or
             admission['activePerProfile'] > admission['reservedMembers'] or
             admission['activePerIssuer'] > admission['reservedMembers'] or
             admission['storedRecords'] < admission['reservedMembers'] or
@@ -119,7 +123,9 @@ def validate_operator_plan(plan, limits):
 
 def operator_plan_digest(plan, limits):
     validate_operator_plan(plan, limits)
-    return digest(PLAN_DOMAIN, canonical_bytes(plan))
+    domain = (PREVIEW_PLAN_DOMAIN if 'filePreviewCapability' in plan['directConsent']
+              else PLAN_DOMAIN)
+    return digest(domain, canonical_bytes(plan))
 
 
 def broker_budget_digest(observed):

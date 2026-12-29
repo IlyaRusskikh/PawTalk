@@ -73,7 +73,8 @@ func relayCapacityOperatorPolicy(scope relaypolicy.FriendCodeScope, launch *rela
 		sibling: &relaySiblingConsentHTTPPolicy{maxCollections: int(n("directConsent", "siblingMaxCollections")),
 			collectionTTL: time.Duration(n("directConsent", "siblingCollectionTTLms")) * time.Millisecond},
 		readReceiptCapability: flag("directConsent", "readReceiptCapability"), standbyCapability: flag("directConsent", "standbyCapability"),
-		fileGalleryCapability: flag("directConsent", "fileGalleryCapability")}
+		fileGalleryCapability: flag("directConsent", "fileGalleryCapability"),
+		filePreviewCapability: flag("directConsent", "filePreviewCapability")}
 	selected := relayLedgerSessionAuthority(relayRequestSubmit | relayRequestReceive | relayDirectSend | relayDirectReceive)
 	policy := standaloneRelayPolicy{embeddedBroker: true,
 		queue: relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: envelope, MaxReservedBytes: queueBytes,

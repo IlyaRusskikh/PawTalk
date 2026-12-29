@@ -146,7 +146,7 @@ func windowsRelayCapacityMakePolicy(identity windowsRelayCapacityIdentityRecord,
 			return nil, errWindowsRelayCapacityPolicyRecord
 		}
 		policy["operatorPlan"] = plan
-		policy["operatorPlanDigest"] = windowsRelayCapacityRecordDigest("pawtalk/relay-capacity/operator-plan/v1", planRaw)
+		policy["operatorPlanDigest"] = windowsRelayCapacityRecordDigest(windowsRelayCapacityOperatorPlanDomain(plan), planRaw)
 	}
 	payload, err := json.Marshal(policy)
 	if err != nil {
@@ -199,7 +199,7 @@ func windowsRelayCapacityVerifyPolicy(record map[string]any, key [32]byte) error
 			return errWindowsRelayCapacityPolicyRecord
 		}
 		planRaw, _ := json.Marshal(plan)
-		want := windowsRelayCapacityRecordDigest("pawtalk/relay-capacity/operator-plan/v1", planRaw)
+		want := windowsRelayCapacityRecordDigest(windowsRelayCapacityOperatorPlanDomain(plan), planRaw)
 		provided := windowsRelayCapacityRecordString(record, "operatorPlanDigest")
 		if !windowsRelayCapacityRecordHex(provided, false) || !hmac.Equal([]byte(provided), []byte(want)) {
 			return errWindowsRelayCapacityPolicyRecord
