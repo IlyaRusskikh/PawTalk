@@ -64,6 +64,7 @@ const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('./dm-roster-reader.cjs');
 const { createFriendsNativeConsentProvider } = require('./friends-native-consent-provider.cjs');
 const { createLifecycleControlPolicy } = require('./friends-lifecycle-control-policy.cjs');
+const { createLocalLifecycleRosterArchive } = require('./friends-lifecycle-own-roster-archive.cjs');
 const { archiveLifecycleRosterChainFromTransaction,
   confirmLifecycleRosterArchiveFromTransaction } = require('./friends-lifecycle-freshness.cjs');
 const { createNativeTemporaryFriendsConsent } = require('./friends-native-temporary-consent.cjs');
@@ -884,6 +885,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
       const requireCurrent = () => request.requireCurrent() && scope.requireCurrent();
       if (profileId !== request.profileId || !requireCurrent()) return null;
       const admissions = new FriendsRelayAdmissions({ storage, profileId });
+      const lifecycleArchive = createLocalLifecycleRosterArchive({ storage, localProfileId: profileId });
       let status = null;
       let cursor = null;
       do {
@@ -892,7 +894,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
         for (const route of page.routes) {
           if (!requireCurrent()) return null;
           const result = await refreshCurrentFriendsOwnRoster({ identity, devices: relayDevice, rosters: rosterReader,
-            admissions, profileId, localDeviceId, route, requireCurrent, signal });
+            admissions, profileId, localDeviceId, route, requireCurrent, signal, lifecycleArchive });
           if (result?.status === 'updated') status = 'updated';
           else if (result?.status === 'unchanged' && !status) status = 'unchanged';
         }
