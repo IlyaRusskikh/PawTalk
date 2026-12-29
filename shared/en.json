@@ -1161,6 +1161,8 @@
   "Строк истории": "History rows",
   "Выбрать диалог для переноса текста": "Choose a conversation for text transfer",
   "Выбрать диалог для переноса миниатюры": "Choose a conversation for thumbnail transfer",
+  "Показать ещё диалоги": "Show more conversations",
+  "Не удалось загрузить следующую страницу диалогов. Повторите попытку.": "Could not load the next page of conversations. Try again.",
   "Показать доступные миниатюры": "Show available thumbnails",
   "Принять одну миниатюру, выбранную на другом устройстве": "Receive one thumbnail selected on your other device",
   "Другое устройство выберет одну миниатюру из этого диалога. Оригинал файла не переносится.": "Your other device will select one thumbnail from this conversation. The original file is not transferred.",

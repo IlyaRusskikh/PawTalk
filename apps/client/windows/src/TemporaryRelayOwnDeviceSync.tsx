@@ -12,6 +12,7 @@ type Renewal = Extract<Renewals, { status: 'ready' }>['routes'][number];
 type Friends = Awaited<ReturnType<NonNullable<Desktop['listFriendsContacts']>>>;
 type Friend = Extract<Friends, { status: 'ready' }>['rows'][number];
 type Action = 'approve' | 'approve-friendship' | 'approve-text-history' | 'approve-thumbnail' | 'revoke';
+const maxTransferPages = 16;
 
 const deviceStatuses = {
   off: 'Подключение не разрешено.',
@@ -71,6 +72,8 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
   const [renewalNotice, setRenewalNotice] = useState<keyof typeof renewalMessages>();
   const [message, setMessage] = useState<{ status: keyof typeof actionMessages; peerDeviceId: string }>();
   const [friends, setFriends] = useState<Friends>();
+  const [transferPages, setTransferPages] = useState(0);
+  const [transferPageError, setTransferPageError] = useState(false);
   const [transferDeviceId, setTransferDeviceId] = useState<string>();
   const [transferCategory, setTransferCategory] = useState<'text-history' | 'thumbnail'>('text-history');
   const [previewFriendId, setPreviewFriendId] = useState<string>();
@@ -144,6 +147,8 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
       setListing(undefined);
       setMessage(undefined);
       setFriends(undefined);
+      setTransferPages(0);
+      setTransferPageError(false);
       setTransferDeviceId(undefined);
       setPreviewFriendId(undefined);
       setPreviewRows(undefined);
@@ -221,7 +226,38 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
       setPreviewCursor(null);
       setPreviewUnavailable(false);
       setFriends(reply);
+      setTransferPages(reply.status === 'ready' ? 1 : 0);
+      setTransferPageError(false);
       setTransferNotice(undefined);
+    });
+  }
+
+  function showMoreTransferFriends(peer: Peer) {
+    if (!listFriends || peer.deviceId !== transferDeviceId || friends?.status !== 'ready' ||
+        !friends.nextCursor) return;
+    const cursor = friends.nextCursor;
+    void perform(async current => {
+      const reply = await listFriends(cursor).catch(() => ({ status: 'unavailable' as const }));
+      if (!current()) return;
+      if (reply.status !== 'ready' || reply.nextCursor === cursor) {
+        setTransferPageError(true);
+        return;
+      }
+      const rotate = transferPages >= maxTransferPages;
+      const seen = new Set(rotate ? [] : friends.rows.map(row => row.peerId));
+      const rows = [...(rotate ? [] : friends.rows), ...reply.rows.filter(row => {
+        if (seen.has(row.peerId)) return false;
+        seen.add(row.peerId);
+        return true;
+      })];
+      setFriends({ status: 'ready', rows, nextCursor: reply.nextCursor });
+      setTransferPages(rotate ? 1 : transferPages + 1);
+      if (rotate) {
+        setPreviewFriendId(undefined);
+        setPreviewRows(undefined);
+        setPreviewCursor(null);
+      }
+      setTransferPageError(false);
     });
   }
 
@@ -397,6 +433,10 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
                   onClick={() => showPreviews(peer, friend, previewCursor)}>{t('Показать более ранние сообщения')}</Button>}
               </div>}
             </li>)}</ul>)}
+          {friends?.status === 'ready' && friends.nextCursor &&
+            <Button type="button" disabled={busy} onClick={() => showMoreTransferFriends(peer)}>
+              {t('Показать ещё диалоги')}</Button>}
+          {transferPageError && <p role="status">{t('Не удалось загрузить следующую страницу диалогов. Повторите попытку.')}</p>}
           {friends && friends.status !== 'ready' && <p role="status">{t('Список диалогов сейчас недоступен.')}</p>}
         </div>}
       </li>;
