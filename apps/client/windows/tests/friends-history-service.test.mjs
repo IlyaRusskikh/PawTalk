@@ -3820,6 +3820,54 @@ test('typing candidate refuses incomplete stock worker scopes and closes with th
   assert.equal(await service.qualifyTypingOrdinaryIdle(), false);
 });
 
+test('typing candidate only qualifies one live complete worker lease and loses proof on profile revoke', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 40);
+  const deviceId = id('9');
+  const getDeviceId = async () => deviceId;
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const messaging = {
+    stage: async ({ store }) => store.transaction(async () => {
+      entered.resolve();
+      await release.promise;
+      return { status: 'unavailable' };
+    }),
+    outbox: { getDeviceId, resolveRoute: async () => null },
+    fileOutbox: { getDeviceId, resolveTargets: async () => null },
+    interactiveOutbox: { getDeviceId, resolveRoute: async () => null, pageLimit: 1,
+      async openOutbox() { return { list: async () => ({ items: [], nextCursor: null }), readPrepared: async () => null,
+        hasPendingFromTransaction: async () => false }; } },
+    acceptedConsent: { sendReadReceipts: true, authorize: async () => null },
+  };
+  const storedTransaction = setup.store.transaction.bind(setup.store);
+  setup.store.transaction = work => storedTransaction(tx => work({ ...tx, getOutgoing: async () => null }));
+  const service = setup.start(messaging, { directory: () => 'media' }, undefined, undefined,
+    undefined, undefined, undefined, undefined, true);
+  await service.conversation({ peerId: contact.id });
+  assert.equal(await service.qualifyTypingOrdinaryIdle(), false, 'startup and quiet interval are not proof');
+  let qualified = false;
+  for (let attempt = 0; attempt < 30 && !qualified; attempt++) {
+    setup.setTime(110_000 + attempt * 2_000);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    qualified = await service.qualifyTypingOrdinaryIdle();
+  }
+  assert.equal(qualified, true);
+  assert.equal(service.typingOrdinaryIdle(), true);
+  const { sendToken } = await service.conversation({ peerId: contact.id });
+  const pending = service.sendConversation({ peerId: contact.id, token: sendToken, text: 'ordinary first' });
+  try {
+    await entered.promise;
+    assert.equal(service.typingOrdinaryIdle(), false, 'ordinary stage begins before its protected commit');
+    assert.equal(await service.qualifyTypingOrdinaryIdle(), false);
+  } finally { release.resolve(); }
+  assert.equal((await pending).status, 'unavailable');
+  await service.invalidate();
+  assert.equal(service.typingOrdinaryIdle(), false);
+  assert.equal(await service.qualifyTypingOrdinaryIdle(), false);
+});
+
 test('local relationship actions close authorization while preserving archived incoming history', async t => {
   const onBadgeChanged = t.mock.fn();
   const setup = conversationFixture(t, onBadgeChanged);

@@ -81,6 +81,25 @@ test('ordinary-priority qualification must finish before any route or control wo
   assert.deepEqual(denied.actions, []);
 });
 
+test('ordinary work beginning during route acquisition prevents setup and pulse exposure', async () => {
+  const f = fixture();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const acquire = f.direct.typingRoutes.acquire;
+  f.direct.typingRoutes.acquire = async (...args) => {
+    entered.resolve();
+    await release.promise;
+    return acquire(...args);
+  };
+  const pending = f.driver.openCurrent({ audience: f.audience,
+    signal: new AbortController().signal, requested: true });
+  await entered.promise;
+  f.busy();
+  release.resolve();
+  assert.equal(await pending, null);
+  assert.deepEqual(f.actions, []);
+});
+
 test('typing driver advances one exact protected phase and does not infer mutuality', async () => {
   const f = fixture();
   const receiveBase = { conversationId: episode, ...route, senderProfileId: peerProfile,
