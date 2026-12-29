@@ -9,6 +9,42 @@ import (
 	"testing"
 )
 
+func TestCommunityDisclosureVirginWorkerRejectsPreviousHeadAndForeignScope(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	store := fixture.runtime.store
+	var databaseSeq int
+	var databaseName, path string
+	if err := store.db.QueryRowContext(t.Context(), `PRAGMA database_list`).Scan(&databaseSeq, &databaseName, &path); err != nil {
+		t.Fatal(err)
+	}
+	scope := relayCommunityAuthorityScope{Project: "pawtalk-012345abcdef", ServerID: fixture.runtime.serverID,
+		CutoverDigest: fixture.runtime.cutoverDigest, RelayID: fixture.scope.RelayID,
+		GenerationID: fixture.scope.GenerationID}
+	request := communityDisclosureVirginRequest{Scope: scope, Nonce: strings.Repeat("a", 64)}
+	encode := func() []byte {
+		raw, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	if receipt, err := verifyCommunityDisclosureVirginSnapshot(t.Context(), path, encode()); err != nil ||
+		receipt.Schema != 1 || receipt.Scope != scope || receipt.Nonce != request.Nonce {
+		t.Fatalf("virgin installed scope refused: %+v %v", receipt, err)
+	}
+	request.Scope.GenerationID = strings.Repeat("d", 64)
+	if _, err := verifyCommunityDisclosureVirginSnapshot(t.Context(), path, encode()); err == nil {
+		t.Fatal("foreign generation accepted")
+	}
+	request.Scope = scope
+	if _, err := store.db.ExecContext(t.Context(), `CREATE TABLE community_disclosure_authority(id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifyCommunityDisclosureVirginSnapshot(t.Context(), path, encode()); err == nil {
+		t.Fatal("previous disclosure head accepted as new genesis")
+	}
+}
+
 func TestCommunityDisclosureVerifyWorkerReadsIndependentSnapshot(t *testing.T) {
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	store := fixture.runtime.store

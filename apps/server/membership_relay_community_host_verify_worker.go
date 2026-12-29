@@ -113,3 +113,71 @@ func runCommunityDisclosureVerifyWorker() error {
 	}
 	return json.NewEncoder(os.Stdout).Encode(receipt)
 }
+
+type communityDisclosureVirginRequest struct {
+	Scope relayCommunityAuthorityScope `json:"scope"`
+	Nonce string                       `json:"nonce"`
+}
+
+type communityDisclosureVirginReceipt struct {
+	Schema int                          `json:"schema"`
+	Nonce  string                       `json:"nonce"`
+	Scope  relayCommunityAuthorityScope `json:"scope"`
+}
+
+// First activation is a separate read-only mode: the Host checks the exact
+// selected installed scope before it durably arms a one-use genesis intent.
+// A pre-existing head is never silently adopted as fresh Host authority.
+func verifyCommunityDisclosureVirginSnapshot(ctx context.Context, path string,
+	raw []byte) (communityDisclosureVirginReceipt, error) {
+	var denied communityDisclosureVirginReceipt
+	if ctx.Err() != nil || len(raw) == 0 || len(raw) > 1024 || path == "" {
+		return denied, errCommunityDisclosureVerifyWorker
+	}
+	object, err := decodeRelayDenyPolicyObject(raw, "scope", "nonce")
+	if err != nil {
+		return denied, errCommunityDisclosureVerifyWorker
+	}
+	if _, err := decodeRelayDenyPolicyObject(object["scope"], "project", "serverId", "cutoverDigest", "relayId", "generationId"); err != nil {
+		return denied, errCommunityDisclosureVerifyWorker
+	}
+	var request communityDisclosureVirginRequest
+	if json.Unmarshal(raw, &request) != nil || !request.Scope.valid() || !validHexID(request.Nonce, 64) {
+		return denied, errCommunityDisclosureVerifyWorker
+	}
+	db, err := openMembershipReadOnly(path)
+	if err != nil {
+		return denied, errCommunityDisclosureVerifyWorker
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return denied, errCommunityDisclosureVerifyWorker
+	}
+	defer tx.Rollback()
+	if verifyCommunityDisclosureScopeSnapshot(ctx, tx, request.Scope) != nil {
+		return denied, errCommunityDisclosureVerifyWorker
+	}
+	var existing int
+	if tx.QueryRowContext(ctx, `SELECT count(*) FROM main.sqlite_master
+		WHERE type='table' AND name IN ('community_disclosure_authority','community_disclosure_mutation_marker')`).Scan(&existing) != nil ||
+		existing != 0 || tx.Commit() != nil || ctx.Err() != nil {
+		return denied, errCommunityDisclosureVerifyWorker
+	}
+	return communityDisclosureVirginReceipt{Schema: 1, Nonce: request.Nonce, Scope: request.Scope}, nil
+}
+
+func runCommunityDisclosureVirginWorker() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 1025))
+	if err != nil || len(raw) > 1024 {
+		return errCommunityDisclosureVerifyWorker
+	}
+	path := filepath.Join(stateDir(), membershipDatabaseFile)
+	receipt, err := verifyCommunityDisclosureVirginSnapshot(ctx, path, bytes.TrimSpace(raw))
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(receipt)
+}

@@ -48,11 +48,16 @@ same pinned local channel checks the exact MAC, runtime, expiry, and projection
 before transitions. The stock Windows Relay now attempts to register the
 Server writer guard only for an existing clean Host record and the exact
 protected projection; failure quarantines the independent B38 lane. Windows
-arming and genesis, supported issuer provisioning and Client pinning, restore
-checks, and installed SCM acceptance are still missing. Windows Host can now
+Manager now accepts an explicit authorized operator action: it checks the
+virgin installed SQLite scope through the pinned read-only Server worker,
+creates a protected issuer and durable one-use genesis intent. The next exact
+SCM process receives the intent through its pinned Host bootstrap; Server
+registers the guard before first commit and requires Host activation after it.
+Trusted public bundle export, restore checks, and installed SCM acceptance
+are still missing. Windows Host can now
 sign a short-lived proof only after validating the clean journal, exact
-runtime, and independent projection, if a protected issuer key already exists;
-there is no automatic key generation. The Windows public B38 route remains
+runtime, and independent projection, if the operator has provisioned its
+protected issuer key; ordinary startup never generates a key. The Windows public B38 route remains
 closed.
 
 Activation requires the full Host transition, Client friendship and consent

@@ -31,6 +31,25 @@ func TestRelayWindowsOrdinaryBootstrapRejectsReplayAndAmbiguousFields(t *testing
 	if err != nil || !parsed.Native {
 		t.Fatalf("native exact-process bootstrap failed: %v", err)
 	}
+	operationID := strings.Repeat("f", 64)
+	record.CommunityDisclosure = &communityDisclosureLaunchPlan{Scope: relayCommunityAuthorityScope{
+		Project: binding.Project, ServerID: strings.Repeat("1", 32), CutoverDigest: strings.Repeat("2", 64),
+		RelayID: binding.RelayID, GenerationID: binding.Generation}, OperationID: &operationID}
+	disclosureNative, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, _, err = decodeRelayWindowsOrdinaryBootstrap(disclosureNative, runtimeID)
+	if err != nil || parsed.CommunityDisclosure == nil || parsed.CommunityDisclosure.Scope != record.CommunityDisclosure.Scope {
+		t.Fatalf("protected genesis bootstrap refused: %v", err)
+	}
+	wrong := record
+	wrong.CommunityDisclosure = &communityDisclosureLaunchPlan{Scope: record.CommunityDisclosure.Scope, OperationID: &operationID}
+	wrong.CommunityDisclosure.Scope.GenerationID = strings.Repeat("3", 64)
+	wrongWire, _ := json.Marshal(wrong)
+	if _, _, err := decodeRelayWindowsOrdinaryBootstrap(wrongWire, runtimeID); err == nil {
+		t.Fatal("foreign disclosure generation accepted in Host bootstrap")
+	}
 	for name, raw := range map[string][]byte{
 		"foreign runtime": valid,
 		"duplicate field": append(bytes.Clone(valid[:len(valid)-1]), []byte(`,"secret":"`+strings.Repeat("f", 64)+`"}`)...),

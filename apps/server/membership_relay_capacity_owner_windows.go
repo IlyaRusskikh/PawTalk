@@ -124,6 +124,13 @@ func openWindowsCommunityDisclosureOwnerGuard(ctx context.Context, store *member
 	}
 	client := communityDisclosureHostRuntimeClient{scope: scope, runtimeID: session.binding.RuntimeID,
 		secret: session.secret, clock: time.Now, exchange: session.client.exchangeFrame}
+	if session.disclosure != nil {
+		if session.disclosure.Scope != scope || session.disclosure.OperationID == nil {
+			return nil, errCommunityDisclosureHead
+		}
+		return installCommunityDisclosureGenesisUnderGuard(ctx, store.db, scope,
+			*session.disclosure.OperationID, client)
+	}
 	return openCommunityDisclosureGuard(ctx, store.db, scope, client)
 }
 

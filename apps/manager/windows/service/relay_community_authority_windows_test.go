@@ -88,16 +88,21 @@ func TestWindowsRelayNativeCommunityBootstrapIdentifiesNativeMode(t *testing.T) 
 	}
 	defer session.clear()
 	session.native = true
+	session.disclosure = &windowsCommunityDisclosureBootPlan{Scope: windowsCommunityDisclosureScope{
+		Project: binding.Project, ServerID: strings.Repeat("1", 32), CutoverDigest: strings.Repeat("2", 64),
+		RelayID: binding.RelayID, GenerationID: binding.Generation}, OperationID: strings.Repeat("3", 64)}
 	reply, err := session.handle(t.Context(), []byte(`{"operation":"bootstrap","runtimeInstanceID":"`+runtimeID+`"}`),
 		func() bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}
 	var decoded struct {
-		SchemaVersion string `json:"schemaVersion"`
-		Native        bool   `json:"native"`
+		SchemaVersion       string                              `json:"schemaVersion"`
+		Native              bool                                `json:"native"`
+		CommunityDisclosure *windowsCommunityDisclosureBootPlan `json:"communityDisclosure"`
 	}
-	if json.Unmarshal(reply, &decoded) != nil || decoded.SchemaVersion != "2" || !decoded.Native {
+	if json.Unmarshal(reply, &decoded) != nil || decoded.SchemaVersion != "2" || !decoded.Native ||
+		decoded.CommunityDisclosure == nil || *decoded.CommunityDisclosure != *session.disclosure {
 		t.Fatal("native Host bootstrap did not identify native mode")
 	}
 }

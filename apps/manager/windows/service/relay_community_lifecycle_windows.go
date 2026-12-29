@@ -138,6 +138,9 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		cutoverCommitted: make(chan struct{}), cutoverAttempt: make(chan struct{}),
 		cutoverReadySigned: make(chan struct{}), cutoverReadyDone: make(chan struct{}),
 		cutoverExchangeDone: make(chan struct{}), sessionEnded: make(chan struct{})}
+	if plan.native {
+		session.disclosure = owner.armedCommunityDisclosureBootPlan(ctx, active)
+	}
 	pinned = active
 	defer close(active.sessionEnded)
 	owner.capacityRestartFStage.Store(0)

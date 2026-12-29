@@ -9,11 +9,6 @@ import (
 
 const communityDisclosureLaunchPlanEnv = "PAWTALK_RELAY_COMMUNITY_DISCLOSURE_PLAN"
 
-type communityDisclosureLaunchPlan struct {
-	Scope       relayCommunityAuthorityScope `json:"scope"`
-	OperationID *string                      `json:"operationId"`
-}
-
 func configuredCommunityDisclosureLaunchPlan(binding relayHostBinding) (communityDisclosureLaunchPlan, bool, error) {
 	var denied communityDisclosureLaunchPlan
 	raw, present := os.LookupEnv(communityDisclosureLaunchPlanEnv)

@@ -117,3 +117,74 @@ func (active *windowsRelayPinnedCommunitySession) verifyDisclosureProjection(ctx
 	}
 	return nil
 }
+
+func windowsCommunityDisclosureVirginReceiptMatches(raw []byte, nonce string,
+	scope windowsCommunityDisclosureScope) bool {
+	if len(raw) == 0 || len(raw) > 1024 || rejectDuplicateJSON(raw) != nil {
+		return false
+	}
+	var receipt struct {
+		Schema int                             `json:"schema"`
+		Nonce  string                          `json:"nonce"`
+		Scope  windowsCommunityDisclosureScope `json:"scope"`
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if json.Unmarshal(trimmed, &receipt) != nil || receipt.Schema != 1 ||
+		receipt.Nonce != nonce || receipt.Scope != scope {
+		return false
+	}
+	canonical, err := json.Marshal(receipt)
+	return err == nil && bytes.Equal(canonical, trimmed)
+}
+
+// Called only for an explicit operator arm. The installed read-only worker
+// proves that the selected Community has no earlier disclosure authority
+// head; a restored old database cannot re-arm an existing Host journal.
+func (active *windowsRelayPinnedCommunitySession) verifyDisclosureVirginScope(ctx context.Context,
+	scope windowsCommunityDisclosureScope) error {
+	if active == nil || ctx.Err() != nil {
+		return errWindowsCommunityDisclosureVerify
+	}
+	active.mu.RLock()
+	defer active.mu.RUnlock()
+	plan, process := active.plan, active.process
+	if process == nil || process.image == nil || !process.live() ||
+		scope.Project != plan.binding.Project || scope.RelayID != plan.binding.RelayID ||
+		scope.GenerationID != plan.binding.Generation ||
+		!windowsRelayLaunchHex(scope.ServerID, 32) || !windowsRelayLaunchHex(scope.CutoverDigest, 64) ||
+		!filepath.IsAbs(plan.serverImage) || !filepath.IsAbs(plan.dataDir) {
+		return errWindowsCommunityDisclosureVerify
+	}
+	directories, err := pinWindowsRelayLaunchDirectories(plan.dataDir)
+	if err != nil {
+		return errWindowsCommunityDisclosureVerify
+	}
+	defer directories.close()
+	var nonceBytes [32]byte
+	if _, err := rand.Read(nonceBytes[:]); err != nil {
+		return errWindowsCommunityDisclosureVerify
+	}
+	nonce := hex.EncodeToString(nonceBytes[:])
+	request, err := json.Marshal(struct {
+		Scope windowsCommunityDisclosureScope `json:"scope"`
+		Nonce string                          `json:"nonce"`
+	}{scope, nonce})
+	if err != nil || len(request) > 1024 {
+		return errWindowsCommunityDisclosureVerify
+	}
+	deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	command := exec.CommandContext(deadline, plan.serverImage, "relay-community-disclosure-virgin")
+	command.Dir = plan.workDir
+	command.Env = []string{"PAWTALK_DATA_DIR=" + plan.dataDir, "SystemRoot=" + os.Getenv("SystemRoot")}
+	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	command.Stdin = bytes.NewReader(request)
+	command.Stderr = io.Discard
+	var output windowsCommunityDisclosureBoundedOutput
+	command.Stdout = &output
+	if command.Run() != nil || deadline.Err() != nil || !process.live() ||
+		!windowsCommunityDisclosureVirginReceiptMatches(output.Bytes(), nonce, scope) {
+		return errWindowsCommunityDisclosureVerify
+	}
+	return nil
+}

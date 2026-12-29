@@ -4,12 +4,14 @@ package main
 
 import (
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -75,6 +77,7 @@ func windowsCommunityDisclosureSign(request windowsCommunityDisclosureHostReques
 		return denied, errWindowsCommunityDisclosureIssuer
 	}
 	private := ed25519.NewKeyFromSeed(seed)
+	defer clear(private)
 	public := private.Public().(ed25519.PublicKey)
 	keyID := sha256.Sum256(public)
 	artifact := windowsCommunityDisclosureAttestation{Schema: 1, Scope: request.Scope, Head: *request.Head,
@@ -103,9 +106,43 @@ func windowsCommunityDisclosureReadIssuer(control string, owner *windows.SID) ([
 	defer windows.CloseHandle(handle)
 	seed, err := windowsRelayCapacityReadProtected(filepath.Join(root, windowsCommunityDisclosureIssuerSeed), owner, ed25519.SeedSize)
 	if err != nil || len(seed) != ed25519.SeedSize {
+		clear(seed)
 		return nil, errWindowsCommunityDisclosureIssuer
 	}
 	return seed, nil
+}
+
+// Explicit provisioning precedes the one-use arm. A partial issuer root is
+// retained as recovery evidence and cannot be silently replaced. Once the
+// authority journal exists, no new key can be generated for that generation.
+func windowsCommunityDisclosureProvisionIssuer(lease *windowsRelayHostOperationLease,
+	owner *windows.SID) error {
+	if lease == nil || lease.file == 0 || owner == nil || !owner.IsValid() {
+		return errWindowsCommunityDisclosureIssuer
+	}
+	root, valid := windowsRelayCapacityProtectedRoot(lease.control, windowsCommunityDisclosureIssuerRoot)
+	journalRoot, journalValid := windowsRelayCapacityProtectedRoot(lease.control, windowsCommunityDisclosureJournalRoot)
+	if !valid || !journalValid {
+		return errWindowsCommunityDisclosureIssuer
+	}
+	if _, err := os.Lstat(root); !errors.Is(err, os.ErrNotExist) {
+		return errWindowsCommunityDisclosureIssuer
+	}
+	if _, err := os.Lstat(journalRoot); !errors.Is(err, os.ErrNotExist) {
+		return errWindowsCommunityDisclosureIssuer
+	}
+	var seed [ed25519.SeedSize]byte
+	if _, err := rand.Read(seed[:]); err != nil {
+		return errWindowsCommunityDisclosureIssuer
+	}
+	defer clear(seed[:])
+	if windowsRelayCapacityCreateRoot(root, owner) != nil ||
+		windowsRelayCapacityFlushControl(lease) != nil ||
+		windowsRelayCapacityCreateProtected(filepath.Join(root, windowsCommunityDisclosureIssuerSeed), owner, seed[:]) != nil ||
+		windowsRelayCapacityFlushRoot(root, owner) != nil {
+		return errWindowsCommunityDisclosureIssuer
+	}
+	return nil
 }
 
 func (request windowsCommunityDisclosureHostRequest) observeResponse(secret [32]byte,

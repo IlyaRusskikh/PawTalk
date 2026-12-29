@@ -36,17 +36,19 @@ type relayWindowsOrdinaryAuthoritySession struct {
 	binding     relayHostBinding
 	genesis     string
 	native      bool
+	disclosure  *communityDisclosureLaunchPlan
 	secret      [32]byte
 	policyProof relayDenyPolicyCapability
 }
 
 type relayWindowsOrdinaryBootstrap struct {
-	SchemaVersion     string           `json:"schemaVersion"`
-	RuntimeInstanceID string           `json:"runtimeInstanceID"`
-	Binding           relayHostBinding `json:"binding"`
-	Genesis           string           `json:"genesis"`
-	Native            bool             `json:"native,omitempty"`
-	Secret            string           `json:"secret"`
+	SchemaVersion       string                         `json:"schemaVersion"`
+	RuntimeInstanceID   string                         `json:"runtimeInstanceID"`
+	Binding             relayHostBinding               `json:"binding"`
+	Genesis             string                         `json:"genesis"`
+	Native              bool                           `json:"native,omitempty"`
+	Secret              string                         `json:"secret"`
+	CommunityDisclosure *communityDisclosureLaunchPlan `json:"communityDisclosure,omitempty"`
 }
 
 func decodeRelayWindowsOrdinaryBootstrap(reply []byte, runtimeID string) (relayWindowsOrdinaryBootstrap, [32]byte, error) {
@@ -58,6 +60,13 @@ func decodeRelayWindowsOrdinaryBootstrap(reply []byte, runtimeID string) (relayW
 		response.RuntimeInstanceID != runtimeID || !response.Binding.valid() ||
 		(response.Native && response.Genesis != "") ||
 		(response.Genesis != "" && !validHexID(response.Genesis, 64)) ||
+		(response.CommunityDisclosure != nil && (!response.Native ||
+			response.CommunityDisclosure.OperationID == nil ||
+			!validHexID(*response.CommunityDisclosure.OperationID, 64) ||
+			!response.CommunityDisclosure.Scope.valid() ||
+			response.CommunityDisclosure.Scope.Project != response.Binding.Project ||
+			response.CommunityDisclosure.Scope.RelayID != response.Binding.RelayID ||
+			response.CommunityDisclosure.Scope.GenerationID != response.Binding.Generation)) ||
 		!validHexID(response.Secret, 64) {
 		return relayWindowsOrdinaryBootstrap{}, [32]byte{}, errRelayHostObservationDenied
 	}
@@ -111,7 +120,8 @@ func openRelayWindowsOrdinaryAuthoritySession(ctx context.Context, root string) 
 	if err != nil {
 		return nil, errRelayHostObservationDenied
 	}
-	session := &relayWindowsOrdinaryAuthoritySession{client: client, binding: response.Binding, genesis: response.Genesis, native: response.Native}
+	session := &relayWindowsOrdinaryAuthoritySession{client: client, binding: response.Binding, genesis: response.Genesis,
+		native: response.Native, disclosure: response.CommunityDisclosure}
 	session.secret = secret
 	keep = true
 	return session, nil

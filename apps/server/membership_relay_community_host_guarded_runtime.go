@@ -10,6 +10,11 @@ import (
 	"pawtalk/server/internal/access"
 )
 
+type communityDisclosureLaunchPlan struct {
+	Scope       relayCommunityAuthorityScope `json:"scope"`
+	OperationID *string                      `json:"operationId"`
+}
+
 // openCommunityDisclosureGuard bridges a pre-existing, independently
 // initialized Host record to the exact Community SQLite writer. A writer lock
 // is held from the full local projection check through Host begin and guard
