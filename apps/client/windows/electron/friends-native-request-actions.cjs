@@ -116,6 +116,7 @@ function createNativeFriendsRequestActions({ identity, devices, rosters, members
       }) : (_locator, work) => withPeer(current => work(current));
       transferred = true;
       return { mailbox, expiresAtMs, requireCurrent: live, withCurrent, release,
+        peerDeviceKey: peer.deviceKey, peerRosterHead: peer.rosterHead,
         localRosterHead: lease.rosterHead, ...(temporaryRoom && { route, signal: relaySignal }) };
     } finally {
       if (!transferred) release();

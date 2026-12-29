@@ -207,7 +207,7 @@ async function handoffFixture() {
   };
   return { storage, scope, request, decisionScope, confirmation, ack, makeEvent,
     checkpoint, checkpointFault,
-    localRoot, senderRoot, localDeviceKey, holder, verifyRecipientDevice, verifySenderDevice };
+    localRoot, senderRoot, sender, localDeviceKey, holder, verifyRecipientDevice, verifySenderDevice };
 }
 
 test('v2 handoff ACK and addressed encrypted receipt share one protected receive commit', async () => {
@@ -259,6 +259,161 @@ test('v2 handoff ACK and addressed encrypted receipt share one protected receive
     assert.equal((await decision.confirmShadowDecisionTransfer({ storage: f.storage,
       scope: f.decisionScope, request: f.request, input: f.confirmation,
       requireCurrent: () => true, now: () => at + 5 })).status, 'recorded');
+  } finally { await f.storage.close(); }
+});
+
+test('universal opaque receiver checkpoints v2 ACK before returning a receipt', async () => {
+  const f = await handoffFixture();
+  try {
+    const eventId = id('8');
+    const event = f.makeEvent(f.ack, eventId);
+    let opens = 0;
+    const input = { storage: f.storage, scope: f.scope, eventId,
+      expiresAtMs: f.request.expiresAtMs, ciphertext: Buffer.from([2, 7]),
+      localRoot: f.localRoot, senderRoot: f.senderRoot,
+      localDeviceKey: f.localDeviceKey, verifyRecipientDevice: f.verifyRecipientDevice,
+      verifySenderDevice: f.verifySenderDevice, checkpoint: f.checkpoint,
+      requireCurrent: () => true, now: () => at + 5, newId: () => id('9'),
+      signReceipt: frame => sign(null, frame, f.holder.privateKey).toString('base64url'),
+      openAndSeal: async ({ plaintext }) => {
+        opens++;
+        await plaintext(Buffer.from(event));
+        return Buffer.concat([Buffer.of(2), Buffer.alloc(2100, 7)]);
+      } };
+    const first = await commitPreacceptEventAndReceipt(input);
+    assert.equal(first.status, 'committed');
+    assert.equal(first.kind, 'handoff-ack');
+    assert.equal((await commitPreacceptEventAndReceipt({ ...input,
+      openAndSeal: () => assert.fail('exact retry entered Signal') })).status, 'already-committed');
+    assert.equal(opens, 1);
+    const record = await f.storage.transaction(tx => decision.readShadowDecisionRecordFromTransaction(tx,
+      f.decisionScope));
+    assert.equal((await f.checkpoint.observe({ request: f.request, record })).decision, 'observed');
+  } finally { await f.storage.close(); }
+});
+
+test('versioned receiver applies v2 shortening and refuses legacy root-only withdrawal', async () => {
+  const outputs = [];
+  for (const kind of ['shorten', 'withdraw']) {
+    const f = await handoffFixture();
+    try {
+      const eventId = id('8');
+      const prepared = kind === 'shorten' ? prepareDeadlineRevision({ request: f.request,
+        senderRoot: f.senderRoot, revision: 1, issuedAtMs: at + 5,
+        expiresAtMs: at + 30_000 }) : preparePrivateFriendResolution({ request: f.request,
+        kind: 'withdraw', actorProfileId: f.scope.peerProfileId,
+        actorRoot: f.senderRoot, issuedAtMs: at + 5 });
+      if (kind === 'withdraw') {
+        assert.equal(prepared, null);
+        continue;
+      }
+      assert.ok(prepared);
+      const proof = kind === 'shorten' ? { ...prepared.event,
+        signature: sign(null, prepared.frame, f.sender.privateKey).toString('base64url') } :
+        { ...prepared.proof,
+          signature: sign(null, prepared.frame, f.sender.privateKey).toString('base64url') };
+      const event = f.makeEvent(proof, eventId);
+      const result = await commitPreacceptEventAndReceipt({ storage: f.storage,
+        scope: f.scope, eventId, expiresAtMs: f.request.expiresAtMs,
+        ciphertext: Buffer.from([2, 7]), localRoot: f.localRoot, senderRoot: f.senderRoot,
+        localDeviceKey: f.localDeviceKey, verifyRecipientDevice: f.verifyRecipientDevice,
+        verifySenderDevice: f.verifySenderDevice, requireCurrent: () => true,
+        now: () => at + 5, newId: () => id('9'),
+        signReceipt: frame => sign(null, frame, f.holder.privateKey).toString('base64url'),
+        openAndSeal: async ({ plaintext }) => {
+          await plaintext(Buffer.from(event));
+          return Buffer.concat([Buffer.of(2), Buffer.alloc(2100, 7)]);
+        } });
+      assert.equal(result.status, 'committed');
+      outputs.push({ recipientId: result.packet.recipientId,
+        recipientDeviceId: result.packet.recipientDeviceId,
+        requestId: result.packet.requestId,
+        envelopeId: result.packet.envelopeId,
+        expiresAtMs: result.packet.expiresAtMs,
+        ciphertextLength: result.packet.ciphertext.length });
+    } finally { await f.storage.close(); }
+  }
+  assert.equal(outputs.length, 1);
+  assert.equal(outputs[0].ciphertextLength, 2101);
+});
+
+test('stock opaque mailbox passes exact v2 roster and checkpoint before transport ACK', async () => {
+  const f = await handoffFixture();
+  try {
+    const eventId = id('8');
+    const event = f.makeEvent(f.ack, eventId);
+    const sent = [];
+    const mailbox = { supportsPreacceptEvents: true,
+      async fetchOpaqueFriendEvent(_request, { withSend }) {
+        await withSend(() => sent.push('fetch'));
+        return { ciphertext: Buffer.from([2, 7]), expiresAtMs: f.request.expiresAtMs };
+      },
+      async submitOpaqueFriendReceipt(_packet, { withSend }) {
+        await withSend(() => sent.push('receipt'));
+      },
+      async ackOpaqueFriendEvent(_ack, { withSend }) {
+        await withSend(() => sent.push('ack'));
+      } };
+    const devices = { async usePreacceptReceiptSigner({ work }) {
+      return work({ localDeviceKey: f.localDeviceKey,
+        signReceipt: frame => sign(null, frame, f.holder.privateKey).toString('base64url') });
+    }, createPreacceptDecisionCheckpoint: () => f.checkpoint };
+    const input = { mailbox, devices, storage: f.storage, scope: f.scope,
+      pending: { senderId: f.scope.peerProfileId, senderDeviceId: f.scope.peerDeviceId,
+        requestId: f.scope.requestId, eventId, expiresAtMs: f.request.expiresAtMs },
+      localRoot: f.localRoot, senderRoot: f.senderRoot,
+      peerDeviceKey: f.request.senderDeviceKey,
+      peerRosterHead: f.request.senderRosterHead,
+      withCurrent: work => work(() => true), requireCurrent: () => true,
+      now: () => at + 5, openAndSeal: async ({ plaintext }) => {
+        await plaintext(Buffer.from(event));
+        return Buffer.concat([Buffer.of(2), Buffer.alloc(2100, 7)]);
+      } };
+    assert.equal((await receiveExactPreacceptEvent(input)).status, 'committed');
+    assert.deepEqual(sent, ['fetch', 'receipt', 'ack']);
+    assert.equal((await receiveExactPreacceptEvent({ ...input,
+      openAndSeal: () => assert.fail('stock retry entered Signal') })).status, 'already-committed');
+  } finally { await f.storage.close(); }
+});
+
+test('stock opaque mailbox withholds transport ACK until independent FINALIZE recovers', async () => {
+  const f = await handoffFixture();
+  try {
+    const eventId = id('8');
+    const event = f.makeEvent(f.ack, eventId);
+    let submissions = 0, acknowledgments = 0, opens = 0;
+    const mailbox = { supportsPreacceptEvents: true,
+      async fetchOpaqueFriendEvent(_request, { withSend }) {
+        await withSend(() => {});
+        return { ciphertext: Buffer.from([2, 7]), expiresAtMs: f.request.expiresAtMs };
+      },
+      async submitOpaqueFriendReceipt() { submissions++; },
+      async ackOpaqueFriendEvent() { acknowledgments++; } };
+    const devices = { async usePreacceptReceiptSigner({ work }) {
+      return work({ localDeviceKey: f.localDeviceKey,
+        signReceipt: frame => sign(null, frame, f.holder.privateKey).toString('base64url') });
+    }, createPreacceptDecisionCheckpoint: () => f.checkpoint };
+    const input = { mailbox, devices, storage: f.storage, scope: f.scope,
+      pending: { senderId: f.scope.peerProfileId, senderDeviceId: f.scope.peerDeviceId,
+        requestId: f.scope.requestId, eventId, expiresAtMs: f.request.expiresAtMs },
+      localRoot: f.localRoot, senderRoot: f.senderRoot,
+      peerDeviceKey: f.request.senderDeviceKey, peerRosterHead: f.request.senderRosterHead,
+      withCurrent: work => work(() => true), requireCurrent: () => true,
+      now: () => at + 5, openAndSeal: async ({ plaintext }) => {
+        opens++;
+        await plaintext(Buffer.from(event));
+        return Buffer.concat([Buffer.of(2), Buffer.alloc(2100, 7)]);
+      } };
+    f.checkpointFault.failFinalize = true;
+    await assert.rejects(receiveExactPreacceptEvent(input), /independent checkpoint write failed/);
+    assert.equal(submissions, 0);
+    assert.equal(acknowledgments, 0);
+    f.checkpointFault.failFinalize = false;
+    assert.equal((await receiveExactPreacceptEvent({ ...input,
+      openAndSeal: () => assert.fail('recovery entered Signal') })).status, 'already-committed');
+    assert.equal(opens, 1);
+    assert.equal(submissions, 1);
+    assert.equal(acknowledgments, 1);
   } finally { await f.storage.close(); }
 });
 

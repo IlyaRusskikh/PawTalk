@@ -87,6 +87,7 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
         catch { /* Optional freshness origin remains pending. */ }
       }
       return await action({ storage: store, api, local, localRoot, policy, maximumRequests, authorizePending,
+        peerDeviceKey: route.peerDeviceKey, peerRosterHead: route.peerRosterHead,
         ...(recordLifecycleOrigin && { recordLifecycleOrigin }),
         now, locator, requireCurrent: current, withCurrent, mailbox: route.mailbox, authorityExpiresAtMs: route.expiresAtMs,
         ...(temporaryRoom ? { temporaryRoom, transportRoute } : { directConsentRoute: route.directConsentRoute }),
@@ -138,7 +139,7 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
   async function receivePreacceptEvent(input) {
     if (!deviceIdentity || !input?.pending) return { status: 'unavailable' };
     const outcome = await run(input, 'send', ({ locator, local, localRoot, mailbox, storage, withCurrent,
-      requireCurrent, signal }) => {
+      requireCurrent, peerDeviceKey, peerRosterHead, signal }) => {
       if (!mailbox.supportsPreacceptEvents || typeof api.PublicKey?.deserialize !== 'function') {
         return { status: 'unavailable' };
       }
@@ -155,6 +156,7 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
       return receiveExactPreacceptEvent({ mailbox, pending: input.pending, storage, scope,
         devices: deviceIdentity, api, local, peer: { profileId: locator.peerProfileId,
           deviceId: locator.peerDeviceId, publicKey }, localRoot, senderRoot: locator.peerRoot,
+        peerDeviceKey, peerRosterHead,
         policy, maximumRequests, signal, now,
         withCurrent: work => withCurrent(locator, work),
         requireCurrent: () => requireCurrent(locator),

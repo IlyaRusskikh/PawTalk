@@ -22,6 +22,7 @@ const { originFrame, proofFrame } = require('./friends-lifecycle-freshness.cjs')
 const { archiveBeforeRosterCommit, confirmRosterArchive } = require('./friends-lifecycle-roster-commit.cjs');
 const { issueRosterWriterTransfer, acceptRosterWriterTransfer, rosterWriterAuthorityId, rosterWriterFenced } =
   require('./friends-roster-writer-transfer.cjs');
+const { FriendsPreacceptDecisionCheckpoint } = require('./friends-preaccept-decision-checkpoint.cjs');
 
 const runningByCredentials = new WeakMap();
 const slotPrefix = 'pawtalk:friends:device:v1:';
@@ -94,6 +95,10 @@ class FriendsDeviceIdentity {
     this.#friendsIdentity = friendsIdentity;
     if (!runningByCredentials.has(credentials)) runningByCredentials.set(credentials, new Map());
     this.#running = runningByCredentials.get(credentials);
+  }
+
+  createPreacceptDecisionCheckpoint() {
+    return new FriendsPreacceptDecisionCheckpoint(this.#credentials);
   }
 
   async get(profileId) {

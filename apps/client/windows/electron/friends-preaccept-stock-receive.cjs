@@ -15,7 +15,8 @@ const pendingFields = ['senderId', 'senderDeviceId', 'requestId', 'eventId', 'ex
 // peer. No transport ACK occurs until the protected local result and its
 // identical reverse receipt have both survived a Relay handoff.
 async function receiveExactPreacceptEvent({ mailbox, pending, storage, scope, devices, api, local, peer,
-  localRoot, senderRoot, policy, maximumRequests, withCurrent, requireCurrent, signal,
+  localRoot, senderRoot, peerDeviceKey, peerRosterHead,
+  policy, maximumRequests, withCurrent, requireCurrent, signal,
   now = Date.now, openAndSeal }) {
   if (!mailbox?.supportsPreacceptEvents || !exact(pending, pendingFields) ||
       ![pending.senderId, pending.senderDeviceId, pending.requestId, pending.eventId].every(hex) ||
@@ -60,6 +61,11 @@ async function receiveExactPreacceptEvent({ mailbox, pending, storage, scope, de
       work: ({ localDeviceKey, signReceipt }) => commitPreacceptEventAndReceipt({ storage, scope,
         eventId: pending.eventId, expiresAtMs: pending.expiresAtMs, ciphertext,
         localRoot, senderRoot, localDeviceKey, openAndSeal: receiver, signReceipt,
+        verifyRecipientDevice: () => ({ authoritative: true, deviceId: scope.localDeviceId,
+          deviceKey: localDeviceKey }),
+        verifySenderDevice: () => ({ authoritative: true, deviceId: scope.peerDeviceId,
+          deviceKey: peerDeviceKey, rosterHead: peerRosterHead }),
+        checkpoint: devices.createPreacceptDecisionCheckpoint?.(),
         requireCurrent: () => current() && requireCurrent(), policy, maximumRequests, now }),
     }));
     if (!['committed', 'already-committed'].includes(outcome?.status)) return outcome ?? { status: 'unavailable' };
