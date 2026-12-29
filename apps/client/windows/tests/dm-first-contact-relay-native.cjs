@@ -1672,7 +1672,7 @@ function recipientUIRunner({fixture, route, sender, recipient, signal}) {
       await child.marker; await child.closed; },
   };
 }
-async function exercise(fixture, api, native) {
+async function exercise(fixture, api, native, { afterAccepted } = {}) {
   const signal = AbortSignal.timeout(qualifyLifecycleFreshness || qualifyPeerClosure || qualifyPaw && process.env.PAWTALK_TEST_CONTACT_AGGREGATE_JOINED === '1' ? 120_000 :
     qualifyPaw || fixture.historyProfile || process.env.PAWTALK_QUALIFY_TEXT_RETRY === '1' ||
       process.env.PAWTALK_QUALIFY_TEXT_MUTATION === '1' || process.env.PAWTALK_QUALIFY_SHARED_PINS === '1' ? 85_000
@@ -1817,6 +1817,8 @@ async function exercise(fixture, api, native) {
       historyInteractive: fixture.historyInteractive, historyProfile: fixture.historyProfile, clockAdvanceMs: fixture.clockAdvanceMs,
             returnSelectionMode, candidateRelay: fixture.candidateRelay,
       ...(qualifyPaw && { recipientUI: recipientUIRunner({fixture, route, sender, recipient, signal}) }) });
+    if (afterAccepted) await afterAccepted({ fixture, api, native, sender, recipient, route,
+      requestId, signal, openTLS, exchange, clock });
     return { requestId, receiptDigest: receipt.digest, ...exchange };
   } finally {
     mailbox?.close();
@@ -1828,7 +1830,7 @@ async function exercise(fixture, api, native) {
   }
 }
 
-app.whenReady().then(async () => {
+async function runDirectly() {
   assert.equal(process.platform, 'win32');
   assert.equal(process.arch, 'x64');
   assert.equal(process.versions.electron, '45.2.1');
@@ -1837,9 +1839,23 @@ app.whenReady().then(async () => {
   assert.equal(JSON.parse(readFileSync(path.join(signalPackage, 'package.json'), 'utf8')).version, '0.108.7');
   const api = require(signalPackage);
   const native = require(path.resolve(process.env.PAWTALK_TEST_DM_STORAGE_NATIVE));
-  const result = await exercise(JSON.parse(readFileSync(0, 'utf8')), api, native);
+  const afterAccepted = process.env.PAWTALK_QUALIFY_FIRST_CONTACT_COMPOSITION === '1'
+    ? async ({ sender, recipient, requestId }) => {
+      for (const [party, peer] of [[sender, recipient], [recipient, sender]]) {
+        const pair = await new FriendsPairStore({ storage: party.storage,
+          localProfileId: party.local.profileId }).readPair(party.local.profileId, peer.local.profileId);
+        assert.equal(pair?.pair?.requests?.find(row => row.requestId === requestId)?.status, 'accepted');
+        assert.match(acceptedFriendsEpisode(pair.pair, party.local.profileId, peer.local.profileId), /^[a-f0-9]{64}$/);
+      }
+    } : undefined;
+  const result = await exercise(JSON.parse(readFileSync(0, 'utf8')), api, native, { afterAccepted });
   if (qualifyPaw) process.stdout.write('PAW_TWO_SIDED_RESULT ');
   process.stdout.write(`${JSON.stringify(result)}\n`, () => app.exit(0));
-}).catch(error => {
+}
+const launchedDirectly = require.main === module ||
+  (process.argv[1] && path.resolve(process.argv[1]) === __filename);
+if (launchedDirectly) app.whenReady().then(runDirectly).catch(error => {
   process.stderr.write(`${error.stack}\n`, () => app.exit(1));
 });
+
+module.exports = { exercise };
