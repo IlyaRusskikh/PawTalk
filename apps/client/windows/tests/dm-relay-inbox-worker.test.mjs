@@ -86,32 +86,43 @@ test('retains a serial cursor on the same authenticated connection across equiva
   assert.equal(relay.attempts[0].closes, 0);
 });
 
-test('a shared Relay keeps the standby cursor and routes attachment wakes only to the ordinary inbox', async t => {
+test('a shared Relay keeps the standby cursor and routes attachment wakes only to the ordinary inbox',
+  { timeout: 15_000 }, async t => {
   const primary = route(1), reserve = route(2);
   const pages = [];
   const selections = [];
   const closed = [];
   const selectedAttempts = [];
+  // Observe the actual worker handoffs; a count of short polling timers can
+  // expire under CI load before a scheduled inbox turn gets CPU time.
+  const standbyReady = Promise.withResolvers();
+  const selectedPage = Promise.withResolvers();
+  const selectedAttempt = Promise.withResolvers();
   const worker = fixture(t, async ({ selected, inbox }) => {
-    if (selected) selections.push({ selected, inbox });
+    if (selected) {
+      selections.push({ selected, inbox });
+      selectedPage.resolve();
+    }
     return finished;
   }, { wallTimeMs: () => 1, onSelectedAttempt(stage, code) {
     selectedAttempts.push([stage, code]);
+    selectedAttempt.resolve();
     throw new Error('QA observer must not affect inbox work');
   } });
   const qualified = { ...reserve.config, relayId: primary.config.relayId, supportsSelection: false,
     processPage(input) {
       assert.equal(input.selected, undefined);
       pages.push(input);
+      if (pages.length === 2) standbyReady.resolve();
       return pages.length === 1 ? { nextCursor: cursor } : finished;
     }, async close(inbox) { await delay(5); inbox.close(); closed.push(inbox); } };
   worker.replaceRoutes([primary.config, qualified]);
-  await until('standby never reached the next page', () => pages.length >= 2);
+  await standbyReady.promise;
   assert.deepEqual(pages.slice(0, 2).map(page => page.cursor), [null, cursor]);
   assert.equal(pages[0].inbox, pages[1].inbox);
   worker.wake(selection(primary.config));
-  await until('the ordinary same-Relay attachment selection did not run', () => selections.length > 0);
-  await until('selected attachment attempt was not observed', () => selectedAttempts.length > 0);
+  await selectedPage.promise;
+  await selectedAttempt.promise;
   assert.deepEqual(selectedAttempts, [['page', 'empty']]);
   assert.equal(selections[0].inbox, primary.attempts[0].inbox);
   await worker.stop();
