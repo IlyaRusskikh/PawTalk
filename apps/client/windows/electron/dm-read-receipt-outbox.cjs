@@ -3,6 +3,7 @@
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
 const { dmReadReceiptAddress, encodeDMReadReceipt } = require('./dm-read-receipt.cjs');
 const { readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs');
+const { withOrdinaryPriority } = require('./friends-typing-priority-scheduler.cjs');
 
 const recordNamespace = 'dm-read-receipt-outbox';
 const indexNamespace = 'dm-read-outbox-index';
@@ -140,7 +141,7 @@ function routeScope(authority, signal, now) {
 }
 
 async function stageDMReadReceipt({ storage, original: input, evidence: supplied, expiresAtMs, authority, signal, now = Date.now,
-  isEstablishedPacket } = {}) {
+  isEstablishedPacket, ordinaryPriority } = {}) {
   if (!isTime(expiresAtMs) || typeof storage?.transaction !== 'function' || typeof isEstablishedPacket !== 'function') return unavailable;
   const scope = routeScope(authority, signal, now);
   if (!scope) return unavailable;
@@ -150,7 +151,7 @@ async function stageDMReadReceipt({ storage, original: input, evidence: supplied
   const key = addressKey(address);
   const owner = address.senderProfileId + '.' + address.senderDeviceId;
   try {
-    return await scope.withCurrent(() => storage.transaction(async tx => {
+    return await withOrdinaryPriority(ordinaryPriority, () => scope.withCurrent(() => storage.transaction(async tx => {
       if (!await scope.verify(tx, address, original, evidence, expiresAtMs)) return unavailable;
       const previous = await readRecord(tx, key, address);
       if (previous) {
@@ -188,7 +189,7 @@ async function stageDMReadReceipt({ storage, original: input, evidence: supplied
         plaintext.fill(0);
         if (Buffer.isBuffer(ciphertext)) ciphertext.fill(0);
       }
-    }, () => { if (scope.time() >= expiresAtMs) throw new ReadReceiptAuthorityLost(); })) ?? unavailable;
+    }, () => { if (scope.time() >= expiresAtMs) throw new ReadReceiptAuthorityLost(); }))) ?? unavailable;
   } catch (error) {
     if (error instanceof ReadReceiptAuthorityLost) return unavailable;
     throw error;
@@ -215,7 +216,8 @@ async function hasPendingDMReadReceiptFromTransaction(tx, { senderProfileId, sen
 }
 
 function createReadReceiptSubmitter(authenticateMailbox = readAuthenticatedDirectMailboxRoute) {
-  return async function submitStagedDMReadReceipt({ storage, address: input, authority, signal, now = Date.now } = {}) {
+  return async function submitStagedDMReadReceipt({ storage, address: input, authority, signal, now = Date.now,
+    ordinaryPriority } = {}) {
     const scope = routeScope(authority, signal, now);
     if (!scope || typeof storage?.transaction !== 'function' || !authority.mailbox) return unavailable;
     const address = copyDMAddress(input);
@@ -242,7 +244,7 @@ function createReadReceiptSubmitter(authenticateMailbox = readAuthenticatedDirec
       if (!prepared) return unavailable;
       if (prepared.state === 'relay-accepted') return { status: 'relay-accepted' };
       ciphertext = readCiphertext(prepared.wire);
-      const sequence = await mailbox.submit({ recipientId: address.recipientProfileId, recipientDeviceId: address.recipientDeviceId,
+      const sequence = await withOrdinaryPriority(ordinaryPriority, () => mailbox.submit({ recipientId: address.recipientProfileId, recipientDeviceId: address.recipientDeviceId,
         envelopeId: address.envelopeId, expiresAtMs: prepared.expiresAtMs, routeRevision: scope.routeBinding.sendRevision, ciphertext },
       { signal, async withSend(start) {
         const handedOff = await scope.withCurrent(() => storage.transaction(async tx => {
@@ -255,7 +257,7 @@ function createReadReceiptSubmitter(authenticateMailbox = readAuthenticatedDirec
           return true;
         }));
         if (handedOff !== true) throw new ReadReceiptAuthorityLost();
-      } });
+      } }));
       if (!sent) throw new ReadReceiptAuthorityLost();
       await storage.transaction(async tx => {
         const current = (await readRecord(tx, key, address))?.row;

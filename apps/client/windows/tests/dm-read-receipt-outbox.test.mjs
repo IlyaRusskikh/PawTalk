@@ -132,6 +132,14 @@ async function verifyRetry(t, native) {
 }
 
 test('read receipts stage one Whisper ciphertext and retry those exact bytes after a lost PubAck and reopen', t => verifyRetry(t));
+test('ordinary receipt priority spans protected stage and exact mailbox handoff', async t => {
+  const f = await fixture(t);
+  const events = [];
+  const ordinaryPriority = { begin() { events.push('begin'); return () => events.push('done'); } };
+  assert.equal((await f.stage({ ordinaryPriority })).status, 'staged');
+  assert.equal((await f.submit({ ordinaryPriority })).status, 'relay-accepted');
+  assert.deepEqual(events, ['begin', 'done', 'begin', 'done']);
+});
 const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
 test('native protected storage reopens the same read receipt after a lost PubAck', { skip: !nativePath },
   t => verifyRetry(t, createRequire(import.meta.url)(nativePath)));

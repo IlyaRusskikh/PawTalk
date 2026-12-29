@@ -1,4 +1,5 @@
 'use strict';
+const { withOrdinaryPriority } = require('./friends-typing-priority-scheduler.cjs');
 
 const { createHash } = require('node:crypto');
 const { copyDMAddress, encodeDMText } = require('./dm-message-delivery.cjs');
@@ -150,7 +151,7 @@ async function ensureQueued(tx, storage, address, nowMs) {
 // The trusted caller holds its device/route authorization outside this writer.
 // requireCurrent only checks that held authorization and never opens a transaction.
 async function stageOutgoingDMText({ storage, address: input, messageId, text, replyTo, allowReplyV2, expiresAtMs, requireCurrent,
-  allowInitialPreKey = false, standbyDigest, temporaryWireDigest, now = Date.now }) {
+  allowInitialPreKey = false, standbyDigest, temporaryWireDigest, now = Date.now, ordinaryPriority }) {
   if (!isPositiveInteger(expiresAtMs) || typeof requireCurrent !== 'function' || typeof now !== 'function' ||
       typeof allowInitialPreKey !== 'boolean') {
     throw new Error('Invalid outgoing DM text authorization');
@@ -160,35 +161,40 @@ async function stageOutgoingDMText({ storage, address: input, messageId, text, r
   const reply = replyTo === undefined ? undefined : readDMReplyReference(replyTo, messageId);
   const plaintext = encodeDMText(address, messageId, text, reply, standbyDigest, temporaryWireDigest);
   return stageOutgoingDMPacket({ storage, address, key, messageId, plaintext, expiresAtMs, requireCurrent, allowInitialPreKey, now,
-    history: { text, reply } });
+    history: { text, reply }, ordinaryPriority });
 }
 
-async function stageOutgoingDMFileRecovery({ storage, address: input, recovery, requireCurrent, now = Date.now }) {
+async function stageOutgoingDMFileRecovery({ storage, address: input, recovery, requireCurrent, now = Date.now, ordinaryPriority }) {
   if (typeof requireCurrent !== 'function' || typeof now !== 'function') throw new Error('Invalid outgoing DM recovery authorization');
   const { address, key } = addressScope(input);
   const plaintext = encodeDMFileRecoveryRequest(address, recovery);
   return stageOutgoingDMPacket({ storage, address, key, messageId: recovery.messageId, plaintext,
-    expiresAtMs: recovery.expiresAtMs, requireCurrent, allowInitialPreKey: false, now, type: fileRecoveryMarkerVersion });
+    expiresAtMs: recovery.expiresAtMs, requireCurrent, allowInitialPreKey: false, now, type: fileRecoveryMarkerVersion,
+    ordinaryPriority });
 }
 
-async function stageOutgoingDMTextMutation({ storage, address: input, mutation, binding, requireCurrent, now = Date.now }) {
+async function stageOutgoingDMTextMutation({ storage, address: input, mutation, binding, requireCurrent, now = Date.now,
+  ordinaryPriority }) {
   if (typeof requireCurrent !== 'function' || typeof now !== 'function') throw new Error('Invalid outgoing DM text mutation');
   const { address, key } = addressScope(input);
   const plaintext = encodeDMTextMutation(address, mutation, binding);
   return stageOutgoingDMPacket({ storage, address, key, messageId: mutation.messageId, plaintext,
-    expiresAtMs: mutation.expiresAtMs, requireCurrent, allowInitialPreKey: false, now, type: textMutationMarkerVersion });
+    expiresAtMs: mutation.expiresAtMs, requireCurrent, allowInitialPreKey: false, now, type: textMutationMarkerVersion,
+    ordinaryPriority });
 }
 
-async function stageOutgoingDMSharedPin({ storage, address: input, sharedPin, binding, requireCurrent, now = Date.now }) {
+async function stageOutgoingDMSharedPin({ storage, address: input, sharedPin, binding, requireCurrent, now = Date.now,
+  ordinaryPriority }) {
   if (typeof requireCurrent !== 'function' || typeof now !== 'function') throw new Error('Invalid outgoing Friends shared pin');
   const { address, key } = addressScope(input);
   const plaintext = encodeDMSharedPin(address, sharedPin, binding);
   return stageOutgoingDMPacket({ storage, address, key, messageId: sharedPin.messageId, plaintext,
-    expiresAtMs: sharedPin.expiresAtMs, requireCurrent, allowInitialPreKey: false, now, type: sharedPinMarkerVersion });
+    expiresAtMs: sharedPin.expiresAtMs, requireCurrent, allowInitialPreKey: false, now, type: sharedPinMarkerVersion,
+    ordinaryPriority });
 }
 
 async function stageOutgoingDMPacket({ storage, address, key, messageId, plaintext, expiresAtMs, requireCurrent,
-  allowInitialPreKey, now, history, type = markerVersion }) {
+  allowInitialPreKey, now, history, type = markerVersion, ordinaryPriority }) {
   const digest = createHash('sha256').update(plaintext).digest();
   let observedAt = 0;
   function authorizedTime() {
@@ -201,7 +207,7 @@ async function stageOutgoingDMPacket({ storage, address, key, messageId, plainte
   }
 
   try {
-    return await storage.transaction(async tx => {
+    return await withOrdinaryPriority(ordinaryPriority, () => storage.transaction(async tx => {
       const nowMs = authorizedTime();
       const revision = await currentRevision(tx, storage, address, nowMs);
       if (revision === null) return { status: 'unavailable' };
@@ -232,7 +238,7 @@ async function stageOutgoingDMPacket({ storage, address, key, messageId, plainte
       }
       authorizedTime();
       return { status: 'staged' };
-    });
+    }));
   } catch (error) {
     if (error instanceof OutgoingAuthorizationLost) return { status: 'unavailable' };
     throw error;

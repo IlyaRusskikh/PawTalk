@@ -23,6 +23,29 @@ async function until(ready) {
   assert.fail('The Relay outbox worker did not reach the expected state');
 }
 
+test('ordinary priority invalidates before wake and covers the complete retry page', async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const events = [];
+  const worker = fixture(t, async () => {
+    events.push('page');
+    entered.resolve();
+    await release.promise;
+    return finished;
+  }, { ordinaryPriority: {
+    invalidate() { events.push('invalidate'); },
+    begin() { events.push('begin'); return () => events.push('done'); },
+  } });
+  try {
+    await entered.promise;
+    assert.deepEqual(events, ['invalidate', 'begin', 'page']);
+    worker.wake();
+    assert.equal(events.at(-1), 'invalidate');
+  } finally { release.resolve(); }
+  await until(() => events.includes('done'));
+  assert.equal(events.filter(event => event === 'begin').length, events.filter(event => event === 'done').length);
+});
+
 test('drains bounded pages and checks for newly staged rows before a previously visited cursor', async t => {
   const cursors = [];
   const first = Promise.withResolvers();

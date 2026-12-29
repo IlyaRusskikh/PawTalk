@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { createFriendsTypingPriorityScheduler, createFriendsTypingProtectedPendingProbe } =
+const { createFriendsTypingPriorityScheduler, createFriendsTypingProtectedPendingProbe, withOrdinaryPriority } =
   require('../electron/friends-typing-priority-scheduler.cjs');
 const names = ['text', 'interactive', 'file', 'receipt'];
 const empty = () => Object.fromEntries(names.map(name => [name, false]));
@@ -77,4 +77,14 @@ test('all ordinary pending categories are read in one protected transaction', as
   assert.deepEqual(visited, names);
   await assert.rejects(probe(['text']), /Incomplete/);
   assert.equal(commits, 1);
+});
+
+test('ordinary producer releases priority after a failed protected operation', async () => {
+  const events = [];
+  const priority = { begin() { events.push('begin'); return () => events.push('done'); } };
+  await assert.rejects(withOrdinaryPriority(priority, async () => {
+    events.push('work');
+    throw new Error('transaction rejected');
+  }), /transaction rejected/);
+  assert.deepEqual(events, ['begin', 'work', 'done']);
 });

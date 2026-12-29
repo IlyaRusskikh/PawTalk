@@ -3,6 +3,7 @@
 const { randomInt } = require('node:crypto');
 const { planDMRetry } = require('../../../../shared/dm-retry.mjs');
 const { processRelayOutboxPage } = require('./dm-relay-delivery.cjs');
+const { withOrdinaryPriority } = require('./friends-typing-priority-scheduler.cjs');
 
 const idPattern = /^[a-f0-9]{64}$/;
 const maxAccepted = 128;
@@ -10,7 +11,8 @@ const maxAccepted = 128;
 // One worker belongs to a local trusted device and its currently available
 // route scope. Recreate it on profile, device or route authority replacement.
 function createRelayOutboxWorker({ storage, local, resolveRoute, mayProceed, onTransmit, now = Date.now,
-  onAttempt, processPage = processRelayOutboxPage, pageDelayMs = 100, retryDelayMs = 5000, maxDelayMs = 30000 }) {
+  onAttempt, processPage = processRelayOutboxPage, pageDelayMs = 100, retryDelayMs = 5000, maxDelayMs = 30000,
+  ordinaryPriority }) {
   if (typeof storage?.transaction !== 'function' || typeof resolveRoute !== 'function' || typeof mayProceed !== 'function' ||
       typeof processPage !== 'function' || typeof now !== 'function' ||
       ![local?.profileId, local?.deviceId].every(id => typeof id === 'string' && idPattern.test(id)) ||
@@ -63,9 +65,9 @@ function createRelayOutboxWorker({ storage, local, resolveRoute, mayProceed, onT
     try {
       const time = now();
       for (const [address, expiresAtMs] of accepted) if (expiresAtMs <= time) accepted.delete(address);
-      const page = await processPage({ storage, local: device, cursor, resolveRoute, now, signal, mayProceed: live,
+      const page = await withOrdinaryPriority(ordinaryPriority, () => processPage({ storage, local: device, cursor, resolveRoute, now, signal, mayProceed: live,
         shouldAttempt: address => !accepted.has(key(address)), onAccepted,
-        ...(onTransmit && { onTransmit }), ...(onAttempt && { onAttempt }) });
+        ...(onTransmit && { onTransmit }), ...(onAttempt && { onAttempt }) }));
       retry ||= page.deferred > 0 || page.failed > 0;
       cursor = page.nextCursor;
       if (cursor !== null) delay = pageDelayMs;
@@ -98,6 +100,7 @@ function createRelayOutboxWorker({ storage, local, resolveRoute, mayProceed, onT
 
   function wake() {
     if (!live()) return;
+    ordinaryPriority?.invalidate();
     if (running || timer !== undefined) {
       // A new staged row may sort before the cursor of the current pass.
       wakePending = true;
@@ -108,6 +111,7 @@ function createRelayOutboxWorker({ storage, local, resolveRoute, mayProceed, onT
 
   function resume() {
     if (!live()) return;
+    ordinaryPriority?.invalidate();
     if (running) resumePending = true;
     if (timer !== undefined && retryTimer && allowEarlyRetry()) {
       clearTimeout(timer);

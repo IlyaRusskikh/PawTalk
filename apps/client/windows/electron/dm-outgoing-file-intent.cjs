@@ -15,6 +15,7 @@ const { outgoingFriendsMediaDescriptor } = require('./friends-media-descriptor.c
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
 const { readExpiredOutgoingDMFileFromTransaction } = require('./dm-outgoing-file.cjs');
+const { withOrdinaryPriority } = require('./friends-typing-priority-scheduler.cjs');
 
 const namespace = 'dm-outgoing-file-intent';
 const locatorNamespace = 'dm-outgoing-file-locator';
@@ -266,7 +267,12 @@ async function queueFriendsSelectedFileIntent({ selections, ...options }) {
   return queueFileIntents(options, 1, () => ({ selections }));
 }
 
-async function queueFileIntents({ storage, directory, profileId, peerId, deviceId, originAuthorization,
+async function queueFileIntents(options, count, openSelections, caption) {
+  return withOrdinaryPriority(options.ordinaryPriority,
+    () => queueFileIntentsUnprioritized(options, count, openSelections, caption));
+}
+
+async function queueFileIntentsUnprioritized({ storage, directory, profileId, peerId, deviceId, originAuthorization,
   expectedPairRevision, consumeDraftFriendSinceMs, consumeGalleryDraft, requireCurrent, signal, now = Date.now }, count, openSelections, caption) {
   if (![profileId, peerId, deviceId, originAuthorization].every(isId) || profileId === peerId ||
       !positive(expectedPairRevision) || !path.isAbsolute(directory) ||
@@ -337,7 +343,11 @@ async function queueFileIntents({ storage, directory, profileId, peerId, deviceI
 // A manual retry uses the original author-bound manifest and verified sealed
 // bytes. The caller obtains fresh author authority and the worker obtains
 // fresh recipient authority. Old receipts and ratchet packets are untouched.
-async function retryFriendsFileIntent({ storage, directory, profileId, peerId, messageId, deviceId, originAuthorization,
+async function retryFriendsFileIntent(options) {
+  return withOrdinaryPriority(options.ordinaryPriority, () => retryFriendsFileIntentUnprioritized(options));
+}
+
+async function retryFriendsFileIntentUnprioritized({ storage, directory, profileId, peerId, messageId, deviceId, originAuthorization,
   expectedPairRevision, requireCurrent, signal, now = Date.now }) {
   if (![profileId, peerId, messageId, deviceId, originAuthorization].every(isId) || profileId === peerId ||
       !positive(expectedPairRevision) || !path.isAbsolute(directory) || typeof requireCurrent !== 'function' ||
@@ -397,7 +407,11 @@ async function retryFriendsFileIntent({ storage, directory, profileId, peerId, m
 // Trusted main supplies the original address only after verifying that the
 // request came from that exact recipient device on a currently authorized
 // channel. An already committed recovery for that packet is replay-safe.
-async function queueFriendsFileRecovery({ storage, directory, address: original, messageId, manifestDigest,
+async function queueFriendsFileRecovery(options) {
+  return withOrdinaryPriority(options.ordinaryPriority, () => queueFriendsFileRecoveryUnprioritized(options));
+}
+
+async function queueFriendsFileRecoveryUnprioritized({ storage, directory, address: original, messageId, manifestDigest,
   originAuthorization, expectedPairRevision, requireCurrent, signal, now = Date.now }) {
   const address = copyDMAddress(original);
   const { senderProfileId: profileId, senderDeviceId: deviceId, recipientProfileId: peerId,

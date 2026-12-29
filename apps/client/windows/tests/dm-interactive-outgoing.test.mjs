@@ -57,7 +57,7 @@ function memoryConnection(rows) {
   };
 }
 
-async function fixture(t, { native, caps = limits, queueOwnOriginal } = {}) {
+async function fixture(t, { native, caps = limits, queueOwnOriginal, ordinaryPriority } = {}) {
   const directory = native && await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-interactive-outbox-'));
   const database = directory && path.join(directory, 'outbox.db');
   const key = Buffer.alloc(32, 53);
@@ -98,6 +98,7 @@ async function fixture(t, { native, caps = limits, queueOwnOriginal } = {}) {
     return recipient ? { originAuthorization, recipientAuthorization: recipient } : null;
   }
   const outbox = createDMInteractiveOutbox({ storage, profileId, deviceId, limits: caps, now: () => time,
+    ...(ordinaryPriority && { ordinaryPriority }),
     ...(queueOwnOriginal && { queueOwnOriginal }),
     requireCurrent: () => current, authorizePeer: ({ address: target }) => authorizedDevice(target),
     resolveObject: ({ objectId }) => objectId === scope.objectId ? { scope, kind: 'poll', options, closeDeviceRef } : null });
@@ -206,6 +207,17 @@ async function verifyAuthoredSource(t, native) {
 
 test('locally authored interactive source is atomic, exact and inert without current friendship',
   t => verifyAuthoredSource(t));
+
+test('ordinary interactive priority spans protected staging and closes after commit', async t => {
+  const events = [];
+  const f = await fixture(t, { ordinaryPriority: { begin() {
+    events.push('begin');
+    return () => events.push('done');
+  } } });
+  assert.deepEqual(await f.stage(), { status: 'staged' });
+  assert.deepEqual(events, ['begin', 'done']);
+  assert.equal(await f.raw(tx => f.outbox.hasPendingFromTransaction(tx)), true);
+});
 
 test('one at-origin sibling job shares the original author transaction and never follows a replay', async t => {
   let queued = 0;

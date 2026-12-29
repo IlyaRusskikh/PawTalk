@@ -156,6 +156,14 @@ async function queueAndDeliver(t, native) {
 }
 
 test('outgoing files survive offline queueing and reopen, keeping exact per-device attempts until receipt', t => queueAndDeliver(t));
+test('ordinary file priority spans sealed-file publication and protected intent commit', async t => {
+  const f = await fixture(t);
+  const events = [];
+  const ordinaryPriority = { begin() { events.push('begin'); return () => events.push('done'); } };
+  assert.equal((await f.queue({ ordinaryPriority })).status, 'queued');
+  assert.deepEqual(events, ['begin', 'done']);
+  assert.equal((await f.getPage()).items.length, 1);
+});
 test('native SQLCipher preserves offline file history and durable per-device attempts', { skip: !nativePath }, t =>
   queueAndDeliver(t, createRequire(import.meta.url)(path.resolve(nativePath))));
 

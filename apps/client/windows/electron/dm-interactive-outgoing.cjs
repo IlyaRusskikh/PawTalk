@@ -1,4 +1,5 @@
 'use strict';
+const { withOrdinaryPriority } = require('./friends-typing-priority-scheduler.cjs');
 
 const { createHash, randomBytes } = require('node:crypto');
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
@@ -106,7 +107,7 @@ async function writeRecord(tx, namespace, key, value, insert = false) {
 }
 
 function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requireCurrent, authorizePeer, resolveObject,
-  queueOwnOriginal, now = Date.now }) {
+  queueOwnOriginal, now = Date.now, ordinaryPriority }) {
   const { maxPayloadBytes, maxPendingEnvelopes, journal: journalLimits } = limits ?? {};
   if (![profileId, deviceId].every(isId) || typeof storage?.transaction !== 'function' ||
       [requireCurrent, authorizePeer, resolveObject, now].some(fn => typeof fn !== 'function') ||
@@ -333,14 +334,14 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
     const check = clock();
     const bodyInput = structuredClone(inputBody);
     try {
-      return await storage.transaction(async tx => {
+      return await withOrdinaryPriority(ordinaryPriority, () => storage.transaction(async tx => {
         check(expiresAtMs);
         await tx.readInboxActivityHead({ profileId });
         const revision = await pairRevision(tx, address, check(expiresAtMs));
         if (revision === null) throw new OutgoingUnavailable();
         const target = await verifyTarget(tx, address, () => check(expiresAtMs));
         return stageInTransaction({ tx, address, bodyInput, expiresAtMs, revision, target, check });
-      });
+      }));
     } catch (error) {
       if (error instanceof OutgoingUnavailable) return { status: 'unavailable' };
       throw error;
@@ -356,13 +357,13 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
     const check = clock(current);
     const requireLive = () => check(expiresAtMs);
     try {
-      return await storage.transaction(async tx => {
+      return await withOrdinaryPriority(ordinaryPriority, () => storage.transaction(async tx => {
         requireLive();
         await tx.readInboxActivityHead({ profileId });
         const revision = await pairRevision(tx, { recipientProfileId: peerId }, requireLive());
         if (revision !== expectedPairRevision) throw new OutgoingUnavailable();
         return write({ tx, peerId, devices, expiresAtMs, revision, check, requireLive });
-      }, requireLive);
+      }, requireLive));
     } catch (error) {
       if (error instanceof OutgoingUnavailable || error?.code === 'DM_INTERACTIVE_ENVELOPE_INVALID' ||
           error?.code === 'FRIENDS_INTERACTIVE_CAPACITY') return { status: 'unavailable' };

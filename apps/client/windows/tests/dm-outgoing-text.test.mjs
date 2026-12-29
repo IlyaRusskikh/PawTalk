@@ -698,6 +698,12 @@ test('ordinary text stages a unique physical packet and retries without another 
   assert.equal(await pending(), true, 'typing priority sees committed ordinary work');
   assert.deepEqual(await f.read(), { ciphertext, receiptDigest: null, expiresAtMs });
   assert.deepEqual(await f.stage({ messageId: id('f') }), { status: 'unavailable' });
+  const priorityEvents = [];
+  assert.deepEqual(await f.stage({ ordinaryPriority: { begin() {
+    priorityEvents.push('begin');
+    return () => priorityEvents.push('done');
+  } } }), { status: 'already-staged' });
+  assert.deepEqual(priorityEvents, ['begin', 'done']);
   assert.deepEqual(await f.stage({ text: 'other text' }), { status: 'unavailable' });
   assert.deepEqual(await f.stage({ expiresAtMs: expiresAtMs + 1 }), { status: 'unavailable' });
   assert.equal(await f.read({ address: { ...address, recipientDeviceId: id('8') } }), null);

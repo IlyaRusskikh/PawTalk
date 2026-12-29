@@ -2,6 +2,15 @@
 
 const categories = Object.freeze(['text', 'interactive', 'file', 'receipt']);
 
+async function withOrdinaryPriority(priority, work) {
+  if (typeof work !== 'function' || (priority !== undefined && typeof priority?.begin !== 'function')) {
+    throw new Error('Ordinary priority hook unavailable');
+  }
+  const done = priority?.begin();
+  try { return await work(); }
+  finally { done?.(); }
+}
+
 function createFriendsTypingProtectedPendingProbe({ storage, text, interactive, file, receipt }) {
   if (typeof storage?.transaction !== 'function' ||
       ![text, interactive, file, receipt].every(value => typeof value === 'function')) {
@@ -86,4 +95,5 @@ function createFriendsTypingPriorityScheduler({ pendingProbe, now = Date.now,
   return Object.freeze({ cover, qualify, idle, close });
 }
 
-module.exports = { createFriendsTypingPriorityScheduler, createFriendsTypingProtectedPendingProbe };
+module.exports = { createFriendsTypingPriorityScheduler, createFriendsTypingProtectedPendingProbe,
+  withOrdinaryPriority };
