@@ -50,13 +50,20 @@ func runRelayTypingElectronNativeHTTPS(t *testing.T, ctx context.Context, electr
 		t.Fatalf("native Go Relay typing fixture failed: %v\n%s", err, output)
 	}
 	var result struct {
-		Profiles       int  `json:"profiles"`
-		PulseDelivered bool `json:"pulseDelivered"`
-		OrdinaryIntact bool `json:"ordinaryIntact"`
-		Reopened       bool `json:"reopened"`
+		Profiles              int  `json:"profiles"`
+		PulseDelivered        bool `json:"pulseDelivered"`
+		OrdinaryIntact        bool `json:"ordinaryIntact"`
+		Reopened              bool `json:"reopened"`
+		HostileReplyLost      bool `json:"hostileReplyLost"`
+		DurableBudget         bool `json:"durableBudget"`
+		ProcessKilled         bool `json:"processKilled"`
+		PostRestartPulse      bool `json:"postRestartPulse"`
+		PhysicalStorageOpaque bool `json:"physicalStorageOpaque"`
 	}
 	if json.Unmarshal(bytes.TrimSpace(output), &result) != nil || result.Profiles != 2 ||
-		!result.PulseDelivered || !result.OrdinaryIntact || !result.Reopened {
+		!result.PulseDelivered || !result.OrdinaryIntact || !result.Reopened ||
+		!result.HostileReplyLost || !result.DurableBudget || !result.ProcessKilled || !result.PostRestartPulse ||
+		!result.PhysicalStorageOpaque {
 		t.Fatalf("native Go Relay typing receipt incomplete: %s", output)
 	}
 }

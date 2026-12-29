@@ -3,6 +3,7 @@
 // Qualified test fixture only: two independent SQLCipher/Signal profiles use
 // the real pinned Go HTTPS mailbox and its RAM-only typing handler.
 const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
 const { createHash, createPrivateKey, randomBytes, X509Certificate } = require('node:crypto');
 const { once } = require('node:events');
 const { readFileSync, readdirSync } = require('node:fs');
@@ -40,6 +41,37 @@ function prekeys(api, recipient, base) {
     kyber: api.KyberPreKeyRecord.new(base + 2, Date.now(), pq, pqSignature),
   }, bundle: api.PreKeyBundle.new(recipient.local.registrationId, 1, base, ec.getPublicKey(),
     base + 1, signedPublic, signedSignature, recipient.publicKey, base + 2, pqPublic, pqSignature) };
+}
+
+async function killAfterProtectedRead(database, storageKey, profileId, budgetKey) {
+  const script = `
+    const { DMTransactionalState } = require(process.argv[1]);
+    const native = require(process.argv[2]);
+    const key = Buffer.from(process.env.PAWTALK_QA_STORAGE_KEY, 'base64');
+    const state = new DMTransactionalState(native.open(process.argv[3], key, 'open'), process.argv[4]);
+    state.transaction(tx => tx.getState('typing-loss-budget-v1', process.argv[5]))
+      .then(value => {
+        if (!Buffer.isBuffer(value) || !value.equals(Buffer.from([1, 2]))) throw Error('lost budget');
+        value.fill(0);
+        process.stdout.write('protected-read-complete\\n');
+        setInterval(() => {}, 1000);
+      }).catch(error => { console.error(error); process.exitCode = 1; });
+  `;
+  const child = spawn(process.execPath, ['-e', script,
+    require.resolve('../electron/dm-transactional-state.cjs'),
+    path.resolve(process.env.PAWTALK_TEST_DM_STORAGE_NATIVE), database, profileId, budgetKey], {
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1',
+      PAWTALK_QA_STORAGE_KEY: storageKey.toString('base64') },
+    windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  try {
+    const [output] = await once(child.stdout, 'data', { signal: AbortSignal.timeout(15_000) });
+    assert.equal(output.toString(), 'protected-read-complete\n');
+    assert.equal(child.kill('SIGKILL'), true);
+    await once(child, 'exit', { signal: AbortSignal.timeout(15_000) });
+  } finally {
+    if (child.exitCode === null) child.kill('SIGKILL');
+  }
 }
 
 async function exercise(fixture, api, native) {
@@ -210,23 +242,86 @@ async function exercise(fixture, api, native) {
     try { await assert.rejects(receiverPulse.receive(scope, wrong.address, challenge, wrong.ciphertext)); }
     finally { wrong.ciphertext.fill(0); invalid.fill(0); }
 
+    // A hostile Relay can lose its reply after the protected Signal writer
+    // commits. There is no retry: the durable slot stays spent and the next
+    // pulse must use a fresh challenge and fresh Signal ciphertext.
+    const budgetKey = scopeKey(scope);
+    const budget = () => sender.store.transaction(tx => tx.getState('typing-loss-budget-v1', budgetKey));
+    assert.deepEqual(await budget(), Buffer.from([1, 1]));
+    await new Promise(resolve => setTimeout(resolve, 2_050));
+    const lostChallenge = randomBytes(16).toString('hex');
+    const lost = [];
+    const hostilePulse = createLiveTypingPulse({ storage: sender.store,
+      bindTyping: tx => typing(sender, receiver, 'live')(tx), requireCurrent: () => true,
+      submit: async input => {
+        lost.push({ challenge: input.challenge, envelopeId: input.address.envelopeId,
+          digest: digest(input.ciphertext) });
+        throw new Error('hostile Relay dropped the response');
+      } });
+    await assert.rejects(hostilePulse.send(scope, lostChallenge), /hostile Relay dropped/);
+    assert.equal(lost.length, 1);
+    assert.equal(lost[0].challenge, lostChallenge);
+    assert.deepEqual(await budget(), Buffer.from([1, 2]));
+
+    await sender.store.close();
+    sender.store = null;
+    await killAfterProtectedRead(path.join(directory, 'sender.db'), sender.storageKey,
+      sender.local.profileId, budgetKey);
     for (const local of parties) {
-      await local.store.close();
+      if (local.store) await local.store.close();
       local.store = local.open('open');
       assert.deepEqual(await local.store.transaction(tx => tx.getState('typing-mutual-v1', scopeKey(scope))),
         Buffer.from(qualificationDigest, 'hex'));
     }
+
+    assert.deepEqual(await budget(), Buffer.from([1, 2]));
+    await new Promise(resolve => setTimeout(resolve, 2_050));
+    const recoveredWait = receiverLive.wait(scope);
+    let recoveredChallenge;
+    for (let attempt = 0; attempt < 100 && !recoveredChallenge; attempt++) {
+      try { recoveredChallenge = await senderLive.challenge(scope); }
+      catch (error) {
+        if (error.code !== 'DM_RELAY_MAILBOX_DENIED') throw error;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    }
+    assert.ok(recoveredChallenge, 'Go Relay lost the post-restart waiter');
+    assert.notEqual(recoveredChallenge, lostChallenge);
+    const recoveredPulse = createLiveTypingPulse({ storage: sender.store,
+      bindTyping: tx => typing(sender, receiver, 'live')(tx), requireCurrent: () => true,
+      submit: input => senderLive.send(scope, input) });
+    assert.deepEqual(await recoveredPulse.send(scope, recoveredChallenge), { attempted: true });
+    const recovered = await recoveredWait;
+    try {
+      assert.equal(recovered.challenge, recoveredChallenge);
+      assert.notEqual(recovered.address.envelopeId, lost[0].envelopeId);
+      assert.notEqual(digest(recovered.ciphertext), lost[0].digest);
+      assert.ok((await createLiveTypingPulse({ storage: receiver.store,
+        bindTyping: tx => typing(receiver, sender, 'live')(tx), requireCurrent: () => true,
+        submit: async () => { throw new Error('recipient cannot send this direction'); },
+      }).receive(scope, recovered.address, recoveredChallenge, recovered.ciphertext)).expiresAtMs > Date.now());
+    } finally { recovered.ciphertext.fill(0); }
+    assert.deepEqual(await budget(), Buffer.from([1, 3]));
+
+    const afterCrash = { ...forward, envelopeId: hex() };
+    const afterCrashCiphertext = await sender.store.transaction(tx => ordinary(sender, receiver)(tx)
+      .encryptMessage(afterCrash, Buffer.from('ordinary after ambiguous typing'), { requireWhisper: true }));
+    assert.equal((await receiver.store.transaction(tx => ordinary(receiver, sender)(tx)
+      .decryptMessage(afterCrash, afterCrashCiphertext))).toString(), 'ordinary after ambiguous typing');
 	for (const local of parties) {
 	  await local.store.close();
 	  local.store = null;
 	  for (const file of readdirSync(directory).filter(name => name.startsWith(`${local.name}.db`))) {
 	    const disk = readFileSync(path.join(directory, file));
-	    for (const marker of ['typing-mutual-v1', 'ordinary while typing wait', 'friends-live-typing']) {
+	    for (const marker of ['typing-mutual-v1', 'typing-loss-budget-v1',
+        'ordinary while typing wait', 'ordinary after ambiguous typing', 'friends-live-typing', lostChallenge]) {
 	      assert.equal(disk.includes(Buffer.from(marker)), false, `SQLCipher exposed ${marker} in ${file}`);
 	    }
 	  }
 	}
-    return { profiles: 2, pulseDelivered: true, ordinaryIntact: true, reopened: true };
+    return { profiles: 2, pulseDelivered: true, ordinaryIntact: true, reopened: true,
+      hostileReplyLost: true, durableBudget: true, processKilled: true,
+      postRestartPulse: true, physicalStorageOpaque: true };
   } finally {
     for (const session of sessions) await session.close();
     for (const local of parties) {
