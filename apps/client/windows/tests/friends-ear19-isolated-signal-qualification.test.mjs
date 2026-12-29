@@ -178,6 +178,12 @@ async function exercise(api, addon, t) {
     return encrypt(binding, 'first setup');
   });
   assert.equal(initial.type(), api.CiphertextMessageType.PreKey);
+  // The initiating side already has a current session before the peer has
+  // received anything. Local session eligibility alone is not bilateral proof.
+  assert.equal(await transact(alice, bob, async binding =>
+    (await binding.sessions.getSession(binding.remoteAddress))?.hasCurrentState()), true);
+  assert.equal(await transact(bob, alice, binding =>
+    binding.sessions.getSession(binding.remoteAddress)), null);
   assert.equal(text(await transact(bob, alice, binding => decryptPreKey(binding,
     api.PreKeySignalMessage.deserialize(initial.serialize())), { prekeys: firstKeys })), 'first setup');
   const firstReply = await transact(bob, alice, binding => encrypt(binding, 'first reply'));
