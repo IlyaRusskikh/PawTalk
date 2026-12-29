@@ -13,6 +13,12 @@ import (
 )
 
 func TestOpaqueFriendEventHTTPExactWireAndStockGate(t *testing.T) {
+	page, err := json.Marshal(relayPendingOpaqueFriendEvent{SenderID: strings.Repeat("a", 64),
+		SenderDeviceID: strings.Repeat("b", 64), RequestID: strings.Repeat("c", 64),
+		EventID: strings.Repeat("d", 64), ExpiresAtMS: 123})
+	if err != nil || !bytes.Contains(page, []byte(`"requestId":"`+strings.Repeat("c", 64)+`"`)) {
+		t.Fatalf("pending preaccept event lost its exact request binding: %s %v", page, err)
+	}
 	bearer := base64.RawURLEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
 	base := map[string]any{
 		"op": "submitOpaqueFriendEvent", "recipientId": strings.Repeat("a", 64),

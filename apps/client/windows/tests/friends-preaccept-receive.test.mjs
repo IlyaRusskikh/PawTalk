@@ -10,6 +10,7 @@ import deadlines from '../electron/friends-preaccept-deadline-prototype.cjs';
 import pairs from '../electron/friends-pair-store.cjs';
 import relationship from '../electron/friends-relationship-proof.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
+import deviceIdentity from '../electron/friends-device-identity.cjs';
 
 const { commitPreacceptEventAndReceipt, readPreacceptDeadlineFromTransaction, plaintextBytes } = receiver;
 const { verifyPreacceptReceipt } = receipts;
@@ -18,6 +19,7 @@ const { prepareDeadlineRevision } = deadlines;
 const { FriendsPairStore } = pairs;
 const { saveFriendsRelationshipRequestFromTransaction } = relationship;
 const { DMTransactionalState } = transactional;
+const { FriendsDeviceIdentity, friendsDeviceCredentialSlot, encodeFriendsDeviceCredential } = deviceIdentity;
 const at = 1_800_000_000_000;
 const id = character => character.repeat(64);
 
@@ -138,6 +140,44 @@ test('protected receiver persists shorten and signed reverse receipt, exact retr
       assert.equal((await tx.getState('fixture-signal', 'session'))[0], 1);
     });
   } finally { await f.db.close(); }
+});
+
+test('stock device signer commits a verified receipt through the real protected writer', async () => {
+  const f = await fixture();
+  try {
+    const raw = f.device.privateKey.export({ format: 'der', type: 'pkcs8' });
+    const saved = encodeFriendsDeviceCredential(f.scope.localProfileId, raw.toString('base64url'));
+    raw.fill(0);
+    let loads = 0;
+    const credentials = { async load(slot) {
+      assert.equal(slot, friendsDeviceCredentialSlot(f.scope.localProfileId));
+      loads++;
+      return saved;
+    } };
+    const identity = new FriendsDeviceIdentity({ credentials, friendsIdentity: {
+      async get() { return { profileId: f.scope.localProfileId,
+        deviceId: f.scope.localDeviceId, deviceKey: f.localDeviceKey }; },
+    } });
+    const eventId = id('8');
+    const event = f.makeEvent(f.shorten, eventId);
+    const result = await identity.usePreacceptReceiptSigner({ profileId: f.scope.localProfileId,
+      deviceId: f.scope.localDeviceId, requireCurrent: () => true,
+      work: ({ localDeviceKey, signReceipt }) => commitPreacceptEventAndReceipt({
+        storage: f.db, scope: f.scope, eventId, expiresAtMs: at + 60_000,
+        ciphertext: Buffer.from([2, 8]), localRoot: f.localRoot, senderRoot: f.senderRoot,
+        localDeviceKey, signReceipt, requireCurrent: () => true, now: () => at + 2,
+        newId: () => id('9'), openAndSeal: async ({ tx, plaintext }) => {
+          assert.equal(loads, 1);
+          await tx.putState('fixture-signal', 'session', Buffer.from([1]));
+          await plaintext(Buffer.from(event));
+          return Buffer.concat([Buffer.of(2), Buffer.alloc(2100, 3)]);
+        },
+      }) });
+    assert.equal(result.status, 'committed');
+    assert.equal(result.proof.outcome, 'shortened');
+    assert.equal(loads, 1);
+    assert.equal(await f.db.transaction(tx => tx.getState('fixture-signal', 'session')).then(bytes => bytes[0]), 1);
+  } finally { f.db.close(); }
 });
 
 test('invalid signed event rolls back Signal state and issues no receipt', async () => {

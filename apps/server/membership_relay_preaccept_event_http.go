@@ -91,6 +91,7 @@ type relayOpaqueFriendSubmission struct {
 type relayPendingOpaqueFriendEvent struct {
 	SenderID       string `json:"senderId"`
 	SenderDeviceID string `json:"senderDeviceId"`
+	RequestID      string `json:"requestId"`
 	EventID        string `json:"eventId"`
 	ExpiresAtMS    int64  `json:"expiresAtMs"`
 }
@@ -250,7 +251,7 @@ func (mailbox relayDeviceMailbox) discoverOpaqueFriendEvents(ctx context.Context
 			}
 			deadline = earlierRelayDeadline(deadline, row.ExpiresAt)
 			items = append(items, relayPendingOpaqueFriendEvent{row.SenderID, row.SenderDeviceID,
-				row.EventID, row.ExpiresAt.UnixMilli()})
+				row.RequestID, row.EventID, row.ExpiresAt.UnixMilli()})
 		}
 		next = cursor
 		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)

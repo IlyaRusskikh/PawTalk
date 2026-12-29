@@ -206,10 +206,24 @@ function pendingOpaqueFriendEventsFrom(reply, cursor) {
   validatePendingPage(reply, cursor);
   const seen = new Set();
   for (const item of reply.items) {
-    if (!isShape(item, ['senderId', 'senderDeviceId', 'eventId', 'expiresAtMs']) ||
-        !hex(item.senderId) || !hex(item.senderDeviceId) || !hex(item.eventId) ||
+    if (!isShape(item, ['senderId', 'senderDeviceId', 'requestId', 'eventId', 'expiresAtMs']) ||
+        !hex(item.senderId) || !hex(item.senderDeviceId) || !hex(item.requestId) || !hex(item.eventId) ||
         !timestamp(item.expiresAtMs) || seen.has(item.eventId)) throw mailboxError('PROTOCOL');
     seen.add(item.eventId);
+  }
+  return reply;
+}
+
+function pendingOpaqueFriendReceiptsFrom(reply, cursor) {
+  validatePendingPage(reply, cursor);
+  const seen = new Set();
+  for (const item of reply.items) {
+    if (!isShape(item, ['senderId', 'senderDeviceId', 'requestId', 'envelopeId', 'expiresAtMs']) ||
+        !hex(item.senderId) || !hex(item.senderDeviceId) || !hex(item.requestId) ||
+        !hex(item.envelopeId) || !timestamp(item.expiresAtMs) || seen.has(item.envelopeId)) {
+      throw mailboxError('PROTOCOL');
+    }
+    seen.add(item.envelopeId);
   }
   return reply;
 }
@@ -1418,6 +1432,41 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       if (!isShape(input, ['senderId', 'envelopeId', 'digest']) || !hex(input.senderId) ||
           input.senderId === selected.profileId || !hex(input.envelopeId) || !hex(input.digest)) throw mailboxError('INVALID');
       await serial(() => ({ op: 'ackOpaqueFriendEvent', ...input }), acknowledgementFrom,
+        maxControlBytes, ...sendGuard(guard));
+    },
+    async submitOpaqueFriendReceipt(input, guard) {
+      if (!supportsPreacceptEvents || !(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
+      if (!isShape(input, ['recipientId', 'recipientDeviceId', 'requestId', 'envelopeId',
+        'expiresAtMs', 'ciphertext']) ||
+          ![input.recipientId, input.recipientDeviceId, input.requestId, input.envelopeId].every(value => hex(value)) ||
+          input.recipientId === selected.profileId || !timestamp(input.expiresAtMs) ||
+          !Buffer.isBuffer(input.ciphertext) || input.ciphertext.length < 2 ||
+          input.ciphertext.length > 3072) throw mailboxError('INVALID');
+      const { ciphertext, ...fields } = input;
+      return serial(() => ({ op: 'submitOpaqueFriendReceipt', ...fields,
+        ciphertext: ciphertext.toString('base64') }), sequenceFrom, undefined, ...sendGuard(guard));
+    },
+    async pendingOpaqueFriendReceipts(cursor = null, guard) {
+      if (!supportsPreacceptEvents || !(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
+      if (cursor !== null && !hex(cursor)) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'pendingOpaqueFriendReceipt', cursor }),
+        reply => pendingOpaqueFriendReceiptsFrom(reply, cursor), maxPendingPageBytes, ...sendGuard(guard));
+    },
+    async fetchOpaqueFriendReceipt(input, guard) {
+      if (!supportsPreacceptEvents || !(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
+      if (!isShape(input, ['senderId', 'requestId', 'envelopeId']) || !hex(input.senderId) ||
+          input.senderId === selected.profileId || !hex(input.requestId) || !hex(input.envelopeId)) {
+        throw mailboxError('INVALID');
+      }
+      return serial(() => ({ op: 'fetchOpaqueFriendReceipt', ...input }), envelopeFrom,
+        maxWireBytes, ...sendGuard(guard));
+    },
+    async ackOpaqueFriendReceipt(input, guard) {
+      if (!supportsPreacceptEvents || !(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
+      if (!isShape(input, ['senderId', 'requestId', 'envelopeId', 'digest']) || !hex(input.senderId) ||
+          input.senderId === selected.profileId || !hex(input.requestId) || !hex(input.envelopeId) ||
+          !hex(input.digest)) throw mailboxError('INVALID');
+      await serial(() => ({ op: 'ackOpaqueFriendReceipt', ...input }), acknowledgementFrom,
         maxControlBytes, ...sendGuard(guard));
     },
     async submitFriendRequest(input, { signal: operationSignal, beforeSend, withSend } = {}) {

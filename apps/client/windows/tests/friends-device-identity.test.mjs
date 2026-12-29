@@ -51,6 +51,35 @@ function publicVerifier(deviceKey) {
   return createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519', x: deviceKey } });
 }
 
+test('preaccept receipt signer loads the device key before protected work and cannot escape its lease', async () => {
+  const credentials = credentialFixture();
+  const friendsIdentity = new FriendsIdentity(credentials);
+  const root = await friendsIdentity.create();
+  const device = new FriendsDeviceIdentity({ credentials, friendsIdentity });
+  const local = await device.create(root.profileId);
+  const frame = Buffer.from('pawtalk preaccept receipt frame');
+  let current = true;
+  let escaped;
+  const result = await device.usePreacceptReceiptSigner({ profileId: root.profileId,
+    deviceId: local.deviceId, requireCurrent: () => current,
+    work: async ({ localDeviceKey, signReceipt }) => {
+      assert.equal(localDeviceKey, local.deviceKey);
+      const loaded = credentials.loads.length;
+      escaped = signReceipt;
+      const signature = signReceipt(frame);
+      assert.equal(credentials.loads.length, loaded);
+      assert.equal(verify(null, frame, publicVerifier(localDeviceKey), Buffer.from(signature, 'base64url')), true);
+      current = false;
+      assert.throws(() => signReceipt(frame), /unavailable/);
+      current = true;
+      return signature;
+    } });
+  assert.equal(typeof result, 'string');
+  assert.throws(() => escaped(frame), /unavailable/);
+  assert.equal(await device.usePreacceptReceiptSigner({ profileId: root.profileId,
+    deviceId: '0'.repeat(64), requireCurrent: () => true, work: () => true }), null);
+});
+
 test('lifecycle closure signer uses only the current rostered device key and never grants freshness', async () => {
   const credentials = credentialFixture();
   const friendsIdentity = new FriendsIdentity(credentials);

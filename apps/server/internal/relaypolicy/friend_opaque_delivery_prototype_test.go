@@ -88,6 +88,7 @@ func TestOpaqueFriendPrototypeOutOfOrderInboxFetchAckAndReopen(t *testing.T) {
 	}
 	items := list(OpaqueFriendPrototypeCursor{})
 	if len(items) != 2 || items[0].EventID != "z-event" || items[1].EventID != "a-event" ||
+		items[0].RequestID != env.RequestID || items[1].RequestID != env.RequestID ||
 		items[0].Sequence >= items[1].Sequence {
 		t.Fatalf("arrival order not preserved: %+v", items)
 	}

@@ -529,6 +529,30 @@ class FriendsDeviceIdentity {
     });
   }
 
+  // Acquire the device credential before entering the protected DM writer. The
+  // callback only signs an already constructed receipt frame; it performs no
+  // credential, roster, or network I/O inside that writer. The caller supplies
+  // the synchronous current-authority fence held by its own receive path.
+  async usePreacceptReceiptSigner({ profileId, deviceId, requireCurrent, work, signal }) {
+    signal?.throwIfAborted();
+    if (typeof requireCurrent !== 'function' || typeof work !== 'function') return null;
+    return this.#use(profileId, async (_slot, key) => {
+      signal?.throwIfAborted();
+      if (!key || publicIdentity(profileId, key).deviceId !== deviceId || requireCurrent() !== true) return null;
+      let active = true;
+      const signReceipt = frame => {
+        signal?.throwIfAborted();
+        if (!active || requireCurrent() !== true || !(frame instanceof Uint8Array) || frame.byteLength === 0 ||
+            frame.byteLength > 4096) throw new Error('Preaccept receipt signer is unavailable');
+        return sign(null, frame, key).toString('base64url');
+      };
+      try {
+        return await work(Object.freeze({ localDeviceKey: publicIdentity(profileId, key).deviceKey,
+          signReceipt }));
+      } finally { active = false; }
+    });
+  }
+
   async signPermanentOwnDeviceConfirmation({ terms, expected, reviewedDigest, withCurrent, clock = Date.now, signal }) {
     signal?.throwIfAborted();
     if (typeof withCurrent !== 'function') return null;

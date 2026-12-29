@@ -2354,6 +2354,10 @@ test('a relay without response capability leaves the existing request session us
   await assert.rejects(mailbox.pendingOpaqueFriendEvents(), denied);
   await assert.rejects(mailbox.fetchOpaqueFriendEvent({}), denied);
   await assert.rejects(mailbox.ackOpaqueFriendEvent({}), denied);
+  await assert.rejects(mailbox.submitOpaqueFriendReceipt({}), denied);
+  await assert.rejects(mailbox.pendingOpaqueFriendReceipts(), denied);
+  await assert.rejects(mailbox.fetchOpaqueFriendReceipt({}), denied);
+  await assert.rejects(mailbox.ackOpaqueFriendReceipt({}), denied);
   await assert.rejects(mailbox.submitFriendResolution({ requesterId: hexId('c'), requestId, expiresAtMs: destination.expiresAtMs,
     ciphertext: bytes }), denied);
   await assert.rejects(mailbox.fetchFriendResolution({ requestId }), denied);
@@ -2383,7 +2387,7 @@ test('preaccept event transport requires an explicit feature and keeps the seman
     }
     if (input.op === 'pendingOpaqueFriendEvent') {
       assert.deepEqual(input, { op: input.op, cursor: null });
-      reply(response, 200, { items: [{ senderId, senderDeviceId: hexId('f'), eventId: envelopeId, expiresAtMs }],
+      reply(response, 200, { items: [{ senderId, senderDeviceId: hexId('f'), requestId, eventId: envelopeId, expiresAtMs }],
         nextCursor: null });
       return true;
     }
@@ -2405,10 +2409,64 @@ test('preaccept event transport requires an explicit feature and keeps the seman
     requestId, opaqueBearer, expiresAtMs }), { expiresAtMs });
   assert.equal(await mailbox.submitOpaqueFriendEvent({ recipientId, recipientDeviceId,
     requestId, envelopeId, opaqueBearer, expiresAtMs, ciphertext }), '1');
-  assert.equal((await mailbox.pendingOpaqueFriendEvents()).items[0].eventId, envelopeId);
+  assert.deepEqual((await mailbox.pendingOpaqueFriendEvents()).items[0],
+    { senderId, senderDeviceId: hexId('f'), requestId, eventId: envelopeId, expiresAtMs });
   assert.deepEqual(await mailbox.fetchOpaqueFriendEvent({ senderId, envelopeId }), { ciphertext, expiresAtMs });
   await mailbox.ackOpaqueFriendEvent({ senderId, envelopeId, digest: hexId('1') });
   assert.equal(relay.seen.length, 7);
+});
+
+test('preaccept reverse receipts use the same gated opaque transport without a semantic outcome', async t => {
+  const recipientId = hexId('a'), recipientDeviceId = hexId('b');
+  const eventId = hexId('c'), receiptId = hexId('d'), senderId = hexId('e');
+  const ciphertext = Buffer.alloc(2080, 9);
+  const expiresAtMs = 1_800_000_060_000;
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.equal(Object.hasOwn(input, 'kind'), false);
+    assert.equal(Object.hasOwn(input, 'outcome'), false);
+    if (input.op === 'submitOpaqueFriendReceipt') {
+      assert.deepEqual(input, { op: input.op, recipientId, recipientDeviceId,
+        requestId: eventId, envelopeId: receiptId, expiresAtMs, ciphertext: ciphertext.toString('base64') });
+      reply(response, 200, { sequence: '1' });
+      return true;
+    }
+    if (input.op === 'pendingOpaqueFriendReceipt') {
+      assert.deepEqual(input, { op: input.op, cursor: null });
+      reply(response, 200, { items: [{ senderId, senderDeviceId: hexId('f'), requestId: eventId,
+        envelopeId: receiptId, expiresAtMs }], nextCursor: null });
+      return true;
+    }
+    if (input.op === 'fetchOpaqueFriendReceipt') {
+      assert.deepEqual(input, { op: input.op, senderId, requestId: eventId, envelopeId: receiptId });
+      reply(response, 200, { ciphertext: ciphertext.toString('base64'), expiresAtMs });
+      return true;
+    }
+    if (input.op === 'ackOpaqueFriendReceipt') {
+      assert.deepEqual(input, { op: input.op, senderId, requestId: eventId,
+        envelopeId: receiptId, digest: hexId('1') });
+      reply(response, 200, { ok: true });
+      return true;
+    }
+    return false;
+  }, undefined, { scopes: 3, relayStorageHeader: 'persistent', preacceptEventsHeader: '1' });
+  const mailbox = await relay.open();
+  assert.equal(await mailbox.submitOpaqueFriendReceipt({ recipientId, recipientDeviceId,
+    requestId: eventId, envelopeId: receiptId, expiresAtMs, ciphertext }), '1');
+  assert.equal((await mailbox.pendingOpaqueFriendReceipts()).items[0].requestId, eventId);
+  assert.deepEqual(await mailbox.fetchOpaqueFriendReceipt({ senderId, requestId: eventId, envelopeId: receiptId }),
+    { ciphertext, expiresAtMs });
+  await mailbox.ackOpaqueFriendReceipt({ senderId, requestId: eventId, envelopeId: receiptId, digest: hexId('1') });
+});
+
+test('preaccept pending page rejects a legacy event without its exact request binding', async t => {
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.deepEqual(input, { op: 'pendingOpaqueFriendEvent', cursor: null });
+    reply(response, 200, { items: [{ senderId: hexId('a'), senderDeviceId: hexId('b'),
+      eventId: hexId('c'), expiresAtMs: 1_800_000_060_000 }], nextCursor: null });
+    return true;
+  }, undefined, { scopes: 3, relayStorageHeader: 'persistent', preacceptEventsHeader: '1' });
+  const mailbox = await relay.open();
+  await assert.rejects(mailbox.pendingOpaqueFriendEvents(), { code: 'DM_RELAY_MAILBOX_PROTOCOL' });
 });
 
 test('direct consent sends only the issued digest and exact revocation ID after the local handoff', async t => {
