@@ -17,9 +17,11 @@ function validRequest(request, local, peer) {
     && request.expiresAtMs > request.issuedAtMs
     && request.expiresAtMs - request.issuedAtMs <= friendRequestMaxAgeMs
     && (request.decisionFloor === undefined
-      ? request.version === undefined && request.recipientDeviceId === undefined
+      ? request.version === undefined && request.recipientDeviceId === undefined &&
+        request.senderDeviceId === undefined && request.senderRosterHead === undefined
       : request.decisionFloor === 'decision-epoch-v2' && request.version === 2 &&
-        identifier(request.recipientDeviceId));
+        identifier(request.recipientDeviceId) && identifier(request.senderDeviceId) &&
+        identifier(request.senderRosterHead));
 }
 
 function sameRequest(left, right) {
@@ -27,6 +29,8 @@ function sameRequest(left, right) {
   // local expiry on first admission. A replay never replaces that deadline.
   return left.decisionFloor === right.decisionFloor && left.version === right.version &&
     left.recipientDeviceId === right.recipientDeviceId &&
+    left.senderDeviceId === right.senderDeviceId &&
+    left.senderRosterHead === right.senderRosterHead &&
     left.requestDigest === right.requestDigest && left.senderProfileId === right.senderProfileId
     && left.recipientProfileId === right.recipientProfileId && left.issuedAtMs === right.issuedAtMs;
 }
@@ -122,7 +126,8 @@ function receiveRequest(state, event, now, policy, maximumRequests) {
     recipientProfileId: request.recipientProfileId, issuedAtMs: request.issuedAtMs,
     expiresAtMs: request.expiresAtMs, status: active ? 'accepted' : 'pending',
     ...(request.decisionFloor === 'decision-epoch-v2' && { version: 2,
-      decisionFloor: request.decisionFloor, recipientDeviceId: request.recipientDeviceId }),
+      decisionFloor: request.decisionFloor, recipientDeviceId: request.recipientDeviceId,
+      senderDeviceId: request.senderDeviceId, senderRosterHead: request.senderRosterHead }),
   };
   return update(state, now, active ? 'friends' : 'pending', {
     friendSinceMs: active ? now : null,

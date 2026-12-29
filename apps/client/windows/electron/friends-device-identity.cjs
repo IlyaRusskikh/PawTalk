@@ -553,6 +553,13 @@ class FriendsDeviceIdentity {
     });
   }
 
+  async useFirstContactRequestSigner({ profileId, deviceId, requireCurrent, work, signal }) {
+    if (typeof work !== 'function') return null;
+    return this.usePreacceptReceiptSigner({ profileId, deviceId, requireCurrent, signal,
+      work: ({ localDeviceKey, signReceipt }) => work({ localDeviceKey,
+        signDeviceFrame: signReceipt }) });
+  }
+
   async signPermanentOwnDeviceConfirmation({ terms, expected, reviewedDigest, withCurrent, clock = Date.now, signal }) {
     signal?.throwIfAborted();
     if (typeof withCurrent !== 'function') return null;

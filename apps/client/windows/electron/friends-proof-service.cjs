@@ -16,7 +16,7 @@ const friendship = import('../../../../shared/dm-friendship.mjs');
 async function planPrivateFriendProof({
   store, localProfileId, localRoot, peerProfileId, peerCard, maxCardLifetimeMs, actorProfileId,
   nowMs, policy, maximumRequests, admission, authorizePending, type, proof, historicalIdentityCard = false,
-  verifyRecipientDevice,
+  verifyRecipientDevice, verifySenderDevice,
 }) {
   if (localProfileId === peerProfileId
     || (actorProfileId !== localProfileId && actorProfileId !== peerProfileId)) {
@@ -71,7 +71,7 @@ async function planPrivateFriendProof({
     const result = await verifyVersionedRequest({
       proof, expectedSenderProfileId: actorProfileId,
       expectedRecipientProfileId: recipientProfileId,
-      pinnedSenderRoot: actorRoot, nowMs, verifyRecipientDevice,
+      pinnedSenderRoot: actorRoot, nowMs, verifyRecipientDevice, verifySenderDevice,
     });
     if (result.status !== 'verified') return { status: result.status };
     if (result.request.issuedAtMs < admission.issuedNotBeforeMs) return { status: 'admission-mismatch' };

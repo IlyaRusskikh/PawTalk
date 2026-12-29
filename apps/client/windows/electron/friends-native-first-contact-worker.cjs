@@ -23,7 +23,11 @@ async function createNativeFriendsFirstContactWorker({ identity, devices, roster
   const local = { ...scope, registrationId };
 
   return createFirstContactRequestWorker({ api, local, storage, rosters, policy, maximumRequests, verifyPending, now: clock,
-    issueRequestV2: input => identity.issuePrivateFriendRequestV2({ ...input, expectedProfileId: profileId }),
+    issueRequestV2: input => devices.useFirstContactRequestSigner({ profileId,
+      deviceId: device.deviceId, requireCurrent: input.requireCurrent, signal,
+      work: ({ localDeviceKey, signDeviceFrame }) => localDeviceKey === input.senderDeviceKey ?
+        identity.issuePrivateFriendRequestV2({ ...input, expectedProfileId: profileId,
+          signDeviceFrame }) : { status: 'device-authority-required' } }),
     recordLifecycleOrigin: createLocalLifecycleOriginProvider({ storage, rosters, deviceIdentity: devices,
       readIdentity: () => identity.get(), localDeviceId: device.deviceId }),
     openMailbox: options => openRelayMailbox({ openTLS, ...options }),

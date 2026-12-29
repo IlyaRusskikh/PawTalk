@@ -148,11 +148,20 @@ test('v2 first contact pins the exact recipient device and retains the decision 
   const keys = generateKeyPairSync('ed25519');
   const deviceKey = keys.publicKey.export({ format: 'jwk' }).x;
   const localDeviceId = createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex');
-  const input = { ...base.input, localDeviceId, localDeviceKey: deviceKey };
-  const prepared = requestV2.preparePrivateFriendRequestV2({ requestId: input.requestId,
+  const senderDevice = generateKeyPairSync('ed25519');
+  const senderDeviceKey = senderDevice.publicKey.export({ format: 'jwk' }).x;
+  const senderDeviceId = createHash('sha256').update(Buffer.from(senderDeviceKey, 'base64url')).digest('hex');
+  const senderRosterHead = 'c'.repeat(64);
+  const input = { ...base.input, localDeviceId, localDeviceKey: deviceKey,
+    senderDeviceId, senderDeviceKey, senderRosterHead };
+  const fields = { requestId: input.requestId,
     senderProfileId: input.senderProfileId, senderRoot: input.senderRoot,
+    senderDeviceId, senderDeviceKey, senderRosterHead,
     recipientProfileId: input.localProfileId, recipientDeviceId: localDeviceId,
-    recipientDeviceKey: deviceKey, issuedAtMs: nowMs - 2 * day, expiresAtMs: nowMs + 60_000 });
+    recipientDeviceKey: deviceKey, issuedAtMs: nowMs - 2 * day, expiresAtMs: nowMs + 60_000 };
+  const deviceFrame = requestV2.preparePrivateFriendRequestDeviceV2(fields);
+  const deviceSignature = sign(null, deviceFrame, senderDevice.privateKey).toString('base64url');
+  const prepared = requestV2.preparePrivateFriendRequestV2({ ...fields, deviceSignature });
   const proof = { ...prepared.proof,
     signature: sign(null, prepared.frame, base.senderPrivateKey).toString('base64url') };
   const packet = { ...base.packet, version: 2, proof };
@@ -168,6 +177,7 @@ test('v2 first contact pins the exact recipient device and retains the decision 
     .readPair(input.localProfileId, input.senderProfileId);
   assert.equal(pair.pair.requests[0].decisionFloor, 'decision-epoch-v2');
   assert.equal(pair.pair.requests[0].recipientDeviceId, localDeviceId);
+  assert.equal(pair.pair.requests[0].senderDeviceId, senderDeviceId);
   assert.deepEqual(await commitFirstContactPacket({ ...input, storage, openPacket() {
     assert.fail('replay entered decryption'); }, returnRoute, peerSignalPublicKey }), { status: 'duplicate' });
 });

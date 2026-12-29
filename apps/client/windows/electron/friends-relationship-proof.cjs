@@ -88,6 +88,11 @@ async function matchesRequest(proof, row, at) {
       proof.expiresAtMs < row.expiresAtMs || at >= row.expiresAtMs) return false;
   const verified = await verifyVersionedRequest({ proof, expectedSenderProfileId: row.senderProfileId,
     expectedRecipientProfileId: row.recipientProfileId, pinnedSenderRoot: proof.senderRoot, nowMs: at,
+    verifySenderDevice: proof.version === 2 && row.decisionFloor === 'decision-epoch-v2' &&
+      row.senderDeviceId === proof.senderDeviceId &&
+      row.senderRosterHead === proof.senderRosterHead ? () => ({ authoritative: true,
+        deviceId: row.senderDeviceId, deviceKey: proof.senderDeviceKey,
+        rosterHead: row.senderRosterHead }) : undefined,
     verifyRecipientDevice: proof.version === 2 && row.decisionFloor === 'decision-epoch-v2' &&
       row.recipientDeviceId === proof.recipientDeviceId ? () => ({ authoritative: true,
         deviceId: row.recipientDeviceId, deviceKey: proof.recipientDeviceKey }) : undefined });

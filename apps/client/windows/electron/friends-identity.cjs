@@ -1,4 +1,4 @@
-const { createPrivateKey, createPublicKey, generateKeyPairSync, sign } = require('node:crypto');
+const { createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } = require('node:crypto');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { preparePrivateContactCard, readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
@@ -7,7 +7,7 @@ const { createFriendsIdentityLink, readLinkedFriendsAnchor, readLinkedFriendsRoo
 const presenceAssignment = require('./presence/friends-presence-assignment.cjs');
 
 const { preparePrivateFriendRequest, preparePrivateFriendResolution } = require('./friends-request-proof.cjs');
-const { preparePrivateFriendRequestV2 } = require('./friends-request-v2.cjs');
+const { preparePrivateFriendRequestDeviceV2, preparePrivateFriendRequestV2 } = require('./friends-request-v2.cjs');
 const { preparePreacceptDecisionAck, matchesAuthority } = require('./friends-preaccept-decision-ack.cjs');
 
 const rootCredential = 'pawtalk:friends:root:v1';
@@ -370,15 +370,33 @@ class FriendsIdentity {
   // Only a caller holding the exact verified recipient device proof may invoke
   // this after roster lookup. The stock pre-directory v1 issuer is unchanged.
   async issuePrivateFriendRequestV2({ expectedProfileId, recipientProfileId,
-    recipientDeviceId, recipientDeviceKey, requestId, issuedAtMs, expiresAtMs,
+    recipientDeviceId, recipientDeviceKey, senderDeviceId, senderDeviceKey,
+    senderRosterHead, signDeviceFrame, requestId, issuedAtMs, expiresAtMs,
     requireCurrent }) {
-    if (typeof requireCurrent !== 'function' || requireCurrent() !== true) return { status: 'roster-required' };
+    if (typeof requireCurrent !== 'function' || typeof signDeviceFrame !== 'function' ||
+        requireCurrent() !== true) return { status: 'roster-required' };
     const root = await this.#loadBoundRoot(expectedProfileId);
     if (root.status) return root;
     if (!root.privateKey || root.recovered || requireCurrent() !== true) return { status: 'root-authority-required' };
-    const prepared = preparePrivateFriendRequestV2({ requestId, senderProfileId: root.profileId,
+    const input = { requestId, senderProfileId: root.profileId,
       senderRoot: root.profileKey, recipientProfileId, recipientDeviceId,
-      recipientDeviceKey, issuedAtMs, expiresAtMs });
+      recipientDeviceKey, senderDeviceId, senderDeviceKey, senderRosterHead,
+      issuedAtMs, expiresAtMs };
+    const deviceFrame = preparePrivateFriendRequestDeviceV2(input);
+    if (!deviceFrame) return { status: 'invalid-request' };
+    const deviceSignature = await signDeviceFrame(deviceFrame);
+    const signatureBytes = typeof deviceSignature === 'string' ? Buffer.from(deviceSignature, 'base64url') : null;
+    if (!signatureBytes || signatureBytes.length !== 64 ||
+        signatureBytes.toString('base64url') !== deviceSignature || requireCurrent() !== true) {
+      return { status: 'device-authority-required' };
+    }
+    let deviceVerified = false;
+    try {
+      const device = createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519', x: senderDeviceKey } });
+      deviceVerified = verify(null, deviceFrame, device, signatureBytes);
+    } catch { /* Invalid device key remains a closed issuance failure. */ }
+    if (!deviceVerified) return { status: 'device-authority-required' };
+    const prepared = preparePrivateFriendRequestV2({ ...input, deviceSignature });
     if (!prepared || requireCurrent() !== true) return { status: 'invalid-request' };
     const signature = sign(null, prepared.frame, root.privateKey).toString('base64url');
     if (requireCurrent() !== true) return { status: 'roster-required' };

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, createPrivateKey, generateKeyPairSync } from 'node:crypto';
+import { createHash, createPrivateKey, generateKeyPairSync, sign } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import test from 'node:test';
@@ -350,8 +350,13 @@ test('request signing uses the existing root and resolution signing requires the
   assert.equal(issued.proof.senderProfileId, profileId);
   const deviceKey = generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x;
   const recipientDeviceId = createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex');
+  const senderDevice = generateKeyPairSync('ed25519');
+  const senderDeviceKey = senderDevice.publicKey.export({ format: 'jwk' }).x;
+  const senderDeviceId = createHash('sha256').update(Buffer.from(senderDeviceKey, 'base64url')).digest('hex');
   const v2Fields = { ...fields, expectedProfileId: profileId, recipientDeviceId,
-    recipientDeviceKey: deviceKey };
+    recipientDeviceKey: deviceKey, senderDeviceId, senderDeviceKey,
+    senderRosterHead: 'e'.repeat(64),
+    signDeviceFrame: frame => sign(null, frame, senderDevice.privateKey).toString('base64url') };
   assert.deepEqual(await signer.issuePrivateFriendRequestV2(v2Fields), { status: 'roster-required' });
   const issuedV2 = await signer.issuePrivateFriendRequestV2({ ...v2Fields, requireCurrent: () => true });
   assert.equal(issuedV2.status, 'issued-request');
@@ -361,6 +366,8 @@ test('request signing uses the existing root and resolution signing requires the
   const verifiedV2 = await verifyPrivateFriendRequestV2({ proof: issuedV2.proof,
     expectedSenderProfileId: profileId, expectedRecipientProfileId: recipientProfileId,
     pinnedSenderRoot: issuedV2.proof.senderRoot, nowMs: time,
+    verifySenderDevice: () => ({ authoritative: true, deviceId: senderDeviceId,
+      deviceKey: senderDeviceKey, rosterHead: 'e'.repeat(64) }),
     verifyRecipientDevice: () => ({ authoritative: true, deviceId: recipientDeviceId,
       deviceKey }) });
   assert.equal(verifiedV2.status, 'verified');

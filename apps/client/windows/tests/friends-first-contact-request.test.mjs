@@ -300,6 +300,11 @@ function transport(setup, native = false, injectedPriorAuthority = true) {
 
 test('v2 intent signs only after roster verification and reuses exact packet after lost reply', async t => {
   const setup = example();
+  const senderDevice = generateKeyPairSync('ed25519');
+  const senderDeviceKey = senderDevice.publicKey.export({ format: 'jwk' }).x;
+  const senderDeviceId = createHash('sha256').update(Buffer.from(senderDeviceKey, 'base64url')).digest('hex');
+  setup.local.deviceId = senderDeviceId;
+  setup.intent.localDeviceId = senderDeviceId;
   const deviceId = createHash('sha256').update(Buffer.from(setup.device.deviceKey, 'base64url')).digest('hex');
   setup.device.deviceId = deviceId;
   setup.intent.peerDeviceId = deviceId;
@@ -312,9 +317,15 @@ test('v2 intent signs only after roster verification and reuses exact packet aft
   t.after(() => storage.close());
   assert.equal((await queueFirstContactRequest({ storage, intent: setup.intent, now: () => now + 1 })).status, 'saved');
   const channel = transport(setup);
-  const worker = channel.worker(storage, { issueRequestV2(input) {
-    const prepared = requestV2.preparePrivateFriendRequestV2({ ...input,
-      senderProfileId: setup.local.profileId, senderRoot: setup.intent.proof.senderRoot });
+  const worker = channel.worker(storage, {
+    readLocalSenderDevice: () => ({ authoritative: true, deviceId: senderDeviceId,
+      deviceKey: senderDeviceKey, rosterHead: id(8) }),
+    issueRequestV2(input) {
+    const fields = { ...input,
+      senderProfileId: setup.local.profileId, senderRoot: setup.intent.proof.senderRoot };
+    const deviceFrame = requestV2.preparePrivateFriendRequestDeviceV2(fields);
+    const prepared = requestV2.preparePrivateFriendRequestV2({ ...fields,
+      deviceSignature: sign(null, deviceFrame, senderDevice.privateKey).toString('base64url') });
     return { status: 'issued-request', proof: { ...prepared.proof,
       signature: sign(null, prepared.frame, setup.senderPrivateKey).toString('base64url') } };
   } });

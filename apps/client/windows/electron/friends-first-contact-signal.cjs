@@ -17,7 +17,8 @@ function exactSnapshot(value, fields) {
   return Object.fromEntries(fields.map(field => [field, value[field]]));
 }
 
-function createFirstContactSignalSealer({ api, local, device, route, preKeyProof, senderCard, nowMs }) {
+function createFirstContactSignalSealer({ api, local, device, route, preKeyProof, senderCard,
+  senderDeviceKey, senderRosterHead, nowMs }) {
   const sender = { profileId: local?.profileId, deviceId: local?.deviceId, registrationId: local?.registrationId };
   const card = exactSnapshot(senderCard, identityCardFields);
   if (!card || card.purpose !== 'identity-only' || !Array.isArray(card.routes) || card.routes.length !== 0 ||
@@ -52,6 +53,9 @@ function createFirstContactSignalSealer({ api, local, device, route, preKeyProof
     const verified = await verifyVersionedRequest({
       proof: request, expectedSenderProfileId: sender.profileId, expectedRecipientProfileId: preKey.profileId,
       pinnedSenderRoot: card.profileRoot, nowMs,
+      verifySenderDevice: request.version === 2 ? () => ({ authoritative: true,
+        deviceId: sender.deviceId, deviceKey: senderDeviceKey,
+        rosterHead: senderRosterHead }) : undefined,
       verifyRecipientDevice: () => ({ authoritative: true, deviceId: device.deviceId,
         deviceKey: device.deviceKey }),
     });

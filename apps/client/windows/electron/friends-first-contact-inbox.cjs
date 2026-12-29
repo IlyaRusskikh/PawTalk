@@ -88,7 +88,8 @@ function readReceipt(raw) {
 // same transaction. They may read local state, but must not open a nested
 // writer or await network I/O. The receipt is a replay guard in protected storage.
 async function commitFirstContactPacket({
-  storage, localProfileId, localRoot, localDeviceId, localDeviceKey, senderProfileId, senderDeviceId, senderRoot,
+  storage, localProfileId, localRoot, localDeviceId, localDeviceKey, senderProfileId, senderDeviceId,
+  senderDeviceKey, senderRosterHead, senderRoot,
   requestId, expiresAtMs, ciphertext, openPacket, requireCurrent, now = Date.now, policy, maximumRequests, authorizePending,
   returnRoute, temporaryRoom: requestedRoom, peerSignalPublicKey, establishedPacket = false,
   deferOnOpaqueStage = false,
@@ -206,6 +207,9 @@ async function commitFirstContactPacket({
         type: 'request', proof: packet.proof,
         verifyRecipientDevice: packet.proof.version === 2 ? () => ({ authoritative: true,
           deviceId: localDeviceId, deviceKey: localDeviceKey }) : undefined,
+        verifySenderDevice: packet.proof.version === 2 ? () => ({ authoritative: true,
+          deviceId: senderDeviceId, deviceKey: senderDeviceKey,
+          rosterHead: senderRosterHead }) : undefined,
         historicalIdentityCard: true, admission: { proofKind: 'targeted-friend-code', senderProfileId,
           recipientProfileId: localProfileId, issuedNotBeforeMs: 1, expiresAtMs },
       });

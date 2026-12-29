@@ -78,7 +78,7 @@ function staleAuthority() {
 // only inspect local authorization while the roster lock is held.
 function createFirstContactRequestWorker({ api, local, storage, rosters, acquireRoute, acquireTemporaryRoute, readRosterProof,
   readSenderCard, readSenderSignalProof, issueRequestV2, policy, maximumRequests, verifyPending, recordLifecycleOrigin, openMailbox = openRelayMailbox,
-  createSealer = createFirstContactSignalSealer, now = Date.now }) {
+  createSealer = createFirstContactSignalSealer, readLocalSenderDevice, now = Date.now }) {
   const sender = Object.freeze({ profileId: local.profileId, deviceId: local.deviceId, registrationId: local.registrationId });
   const pairs = new FriendsPairStore({ storage, localProfileId: sender.profileId });
   const running = new Set();
@@ -142,8 +142,22 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
       const localRosterHead = lease.rosterHead;
       const localProof = recordLifecycleOrigin ? await rosters.readStoredProof({ localProfileId: sender.profileId,
         pinnedRoot: intent.proof.senderRoot, nowMs: readTime() }).catch(() => null) : null;
-      const localDevice = readSignedRosterDevice({ pinnedRoot: intent.proof.senderRoot,
+      let localDevice = readSignedRosterDevice({ pinnedRoot: intent.proof.senderRoot,
         proof: localProof, deviceId: sender.deviceId, nowMs: readTime() });
+      if (intent.proof.version === 2) {
+        const selected = readLocalSenderDevice ? await readLocalSenderDevice({ localProfileId: sender.profileId,
+          senderRoot: intent.proof.senderRoot, deviceId: sender.deviceId,
+          rosterHead: localRosterHead, nowMs: readTime() }) : localDevice ??
+          readSignedRosterDevice({ pinnedRoot: intent.proof.senderRoot,
+            proof: await rosters.readStoredProof({ localProfileId: sender.profileId,
+              pinnedRoot: intent.proof.senderRoot, nowMs: readTime() }),
+            deviceId: sender.deviceId, nowMs: readTime() });
+        if (selected?.authoritative === false || selected?.deviceId !== sender.deviceId ||
+            selected.rosterHead !== localRosterHead || typeof selected.deviceKey !== 'string') {
+          return { status: 'sender-roster-unavailable' };
+        }
+        localDevice = selected;
+      }
       const captureOrigin = localDevice?.rosterHead === localRosterHead && recordLifecycleOrigin
         ? (tx, input) => recordLifecycleOrigin(tx, { ...input, rosterProof: localProof,
           expectedRosterHead: localRosterHead }) : undefined;
@@ -211,14 +225,19 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
       let signedProof = intent.proof;
       if (signedProof.version === 2) {
         if (typeof issueRequestV2 !== 'function') return { status: 'issuer-unavailable' };
-        const issued = await issueRequestV2({ recipientProfileId: peerProfileId,
+        const issued = await withLocal(deadline, current => issueRequestV2({ recipientProfileId: peerProfileId,
+          senderDeviceId: sender.deviceId, senderDeviceKey: localDevice.deviceKey,
+          senderRosterHead: localRosterHead,
           recipientDeviceId: device.deviceId, recipientDeviceKey: device.deviceKey,
           requestId, issuedAtMs: signedProof.issuedAtMs, expiresAtMs: signedProof.expiresAtMs,
-          requireCurrent: () => live(deadline) });
+          requireCurrent: current }));
         if (issued?.status !== 'issued-request') return { status: 'issuer-unavailable' };
         const checkedV2 = await verifyVersionedRequest({ proof: issued.proof,
           expectedSenderProfileId: sender.profileId, expectedRecipientProfileId: peerProfileId,
           pinnedSenderRoot: intent.proof.senderRoot, nowMs: readTime(),
+          verifySenderDevice: () => ({ authoritative: true,
+            deviceId: sender.deviceId, deviceKey: localDevice.deviceKey,
+            rosterHead: localRosterHead }),
           verifyRecipientDevice: () => ({ authoritative: true,
             deviceId: device.deviceId, deviceKey: device.deviceKey }) });
         if (checkedV2.status !== 'verified' || issued.proof.requestId !== requestId) return { status: 'issuer-unavailable' };
@@ -250,7 +269,9 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
         if (preKeyProof === null) return { status: 'waiting-for-prekeys', requestId };
         const senderCard = await readSenderCard({ local: sender, signal });
         if (!live(deadline)) return { status: 'authority-expired' };
-        const sealer = createSealer({ api, local: sender, device: { ...device, peerProfileId },
+        const sealer = createSealer({ api, local: sender,
+          senderDeviceKey: localDevice?.deviceKey, senderRosterHead: localRosterHead,
+          device: { ...device, peerProfileId },
           route, preKeyProof, senderCard, nowMs: readTime() });
         if (!sealer) return { status: 'prekey-proof-unavailable' };
         const commitDeadline = Math.min(deadline, preKeyProof.expiresAtMs, senderCard.expiresAtMs);
@@ -300,6 +321,9 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
             ...scope, localRoot: intent.proof.senderRoot, peerCard: intent.peerCard, proof: signedProof,
             verifyRecipientDevice: () => ({ authoritative: true,
               deviceId: device.deviceId, deviceKey: device.deviceKey }),
+            verifySenderDevice: signedProof.version === 2 ? () => ({ authoritative: true,
+              deviceId: sender.deviceId, deviceKey: localDevice.deviceKey,
+              rosterHead: localRosterHead }) : undefined,
             maxCardLifetimeMs: contactCardLifetimeMs, policy, maximumRequests, authorizePending: temporary ? undefined : verifyPending,
             admission: { proofKind: 'targeted-friend-code', senderProfileId: sender.profileId,
               recipientProfileId: peerProfileId, issuedNotBeforeMs: intent.issuedNotBeforeMs,
