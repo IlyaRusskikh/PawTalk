@@ -108,6 +108,9 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	if historyProfile != "" || os.Getenv("PAWTALK_QUALIFY_TEXT_RETRY") == "1" || os.Getenv("PAWTALK_QUALIFY_TEXT_MUTATION") == "1" || os.Getenv("PAWTALK_QUALIFY_SHARED_PINS") == "1" {
 		timeout = 100 * time.Second
 	}
+	if os.Getenv("PAWTALK_QUALIFY_LIFECYCLE_FRESHNESS") == "1" {
+		timeout = 120 * time.Second
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	fixture := newRelayRosterTestFixture(t)

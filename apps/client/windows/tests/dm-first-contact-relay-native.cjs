@@ -38,6 +38,10 @@ const { createNativeFriendsFirstContactWorker } = require('../electron/friends-n
 const { createNativeFriendsRequestActions } = require('../electron/friends-native-request-actions.cjs');
 const { createNativeFriendsTargetLookup } = require('../electron/friends-native-target-lookup.cjs');
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
+const { acceptedFriendsEpisode } = require('../electron/friends-accepted-episode.cjs');
+const { readLifecycleAuthorsFromTransaction, readLifecycleOriginFromTransaction } =
+  require('../electron/friends-lifecycle-freshness.cjs');
+const { createLifecycleControlPolicy } = require('../electron/friends-lifecycle-control-policy.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
 const { friendsRelayCapabilityFeatures, probeFriendsRelayCapabilities } = require('../electron/friends-relay-capabilities.cjs');
@@ -61,6 +65,7 @@ const requireCurrent = () => true;
 const policy = 'community-members';
 const maximumRequests = 8;
 const qualifyPaw = process.env.PAWTALK_QUALIFY_TWO_SIDED_PAW === '1';
+const qualifyLifecycleFreshness = process.env.PAWTALK_QUALIFY_LIFECYCLE_FRESHNESS === '1';
 const publicOrigin = 'https://relay.pawtalk.net';
 
 async function firstContactParty(fixture, name, api, native) {
@@ -507,6 +512,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
   const candidatePorts = new Map();
   const standbyPorts = new Map();
   const deliveryPorts = new Map();
+  const lifecyclePorts = new Map();
   const candidate = candidateRelay?.route ?? { origin: 'https://proposed-relay.pawtalk.net', relayId: '4'.repeat(64), generationId: '5'.repeat(64),
     tlsFingerprint: '6'.repeat(64) };
   const candidateTLS = candidateRelay && fixtureTLS(candidateRelay, candidate.origin, candidate.tlsFingerprint, { pinOnly: true });
@@ -587,6 +593,8 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
     const readOwnProfileDetails = historyProfile
       ? async () => ({ ...profileDetails, presence: 'invisible', shareLastActivity: false }) : undefined;
     const messaging = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, interactive, profileExchange,
+      ...(qualifyLifecycleFreshness && { lifecycleControl: createLifecycleControlPolicy({
+        deviceIdentity: party.devices, rosters: party.rosters, readIdentity: () => party.identity.get(), clock }) }),
       ...(qualifyRouteProposal && { routeDisclosure: { identity: party.identity, ttlMs: Math.max(15_000, candidateConsentTTL),
         ...(normalStandby && {
           prepareCapability: scope => openNativeStandbyCapability({ ...scope, feature: friendsStandbyProposalCapability }),
@@ -638,6 +646,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       ...(exactAutoStageReady && { requireCompleteTextRoster: true }),
       ...(attachment && { attachments: attachment.transport(party) }), clock });
     if (messaging.routeProposals) proposalPorts.set(party, messaging.routeProposals);
+    if (messaging.lifecycleFreshness) lifecyclePorts.set(party, messaging.lifecycleFreshness);
     if (messaging.relayCandidates) candidatePorts.set(party, messaging.relayCandidates);
     if (messaging.standbyText) standbyPorts.set(party, messaging.standbyText);
     if (exactAutoStageReady) assert.equal(typeof messaging.standbyText?.stageExactNewText, 'function');
@@ -699,10 +708,84 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
   };
   let senderHistory = createHistory(sender, observeSenderActions);
   let recipientHistory = createHistory(recipient, createActions(recipient));
+  async function qualifyLifecycleControl() {
+    let lastPumpAt = 0;
+    let pumpSender = false;
+    async function pumpControl() {
+      if (clock() - lastPumpAt < 1_000) return;
+      lastPumpAt = clock();
+      pumpSender = !pumpSender;
+      await (pumpSender ? senderHistory : recipientHistory).resumeOutbox();
+    }
+    const peers = [[sender, recipient], [recipient, sender]];
+    const episodes = new Map();
+    for (const [party, peer] of peers) {
+      const localProfileId = party.local.profileId;
+      const pair = await new FriendsPairStore({ storage: party.storage, localProfileId })
+        .readPair(localProfileId, peer.local.profileId);
+      const episodeId = acceptedFriendsEpisode(pair?.pair, localProfileId, peer.local.profileId);
+      assert.match(episodeId ?? '', /^[a-f0-9]{64}$/, 'accepted episode must be signed before control delivery');
+      episodes.set(party, episodeId);
+      const origin = await party.storage.transaction(tx => readLifecycleOriginFromTransaction(tx,
+        { profileId: peer.local.profileId, peerId: localProfileId, episodeId }));
+      assert.ok(origin?.origin, 'signed local genesis must be durable from acceptance, not seeded after it');
+    }
+    await qualifyUntil(async () => {
+      await pumpControl();
+      const imported = await Promise.all(peers.map(async ([party, peer]) =>
+        party.storage.transaction(tx => readLifecycleAuthorsFromTransaction(tx,
+          { profileId: party.local.profileId, peerId: peer.local.profileId, episodeId: episodes.get(party) }))));
+      return imported.every(Boolean);
+    }, 'signed genesis did not physically cross established Signal/Relay', 60_000);
+    const port = lifecyclePorts.get(recipient);
+    assert.ok(port?.request && port?.forStorage);
+    const operation = { profileId: recipient.local.profileId, peerId: sender.local.profileId,
+      episodeId: episodes.get(recipient), category: 'poll', operationId: randomBytes(32).toString('hex'),
+      senderDeviceId: recipient.local.deviceId, recipientDeviceId: sender.local.deviceId,
+      role: 'sender', route: { relayId: route.relayId, generationId: route.generationId } };
+    const authorize = candidate => recipient.storage.transaction(tx => port.forStorage(recipient.storage)
+      .authorizeEpisode(tx, { ...candidate, nowMs: clock() }));
+    assert.equal(await authorize(operation), null, 'genesis alone cannot authorize an operation');
+    let lastRequestAt = 0;
+    const fence = await qualifyUntil(async () => {
+      await pumpControl();
+      if (clock() - lastRequestAt >= 5_000) {
+        lastRequestAt = clock();
+        await port.request({ storage: recipient.storage, ...operation, signal, requireCurrent });
+      }
+      return authorize(operation);
+    }, 'live E2EE challenge/response did not authorize the exact operation', 50_000);
+    assert.equal(typeof fence, 'function');
+    assert.equal(fence(), true);
+    assert.equal(await authorize({ ...operation, operationId: randomBytes(32).toString('hex') }), null);
+    assert.equal(await authorize({ ...operation, category: 'checklist' }), null);
+    assert.equal(await authorize({ ...operation, route: { ...operation.route,
+      generationId: randomBytes(32).toString('hex') } }), null);
+    const freshProcess = createLifecycleControlPolicy({ deviceIdentity: recipient.devices,
+      rosters: recipient.rosters, readIdentity: () => recipient.identity.get(), clock });
+    assert.equal(await recipient.storage.transaction(tx => freshProcess.forStorage(recipient.storage)
+      .authorizeEpisode(tx, { ...operation, nowMs: clock() })), null,
+    'a restart must not restore positive freshness from durable responses');
+    const unavailableLedger = await sender.storage.transaction(tx => readLifecycleAuthorsFromTransaction(tx,
+      { profileId: sender.local.profileId, peerId: recipient.local.profileId, episodeId: episodes.get(sender) }));
+    assert.equal(unavailableLedger.authors.length, 2);
+    assert.equal(unavailableLedger.authors.filter(author => author.deviceId === recipient.local.deviceId).length, 1);
+    const missingAuthorOperation = { ...operation, profileId: sender.local.profileId,
+      peerId: recipient.local.profileId, episodeId: episodes.get(sender),
+      operationId: randomBytes(32).toString('hex'), senderDeviceId: sender.local.deviceId,
+      recipientDeviceId: recipient.local.deviceId };
+    const senderPort = lifecyclePorts.get(sender);
+    await senderPort.request({ storage: sender.storage, ...missingAuthorOperation, signal, requireCurrent });
+    assert.equal(await sender.storage.transaction(tx => senderPort.forStorage(sender.storage)
+      .authorizeEpisode(tx, { ...missingAuthorOperation, nowMs: clock() })), null,
+    'one reachable author must not authorize an episode with two signed lifecycle authors');
+    return { signedGenesis: true, exactLiveResponse: true, restartDenied: true, missingAuthorPending: true };
+  }
   let directDigest;
   let historyMessage;
   let settledResolution;
   let interactiveReceipts;
+  let lifecycleResult;
   const resolutionState = () => loadFirstContactResolutionState({ storage: sender.storage, localProfileId: sender.local.profileId,
     localDeviceId: sender.local.deviceId, peerProfileId: recipient.local.profileId, peerDeviceId: recipient.local.deviceId,
     requestId, envelopeId: requestId, route, now: clock });
@@ -791,6 +874,12 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       }
       if (historyDirect) {
         await activate();
+        lifecycleResult = qualifyLifecycleFreshness ? await qualifyLifecycleControl() : undefined;
+        if (qualifyLifecycleFreshness) {
+          const receipt = settledResolution ?? await resolutionState();
+          assert.match(receipt?.digest ?? '', /^[a-f0-9]{64}$/);
+          return { resolutionDigest: receipt.digest, lifecycleControl: lifecycleResult };
+        }
         let restoreOnline;
         if (historyRecovery) {
           const { createNativeFriendsDirectMessaging } = require('../electron/friends-native-direct-messaging.cjs');
@@ -1411,7 +1500,8 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
     await recipientUI.read(historyMessage);
   }
   return { resolutionDigest: receipt.digest, directDigest, ...(recipientUI && { twoSidedPaw: true }), ...(attachment && { attachmentBytes: attachment.metadata.bytes }),
-    ...(historyInteractive && { interactiveObjects: 2, interactiveReceipts }) };
+    ...(historyInteractive && { interactiveObjects: 2, interactiveReceipts }),
+    ...(lifecycleResult && { lifecycleControl: lifecycleResult }) };
 }
 
 function recipientUIRunner({fixture, route, sender, recipient, signal}) {
@@ -1492,7 +1582,7 @@ function recipientUIRunner({fixture, route, sender, recipient, signal}) {
   };
 }
 async function exercise(fixture, api, native) {
-  const signal = AbortSignal.timeout(qualifyPaw && process.env.PAWTALK_TEST_CONTACT_AGGREGATE_JOINED === '1' ? 120_000 :
+  const signal = AbortSignal.timeout(qualifyLifecycleFreshness || qualifyPaw && process.env.PAWTALK_TEST_CONTACT_AGGREGATE_JOINED === '1' ? 120_000 :
     qualifyPaw || fixture.historyProfile || process.env.PAWTALK_QUALIFY_TEXT_RETRY === '1' ||
       process.env.PAWTALK_QUALIFY_TEXT_MUTATION === '1' || process.env.PAWTALK_QUALIFY_SHARED_PINS === '1' ? 85_000
     : (fixture.historyFiles || fixture.historyInteractive || fixture.historyFanout || fixture.retryResolution)

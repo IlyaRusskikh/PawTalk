@@ -568,11 +568,24 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		TwoSidedPaw         bool                            `json:"twoSidedPaw"`
 		InteractiveObjects  int                             `json:"interactiveObjects"`
 		InteractiveReceipts []relayNativeInteractiveReceipt `json:"interactiveReceipts"`
+		LifecycleControl    struct {
+			SignedGenesis        bool `json:"signedGenesis"`
+			ExactLiveResponse    bool `json:"exactLiveResponse"`
+			RestartDenied        bool `json:"restartDenied"`
+			MissingAuthorPending bool `json:"missingAuthorPending"`
+		} `json:"lifecycleControl"`
 	}
 	if err := json.Unmarshal(output, &result); err != nil || !validHexID(result.RequestID, 64) ||
 		!validHexID(result.ReceiptDigest, 64) || !validHexID(result.ResolutionDigest, 64) ||
 		result.ReceiptDigest == result.ResolutionDigest {
 		t.Fatal("native first-contact receipt did not bind the committed ciphertext")
+	}
+	if os.Getenv("PAWTALK_QUALIFY_LIFECYCLE_FRESHNESS") == "1" {
+		if !result.LifecycleControl.SignedGenesis || !result.LifecycleControl.ExactLiveResponse ||
+			!result.LifecycleControl.RestartDenied || !result.LifecycleControl.MissingAuthorPending {
+			t.Fatal("native lifecycle control did not prove signed genesis, live response, and restart denial")
+		}
+		return
 	}
 	if os.Getenv("PAWTALK_QUALIFY_TWO_SIDED_PAW") == "1" {
 		if !result.TwoSidedPaw {
