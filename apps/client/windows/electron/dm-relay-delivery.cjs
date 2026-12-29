@@ -396,6 +396,11 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
         stage: (tx, address, plaintext, digest) => peer.routeProposal.stage(tx, address, plaintext, digest, reference.expiresAtMs),
         retry: (tx, address, receipt, digest) => peer.routeProposal.retry(tx, address, receipt, digest, reference.expiresAtMs),
       };
+      const temporaryRendezvous = !exact && peer.temporaryRendezvous && {
+        isEstablishedPacket: peer.isEstablishedPacket,
+        stage: (tx, address, plaintext, digest) => peer.temporaryRendezvous.stage(tx, address, plaintext, digest, reference.expiresAtMs),
+        retry: (tx, address, receipt, digest) => peer.temporaryRendezvous.retry(tx, address, receipt, digest, reference.expiresAtMs),
+      };
       const lifecycleOrigin = !exact && peer.lifecycleOrigin;
       const lifecycleChallenge = !exact && peer.lifecycleChallenge;
       const lifecycleResponse = !exact && peer.lifecycleResponse;
@@ -406,7 +411,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
       } : undefined;
       const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment, requireExistingAttachment: exact,
         interactive: peer.interactive, recovery, readReceipt, profile: exact ? undefined : peer.profile,
-        textMutation, sharedPin, routeProposal, lifecycleOrigin, lifecycleChallenge, lifecycleResponse, lifecycleEvidence,
+        textMutation, sharedPin, routeProposal, temporaryRendezvous, lifecycleOrigin, lifecycleChallenge, lifecycleResponse, lifecycleEvidence,
         standby: peer.standby, temporary: peer.temporary, signal, requireCurrent: verifyPacket, reportNewText: true,
         reportNewInteractive: reportNotification,
         ...(peer.readReceiptFriendSinceMs > 0 && peer.readReceiptFriendSinceMs < reference.expiresAtMs && {

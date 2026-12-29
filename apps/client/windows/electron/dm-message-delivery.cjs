@@ -239,7 +239,7 @@ async function acceptDMReceipt({ address, ciphertext, storage, temporary }) {
 // pair-bound decrypt authenticates that direction once, in the same transaction
 // that records the text or the receipt for the reverse outgoing address.
 async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, recovery, readReceipt, readReceiptContext, profile,
-  textMutation, sharedPin, routeProposal, lifecycleOrigin, lifecycleChallenge, lifecycleResponse, lifecycleEvidence, standby, temporary,
+  textMutation, sharedPin, routeProposal, temporaryRendezvous, lifecycleOrigin, lifecycleChallenge, lifecycleResponse, lifecycleEvidence, standby, temporary,
   reportNewText = false, reportNewInteractive = false,
   signal, requireExistingAttachment = false,
   requireCurrent = () => signal?.throwIfAborted() }) {
@@ -285,14 +285,27 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       textMutationRecord = await require('./dm-text-mutation-receive.cjs').readDMTextMutationReceipt(tx, target);
       sharedPinRecord = await require('./dm-shared-pin-receive.cjs').readDMSharedPinReceipt(tx, target);
       const proposalReceipt = await require('./friends-relay-route-proposals.cjs').readRelayRouteProposalReceipt(tx, target);
+      const temporaryRendezvousReceipt = await require('./friends-temporary-route-rendezvous-receive.cjs')
+        .readTemporaryRouteRendezvousReceipt(tx, target);
       const originReceipt = await require('./friends-lifecycle-origin-receive.cjs').readLifecycleOriginEnvelopeReceipt(tx, target);
       const { readChallengeReceipt, readLifecycleResponseReceipt } = require('./friends-lifecycle-challenge-receive.cjs');
       const challengeReceipt = await readChallengeReceipt(tx, target);
       const responseReceipt = await readLifecycleResponseReceipt(tx, target);
       const evidenceReceipt = await require('./friends-lifecycle-evidence-receive.cjs').readLifecycleEvidenceReceipt(tx, target);
       if (temporaryDigest !== null && (file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord ||
-          textMutationRecord || sharedPinRecord || proposalReceipt || originReceipt || challengeReceipt || responseReceipt || evidenceReceipt))
+          textMutationRecord || sharedPinRecord || proposalReceipt || temporaryRendezvousReceipt ||
+          originReceipt || challengeReceipt || responseReceipt || evidenceReceipt))
         throw new Error('Temporary text conflicts with another DM envelope');
+      if (temporaryRendezvousReceipt !== null) {
+        if (previous || pending || file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord ||
+            textMutationRecord || sharedPinRecord || proposalReceipt || originReceipt || challengeReceipt ||
+            responseReceipt || evidenceReceipt || requireExistingAttachment ||
+            !temporaryRendezvous?.isEstablishedPacket(packet)) throw new Error('Conflicting temporary rendezvous envelope');
+        const result = await temporaryRendezvous.retry(tx, target, temporaryRendezvousReceipt, packetDigest,
+          temporaryRendezvousReceipt.expiresAtMs);
+        requireCurrent();
+        return result;
+      }
       if (evidenceReceipt !== null) {
         if (previous || pending || file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord ||
             textMutationRecord || sharedPinRecord || proposalReceipt || originReceipt || challengeReceipt || responseReceipt ||
@@ -462,6 +475,12 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       }
       if (kind === 'friends-relay-route-proposal' && pending === null && routeProposal?.isEstablishedPacket(packet)) {
         const result = await routeProposal.stage(tx, target, plaintext, packetDigest);
+        requireCurrent();
+        return result;
+      }
+      if (kind === 'friends-temporary-route-rendezvous' && pending === null &&
+          temporaryRendezvous?.isEstablishedPacket(packet)) {
+        const result = await temporaryRendezvous.stage(tx, target, plaintext, packetDigest);
         requireCurrent();
         return result;
       }

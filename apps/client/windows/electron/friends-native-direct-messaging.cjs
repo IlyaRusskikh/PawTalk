@@ -68,6 +68,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   routeDisclosure, probeRelayCandidate, standbyText, lifecycleControl,
   requireCompleteTextRoster = false, enablePendingText = false, enableSiblingBootstrap = false,
   enableReauthPredecessorCapture = false, enablePeerClosureControl = false,
+  enableTemporaryPostAcceptCarrier = false,
   enableSiblingReceiptRecovery = false, enableReadReceipts = false, clock = Date.now,
   monotonicClock = () => performance.now() }) {
   const tick = () => Math.floor(monotonicClock());
@@ -1255,6 +1256,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     ...(requestSiblingConsent && { trackSiblingConsentRequests: true }),
     ...(enableSiblingReceiptRecovery && { recoverSiblingReceipts: true }) }),
     ...textPort, ...deliveryWorkers,
+    ...(enableTemporaryPostAcceptCarrier && { acquireTemporaryPostAcceptCarrier: acquireRoute }),
     ...(textPort.retryExpiredText && { textRetryRoutesReady }),
     ...(files && { fileOutbox: Object.freeze({ ...files.fileOutbox,
       ...(typeof consent.withTextRoster === 'function' && {

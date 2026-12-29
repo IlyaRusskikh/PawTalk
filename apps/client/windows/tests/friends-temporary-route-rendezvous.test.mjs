@@ -11,6 +11,8 @@ import { prepareTemporaryRouteRendezvous, readSignedTemporaryRouteRendezvous,
   stageTemporaryRouteRendezvousFromTransaction, readCurrentTemporaryRouteRendezvousFromTransaction }
   from '../electron/friends-temporary-route-rendezvous.cjs';
 import { prepareRelayRouteProposal } from '../electron/dm-relay-route-proposal.cjs';
+import { createTemporaryRouteRendezvousReceiver, readTemporaryRouteRendezvousReceipt }
+  from '../electron/friends-temporary-route-rendezvous-receive.cjs';
 
 const id = value => value.toString(16).padStart(64, '0');
 const now = 1_700_000_000_000;
@@ -63,6 +65,16 @@ test('private-room rendezvous binds a signed accepted episode and exact room wit
   assert.equal(await stage(bytes, { ...room, authorityId: id(11) }), null);
   assert.deepEqual(await stage(bytes), proof);
   assert.deepEqual(await stage(bytes), proof, 'the same protected packet may be retried exactly');
+  const receiver = createTemporaryRouteRendezvousReceiver({ storage, address, carrier, clock: () => now + 2,
+    whisperType: 2, requireCurrent: () => true, verifyPair: async () => true });
+  assert.equal(receiver.isEstablishedPacket(Buffer.from([2])), true);
+  assert.deepEqual(await storage.transaction(tx => receiver.stage(tx, address, bytes, id(14), now + 4000)),
+    { kind: 'friends-temporary-route-rendezvous', duplicate: false });
+  const receipt = await storage.transaction(tx => readTemporaryRouteRendezvousReceipt(tx, address));
+  assert.equal(receipt.digest, id(14));
+  assert.deepEqual(await storage.transaction(tx => receiver.retry(tx, address, receipt, id(14), now + 4000)),
+    { kind: 'friends-temporary-route-rendezvous', duplicate: true });
+  await assert.rejects(storage.transaction(tx => receiver.retry(tx, address, receipt, id(15), now + 4000)));
   await storage.close();
   storage = storageFor(recipient.profileId, records);
   assert.deepEqual(await storage.transaction(tx => readCurrentTemporaryRouteRendezvousFromTransaction(tx, {
@@ -82,6 +94,8 @@ test('private-room rendezvous binds a signed accepted episode and exact room wit
   assert.equal(await storage.transaction(tx => readCurrentTemporaryRouteRendezvousFromTransaction(tx, {
     storage, address, carrier, room, nowMs: now + 4 })), null,
   'a saved rendezvous cannot restore a locally closed friendship episode');
+  await assert.rejects(storage.transaction(tx => receiver.retry(tx, address, receipt, id(14), now + 4000)),
+    'a receipt must not reopen an episode after a local block');
   assert.equal(await stage(bytes, room, now + 5000), null, 'expired rendezvous cannot be staged again');
   assert.equal(await storage.transaction(tx => readCurrentTemporaryRouteRendezvousFromTransaction(tx, {
     storage, address, carrier, room, nowMs: now + 5000 })), null);

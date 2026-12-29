@@ -141,6 +141,17 @@ function createNativeTemporaryPostAcceptChoice({ identity, devices, rosters, mem
     return scoped(input, context => selectedCurrent(input, context));
   }
 
+  // The trusted sender can commit one exact Signal packet and its outbox row
+  // under the same current friendship, room admission, roster and choice gate.
+  // No network operation belongs in this callback.
+  async function withCurrentTransaction(input, work) {
+    if (typeof work !== 'function') return null;
+    return scoped(input, context => {
+      const selected = selectedCurrent(input, context);
+      return selected ? work({ tx: context.tx, selected, current: context.current }) : null;
+    });
+  }
+
   // Only begin a previously prepared exact HTTPS request. This read-only
   // transaction does not commit new plaintext or cryptographic state. The
   // synchronous start happens while the protected writer and current room,
@@ -170,7 +181,7 @@ function createNativeTemporaryPostAcceptChoice({ identity, devices, rosters, mem
     }, () => { if (!requireCurrent()) throw invalid(); });
   }
 
-  return Object.freeze({ select, readCurrent, withCurrentHandoff, revoke });
+  return Object.freeze({ select, readCurrent, withCurrentTransaction, withCurrentHandoff, revoke });
 }
 
 module.exports = { createNativeTemporaryPostAcceptChoice };

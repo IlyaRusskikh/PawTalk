@@ -43,6 +43,8 @@ const { probeTemporaryRoomEnrollment } = require('../electron/friends-relay-capa
 const { acquireTemporaryRoomRoute } = require('../electron/friends-local-relay-route.cjs');
 const { createLocalRelayEnrollmentAdmissions } = require('../electron/friends-local-relay-admissions.cjs');
 const { createNativeTemporaryPostAcceptChoice } = require('../electron/friends-temporary-postaccept-choice.cjs');
+const { createNativeTemporaryRendezvousSender } = require('../electron/friends-native-temporary-rendezvous-sender.cjs');
+const { createTemporaryRouteRendezvousReceiver } = require('../electron/friends-temporary-route-rendezvous-receive.cjs');
 const { createNativeTemporarySiblingConsent, readNativeTemporarySiblingConsent } =
   require('../electron/friends-native-temporary-sibling-consent.cjs');
 const { createNativeTemporaryOwnDeviceConsentControl } = require('../electron/friends-native-temporary-own-device-consent.cjs');
@@ -1868,7 +1870,7 @@ async function exercise(fixture, api, native, { afterAccepted } = {}) {
 }
 
 async function exchangePostAcceptRendezvous({ api, sender, recipient, carrierRoute, carrierTLS, candidateRoom,
-  signal, current }) {
+  senderChoice, signal, current }) {
   const at = clock();
   const address = { senderProfileId: sender.local.profileId, senderDeviceId: sender.local.deviceId,
     recipientProfileId: recipient.local.profileId, recipientDeviceId: recipient.local.deviceId,
@@ -1887,20 +1889,41 @@ async function exchangePostAcceptRendezvous({ api, sender, recipient, carrierRou
   const episode = acceptedFriendsEpisode((await new FriendsPairStore({ storage: sender.storage,
     localProfileId: sender.local.profileId }).readPair(sender.local.profileId, recipient.local.profileId)).pair,
   sender.local.profileId, recipient.local.profileId);
-  const issuedAtMs = clock();
-  const expiresAtMs = issuedAtMs + 35_000;
   assert.match(episode ?? '', /^[a-f0-9]{64}$/);
-  const claim = { address, episodeId: episode, carrier: carrier.recipientAuthorization, room: candidateRoom,
-    revision: 1, issuedAtMs, expiresAtMs,
-    rendezvous: { id: randomBytes(32).toString('hex'), expiresAtMs: issuedAtMs + 25_000 } };
-  assert.ok(prepareTemporaryRouteRendezvous({ ...claim, root: sender.root.profileKey }),
-    'the current episode, carrier, private room identity and rendezvous must form a valid signed claim');
-  const issued = await sender.identity.issueTemporaryRouteRendezvous({ expectedProfileId: sender.local.profileId,
-    claim, requireCurrent: current });
-  assert.ok(issued?.signature, 'the original lifecycle author must sign the exact new route and rendezvous');
-  const plain = encodeTemporaryRouteRendezvous(issued);
-  assert.equal(decodeTemporaryRouteRendezvous(plain)?.signature, issued.signature,
-    'the signed private-room control packet must survive canonical encoding');
+  const { createNativeFriendsDirectMessaging } = require('../electron/friends-native-direct-messaging.cjs');
+  async function stockIssuer() {
+    const consent = createFriendsNativeConsentProvider({ credentials: sender.credentials,
+      friendsIdentity: sender.identity, now: clock, openTLS: carrierTLS, trackRevocations: true });
+    const direct = createNativeFriendsDirectMessaging({ api, devices: sender.devices, consent,
+      textTTL: 15_000, enableTemporaryPostAcceptCarrier: true, clock });
+    assert.equal(await direct.acceptedConsent.onActiveSnapshot({ snapshot: {
+      ...record.active, context: record.direct.context, binding: record.direct.binding, digest: record.digest },
+    storage: sender.storage, leaseSignal: signal, requireCurrent: current }), true,
+    'the stock Client must reinstall the verified carrier snapshot after restart');
+    return createNativeTemporaryRendezvousSender({ api, identity: sender.identity,
+      devices: sender.devices, acquireCarrier: direct.acquireTemporaryPostAcceptCarrier,
+      choice: senderChoice.localChoices, clock });
+  }
+  let issuer = await stockIssuer();
+  let sendInput = { ...senderChoice.input, carrierRoute, signal, requireCurrent: current };
+  assert.deepEqual(await issuer.stage(sendInput), { status: 'queued' });
+  assert.deepEqual(await issuer.stage(sendInput), { status: 'queued' },
+    'the same protected Signal packet must be retained for retries');
+  const outboxKey = [sender.local.profileId, sender.local.deviceId,
+    recipient.local.profileId, recipient.local.deviceId].join('.');
+  let prepared = await sender.storage.transaction(tx => tx.getState('friends-temp-route-outbox', outboxKey));
+  const preparedBytes = Buffer.from(prepared);
+  prepared.fill(0);
+  await sender.storage.close();
+  sender.storage = sender.open('open');
+  senderChoice.input = { ...senderChoice.input, storage: sender.storage };
+  prepared = await sender.storage.transaction(tx => tx.getState('friends-temp-route-outbox', outboxKey));
+  assert.deepEqual(prepared, preparedBytes, 'the exact encrypted rendezvous must survive protected-store reopen');
+  prepared.fill(0);
+  preparedBytes.fill(0);
+  issuer = await stockIssuer();
+  sendInput = { ...sendInput, storage: sender.storage };
+  assert.deepEqual(await issuer.submit(sendInput), { status: 'submitted' });
   const sessions = [];
   try {
     for (const party of [sender, recipient]) {
@@ -1910,35 +1933,38 @@ async function exchangePostAcceptRendezvous({ api, sender, recipient, carrierRou
     }
     const binding = (party, peer) => createDMSignalBinding({ api, local: party.local, peer: { ...peer.local,
       publicKey: api.PublicKey.deserialize(Buffer.from(peer.signal.signalPublicKey, 'base64url')) } });
-    const cipher = await sender.storage.transaction(tx => binding(sender, recipient)(tx).encryptMessage(address, plain,
-      { requireWhisper: true }));
+    const savedOutbox = await sender.storage.transaction(tx => tx.getState('friends-temp-route-outbox', outboxKey));
+    const savedPacket = JSON.parse(savedOutbox.toString('utf8'));
+    savedOutbox.fill(0);
+    const issued = savedPacket.proof;
+    assert.equal(issued.carrier, carrier.recipientAuthorization);
+    assert.equal(issued.episodeId, episode);
+    assert.deepEqual(issued.room, candidateRoom);
+    const fetched = await sessions[1].fetch({ senderId: sender.local.profileId,
+      senderDeviceId: sender.local.deviceId, envelopeId: issued.address.envelopeId });
+    const cipher = Buffer.from(savedPacket.ciphertext, 'base64');
     try {
-      assert.equal(cipher[0], api.CiphertextMessageType.Whisper);
-      const envelopeExpiresAtMs = Math.min(clock() + 15_000, expiresAtMs);
-      await sessions[0].submit({ recipientId: recipient.local.profileId, recipientDeviceId: recipient.local.deviceId,
-        envelopeId: address.envelopeId, expiresAtMs: envelopeExpiresAtMs, ciphertext: cipher,
-        routeRevision: carrier.routeRevision });
-      const fetched = await sessions[1].fetch({ senderId: sender.local.profileId,
-        senderDeviceId: sender.local.deviceId, envelopeId: address.envelopeId });
       assert.deepEqual(fetched.ciphertext, cipher);
       const staged = await recipient.storage.transaction(async tx => {
-        const decrypted = await binding(recipient, sender)(tx).decryptMessage(address, fetched.ciphertext);
+        const decrypted = await binding(recipient, sender)(tx).decryptMessage(issued.address, fetched.ciphertext);
         try {
           assert.equal(decodeTemporaryRouteRendezvous(decrypted)?.signature, issued.signature,
             'the recipient must decrypt the exact signed private-room control packet');
-          return await stageTemporaryRouteRendezvousFromTransaction(tx, { storage: recipient.storage, address,
-          plaintext: decrypted, carrier: carrier.recipientAuthorization, room: candidateRoom, nowMs: clock() }); }
+          const receiver = createTemporaryRouteRendezvousReceiver({ storage: recipient.storage,
+            address: issued.address, carrier: carrier.recipientAuthorization, requireCurrent: current,
+            verifyPair: async () => true, clock, whisperType: api.CiphertextMessageType.Whisper });
+          return await receiver.stage(tx, issued.address, decrypted,
+            createHash('sha256').update(fetched.ciphertext).digest('hex'), savedPacket.envelopeExpiresAtMs); }
         finally { decrypted.fill(0); }
       });
-      assert.equal(staged?.signature, issued.signature);
+      assert.equal(staged?.kind, 'friends-temporary-route-rendezvous');
       const saved = await recipient.storage.transaction(tx => readCurrentTemporaryRouteRendezvousFromTransaction(tx, {
-        storage: recipient.storage, address, carrier: carrier.recipientAuthorization,
+        storage: recipient.storage, address: issued.address, carrier: carrier.recipientAuthorization,
         room: candidateRoom, nowMs: clock() }));
       assert.equal(saved?.signature, issued.signature, 'recipient must recover the exact signed v2 proposal');
       return { sender: issued, recipient: saved };
     } finally { cipher.fill(0); }
   } finally {
-    plain.fill(0);
     for (const mailbox of sessions) mailbox.close();
   }
 }
@@ -2025,7 +2051,7 @@ async function qualifyTemporaryOwnFriendship({ room, branded, roomTLS, carrierRo
       }
       const [first, second] = sessions;
       const proposals = await exchangePostAcceptRendezvous({ api, sender, recipient, carrierRoute, carrierTLS,
-        candidateRoom: rooms.get(sender), signal, current });
+        candidateRoom: rooms.get(sender), senderChoice: selected[1], signal, current });
       assert.equal(proposals.sender.rendezvous.id, proposals.recipient.rendezvous.id);
       const join = (actor, peer) => actor.mailbox.joinRouteCandidateConsent({
         rendezvousId: actor.party === sender ? proposals.sender.rendezvous.id : proposals.recipient.rendezvous.id,

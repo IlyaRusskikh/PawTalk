@@ -11,6 +11,7 @@ const { readFriendsSignalIdentity } = require('./friends-signal-local-setup.cjs'
 const { createDMInteractiveReceiver } = require('./dm-interactive-receive.cjs');
 const { createDMProfileReceiver } = require('./dm-profile-receive.cjs');
 const { createFriendsRelayProposalReceiver } = require('./friends-relay-route-proposals.cjs');
+const { createTemporaryRouteRendezvousReceiver } = require('./friends-temporary-route-rendezvous-receive.cjs');
 const { createLifecycleOriginReceiver } = require('./friends-lifecycle-origin-receive.cjs');
 const { createLifecycleChallengeReceiver, createLifecycleResponseReceiver } = require('./friends-lifecycle-challenge-receive.cjs');
 const { createLifecycleEvidenceReceiver } = require('./friends-lifecycle-evidence-receive.cjs');
@@ -318,6 +319,17 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         retry(...args) { usedProposal = true; return proposalReceiver.retry(...args); },
       });
       const originScope = !temporary && !bootstrap && nativeInteractiveScope(lease, false);
+      let usedTemporaryRendezvous = false;
+      const temporaryRendezvousAllowed = () => current() && Boolean(originScope);
+      const temporaryRendezvousReceiver = originScope && isId(envelopeId) && typeof lease.verifyPair === 'function'
+        ? createTemporaryRouteRendezvousReceiver({ storage, address: { ...address, envelopeId },
+          carrier: originScope.recipientAuthorization, requireCurrent: temporaryRendezvousAllowed,
+          verifyPair: lease.verifyPair, clock, whisperType: types.Whisper }) : null;
+      const temporaryRendezvous = temporaryRendezvousReceiver && Object.freeze({
+        isEstablishedPacket: temporaryRendezvousReceiver.isEstablishedPacket,
+        stage(...args) { usedTemporaryRendezvous = true; return temporaryRendezvousReceiver.stage(...args); },
+        retry(...args) { usedTemporaryRendezvous = true; return temporaryRendezvousReceiver.retry(...args); },
+      });
       let usedOrigin = false;
       const originAllowed = () => current() && Boolean(originScope);
       const originReceiver = originScope && isId(envelopeId) && typeof lease.verifyPair === 'function' && originAllowed()
@@ -401,7 +413,8 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
       const peerCurrent = () => current() && (events?.requireCurrent() ?? true) && (!usedProfile || profileAllowed()) &&
         (!usedContactPresence || contactPresenceAllowed()) &&
         (!usedMutation || mutationAllowed()) && (!usedPin || pinAllowed()) && (!usedProposal || proposalAllowed()) &&
-        (!usedOrigin || originAllowed()) && (!usedControl || controlAllowed());
+        (!usedOrigin || originAllowed()) && (!usedControl || controlAllowed()) &&
+        (!usedTemporaryRendezvous || temporaryRendezvousAllowed());
       transferred = true;
       return Object.freeze({ storage, receiptRoute: mailbox, receiptRouteRevision: routeBinding?.sendRevision,
         ...(temporary && { temporary: Object.freeze({ temporaryRoom: room, routeBinding }) }),
@@ -412,6 +425,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         ...(events && { interactive: events.interactive }),
         ...(profile && { profile }),
         ...(routeProposal && { routeProposal }),
+        ...(temporaryRendezvous && { temporaryRendezvous }),
         ...(lifecycleOrigin && { lifecycleOrigin }),
         ...(lifecycleChallenge && { lifecycleChallenge }),
         ...(lifecycleResponse && { lifecycleResponse }),
