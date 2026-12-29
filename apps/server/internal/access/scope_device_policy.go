@@ -101,7 +101,7 @@ func (s *Store) CommitScopeDeviceHandover(ctx context.Context, resolve ResolveSe
 	if link.ExpiresAt <= s.now().UnixMilli() {
 		return PolicyProof{}, ErrScopeDeviceHandoverExpired
 	}
-	return proof, tx.Commit()
+	return proof, s.commit(ctx, tx)
 }
 
 func (s State) checkScopeDeviceHandover(actor Principal, draft PolicyDraft, revision int64, predecessor string) error {

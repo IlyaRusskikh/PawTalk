@@ -1,0 +1,72 @@
+package access
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"sync"
+	"time"
+)
+
+// DisclosureCommitGuard is optional. A Host outage may close only the
+// auxiliary Community disclosure feature; ordinary Community commits still
+// proceed. BeforeCommit runs after the policy mutation but before SQLite
+// commit, in the same writer transaction.
+type DisclosureCommitGuard interface {
+	BeforeCommit(context.Context, *sql.Tx) (func(context.Context) error, error)
+	UnobservedCommit(error)
+}
+
+var disclosureCommitGuards sync.Map // *sql.DB -> DisclosureCommitGuard
+
+func RegisterDisclosureCommitGuard(db *sql.DB, guard DisclosureCommitGuard) (func(), error) {
+	if db == nil || guard == nil {
+		return nil, errors.New("Invalid Community disclosure commit guard")
+	}
+	if _, loaded := disclosureCommitGuards.LoadOrStore(db, guard); loaded {
+		return nil, errors.New("Community disclosure commit guard already registered")
+	}
+	return func() { disclosureCommitGuards.CompareAndDelete(db, guard) }, nil
+}
+
+// Every Store-owned transaction uses this path. A failed Host PREPARE rolls
+// back only the attempted disclosure ledger update to a savepoint. It never
+// converts an otherwise valid Community action into a Host dependency.
+func (s *Store) commit(ctx context.Context, tx *sql.Tx) error {
+	value, registered := disclosureCommitGuards.Load(s.db)
+	if !registered {
+		return tx.Commit()
+	}
+	guard := value.(DisclosureCommitGuard)
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT community_disclosure_commit`); err != nil {
+		guard.UnobservedCommit(err)
+		return tx.Commit()
+	}
+	finish, err := guard.BeforeCommit(ctx, tx)
+	if err != nil {
+		guard.UnobservedCommit(err)
+		if _, rollbackErr := tx.ExecContext(ctx, `ROLLBACK TO community_disclosure_commit`); rollbackErr != nil {
+			return rollbackErr
+		}
+		finish = nil
+	}
+	if _, err := tx.ExecContext(ctx, `RELEASE community_disclosure_commit`); err != nil {
+		guard.UnobservedCommit(err)
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		guard.UnobservedCommit(err)
+		return err
+	}
+	if finish != nil {
+		// A successful Community commit must not become a failed user action when
+		// Host FINALIZE is unavailable. The prepared Host record then keeps
+		// disclosure closed until verified recovery.
+		finalizeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := finish(finalizeCtx); err != nil {
+			guard.UnobservedCommit(err)
+		}
+	}
+	return nil
+}

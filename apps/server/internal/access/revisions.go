@@ -456,7 +456,7 @@ func (s *Store) CommitRevision(ctx context.Context, resolve ResolveSession, veri
 	if err := s.enforceStorageRetention(ctx, tx, storagePosition{channel, position}); err != nil {
 		return RevisionReceipt{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commit(ctx, tx); err != nil {
 		return RevisionReceipt{}, err
 	}
 	return receipt, nil

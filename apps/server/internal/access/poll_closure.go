@@ -61,7 +61,7 @@ func (s *Store) ClosePoll(ctx context.Context, resolve ResolveSession, lookup Re
 			return err
 		}
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }
 
 func (s *Store) FreezeExpiredPolls(ctx context.Context, imported ResolvePoll) error {
@@ -121,5 +121,5 @@ func (s *Store) FreezeExpiredPolls(ctx context.Context, imported ResolvePoll) er
 			return err
 		}
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }

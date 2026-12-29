@@ -357,7 +357,7 @@ func (s *Store) ChangeAuditRetention(ctx context.Context, resolve ResolveSession
 		Change: AuditChange{Previous: &current, Current: &request.Days}}); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }
 
 func purgeAudit(ctx context.Context, tx *sql.Tx, now, days int64) error {
@@ -378,5 +378,5 @@ func (s *Store) PruneAudit(ctx context.Context) error {
 	if err := purgeAudit(ctx, tx, s.now().UnixMilli(), days); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }

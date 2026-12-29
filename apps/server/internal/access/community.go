@@ -75,5 +75,5 @@ func (s *Store) RenameCommunity(ctx context.Context, resolve ResolveSession, inp
 		ObjectID: "name"}); err != nil {
 		return CommunityName{}, err
 	}
-	return next, tx.Commit()
+	return next, s.commit(ctx, tx)
 }

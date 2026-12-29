@@ -702,7 +702,7 @@ func (s *Store) commitPolicy(ctx context.Context, resolve ResolveSession, verify
 			return PolicyProof{}, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commit(ctx, tx); err != nil {
 		return PolicyProof{}, err
 	}
 	return proof, nil

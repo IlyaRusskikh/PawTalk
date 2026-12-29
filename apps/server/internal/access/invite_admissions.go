@@ -217,7 +217,7 @@ func (s *Store) RedeemInvite(ctx context.Context, input InviteRedeem, authentica
 				witness.Issuance, *enrollment, verifyPolicy); err != nil {
 				return InviteAdmission{}, err
 			}
-			if err := tx.Commit(); err != nil {
+			if err := s.commit(ctx, tx); err != nil {
 				return InviteAdmission{}, err
 			}
 		}
@@ -305,7 +305,7 @@ func (s *Store) RedeemInvite(ctx context.Context, input InviteRedeem, authentica
 			return InviteAdmission{}, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commit(ctx, tx); err != nil {
 		return InviteAdmission{}, err
 	}
 	result.InviteID = input.InviteID

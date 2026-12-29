@@ -361,7 +361,7 @@ func (s *Store) CommitEpoch(ctx context.Context, resolve ResolveSession, verify 
 	if _, err := tx.ExecContext(ctx, "UPDATE protected_policy SET snapshot=? WHERE id=1", snapshot); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }
 
 func VerifyEpochRecipient(ctx context.Context, query SessionQuery, principal Principal, channel string, generation uint64) error {

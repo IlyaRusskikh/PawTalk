@@ -347,7 +347,7 @@ func (s *Store) AppendMessage(ctx context.Context, resolve ResolveSession, verif
 	if err := s.enforceStorageRetention(ctx, tx, storagePosition{attempt.ChannelID, position}); err != nil {
 		return MessageReceipt{}, err
 	}
-	if err = tx.Commit(); err != nil {
+	if err = s.commit(ctx, tx); err != nil {
 		return MessageReceipt{}, err
 	}
 	return MessageReceipt{Position: position}, nil

@@ -300,7 +300,7 @@ func (s *Store) CreateOwnerTransferOffer(ctx context.Context, resolve ResolveSes
 		}
 		return OwnerTransferOffer{}, ErrPolicyConflict
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commit(ctx, tx); err != nil {
 		return OwnerTransferOffer{}, err
 	}
 	return canonical, nil
@@ -355,7 +355,7 @@ func (s *Store) CancelOwnerTransferOffer(ctx context.Context, resolve ResolveSes
 	if _, err := tx.ExecContext(ctx, `UPDATE protected_owner_transfer_offers SET pending=0,offer=x'' WHERE operation_id=? AND pending=1`, operationID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }
 
 func (s *Store) CommitOwnerTransfer(ctx context.Context, resolve ResolveSession, operationID, serverKey string,
@@ -455,7 +455,7 @@ func (s *Store) CommitOwnerTransfer(ctx context.Context, resolve ResolveSession,
 	if _, err := tx.ExecContext(ctx, `UPDATE protected_owner_transfer_offers SET pending=0,offer=x'' WHERE operation_id=?`, operationID); err != nil {
 		return PolicyProof{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commit(ctx, tx); err != nil {
 		return PolicyProof{}, err
 	}
 	return proof, nil

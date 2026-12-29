@@ -268,7 +268,7 @@ func (s *Store) CommitProfileLinking(ctx context.Context, resolve ResolveSession
 	if _, err := profileLinkingClaim(input.Action, input.ResourceChange, s.now().UnixMilli()); err != nil {
 		return PolicyProof{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commit(ctx, tx); err != nil {
 		return PolicyProof{}, err
 	}
 	return proof, nil

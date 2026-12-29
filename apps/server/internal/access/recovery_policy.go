@@ -271,7 +271,7 @@ func (s *Store) commitVerifiedMemberTransition(ctx context.Context, resolve Reso
 	if expiresAt <= s.now().UnixMilli() {
 		return PolicyProof{}, ErrRecoveryChallengeExpired
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commit(ctx, tx); err != nil {
 		return PolicyProof{}, err
 	}
 	return proof, nil

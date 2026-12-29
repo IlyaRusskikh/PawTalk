@@ -210,7 +210,7 @@ func (s *Store) CommitMemberDeparture(ctx context.Context, actor Principal, inte
 	if err != nil {
 		return PolicyProof{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commit(ctx, tx); err != nil {
 		return PolicyProof{}, err
 	}
 	return proof, nil

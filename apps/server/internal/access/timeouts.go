@@ -230,7 +230,7 @@ func (s *Store) ChangeTimeout(ctx context.Context, resolve ResolveSession, targe
 	if err := recordTimeoutAudit(ctx, tx, actor.ProfileID, targetID, reason, now, previous.Deadline, deadline); err != nil {
 		return TimeoutReceipt{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commit(ctx, tx); err != nil {
 		return TimeoutReceipt{}, err
 	}
 	return TimeoutReceipt{Deadline: deadline}, nil

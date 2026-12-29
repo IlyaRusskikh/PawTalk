@@ -194,5 +194,5 @@ func (s *Store) SaveOwnProfileAvatar(ctx context.Context, resolve ResolveSession
 		actor.ProfileID, binding.Revision, digest, body); err != nil {
 		return 0, err
 	}
-	return binding.Revision, tx.Commit()
+	return binding.Revision, s.commit(ctx, tx)
 }

@@ -234,7 +234,7 @@ func (s *Store) CommitPolicyAttestation(ctx context.Context, resolve ResolveSess
 	if err := storePolicyAttestationWithAuthority(ctx, tx, verify, actor, revision, signature, authority); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }
 
 func storePolicyAttestation(ctx context.Context, tx *sql.Tx, verify VerifyPolicyAttestation,

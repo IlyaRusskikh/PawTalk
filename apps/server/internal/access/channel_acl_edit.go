@@ -205,5 +205,5 @@ func (s *Store) commitScopedChannelACLIntent(ctx context.Context, resolve Resolv
 	if err != nil {
 		return PolicyProof{}, err
 	}
-	return proof, tx.Commit()
+	return proof, s.commit(ctx, tx)
 }

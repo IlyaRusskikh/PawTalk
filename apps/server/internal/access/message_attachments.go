@@ -144,7 +144,7 @@ func (s *Store) PutAttachmentBlock(ctx context.Context, resolve ResolveSession, 
 		if !bytes.Equal(previous, block.Bytes) {
 			return ErrAttachmentConflict
 		}
-		return tx.Commit()
+		return s.commit(ctx, tx)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -157,7 +157,7 @@ func (s *Store) PutAttachmentBlock(ctx context.Context, resolve ResolveSession, 
 			return err
 		}
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }
 
 func bindMessageAttachments(ctx context.Context, tx *sql.Tx, attempt MessageAttempt, principal Principal, position uint64, now int64) error {

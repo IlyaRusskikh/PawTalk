@@ -172,7 +172,7 @@ func (s *Store) DispatchMentionInbox(ctx context.Context, resolve ResolveSession
 	if err := deliver(page); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }
 
 func readMentionInbox(ctx context.Context, tx *sql.Tx, state State, profileID string, after string) (MentionInbox, error) {

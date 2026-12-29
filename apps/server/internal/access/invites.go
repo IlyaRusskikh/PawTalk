@@ -170,7 +170,7 @@ func (s *Store) CreateInvite(ctx context.Context, resolve ResolveSession, verify
 	if err := recordAudit(ctx, tx, AuditEvent{At: now, Actor: actor.ProfileID, Action: "invite.create", Kind: "invite", ObjectID: input.ID}); err != nil {
 		return InviteReceipt{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commit(ctx, tx); err != nil {
 		return InviteReceipt{}, err
 	}
 	return InviteReceipt{Invite: InviteInfo{ID: input.ID, Creator: actor.ProfileID, CreatedAt: now, ExpiresAt: expiry, MaxUses: maxUses, CanRevoke: true}}, nil
@@ -275,5 +275,5 @@ func (s *Store) RevokeInvite(ctx context.Context, resolve ResolveSession, id str
 	if err := recordAudit(ctx, tx, AuditEvent{At: now, Actor: actor.ProfileID, Action: "invite.revoke", Kind: "invite", ObjectID: id}); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }

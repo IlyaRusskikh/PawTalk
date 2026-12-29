@@ -143,7 +143,7 @@ func (s *Store) commitFrozenPollResults(ctx context.Context, tx *sql.Tx, state S
 	if err := s.enforceStorageRetention(ctx, tx, protected...); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }
 
 func readPublishedPollResults(ctx context.Context, conn *sql.Conn, channel string, first, start, next uint64, limit int) ([]LiveMessage, error) {

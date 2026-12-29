@@ -61,7 +61,7 @@ func (s *Store) DeleteCompletedPoll(ctx context.Context, resolve ResolveSession,
 	if err := deleteAuditedPoll(ctx, tx, actor.ProfileID, channel, position, poll, now); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }
 
 func loadCompletedPollMessages(ctx context.Context, tx *sql.Tx, lookup ResolveCompletedPoll, channel string,

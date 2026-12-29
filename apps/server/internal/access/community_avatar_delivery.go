@@ -170,5 +170,5 @@ func (s *Store) DeliverCommunityAvatar(ctx context.Context, resolve ResolveSessi
 		}
 		previous = packet.ID
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }

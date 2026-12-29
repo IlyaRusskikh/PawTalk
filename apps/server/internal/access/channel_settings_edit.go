@@ -189,5 +189,5 @@ func (s *Store) CommitScopedChannelSettingsEdit(ctx context.Context, resolve Res
 	if err != nil {
 		return PolicyProof{}, err
 	}
-	return proof, tx.Commit()
+	return proof, s.commit(ctx, tx)
 }

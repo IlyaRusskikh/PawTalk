@@ -161,5 +161,5 @@ func (s *Store) SetMessagePin(ctx context.Context, resolve ResolveSession, chann
 			return err
 		}
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }

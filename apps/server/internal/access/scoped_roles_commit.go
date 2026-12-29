@@ -194,5 +194,5 @@ func (s *Store) CommitScopedRoleEdit(ctx context.Context, resolve ResolveSession
 	if err != nil {
 		return PolicyProof{}, err
 	}
-	return proof, tx.Commit()
+	return proof, s.commit(ctx, tx)
 }

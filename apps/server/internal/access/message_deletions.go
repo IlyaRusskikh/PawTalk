@@ -88,7 +88,7 @@ func (s *Store) DeleteMessage(ctx context.Context, resolve ResolveSession, impor
 	if err := deleteAuditedMessage(ctx, tx, actor.ProfileID, channelID, position, author, s.now().UnixMilli()); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }
 
 func deleteAuditedMessage(ctx context.Context, tx *sql.Tx, actor, channel string, position uint64, author string, now int64) error {

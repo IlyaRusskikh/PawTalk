@@ -42,7 +42,7 @@ func (s *Store) Initialize(ctx context.Context, initial State) error {
 	if err := s.InitializeInTransaction(ctx, tx, initial); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }
 
 // InitializeInTransaction installs the initial policy and tasks without
@@ -303,7 +303,7 @@ func (s *Store) change(ctx context.Context, revision int64, actor string, apply 
 	if err := s.persistChange(ctx, tx, state, current, actor, recipients, nil); err != nil {
 		return 0, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commit(ctx, tx); err != nil {
 		return 0, err
 	}
 	return current + 1, nil

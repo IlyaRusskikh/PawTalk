@@ -85,7 +85,7 @@ func (s *Store) PreviewModerationCleanup(ctx context.Context, resolve ResolveSes
 		VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, actor.DeviceID, actor.ProfileID, target, action, revision, since, now, now+cleanupPreviewLifetime, digest, count); err != nil {
 		return result, err
 	}
-	return ModerationCleanupPreview{ID: id, Count: count}, tx.Commit()
+	return ModerationCleanupPreview{ID: id, Count: count}, s.commit(ctx, tx)
 }
 
 func (s *Store) ApplyModerationCleanup(ctx context.Context, resolve ResolveSession, sources ModerationCleanupSources,
@@ -163,7 +163,7 @@ func (s *Store) ApplyModerationCleanup(ctx context.Context, resolve ResolveSessi
 	if digest != expectedDigest || count != expectedCount {
 		return 0, ErrCleanupChanged
 	}
-	return count, tx.Commit()
+	return count, s.commit(ctx, tx)
 }
 
 type cleanupCandidate struct {

@@ -262,5 +262,5 @@ func (s *Store) SaveCommunityAvatar(ctx context.Context, resolve ResolveSession,
 	if err := recordAudit(ctx, tx, AuditEvent{At: now, Actor: actor.ProfileID, Action: "server.avatar", Kind: "server", ObjectID: "avatar"}); err != nil {
 		return 0, err
 	}
-	return binding.Revision, tx.Commit()
+	return binding.Revision, s.commit(ctx, tx)
 }

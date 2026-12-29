@@ -145,5 +145,5 @@ func (s *Store) ChangeNickname(ctx context.Context, resolve ResolveSession, prof
 			return NicknameState{}, err
 		}
 	}
-	return result, tx.Commit()
+	return result, s.commit(ctx, tx)
 }

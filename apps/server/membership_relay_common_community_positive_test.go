@@ -113,6 +113,12 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 	if err != nil || afterEphemeral != beforeEphemeral {
 		t.Fatalf("archive progress changed disclosure authority: %v", err)
 	}
+	if _, err := tx.ExecContext(ctx, `UPDATE profiles SET nickname='Updated',revision=revision+1 WHERE profile_id=?`, owner.ProfileID); err != nil {
+		t.Fatal(err)
+	}
+	if afterNickname, err := communityDisclosureAuthorityDigest(ctx, tx); err != nil || afterNickname != beforeEphemeral {
+		t.Fatalf("profile presentation changed disclosure authority: %v", err)
+	}
 	if _, err := tx.ExecContext(ctx, `ROLLBACK TO common_community_ephemeral`); err != nil {
 		t.Fatal(err)
 	}

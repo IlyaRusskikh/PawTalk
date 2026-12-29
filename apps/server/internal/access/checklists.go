@@ -264,5 +264,5 @@ func (s *Store) ChangeChecklist(ctx context.Context, resolve ResolveSession, loo
 		VALUES(?,?,?,?,?,?,?)`, actor.DeviceID, change.OperationID, actor.ProfileID, channel, position, change.Item, change.Checked); err != nil {
 		return ChecklistState{}, err
 	}
-	return current, tx.Commit()
+	return current, s.commit(ctx, tx)
 }

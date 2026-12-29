@@ -255,7 +255,7 @@ func (s *Store) claimRotation(ctx context.Context, resolve ResolveSession, chann
 			return RotationTask{}, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commit(ctx, tx); err != nil {
 		return RotationTask{}, err
 	}
 	return task, nil

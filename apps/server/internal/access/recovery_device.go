@@ -221,7 +221,7 @@ func (s *Store) CommitRecoveryDevice(ctx context.Context, intent PolicyDraft, ve
 	if input.ExpiresAt <= s.now().UnixMilli() {
 		return PolicyProof{}, ErrRecoveryChallengeExpired
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commit(ctx, tx); err != nil {
 		return PolicyProof{}, err
 	}
 	return proof, nil

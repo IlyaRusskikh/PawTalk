@@ -28,6 +28,15 @@ var communityDisclosureAuthorityTables = []string{
 	"relay_session_rosters", "relay_admission_profile_bans", "relay_direct_route_permissions",
 }
 
+// Profile presentation edits and device labels do not change who may disclose
+// a common Community. Keep their immutable identity columns in the projection;
+// the remaining tables are conservatively covered in full until every writer
+// and field has been classified.
+var communityDisclosureAuthorityColumns = map[string]string{
+	"profiles": "profile_id,identity_public_key",
+	"devices":  "device_id,original_profile_id,signing_public_key,identity_certificate",
+}
+
 func projectionPart(h hash.Hash, value []byte) error {
 	if len(value) > 1<<20 {
 		return errCommunityDisclosureProjection
@@ -63,7 +72,11 @@ func projectionValue(h hash.Hash, value any) error {
 }
 
 func projectCommunityDisclosureTable(ctx context.Context, tx *sql.Tx, output hash.Hash, table string) error {
-	rows, err := tx.QueryContext(ctx, "SELECT * FROM main."+table)
+	columnsSQL := "*"
+	if explicit, ok := communityDisclosureAuthorityColumns[table]; ok {
+		columnsSQL = explicit
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT "+columnsSQL+" FROM main."+table)
 	if err != nil {
 		return errors.Join(errCommunityDisclosureProjection, err)
 	}

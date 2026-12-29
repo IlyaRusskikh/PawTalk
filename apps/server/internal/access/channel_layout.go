@@ -285,7 +285,7 @@ func (s *Store) CommitChannelLayout(ctx context.Context, resolve ResolveSession,
 		Kind: "channel", ObjectID: change.Source, ChannelID: change.Source, Change: auditChange}); err != nil {
 		return receipt, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commit(ctx, tx); err != nil {
 		return receipt, err
 	}
 	return ChannelLayoutReceipt{Digest: digest}, nil

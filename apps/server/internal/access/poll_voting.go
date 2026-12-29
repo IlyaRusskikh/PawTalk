@@ -274,5 +274,5 @@ func (s *Store) VotePoll(ctx context.Context, resolve ResolveSession, lookup Res
 		VALUES(?,?,?,?,?,?)`, actor.DeviceID, operationID, actor.ProfileID, channel, position, digest); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }
