@@ -42,6 +42,14 @@ function validParty(party, signed) {
       party.signature === '');
 }
 
+function commonCommunityConsentFrame(request) {
+  return signatureFrame('pawtalk-common-community-disclosure-v2',
+    request.serverId, request.cutoverDigest, request.relayId, request.generationId,
+    String(request.policyRevision), request.policyDigest, request.nonce, String(request.expiresAtMs),
+    ...['first', 'second'].flatMap(side => partyFields.filter(field => field !== 'signature')
+      .map(field => request[side][field])));
+}
+
 // This verifies only the independent Host signature and its exact response
 // binding. The caller still verifies both Community consents, the signed
 // friendship episode, current local closures, and its own pinned Host key.
@@ -88,11 +96,7 @@ function verifyCommonCommunityReplyBinding({ request, proof, hostAttestation,
       !equalFields(proof, request, ['serverId', 'cutoverDigest', 'policyRevision', 'policyDigest', 'nonce']) ||
       !equalFields(proof.first, request.first, partyFields.filter(field => field !== 'signature')) ||
       !equalFields(proof.second, request.second, partyFields.filter(field => field !== 'signature'))) return false;
-  const consentFrame = signatureFrame('pawtalk-common-community-disclosure-v2',
-    request.serverId, request.cutoverDigest, request.relayId, request.generationId,
-    String(request.policyRevision), request.policyDigest, request.nonce, String(request.expiresAtMs),
-    ...['first', 'second'].flatMap(side => partyFields.filter(field => field !== 'signature')
-      .map(field => request[side][field])));
+  const consentFrame = commonCommunityConsentFrame(request);
   const boundFrame = signatureFrame('pawtalk-common-community-proof-request-v2',
     Buffer.from(consentFrame).toString('utf8'), request.first.signature, request.second.signature);
   const digest = createHash('sha256').update(boundFrame).digest('hex');
@@ -101,4 +105,44 @@ function verifyCommonCommunityReplyBinding({ request, proof, hostAttestation,
     expectedProofNonce: proof.nonce, proofExpiresAtMs: proof.expiresAtMs, nowMs });
 }
 
-module.exports = { verifyCommonCommunityHostProof, verifyCommonCommunityReplyBinding };
+
+// The trusted resolver reads current Community device evidence from the
+// protected Client state. The friendship callback checks original accepted
+// proofs and local closure records. Neither callback may be supplied by IPC or
+// by the Relay. The result is a momentary display decision, not a durable grant.
+async function verifyCommonCommunityClientDisclosure({ request, proof, hostAttestation,
+  pinnedHostKey, expectedScope, resolveCurrentCommunityDevice, verifyAcceptedFriendship,
+  requireCurrent, clock = Date.now }) {
+  try {
+    if (typeof resolveCurrentCommunityDevice !== 'function' ||
+        typeof verifyAcceptedFriendship !== 'function' || typeof requireCurrent !== 'function' ||
+        typeof clock !== 'function' || requireCurrent() !== true) return false;
+    const started = clock();
+    if (!verifyCommonCommunityReplyBinding({ request, proof, hostAttestation,
+      pinnedHostKey, expectedScope, nowMs: started })) return false;
+    const frame = commonCommunityConsentFrame(request);
+    for (const party of [request.first, request.second]) {
+      const current = await resolveCurrentCommunityDevice({ serverId: request.serverId,
+        cutoverDigest: request.cutoverDigest, communityProfileId: party.communityProfileId,
+        communityDeviceId: party.communityDeviceId });
+      const key = current?.publicKey;
+      if (current?.communityProfileId !== party.communityProfileId ||
+          current?.communityDeviceId !== party.communityDeviceId || current?.current !== true ||
+          !Buffer.isBuffer(key) || key.length !== 32 ||
+          createHash('sha256').update(key).digest('hex') !== party.communityDeviceId) return false;
+      const signature = Buffer.from(party.signature, 'base64url');
+      if (signature.length !== 64 || signature.toString('base64url') !== party.signature ||
+          !verify(null, frame, createPublicKey({ key: Buffer.concat([spkiPrefix, key]),
+            format: 'der', type: 'spki' }), signature)) return false;
+    }
+    if (await verifyAcceptedFriendship({ first: request.first, second: request.second,
+      relayId: request.relayId, generationId: request.generationId }) !== true) return false;
+    const finished = clock();
+    return requireCurrent() === true && finished >= started &&
+      verifyCommonCommunityReplyBinding({ request, proof, hostAttestation,
+        pinnedHostKey, expectedScope, nowMs: finished });
+  } catch { return false; }
+}
+
+module.exports = { verifyCommonCommunityHostProof, verifyCommonCommunityReplyBinding,
+  verifyCommonCommunityClientDisclosure };

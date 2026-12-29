@@ -4,7 +4,8 @@ import test from 'node:test';
 import { signatureFrame } from '../../../../shared/framing.mjs';
 import hostProof from '../electron/friends-common-community-host-proof.cjs';
 
-const { verifyCommonCommunityHostProof, verifyCommonCommunityReplyBinding } = hostProof;
+const { verifyCommonCommunityHostProof, verifyCommonCommunityReplyBinding,
+  verifyCommonCommunityClientDisclosure } = hostProof;
 const seed = Buffer.alloc(32, 0x71);
 const privateKey = createPrivateKey({ key: Buffer.concat([
   Buffer.from('302e020100300506032b657004220420', 'hex'), seed]), format: 'der', type: 'pkcs8' });
@@ -82,4 +83,57 @@ test('Host proof requires an independently pinned key and exact short-lived bind
     { artifact: { ...item, signature: item.signature.slice(1) + 'A' } },
     { artifact: { ...item, extra: true } },
   ]) assert.equal(verifyCommonCommunityHostProof({ ...input, ...change }), false);
+});
+
+test('Client disclosure needs both current Community signatures and live friendship', async () => {
+  const nowMs = 1_700_000_000_000;
+  const members = [0x72, 0x73].map((byte, index) => {
+    const privateKey = createPrivateKey({ key: Buffer.concat([
+      Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.alloc(32, byte)]),
+    format: 'der', type: 'pkcs8' });
+    const publicKey = createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32);
+    const digit = index === 0 ? 'c' : 'd';
+    return { privateKey, publicKey, party: { friendsProfileId: digit.repeat(64),
+      friendsDeviceId: digit.repeat(64), friendsRosterHead: digit.repeat(64), grantId: `grant-${digit}`,
+      communityProfileId: (index === 0 ? 'e' : 'f').repeat(64),
+      communityDeviceId: createHash('sha256').update(publicKey).digest('hex'), signature: '' } };
+  });
+  const request = { serverId: scope.serverId, cutoverDigest: scope.cutoverDigest,
+    relayId: scope.relayId, generationId: scope.generationId, policyRevision: 3,
+    policyDigest: 'a'.repeat(64), nonce: 'b'.repeat(64), expiresAtMs: nowMs + 30_000,
+    first: members[0].party, second: members[1].party };
+  const frame = signatureFrame('pawtalk-common-community-disclosure-v2',
+    request.serverId, request.cutoverDigest, request.relayId, request.generationId,
+    '3', request.policyDigest, request.nonce, String(request.expiresAtMs),
+    ...[request.first, request.second].flatMap(value => [value.friendsProfileId,
+      value.friendsDeviceId, value.friendsRosterHead, value.grantId,
+      value.communityProfileId, value.communityDeviceId]));
+  for (const member of members) member.party.signature = sign(null, frame, member.privateKey).toString('base64url');
+  const digest = createHash('sha256').update(signatureFrame('pawtalk-common-community-proof-request-v2',
+    Buffer.from(frame).toString('utf8'), request.first.signature, request.second.signature)).digest('hex');
+  const strip = value => ({ ...value, signature: '' });
+  const proof = { serverId: request.serverId, cutoverDigest: request.cutoverDigest,
+    policyRevision: request.policyRevision, policyDigest: request.policyDigest,
+    requestDigest: digest, nonce: request.nonce, first: strip(request.first),
+    second: strip(request.second), expiresAtMs: nowMs + 20_000 };
+  const input = { request, proof, hostAttestation: artifact(nowMs + 4000, digest, proof.nonce).item,
+    pinnedHostKey: publicKey, expectedScope: scope, clock: () => nowMs, requireCurrent: () => true,
+    resolveCurrentCommunityDevice: async expected => {
+      const member = members.find(item => item.party.communityDeviceId === expected.communityDeviceId);
+      return member && { communityProfileId: member.party.communityProfileId,
+        communityDeviceId: member.party.communityDeviceId, publicKey: member.publicKey, current: true };
+    },
+    verifyAcceptedFriendship: async ({ first, second }) => first.friendsProfileId === request.first.friendsProfileId &&
+      second.friendsProfileId === request.second.friendsProfileId };
+  assert.equal(await verifyCommonCommunityClientDisclosure(input), true);
+  assert.equal(await verifyCommonCommunityClientDisclosure({ ...input,
+    request: { ...request, second: { ...request.second, signature: request.first.signature } } }), false);
+  assert.equal(await verifyCommonCommunityClientDisclosure({ ...input,
+    resolveCurrentCommunityDevice: async expected => ({ communityProfileId: expected.communityProfileId,
+      communityDeviceId: expected.communityDeviceId, publicKey: Buffer.alloc(32), current: true }) }), false);
+  assert.equal(await verifyCommonCommunityClientDisclosure({ ...input,
+    verifyAcceptedFriendship: async () => false }), false);
+  let observed = 0;
+  assert.equal(await verifyCommonCommunityClientDisclosure({ ...input,
+    clock: () => ++observed === 1 ? nowMs : nowMs + 4000 }), false);
 });
