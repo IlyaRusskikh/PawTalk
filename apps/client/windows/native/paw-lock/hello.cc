@@ -109,6 +109,7 @@ class HelloWork final : public Napi::AsyncWorker {
 
 Napi::Value availability(const Napi::CallbackInfo& info) {
   if (!supportedBuild()) return resolved(info.Env(), "unavailable");
+  if (verificationInFlight.load()) return resolved(info.Env(), "busy");
   auto* work = new HelloWork(info.Env(), nullptr, false);
   auto promise = work->promise();
   work->Queue();
@@ -122,7 +123,8 @@ Napi::Value verify(const Napi::CallbackInfo& info) {
   if (bytes.Length() != sizeof(HWND)) return resolved(info.Env(), "unavailable");
   HWND hwnd = nullptr;
   std::memcpy(&hwnd, bytes.Data(), sizeof(hwnd));
-  if (!ownWindow(hwnd) || verificationInFlight.exchange(true)) return resolved(info.Env(), "unavailable");
+  if (!ownWindow(hwnd)) return resolved(info.Env(), "unavailable");
+  if (verificationInFlight.exchange(true)) return resolved(info.Env(), "busy");
   try {
     auto* work = new HelloWork(info.Env(), hwnd, true);
     auto promise = work->promise();

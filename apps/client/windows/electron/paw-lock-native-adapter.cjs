@@ -21,8 +21,10 @@ function createPawLockNativeAdapter({ native, getWindow, windowId }) {
       } catch { return 'error'; }
     },
     async verify(input) {
-      if (!validNative || input?.windowId !== windowId || input?.message !== 'Confirm access to Paw' ||
-          Reflect.ownKeys(input).length !== 2) return 'unavailable';
+      try {
+        if (!validNative || input?.windowId !== windowId || input?.message !== 'Confirm access to Paw' ||
+            Reflect.ownKeys(input).length !== 2) return 'unavailable';
+      } catch { return 'unavailable'; }
       let window;
       try { window = getWindow(); } catch { return 'unavailable'; }
       if (window !== boundWindow || window.isDestroyed() || !window.isVisible() || window.isMinimized() || !window.isFocused()) {
@@ -31,9 +33,16 @@ function createPawLockNativeAdapter({ native, getWindow, windowId }) {
       let handle;
       try { handle = window.getNativeWindowHandle(); } catch { return 'unavailable'; }
       if (!Buffer.isBuffer(handle) || handle.length !== (process.arch === 'x64' ? 8 : 4)) return 'unavailable';
+      const boundHandle = Buffer.from(handle);
       try {
-        const result = await native.verify(handle);
-        if (getWindow() !== boundWindow || boundWindow.isDestroyed()) return 'unavailable';
+        const result = await native.verify(boundHandle);
+        // A BrowserWindow object can outlive its underlying HWND. Never accept
+        // a result for a replaced or hidden native window.
+        if (getWindow() !== boundWindow || boundWindow.isDestroyed() || !boundWindow.isVisible() ||
+            boundWindow.isMinimized()) return 'unavailable';
+        const currentHandle = boundWindow.getNativeWindowHandle();
+        if (!Buffer.isBuffer(currentHandle) ||
+            !currentHandle.equals(boundHandle)) return 'unavailable';
         return result === 'verified' || result === 'cancelled' || result === 'retries-exhausted' ||
           unavailableReasons.has(result) ? result : 'error';
       } catch { return 'error'; }

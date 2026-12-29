@@ -139,6 +139,7 @@ function createPawLockAccess({ systemAccess, lock, migration, settings, scope, f
     policy = { state: 'loading' };
     lock.revoke();
     publishCurrent();
+    let writeAttempted = false;
     try {
       if (purpose) {
         const verified = await lock.verify({ purpose, profile: previous.profileId,
@@ -147,12 +148,18 @@ function createPawLockAccess({ systemAccess, lock, migration, settings, scope, f
       }
       if (disposed || request !== revision || !focused()) return 'stale';
       try { confirmSystem(); } catch { return 'stale'; }
+      // A storage error does not prove that the rename failed. Re-read the
+      // persisted policy before permitting access under the previous setting.
+      writeAttempted = true;
       await settings.save(previous.profileId, desired, idleMinutes,
         () => !disposed && request === revision && focused() && systemAccess.status() === 'available' &&
           (confirmSystem(), true));
       if (disposed || request !== revision) return 'stale';
       return await reload() === (desired === 'off' ? 'available' : 'paw-locked') ? 'saved' : 'unavailable';
-    } catch { return 'unavailable'; }
+    } catch {
+      if (writeAttempted && !disposed && request === revision) await resolveReload();
+      return 'unavailable';
+    }
     finally {
       changing = false;
       if (!disposed && request === revision) {

@@ -32,6 +32,10 @@ The native adapter now reports `device-missing`, `not-configured`,
 Main preserves these bounded results without granting access; a missing module
 or unsupported build remains `unavailable`. The renderer localizes actionable
 failures. Source and synthetic checks do not replace installed interactive QA.
+An overlapping native verification now reports `busy`. The Main adapter passes
+a snapshot of the bound HWND and rejects a late result if that HWND changes or
+the window is destroyed or hidden; focus loss for the system dialog remains
+subject to the controller's separate focus-return check.
 
 Main must own one active request per window and retain the request ID, profile,
 window, Windows session, purpose and access generation. An OS lock, suspend,
@@ -96,6 +100,9 @@ against manual local modification or a full filesystem rollback.
 Main closes protected access while confirming a setting change. Enabling,
 disabling and weakening the idle policy require fresh interactive verification;
 the setting file is replaced only while the same access generation is current.
+If a setting write reports an error after its rename might have completed, Main
+re-reads the persisted policy before reopening access. An unreadable policy
+stays closed. This path has synthetic fault coverage but no installed fault run.
 Cancellation or a late result leaves the previous setting. The profile UI shows
 manual lock, the idle interval and a fixed Windows sign-in settings action when
 Hello is unavailable. These paths have synthetic and Chromium coverage, not an

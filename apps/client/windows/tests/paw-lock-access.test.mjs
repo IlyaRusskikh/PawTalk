@@ -14,7 +14,10 @@ function fixture() {
   let access;
   let blocked = 0;
   let nativeResult = 'verified';
+  let nativeAvailability = 'available';
   let saveError = false;
+  let saveAfterCommitError = false;
+  let resolveError = false;
   let saves = 0;
   const published = [];
   const systemAccess = {
@@ -27,11 +30,14 @@ function fixture() {
     refresh() {}, invalidate() { generation++; }, dispose() { generation++; },
   };
   const lock = createPawLockController({
-    adapter: { availability: async () => 'available', verify: async () => nativeResult },
+    adapter: { availability: async () => nativeAvailability, verify: async () => nativeResult },
     idleSeconds: () => 0, systemAccess,
     onRevoke() { access?.revokeTransition(); },
   });
-  access = createPawLockAccess({ systemAccess, lock, migration: { resolve: async () => resolution,
+  access = createPawLockAccess({ systemAccess, lock, migration: { resolve: async () => {
+    if (resolveError) throw new Error('policy read failure');
+    return resolution;
+  },
     async repair(selected, confirm) {
       assert.equal(selected, profileId);
       confirm();
@@ -45,6 +51,7 @@ function fixture() {
       if (saveError) throw new Error('disk failure');
       saves++;
       resolution = { state, profileId: selected, idleMinutes };
+      if (saveAfterCommitError) throw new Error('acknowledgement lost after rename');
     } },
     scope: { window: 'bound-window', session: 'bound-session' }, focused: () => true,
     waitForFocus: async () => {}, onBlocked: () => blocked++, publish: state => published.push(state) });
@@ -52,7 +59,10 @@ function fixture() {
     setResolution: value => { resolution = value; },
     setSystem: value => { system = value; generation++; },
     setNativeResult: value => { nativeResult = value; },
-    setSaveError: value => { saveError = value; }, saves: () => saves };
+    setNativeAvailability: value => { nativeAvailability = value; },
+    setSaveError: value => { saveError = value; },
+    setSaveAfterCommitError: value => { saveAfterCommitError = value; },
+    setResolveError: value => { resolveError = value; }, saves: () => saves };
 }
 
 test('Main composition closes loading and protected states while allowing a genuine first profile', async () => {
@@ -91,6 +101,18 @@ test('system restriction and missing policy cannot revive an old grant', async (
   assert.equal(await f.access.unlock(), 'unavailable');
   f.setResolution({ state: 'off', profileId, idleMinutes: 5 });
   assert.equal(await f.access.getStatus(), 'available', 'explicit status retry re-reads transiently unavailable policy');
+});
+
+test('manual lock remains available when Hello becomes unavailable', async () => {
+  const f = fixture();
+  f.setResolution({ state: 'on', profileId, idleMinutes: 5 });
+  await f.access.reload();
+  await f.access.unlock();
+  f.setNativeAvailability('device-missing');
+  assert.equal(f.access.manualLock(), true);
+  assert.equal(f.access.status(), 'paw-locked');
+  assert.equal(await f.access.unlock(), 'device-missing');
+  assert.equal(f.access.status(), 'paw-locked');
 });
 
 test('a stale asynchronous migration result cannot reopen a newer policy', async () => {
@@ -202,6 +224,27 @@ test('cancel, storage failure, and late Verified after OS restriction cannot wea
   assert.equal(f.saves(), 0);
   f.setSystem('available');
   assert.equal(await f.access.reload(), 'paw-locked');
+});
+
+test('an uncertain setting write re-reads disk before reopening access', async () => {
+  const f = fixture();
+  f.setResolution({ state: 'off', profileId, idleMinutes: 5 });
+  await f.access.reload();
+  f.setSaveAfterCommitError(true);
+  assert.equal(await f.access.change({ enabled: true, idleMinutes: 5 }), 'unavailable');
+  assert.equal(f.access.status(), 'paw-locked', 'the committed on policy must remain locked');
+  assert.throws(() => f.access.capture(), /PAW_ACCESS_CLOSED/);
+});
+
+test('an unreadable setting after an uncertain write stays closed', async () => {
+  const f = fixture();
+  f.setResolution({ state: 'off', profileId, idleMinutes: 5 });
+  await f.access.reload();
+  f.setSaveAfterCommitError(true);
+  f.setResolveError(true);
+  assert.equal(await f.access.change({ enabled: true, idleMinutes: 5 }), 'unavailable');
+  assert.equal(f.access.status(), 'unavailable');
+  assert.throws(() => f.access.capture(), /PAW_ACCESS_CLOSED/);
 });
 
 test('damaged policy repairs only after Hello and remains locked until a separate unlock', async () => {

@@ -15,7 +15,8 @@ function fixture() {
     getNativeWindowHandle: () => handle };
   const native = { availability: async () => 'available', async verify(received) {
     calls++;
-    assert.equal(received, handle);
+    assert.deepEqual(received, handle);
+    assert.notEqual(received, handle, 'native receives its own handle snapshot');
     return 'verified';
   } };
   const bridge = createPawLockNativeAdapter({ native, getWindow: () => window, windowId: 'bound-window' });
@@ -83,4 +84,19 @@ test('a late native success cannot authorize a replaced window', async () => {
   window = { ...window };
   finish('verified');
   assert.equal(await result, 'unavailable');
+});
+
+test('a late result cannot authorize a replaced HWND or hidden window', async () => {
+  for (const change of ['handle', 'hidden']) {
+    let finish;
+    const window = { isDestroyed: () => false, isVisible: () => change !== 'hidden' || !finish,
+      isMinimized: () => false, isFocused: () => true,
+      getNativeWindowHandle: () => change === 'handle' && finish ? Buffer.alloc(handle.length, 9) : handle };
+    const bridge = createPawLockNativeAdapter({ native: { availability: async () => 'available',
+      verify: () => new Promise(resolve => { finish = resolve; }) },
+    getWindow: () => window, windowId: 'window' });
+    const result = bridge.verify({ windowId: 'window', message: 'Confirm access to Paw' });
+    finish('verified');
+    assert.equal(await result, 'unavailable', change);
+  }
 });
