@@ -5,11 +5,14 @@ caller must pin the live Server process and independently verify the supplied
 SQLite projection under its writer fence before begin/observe/finalize/end.
 """
 
+import base64
+import hashlib
 import hmac
 import re
 import time
 
 from .relay_community_disclosure_authority import CommunityDisclosureAuthority, _head
+from .relay_community_disclosure_attestation import attestation_frame
 
 
 _ACTIONS = {
@@ -45,6 +48,35 @@ def _mac(secret, action, fields, response=False):
     suffix = 'response' if response else 'request'
     domain = f'pawtalk-community-disclosure-host-{action}-{suffix}-v1'
     return hmac.digest(secret, _frame((domain, action, *fields)), 'sha256').hex()
+
+
+def _observe_response_mac(secret, fields, attestation_digest):
+    domain = 'pawtalk-community-disclosure-host-observe-response-v2'
+    return hmac.digest(secret, _frame((domain, 'observe', *fields, attestation_digest)), 'sha256').hex()
+
+
+def _attestation_digest(artifact, request):
+    if type(artifact) is not dict or set(artifact) != {
+            'schema', 'scope', 'head', 'requestDigest', 'proofNonce',
+            'expiresAtMs', 'issuerKeyId', 'signature'}:
+        raise ValueError('Invalid Community disclosure Host attestation')
+    if (artifact['scope'] != request['scope'] or artifact['head'] != request['head']
+            or artifact['requestDigest'] != request['requestDigest']
+            or artifact['proofNonce'] != request['proofNonce']
+            or artifact['expiresAtMs'] != request['expiresAtMs']):
+        raise ValueError('Community disclosure Host attestation scope changed')
+    signature_text = artifact['signature']
+    if type(signature_text) is not str or len(signature_text) != 86:
+        raise ValueError('Invalid Community disclosure Host attestation signature')
+    try:
+        signature = base64.b64decode(signature_text + '==', altchars=b'-_', validate=True)
+    except (ValueError, base64.binascii.Error):
+        raise ValueError('Invalid Community disclosure Host attestation signature') from None
+    if (len(signature) != 64 or base64.urlsafe_b64encode(signature).rstrip(b'=').decode('ascii')
+            != signature_text):
+        raise ValueError('Invalid Community disclosure Host attestation signature')
+    framed = attestation_frame({key: value for key, value in artifact.items() if key != 'signature'})
+    return hashlib.sha256(framed + signature).hexdigest()
 
 
 def _head_fields(value):
@@ -153,11 +185,14 @@ def handle_disclosure_runtime(directory, binding, request, secret, now_ms, verif
         require_live()
         response['attestation'] = sign_attestation(scope, request['head'],
             request['requestDigest'], request['proofNonce'], request['expiresAtMs'])
+        artifact_digest = _attestation_digest(response['attestation'], request)
         if authority.current(runtime) != _head(request['head']):
             raise ValueError('Community disclosure authority changed while signing')
         require_live()
         if time.time_ns() // 1_000_000 >= request['expiresAtMs']:
             raise ValueError('Community disclosure Host response expired')
+        response['schema'] = 3
+        response['mac'] = _observe_response_mac(secret, fields, artifact_digest)
     return response
 
 

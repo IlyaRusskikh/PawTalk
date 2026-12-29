@@ -11,7 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux
 from pawtalk_manager.config import save
 from pawtalk_manager.controller import RelayRecoveryAuthority, _decode_relay_host_request
 from pawtalk_manager.relay_community_disclosure_authority import FILE
-from pawtalk_manager.relay_community_disclosure_runtime import _mac, _request_fields, handle_disclosure_runtime
+from pawtalk_manager.relay_community_disclosure_runtime import (
+    _mac, _observe_response_mac, _request_fields, _attestation_digest, handle_disclosure_runtime,
+)
 
 
 class CommunityDisclosureRuntimeTests(unittest.TestCase):
@@ -118,10 +120,17 @@ class CommunityDisclosureRuntimeTests(unittest.TestCase):
         signed = []
         def signer(scope, head, request_digest, proof_nonce, expires):
             signed.append((scope, head, request_digest, proof_nonce, expires))
-            return {'signed': True}
+            return {'schema': 1, 'scope': scope, 'head': head,
+                    'requestDigest': request_digest, 'proofNonce': proof_nonce,
+                    'expiresAtMs': expires, 'issuerKeyId': '9' * 64, 'signature': 'A' * 86}
         response = handle_disclosure_runtime(self.root, self.binding, observe, self.secret,
             time.time_ns() // 1_000_000, lambda *_: True, lambda: None, signer)
-        self.assertEqual(response['attestation'], {'signed': True})
+        self.assertEqual(response['schema'], 3)
+        self.assertEqual(set(response), {'schema', 'action', 'nonce', 'mac', 'attestation'})
+        digest = _attestation_digest(response['attestation'], observe)
+        self.assertEqual(response['mac'], _observe_response_mac(self.secret,
+                         _request_fields(observe, self.binding, self.secret,
+                                         time.time_ns() // 1_000_000)[1], digest))
         self.assertEqual(signed, [(self.scope, self.prior, 'c' * 64, 'd' * 64,
                                    observe['expiresAtMs'])])
         tampered = {**observe, 'head': self.next}
