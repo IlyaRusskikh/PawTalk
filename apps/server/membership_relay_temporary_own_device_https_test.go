@@ -78,6 +78,11 @@ func TestTemporaryOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 	testTemporaryOwnDeviceConsentHTTPS(t, nativeRelayElectron(t))
 }
 
+func TestTemporaryOwnDeviceInteractiveBatchesNativeElectronHTTPS(t *testing.T) {
+	t.Setenv("PAWTALK_QUALIFY_OWN_INTERACTIVE_BATCHES", "1")
+	testTemporaryOwnDeviceConsentHTTPS(t, nativeRelayElectron(t))
+}
+
 func TestTemporaryOwnDeviceLifecycleClosureNativeElectronHTTPS(t *testing.T) {
 	electron := nativeRelayElectron(t)
 	t.Setenv("PAWTALK_QUALIFY_EAR08_OWN_CLOSURE", "1")
@@ -94,6 +99,9 @@ func testTemporaryOwnDeviceConsentHTTPS(t *testing.T, electron string) {
 		os.Getenv("PAWTALK_QUALIFY_OWN_INTERACTIVE_COMPLETION") == "1" ||
 		os.Getenv("PAWTALK_QUALIFY_OWN_INTERACTIVE_AUTHOR") == "1" {
 		timeout = 170 * time.Second
+	}
+	if os.Getenv("PAWTALK_QUALIFY_OWN_INTERACTIVE_BATCHES") == "1" {
+		timeout = 8 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()

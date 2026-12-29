@@ -15,7 +15,7 @@ const { openOwnDeviceRelayMailbox } = require('../electron/dm-own-device-relay-m
 const { createDMOwnDeviceSync } = require('../electron/dm-own-device-sync.cjs');
 const { captureFriendsHistoryTextReview } = require('../electron/friends-history-transfer.cjs');
 const { listOwnInteractiveAuthorJobsFromTransaction, queueCurrentOwnInteractiveAuthorEventFromTransaction,
-  readOwnInteractiveBackfillFromTransaction } =
+  readOwnInteractiveBackfillFromTransaction, readCompletedOriginalFromTransaction } =
   require('../electron/friends-own-interactive-author-jobs.cjs');
 const { createDMInteractiveOutbox } = require('../electron/dm-interactive-outgoing.cjs');
 const { dispatchFriendsOwnTransfer, readOwnInteractiveCompletionFromTransaction } =
@@ -653,7 +653,9 @@ async function exerciseTemporaryClosure({ api, writer, replica, profile, clock, 
 // Test-only original author source and freshness replies. Transport, protected
 // jobs, Signal state, Relay and importer are the ordinary production path.
 async function exerciseLiveOriginalAuthor({ api, writer, replica, root, profile, clock, signal,
-  choiceScope, forward, reverse, requireCurrent, queueInteractive, originals }) {
+  choiceScope, forward, reverse, requireCurrent, queueInteractive, originals,
+  action, openSync, restartProtected, ready }) {
+  const batches = process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_BATCHES === '1';
   const peer = identity();
   const peerId = friendsProfileIdForRoot(peer.deviceKey);
   const issuedAtMs = clock() - 3_000;
@@ -690,8 +692,8 @@ async function exerciseLiveOriginalAuthor({ api, writer, replica, root, profile,
   }
   const originAuthorization = id();
   const peerDeviceId = id();
-  const authoredStorage = writer.storage.delivery(() => ({ encryptMessage: async () => Buffer.from([2, 1, 3]) }));
-  const authored = createDMInteractiveOutbox({ storage: authoredStorage, profileId: profile.profileId,
+  const authoredFor = storage => createDMInteractiveOutbox({ storage: storage.delivery(() =>
+    ({ encryptMessage: async () => Buffer.from([2, 1, 3]) })), profileId: profile.profileId,
     deviceId: writer.local.deviceId, now: clock, requireCurrent, limits: {
       maxPayloadBytes: 4096, maxPendingEnvelopes: 16,
       journal: { maxEventBytes: 2048, maxEvents: 64, maxJournalBytes: 8192 } },
@@ -701,23 +703,42 @@ async function exerciseLiveOriginalAuthor({ api, writer, replica, root, profile,
     queueOwnOriginal: (tx, original) => queueCurrentOwnInteractiveAuthorEventFromTransaction(tx,
       { storage: writer.storage, profileId: profile.profileId, deviceId: writer.local.deviceId,
         original, nowMs: clock() }) });
+  const authored = authoredFor(writer.storage);
   originals.set(writer, authored);
-  assert.deepEqual(await authored.stageCreate({ targetDeviceIds: [peerDeviceId], peerId,
-    creation: { kind: 'poll', title: 'Pinned original poll', options: ['A', 'B'], showInterim: false },
-    operationId: randomBytes(16).toString('hex'), expiresAtMs: clock() + 20_000,
-    expectedPairRevision: 1, requireCurrent }), { status: 'staged', historyChanged: true });
-  const { sources: [{ source } = {}] } = await writer.storage.transaction(tx =>
+  async function stagePoll(number) {
+    assert.deepEqual(await authored.stageCreate({ targetDeviceIds: [peerDeviceId], peerId,
+      creation: { kind: 'poll', title: `Pinned original poll ${number}`, options: ['A', 'B'], showInterim: false },
+      operationId: randomBytes(16).toString('hex'), expiresAtMs: clock() + 300_000,
+      expectedPairRevision: 1, requireCurrent }), { status: 'staged', historyChanged: true });
+  }
+  for (let number = 1; number <= (batches ? 8 : 1); number++) await stagePoll(number);
+  const firstPage = await writer.storage.transaction(tx =>
     authored.listLocalAuthoredSourcesFromTransaction(tx, { peerId, category: 'poll' }));
+  const { sources: [{ source } = {}] } = firstPage;
   assert.ok(source, 'the at-origin source remains in the native protected store');
+  assert.equal(firstPage.sources.length, batches ? 8 : 1);
+  const expected = new Map(firstPage.sources.map(({ source: item }) => [item.body.event.id, item]));
   const { scope, body } = source;
   const event = body.event;
   assert.deepEqual(await queueInteractive(writer, peerId, 'sender', 'poll'),
-    { status: 'queued', pendingEvents: 1, hasMore: false });
+    { status: 'queued', pendingEvents: batches ? 8 : 1, hasMore: false });
   assert.deepEqual(await queueInteractive(replica, peerId, 'recipient', 'poll'),
     { status: 'queued', pendingEvents: 0, hasMore: false });
+  let lastSource;
+  if (batches) {
+    await stagePoll(9); // This original arrives after the first bounded batch starts.
+    const next = await writer.storage.transaction(tx =>
+      authored.listLocalAuthoredSourcesFromTransaction(tx, { peerId, category: 'poll', after: firstPage.cursor }));
+    assert.equal(next.sources.length, 1);
+    lastSource = next.sources[0].source;
+    expected.set(lastSource.body.event.id, lastSource);
+    assert.equal((await writer.storage.transaction(tx => listOwnInteractiveAuthorJobsFromTransaction(tx,
+      { profileId: profile.profileId, deviceId: writer.local.deviceId, nowMs: clock() }))).length, 8,
+    'an original authored after the batch starts stays protected for the next consent');
+  }
   const job = (await writer.storage.transaction(tx => listOwnInteractiveAuthorJobsFromTransaction(tx,
     { profileId: profile.profileId, deviceId: writer.local.deviceId, nowMs: clock() })))[0];
-  assert.equal(job?.body.event.id, event.id);
+  assert.ok(job && expected.has(job.body.event.id), 'the protected job matches one indexed original');
   const syntheticFreshness = input => {
     assert.match(lifecycleContextDigest(input), /^[a-f0-9]{64}$/);
     assert.equal(input.episodeId, episodeId);
@@ -732,9 +753,11 @@ async function exerciseLiveOriginalAuthor({ api, writer, replica, root, profile,
       assert.equal(input.profileId, profile.profileId);
       assert.equal(input.deviceId, writer.local.deviceId);
       assert.equal(input.peerId, peerId);
-      assert.equal(input.objectId, scope.objectId);
-      assert.equal(input.eventId, event.id);
-      return authored.readLocalAuthoredSource(tx, { peerId, objectId: scope.objectId, eventId: event.id });
+      const wanted = expected.get(input.eventId);
+      assert.ok(wanted, 'only indexed at-origin events can enter the batch');
+      assert.equal(input.objectId, wanted.scope.objectId);
+      return originals.get(writer).readLocalAuthoredSource(tx,
+        { peerId, objectId: wanted.scope.objectId, eventId: input.eventId });
     },
     limits: { maxEventBytes: 2048, maxEvents: 64, maxJournalBytes: 8192 } };
   const progress = new Map([[writer, {}], [replica, {}]]);
@@ -745,6 +768,120 @@ async function exerciseLiveOriginalAuthor({ api, writer, replica, root, profile,
         capability === links.sender.capability ? links.sender.mailbox : links.recipient.mailbox,
       requireCurrent, signal, progress: progress.get(party), packetTTL: 25_000, clock,
       interactiveAuthor: fences });
+  }
+  if (batches) {
+    async function awaitBatch(sources, approval, label) {
+      const deadline = clock() + 150_000;
+      let lastRun;
+      for (let turn = 0; turn < 160 && requireCurrent() && clock() < deadline; turn++) {
+        lastRun = [await run(writer, forward), await run(replica, reverse)];
+        const checkpoint = await writer.storage.transaction(tx => readOwnInteractiveBackfillFromTransaction(tx,
+          approval, peerId, episodeId));
+        if (checkpoint.pending.length !== 0 || checkpoint.cursor < sources.length) continue;
+        for (const item of sources) {
+          const received = await replica.storage.transaction(tx => tx.readConversationInteractiveItem({
+            profileId: profile.profileId, peerId, messageId: item.scope.rootMessageId,
+            direction: 'outgoing', nowMs: clock() }));
+          assert.equal(received?.text, item.body.definition.title, `${label}: missing exact original`);
+          const marker = await writer.storage.transaction(tx => readCompletedOriginalFromTransaction(tx,
+            { profileId: profile.profileId, deviceId: writer.local.deviceId,
+              peerDeviceId: replica.local.deviceId, peerId, episodeId, eventId: item.body.event.id }));
+          assert.equal(marker, item.eventDigest, `${label}: original lacks verified completion`);
+        }
+        return checkpoint;
+      }
+      const checkpoint = await writer.storage.transaction(tx => readOwnInteractiveBackfillFromTransaction(tx,
+        approval, peerId, episodeId));
+      const jobs = await writer.storage.transaction(tx => listOwnInteractiveAuthorJobsFromTransaction(tx,
+        { profileId: profile.profileId, deviceId: writer.local.deviceId, nowMs: clock() }));
+      const sending = await writer.storage.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,
+        { storage: writer.storage, approval, nowMs: clock() }));
+      const receiving = await replica.storage.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,
+        { storage: replica.storage, approval: approvals.get(replica), nowMs: clock() }));
+      assert.fail(`${label}: bounded original batch did not complete over pinned Relay: ${JSON.stringify({
+        checkpoint, jobs: jobs.map(item => item.body.event.id), lastRun,
+        sending: sending.map(item => [item.role, item.pairRevision, item.friendSinceMs]),
+        receiving: receiving.map(item => [item.role, item.pairRevision, item.friendSinceMs]),
+        authorPair: jobs.map(item => [item.pairRevision, item.friendSinceMs]),
+        senderCurrent: readOwnDeviceSyncAuthority(forward.sender.capability)?.current(),
+        recipientCurrent: readOwnDeviceSyncAuthority(forward.recipient.capability)?.current(),
+        senderProgress: progress.get(writer), recipientProgress: progress.get(replica) })}`);
+    }
+    const firstSources = firstPage.sources.map(item => item.source);
+    const first = await awaitBatch(firstSources, approvals.get(writer), 'first batch');
+    assert.equal(first.cursor, 8);
+    assert.equal(first.scannedThrough, 8);
+    assert.equal(await replica.storage.transaction(tx => tx.readConversationInteractiveItem({
+      profileId: profile.profileId, peerId, messageId: lastSource.scope.rootMessageId,
+      direction: 'outgoing', nowMs: clock() })), null,
+    'the ninth original cannot leak into an already bounded consent');
+    assert.deepEqual(await queueInteractive(writer, peerId, 'sender', 'poll'),
+      { status: 'renew-required', pendingEvents: 0, hasMore: false });
+    for (const link of [forward.sender, forward.recipient, reverse.sender, reverse.recipient]) link.mailbox.close();
+    await restartProtected();
+    originals.set(writer, authoredFor(writer.storage));
+    progress.set(writer, {});
+    progress.set(replica, {});
+    assert.deepEqual(await action(writer, 'approve-poll'), { status: 'waiting' });
+    assert.deepEqual(await action(replica, 'approve-poll'), { status: 'approved' });
+    await ready('poll');
+    for (const [party, other] of [[writer, replica], [replica, writer]]) {
+      const selected = await readTemporaryOwnDeviceSelection(choiceScope(party));
+      assert.equal(selected.choice.status, 'active');
+      assert.equal(selected.choice.approval.category, 'poll');
+      const choice = selected.choice.approval;
+      assert.notEqual(choice.digest, choices.get(party).digest, 'renewal requires a new exact consent');
+      choices.set(party, choice);
+      approvals.set(party, { profileId: profile.profileId, deviceId: party.local.deviceId,
+        peerDeviceId: other.local.deviceId, category: 'poll', consentDigest: choice.digest,
+        rosterHead: forward.sender.capability.context.rosterHead,
+        relayId: forward.sender.capability.context.temporaryRoom.relayId,
+        generationId: forward.sender.capability.context.temporaryRoom.generationId,
+        expiresAtMs: choice.permissionExpiresAtMs });
+    }
+    forward = { sender: await openSync(writer, 'sender', 'poll'),
+      recipient: await openSync(writer, 'recipient', 'poll') };
+    reverse = { sender: await openSync(replica, 'sender', 'poll'),
+      recipient: await openSync(replica, 'recipient', 'poll') };
+    for (const link of [forward.sender, forward.recipient, reverse.sender, reverse.recipient]) {
+      assert.equal(readOwnDeviceSyncAuthority(link.capability)?.current(), true,
+        'renewed transport capability must remain current after SQLCipher reopen');
+    }
+    for (const [links, choice] of [[forward, choices.get(writer)], [reverse, choices.get(replica)]]) {
+      const sender = links.sender.capability, recipient = links.recipient.capability;
+      assert.equal(readOwnDeviceSyncAuthority(sender)?.category, choice.category);
+      assert.equal(readOwnDeviceSyncAuthority(recipient)?.category, choice.category);
+      assert.equal(sender.role, 'sender');
+      assert.equal(recipient.role, 'recipient');
+      assert.equal(sender.deviceId, recipient.deviceId);
+      assert.equal(recipient.context.profileId, sender.context.profileId);
+      assert.equal(recipient.context.rosterHead, sender.context.rosterHead);
+      assert.equal(recipient.context.senderDeviceId, sender.context.recipientDeviceId);
+      assert.equal(recipient.context.recipientDeviceId, sender.context.senderDeviceId);
+      assert.deepEqual(recipient.context.temporaryRoom, sender.context.temporaryRoom);
+    }
+    assert.deepEqual(await queueInteractive(writer, peerId, 'sender', 'poll'),
+      { status: 'queued', pendingEvents: 1, hasMore: false });
+    assert.deepEqual(await queueInteractive(replica, peerId, 'recipient', 'poll'),
+      { status: 'queued', pendingEvents: 0, hasMore: false });
+    const resumed = await writer.storage.transaction(tx => listOwnInteractiveAuthorJobsFromTransaction(tx,
+      { profileId: profile.profileId, deviceId: writer.local.deviceId, nowMs: clock() }));
+    assert.equal(resumed.length, 1);
+    assert.equal(JSON.stringify(resumed[0].approval), JSON.stringify(approvals.get(writer)),
+      'the resumed original job must be bound to the newly published consent');
+    assert.equal((await writer.storage.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,
+      { storage: writer.storage, approval: approvals.get(writer), nowMs: clock() }))).length, 1,
+    'renewed sender transfer job must remain current');
+    const second = await awaitBatch([lastSource], approvals.get(writer), 'second batch');
+    assert.equal(second.cursor, 9);
+    assert.equal((await writer.storage.transaction(tx => listOwnInteractiveAuthorJobsFromTransaction(tx,
+      { profileId: profile.profileId, deviceId: writer.local.deviceId, nowMs: clock() }))).length, 0,
+    'confirmed jobs are compacted before a later approval can replay them');
+    assert.deepEqual(await queueInteractive(writer, peerId, 'sender', 'poll'),
+      { status: 'renew-required', pendingEvents: 0, hasMore: false });
+    console.log('PASS native nine original events cross two exact consents and SQLCipher restart without loss or replay');
+    for (const link of [forward.sender, forward.recipient, reverse.sender, reverse.recipient]) link.mailbox.close();
+    return;
   }
   for (let turn = 0; turn < 24 && requireCurrent(); turn++) {
     await run(writer, forward);
@@ -820,14 +957,17 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     const branded = await probeTemporaryRoomEnrollment({ origin, tlsFingerprint, signal, requireCurrent, openTLS });
     assert.ok(branded, 'the real pinned room advertised temporary enrollment');
     assert.deepEqual({ ...branded }, { origin, tlsFingerprint, relayId, generationId });
+    const startRuntime = party => createFriendsOwnDeviceRelayRuntime({ withAccess: work => work(partyScope(party)), identity,
+      devices: party.devices, rosters: party.rosters, api, clock,
+      policy: { packetTTL: 25_000, preKeyTTL: 30_000 }, mayRun: requireCurrent,
+      temporaryOwnDevice: { membership, openTLS } });
     for (const party of [writer, replica]) {
       const { storage, local: { deviceId }, devices, rosters } = party;
       const admissions = createLocalRelayEnrollmentAdmissions({ storage, profileId: profile.profileId, deviceId,
         community, route: branded, clock, withCurrentCommunity: work => membership.withCurrentFriendsLocalRelayCommunity(community, work) });
       assert.deepEqual(await admissions.save({ result: { origin, fingerprint: tlsFingerprint, relayId, generationId, grantId, expiresAtMs,
         profileId: profile.profileId, deviceId }, expectedRevision: 0, requireCurrent, signal }), { status: 'saved' });
-      runtimes.set(party, createFriendsOwnDeviceRelayRuntime({ withAccess: work => work(partyScope(party)), identity, devices, rosters, api, clock,
-        policy: { packetTTL: 25_000, preKeyTTL: 30_000 }, mayRun: requireCurrent, temporaryOwnDevice: { membership, openTLS } }));
+      runtimes.set(party, startRuntime(party));
     }
     let active = writer;
     const decisions = [];
@@ -1322,7 +1462,8 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     console.log('PASS native signed relationship evidence is staged over the real pinned Relay, and blocked proof is withheld');
     let pollRevokeProbe;
     if (process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_COMPLETION === '1' ||
-        process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_AUTHOR === '1') {
+        process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_AUTHOR === '1' ||
+        process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_BATCHES === '1') {
       assert.deepEqual(await action(writer, 'approve-poll'), { status: 'waiting' });
       assert.deepEqual(await action(replica, 'approve-poll'), { status: 'approved' });
       const pollWait = clock() + 38_000;
@@ -1435,10 +1576,36 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
       assert.deepEqual(await incoming.receive({ reference: ackPacket[0], transport: ackReceiver.mailbox, signal }),
         { status: 'duplicate', acknowledged: true });
       console.log('PASS native reverse interactive completion packet over pinned HTTPS (transport-only synthetic freshness)');
-      if (process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_AUTHOR === '1') {
+      if (process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_AUTHOR === '1' ||
+          process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_BATCHES === '1') {
+        const restartProtected = async () => {
+          for (const party of [writer, replica]) await runtimes.get(party).stop();
+          for (const party of [writer, replica]) {
+            await party.storage.close();
+            party.storage = party.open('open');
+            runtimes.set(party, startRuntime(party));
+          }
+        };
+        const ready = async category => {
+          const deadline = clock() + 38_000;
+          do {
+            const states = [];
+            for (const party of [writer, replica]) {
+              const selected = await readTemporaryOwnDeviceSelection(choiceScope(party));
+              states.push([selected?.choice.status, selected?.choice.approval?.category,
+                selected && runtimes.get(party).status({ ...choiceScope(party), revision: selected.choice.revision,
+                  temporaryRoom: selected.temporaryRoom })]);
+            }
+            if (states.every(([choice, currentCategory, phase]) =>
+              choice === 'active' && currentCategory === category && phase === 'ready')) return;
+            await delay(100, undefined, { signal });
+          } while (requireCurrent() && clock() < deadline);
+          assert.fail(`Renewed ${category} consent did not establish both native workers`);
+        };
         await exerciseLiveOriginalAuthor({ api, writer, replica, root, profile, clock, signal, choiceScope,
           forward: { sender: eventSender, recipient: ackReceiver },
-          reverse: { sender: ackSender, recipient: eventReceiver }, requireCurrent, queueInteractive, originals });
+          reverse: { sender: ackSender, recipient: eventReceiver }, requireCurrent, queueInteractive, originals,
+          action, openSync, restartProtected, ready });
       }
       eventSender.mailbox.close();
       eventReceiver.mailbox.close();
@@ -1454,7 +1621,10 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
       [writer.local.deviceId, 'approve-thumbnail'], [replica.local.deviceId, 'approve-thumbnail'],
       [writer.local.deviceId, 'approve-friendship'], [replica.local.deviceId, 'approve-friendship'],
       ...(process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_COMPLETION === '1' ||
-        process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_AUTHOR === '1'
+        process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_AUTHOR === '1' ||
+        process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_BATCHES === '1'
+        ? [[writer.local.deviceId, 'approve-poll'], [replica.local.deviceId, 'approve-poll']] : []),
+      ...(process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_BATCHES === '1'
         ? [[writer.local.deviceId, 'approve-poll'], [replica.local.deviceId, 'approve-poll']] : []),
       [writer.local.deviceId, 'revoke']]);
     console.log('PASS explicit protected preload revoke closes both local sender and real remote recipient');

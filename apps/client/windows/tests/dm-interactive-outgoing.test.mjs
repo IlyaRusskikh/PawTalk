@@ -287,7 +287,7 @@ async function verifyRequiredQueueCapacity(t, native, deferred = false) {
   const approval = { profileId, deviceId, peerDeviceId: id(34), category: 'poll',
     consentDigest: id(35), rosterHead: id(36), relayId: id(37), generationId: id(38), expiresAtMs: 500 };
   let f;
-  f = await fixture(t, { native, queueOwnOriginal: (tx, original) => deferred
+  f = await fixture(t, { native, allowDefinitionV2: deferred, queueOwnOriginal: (tx, original) => deferred
     ? authorJobs.queueCurrentOwnInteractiveAuthorEventFromTransaction(tx,
       { storage: f.storage, profileId, deviceId, original, nowMs: 100 })
     : authorJobs.enqueueOwnInteractiveAuthorJobFromTransaction(tx, { storage: f.storage, approval,
@@ -307,11 +307,18 @@ async function verifyRequiredQueueCapacity(t, native, deferred = false) {
     assert.ok(saved);
   }
   if (deferred) {
-    assert.deepEqual(await f.stage(), { status: 'staged' });
+    assert.deepEqual(await f.stage({ ...body(), definition: { title: 'Deferred original poll',
+      labels: [{ optionId: 'x', label: 'X' }, { optionId: 'y', label: 'Y' }], showInterim: false } }),
+    { status: 'staged', historyChanged: true });
     assert.ok(await f.raw(tx => tx.getState('dm-interactive-out-original',
       `${profileId}.${peerId}.${scope.objectId}.${root.id}`)));
     assert.ok(await f.raw(tx => tx.getState('dm-int-original-index-v1',
       `${profileId}.${deviceId}.0000000000000001`)));
+    const saved = await f.raw(tx => f.outbox.listLocalAuthoredSourcesFromTransaction(tx,
+      { peerId, category: 'poll' }));
+    assert.equal(saved.sources.length, 1);
+    assert.equal(saved.sources[0].source.body.event.id, root.id,
+      'a full sibling queue leaves the authentic author source available to the next bounded consent');
     return;
   }
   await assert.rejects(f.stage(), { code: 'DM_OWN_INTERACTIVE_JOB_CAPACITY' });
@@ -325,7 +332,8 @@ async function verifyRequiredQueueCapacity(t, native, deferred = false) {
 test('full required sibling queue rolls back original peer event and ciphertext', t => verifyRequiredQueueCapacity(t));
 test('SQLCipher full sibling queue rolls back original peer event and ciphertext', { skip: !nativePath },
   t => verifyRequiredQueueCapacity(t, createRequire(import.meta.url)(path.resolve(nativePath))));
-test('full sibling queue defers an original while ordinary authoring continues', t => verifyRequiredQueueCapacity(t, undefined, true));
+test('full sibling queue defers an original while ordinary authoring continues', { skip: !nativePath },
+  t => verifyRequiredQueueCapacity(t, createRequire(import.meta.url)(path.resolve(nativePath)), true));
 
 test('native SQLCipher retains the original authoring source across reopen', { skip: !nativePath },
   t => verifyAuthoredSource(t, createRequire(import.meta.url)(path.resolve(nativePath))));
