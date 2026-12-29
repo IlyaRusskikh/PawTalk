@@ -23,7 +23,8 @@ from pawtalk_manager.controller import (
 )
 from pawtalk_manager.platforms import secure
 
-from pawtalk_manager.release import (FLOOR_FILE, _read_relay_file, _read_relay_record, has_relay_native_host_evidence,
+from pawtalk_manager.release import (FLOOR_FILE, RELAY_DENY_POLICY_PROTOCOL, _read_relay_file, _read_relay_record,
+                                     has_relay_deny_policy_evidence, has_relay_native_host_evidence,
                                      loads, read_relay_installation, read_relay_recovery_floor,
                                      require_relay_recovery_artifact, verify_snapshot)
 
@@ -309,6 +310,11 @@ def _windows_reset_offer_locked(controller, stopped, request):
     floor = read_relay_recovery_floor(controller.directory)
     if not isinstance(state, dict) or floor is None or floor['schema'] != 2:
         raise ValueError('Missing Windows Relay installation or recovery authority')
+    # This worker still speaks the legacy reset/observe exchange. A protected
+    # deny-policy reset must stage and publish the exact Host rows through the
+    # v3 page/commit exchange before a new Server generation can become live.
+    # Refuse before publishing an offer or recording operator consent.
+    _require_legacy_windows_reset_protocol(controller.directory, floor)
     authority = floor['authority']
     room = controller.runtime.data(state)
     restore = state.get('relayRoomRestoreOperation', '')
@@ -321,6 +327,13 @@ def _windows_reset_offer_locked(controller, stopped, request):
         witness = {'fence': fence_identity, 'room': identity, 'installed': plan['installedSHA256'], 'server': plan['serverSHA256']}
         proposal, _ = controller._relay_reset_proposal_locked(lambda: witness, windows=True)
         yield {**proposal, 'plan': plan, 'room': identity, 'restoreOperation': restore}, witness
+
+
+def _require_legacy_windows_reset_protocol(directory, floor):
+    if (type(floor) is not dict or type(floor.get('minimumProtocol')) is not int
+            or floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL
+            or has_relay_deny_policy_evidence(directory)):
+        raise ValueError('Protected Windows Relay reset requires the deny-policy worker')
 
 
 def _drive_reset_worker(root_arg, fence, incoming, outgoing, require_supervisor):
