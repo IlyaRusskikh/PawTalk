@@ -372,6 +372,20 @@ test('request signing uses the existing root and resolution signing requires the
       deviceKey }) });
   assert.equal(verifiedV2.status, 'verified');
   const v2Request = verifiedV2.request;
+  const v2WithdrawInput = { expectedProfileId: profileId, request: v2Request,
+    issuedAtMs: time + 1, requireCurrent: () => true,
+    signDeviceFrame: frame => sign(null, frame, senderDevice.privateKey).toString('base64url') };
+  assert.equal((await signer.issuePreacceptWithdrawalV2({ ...v2WithdrawInput,
+    signDeviceFrame: () => 'invalid' })).status, 'device-authority-required');
+  const issuedWithdrawal = await signer.issuePreacceptWithdrawalV2(v2WithdrawInput);
+  assert.equal(issuedWithdrawal.status, 'issued-withdrawal');
+  const { verifyPreacceptWithdrawalV2 } = createRequire(import.meta.url)(
+    '../electron/friends-preaccept-withdraw-v2.cjs');
+  assert.equal((await verifyPreacceptWithdrawalV2({ request: v2Request,
+    proof: issuedWithdrawal.proof, pinnedSenderRoot: issuedV2.proof.senderRoot,
+    nowMs: time + 2, verifySenderDevice: () => ({ authoritative: true,
+      deviceId: senderDeviceId, deviceKey: senderDeviceKey,
+      rosterHead: v2Request.senderRosterHead }) })).status, 'verified');
   const successorKey = generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x;
   const successorId = createHash('sha256').update(Buffer.from(successorKey, 'base64url')).digest('hex');
   const intent = { version: 1, scope: { localProfileId: recipientProfileId,

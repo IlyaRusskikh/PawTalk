@@ -8,6 +8,8 @@ const presenceAssignment = require('./presence/friends-presence-assignment.cjs')
 
 const { preparePrivateFriendRequest, preparePrivateFriendResolution } = require('./friends-request-proof.cjs');
 const { preparePrivateFriendRequestDeviceV2, preparePrivateFriendRequestV2 } = require('./friends-request-v2.cjs');
+const { preparePreacceptWithdrawalDeviceV2, preparePreacceptWithdrawalV2 } =
+  require('./friends-preaccept-withdraw-v2.cjs');
 const { preparePreacceptDecisionAck, matchesAuthority } = require('./friends-preaccept-decision-ack.cjs');
 
 const rootCredential = 'pawtalk:friends:root:v1';
@@ -454,6 +456,35 @@ class FriendsIdentity {
     if (!prepared) return { status: 'invalid-resolution' };
     const signature = sign(null, prepared.frame, root.privateKey).toString('base64url');
     return { status: 'issued-resolution', proof: Object.freeze({ ...prepared.proof, signature }) };
+  }
+
+  async issuePreacceptWithdrawalV2({ expectedProfileId, request, issuedAtMs,
+    signDeviceFrame, requireCurrent }) {
+    if (typeof signDeviceFrame !== 'function' || typeof requireCurrent !== 'function' ||
+        requireCurrent() !== true) return { status: 'device-authority-required' };
+    const root = await this.#loadBoundRoot(expectedProfileId);
+    if (root.status) return root;
+    if (!root.privateKey || root.recovered || root.profileId !== request?.senderProfileId ||
+        root.profileKey !== request.senderRoot || requireCurrent() !== true) {
+      return { status: 'root-authority-required' };
+    }
+    const deviceFrame = preparePreacceptWithdrawalDeviceV2({ request, issuedAtMs });
+    if (!deviceFrame) return { status: 'invalid-withdrawal' };
+    const deviceSignature = await signDeviceFrame(deviceFrame);
+    const prepared = preparePreacceptWithdrawalV2({ request, issuedAtMs, deviceSignature });
+    if (!prepared || requireCurrent() !== true) return { status: 'device-authority-required' };
+    let deviceVerified = false;
+    try {
+      const bytes = Buffer.from(deviceSignature, 'base64url');
+      const key = createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519',
+        x: request.senderDeviceKey } });
+      deviceVerified = bytes.length === 64 && bytes.toString('base64url') === deviceSignature &&
+        verify(null, deviceFrame, key, bytes);
+    } catch { /* A mismatched device credential cannot authorize root issuance. */ }
+    if (!deviceVerified) return { status: 'device-authority-required' };
+    const proof = { ...prepared.proof,
+      signature: sign(null, prepared.frame, root.privateKey).toString('base64url') };
+    return { status: 'issued-withdrawal', proof: Object.freeze(proof) };
   }
 
   async #loadBoundRoot(expectedProfileId) {

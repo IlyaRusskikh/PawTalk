@@ -5,7 +5,9 @@ const { createDMSignalBinding } = require('./dm-signal-binding.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { readFriendsRelationshipRequestFromTransaction } = require('./friends-relationship-proof.cjs');
 const { readPendingWithdrawalFromTransaction } = require('./friends-request-withdraw-pending.cjs');
-const { verifyPrivateFriendRequest, verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
+const { verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
+const { verifyVersionedRequest } = require('./friends-request-versioned.cjs');
+const { verifyPreacceptWithdrawalV2 } = require('./friends-preaccept-withdraw-v2.cjs');
 const { verifyDeadlineRevision } = require('./friends-preaccept-deadline-prototype.cjs');
 
 // DMTransactionalState limits namespaces to 32 chars and keys to 400 chars.
@@ -124,14 +126,22 @@ function createPreacceptSignalSealer({ api, local, peer }) {
   };
 }
 
-async function verifiedProof(requestProof, proof, kind, scope, nowMs) {
-  if (!exact(requestProof, requestFields) ||
-      (kind === 'withdraw' && !exact(proof, withdrawalFields))) return null;
-  const original = await verifyPrivateFriendRequest({ proof: requestProof,
+async function verifiedProof(requestProof, proof, kind, scope, nowMs,
+  verifySenderDevice, verifyRecipientDevice) {
+  if (requestProof?.version !== 2 && !exact(requestProof, requestFields)) return null;
+  const original = await verifyVersionedRequest({ proof: requestProof,
     expectedSenderProfileId: scope.localProfileId, expectedRecipientProfileId: scope.peerProfileId,
-    pinnedSenderRoot: requestProof?.senderRoot, nowMs });
-  if (original.status !== 'verified' || original.request.requestId !== scope.requestId) return null;
+    pinnedSenderRoot: requestProof?.senderRoot, nowMs,
+    verifySenderDevice, verifyRecipientDevice });
+  if (original.status !== 'verified' || original.request.requestId !== scope.requestId ||
+      (original.request.version === 2 && original.request.senderDeviceId !== scope.localDeviceId)) return null;
   if (kind === 'withdraw') {
+    if (original.request.version === 2) {
+      const result = await verifyPreacceptWithdrawalV2({ request: original.request,
+        proof, pinnedSenderRoot: requestProof.senderRoot, nowMs, verifySenderDevice });
+      return result.status === 'verified' ? original.request : null;
+    }
+    if (!exact(proof, withdrawalFields)) return null;
     const result = await verifyPrivateFriendResolution({ request: original.request, proof,
       pinnedActorRoot: requestProof.senderRoot, nowMs });
     return result.status === 'verified' && result.event.kind === 'withdraw' ? original.request : null;
@@ -146,7 +156,8 @@ async function verifiedProof(requestProof, proof, kind, scope, nowMs) {
 // One protected writer commits every Signal ratchet advance, exact bytes and
 // per-device quota charge before any HTTPS call. Retry reads the same record.
 async function stagePreacceptEvent({ storage, scope, logicalId, kind, proof, requestProof, recipients,
-  sealPacket, requireCurrent, now = Date.now, newId = () => randomBytes(32).toString('hex') }) {
+  sealPacket, requireCurrent, verifySenderDevice, verifyRecipientDevice,
+  now = Date.now, newId = () => randomBytes(32).toString('hex') }) {
   const key = outboxKey(scope, logicalId);
   if (!Array.isArray(recipients) || recipients.length < 1 || recipients.length > maxRecipients ||
       typeof storage?.transaction !== 'function' || typeof sealPacket !== 'function' ||
@@ -164,8 +175,11 @@ async function stagePreacceptEvent({ storage, scope, logicalId, kind, proof, req
   }
   const proofDigest = createHash('sha256').update(JSON.stringify({ kind, proof })).digest('hex');
   const at = now();
-  const original = tick(at) && await verifiedProof(requestProof, proof, kind, scope, at);
+  const original = tick(at) && await verifiedProof(requestProof, proof, kind, scope, at,
+    verifySenderDevice, verifyRecipientDevice);
   if (!original || !requireCurrent()) return { status: 'unavailable' };
+  if (original.version === 2 && (targets.length !== 1 ||
+      targets[0].deviceId !== original.recipientDeviceId)) return { status: 'unavailable' };
   const expiresAtMs = original.expiresAtMs;
   if (at >= expiresAtMs) return { status: 'unavailable' };
   const pairs = new FriendsPairStore({ storage, localProfileId: scope.localProfileId });
@@ -180,12 +194,14 @@ async function stagePreacceptEvent({ storage, scope, logicalId, kind, proof, req
     const retained = await readFriendsRelationshipRequestFromTransaction(tx, {
       localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId, requestId: scope.requestId,
     });
-    if (!row || snapshot.pair.blocked || !await verifiedProof(requestProof, proof, kind, scope, now())) {
+    if (!row || snapshot.pair.blocked || !await verifiedProof(requestProof, proof, kind, scope, now(),
+      verifySenderDevice, verifyRecipientDevice)) {
       return { status: 'unavailable' };
     }
     const pending = row.status === 'pending' && JSON.stringify(retained) === JSON.stringify(requestProof);
     const remotePending = existing && kind === 'withdraw' && row.status === 'withdrawn' &&
-      await localRemotePending(tx, scope, original.requestDigest, proofDigest, requestProof);
+      (original.version === 2 || await localRemotePending(tx, scope, original.requestDigest,
+        proofDigest, requestProof));
     if (!pending && !remotePending) return { status: 'unavailable' };
     if (existing) {
       if (eventScopeFields.some(field => existing.scope[field] !== scope[field]) || existing.logicalId !== logicalId ||
@@ -229,6 +245,19 @@ async function stagePreacceptEvent({ storage, scope, logicalId, kind, proof, req
       proofDigest, expiresAtMs, packets };
     await tx.insertState(namespace, key, Buffer.from(JSON.stringify(record)));
     await tx.putState(indexNamespace, indexKey(scope), Buffer.from(JSON.stringify([...index, logicalId])));
+    if (kind === 'withdraw' && original.version === 2) {
+      if (snapshot.pair.friendSinceMs !== null || row.status !== 'pending' ||
+          snapshot.pair.revision === Number.MAX_SAFE_INTEGER) throw new Error('V2 sender request is not pending');
+      const changedAtMs = now();
+      if (!tick(changedAtMs) || changedAtMs < snapshot.pair.changedAtMs ||
+          changedAtMs >= row.expiresAtMs) throw new Error('V2 sender withdrawal deadline expired');
+      const next = { ...snapshot, pair: { ...snapshot.pair,
+        revision: snapshot.pair.revision + 1, changedAtMs,
+        requests: snapshot.pair.requests.map(item => item.requestId === row.requestId ?
+          { ...item, status: 'withdrawn' } : item) } };
+      if (!await pairs.compareAndSetPairFromTransaction(tx, scope.localProfileId,
+        scope.peerProfileId, snapshot, next)) throw new Error('V2 sender withdrawal conflict');
+    }
     if (!requireCurrent() || now() >= expiresAtMs) throw new Error('Preaccept authority expired before commit');
     written = true;
     return { status: 'staged', packets: packets.map(packet => ({ ...packet,
@@ -264,7 +293,9 @@ async function listStagedPreacceptEvents({ storage, scope, requireCurrent, now =
         row.recipientProfileId === scope.peerProfileId);
       const at = now();
       const mayRetry = current && (current.status === 'pending' ||
-        current.status === 'withdrawn' && await localRemotePending(tx, scope, record.requestDigest, record.proofDigest));
+        current.status === 'withdrawn' && (record.kind === 'withdraw' &&
+          (current.decisionFloor === 'decision-epoch-v2' ||
+            await localRemotePending(tx, scope, record.requestDigest, record.proofDigest))));
       if (mayRetry && tick(at) && at < record.expiresAtMs) rows.push({ logicalId,
         packets: record.packets.map(packet => ({ ...packet, ciphertext: Buffer.from(packet.ciphertext, 'base64url') })) });
     }

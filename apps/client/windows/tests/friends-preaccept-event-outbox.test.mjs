@@ -16,6 +16,8 @@ import proofService from '../electron/friends-proof-service.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 import outcomes from '../electron/friends-preaccept-outcome.cjs';
 import receiptProofs from '../electron/friends-preaccept-receipt.cjs';
+import requestV2 from '../electron/friends-request-v2.cjs';
+import withdrawalV2 from '../electron/friends-preaccept-withdraw-v2.cjs';
 
 const { stagePreacceptEvent, listStagedPreacceptEvents, plaintextBytes, maxEventsPerDevice } = outbox;
 const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = requestProofs;
@@ -128,6 +130,89 @@ test('real protected writer accepts compact outbox namespaces and recovers exact
     assert.equal((await stagePreacceptEvent({ ...args, storage: reopened, now: () => at + 1 })).status,
       'already-staged');
   } finally { await reopened.close(); }
+});
+
+test('v2 sender stages exact E2EE bytes and local cancellation in one protected write', async t => {
+  const sender = generateKeyPairSync('ed25519');
+  const senderDevice = generateKeyPairSync('ed25519');
+  const recipient = generateKeyPairSync('ed25519');
+  const recipientDevice = generateKeyPairSync('ed25519');
+  const senderRoot = sender.publicKey.export({ format: 'jwk' }).x;
+  const recipientRoot = recipient.publicKey.export({ format: 'jwk' }).x;
+  const senderDeviceKey = senderDevice.publicKey.export({ format: 'jwk' }).x;
+  const recipientDeviceKey = recipientDevice.publicKey.export({ format: 'jwk' }).x;
+  const deviceId = key => createHash('sha256').update(Buffer.from(key, 'base64url')).digest('hex');
+  const localProfileId = createHash('sha256').update(signatureFrame(
+    'pawtalk-friends-profile-id-v1', senderRoot)).digest('hex');
+  const peerProfileId = createHash('sha256').update(signatureFrame(
+    'pawtalk-friends-profile-id-v1', recipientRoot)).digest('hex');
+  const scope = { localProfileId, localDeviceId: deviceId(senderDeviceKey),
+    peerProfileId, requestId: id('b'), relayId: id('c'), generationId: id('d') };
+  const requestFields = { requestId: scope.requestId, senderProfileId: localProfileId,
+    senderRoot, recipientProfileId: peerProfileId,
+    senderDeviceId: scope.localDeviceId, senderDeviceKey, senderRosterHead: id('a'),
+    recipientDeviceId: deviceId(recipientDeviceKey), recipientDeviceKey,
+    issuedAtMs: at - 100, expiresAtMs: at + 60_000 };
+  const deviceSignature = sign(null, requestV2.preparePrivateFriendRequestDeviceV2(requestFields),
+    senderDevice.privateKey).toString('base64url');
+  const preparedRequest = requestV2.preparePrivateFriendRequestV2({ ...requestFields, deviceSignature });
+  const requestProof = { ...preparedRequest.proof,
+    signature: sign(null, preparedRequest.frame, sender.privateKey).toString('base64url') };
+  const verifySenderDevice = () => ({ authoritative: true, deviceId: scope.localDeviceId,
+    deviceKey: senderDeviceKey, rosterHead: requestFields.senderRosterHead });
+  const verifyRecipientDevice = () => ({ authoritative: true,
+    deviceId: requestFields.recipientDeviceId, deviceKey: recipientDeviceKey });
+  const checked = await requestV2.verifyPrivateFriendRequestV2({ proof: requestProof,
+    expectedSenderProfileId: localProfileId, expectedRecipientProfileId: peerProfileId,
+    pinnedSenderRoot: senderRoot, nowMs: at, verifySenderDevice, verifyRecipientDevice });
+  assert.equal(checked.status, 'verified');
+  const request = checked.request;
+  const home = mkdtempSync(join(tmpdir(), 'pawtalk-preaccept-v2-'));
+  const file = join(home, 'state.sqlite');
+  let db = realStore(file, localProfileId);
+  t.after(async () => { await db.close(); rmSync(home, { recursive: true, force: true }); });
+  const pairs = new FriendsPairStore({ storage: db, localProfileId });
+  const pair = { localProfileId, peerProfileId, blocked: false, closedThroughMs: 0,
+    revision: 1, changedAtMs: at - 100, friendSinceMs: null,
+    requests: [{ version: 2, decisionFloor: 'decision-epoch-v2',
+      recipientDeviceId: requestFields.recipientDeviceId,
+      senderDeviceId: scope.localDeviceId, senderRosterHead: requestFields.senderRosterHead,
+      requestId: scope.requestId, requestDigest: request.requestDigest,
+      senderProfileId: localProfileId, recipientProfileId: peerProfileId,
+      issuedAtMs: at - 100, expiresAtMs: at + 60_000, status: 'pending' }] };
+  assert.equal(await pairs.compareAndSetPair(localProfileId, peerProfileId, null,
+    { peerRoot: recipientRoot, peerTrust: 'tofu', pair }), true);
+  await db.transaction(tx => saveFriendsRelationshipRequestFromTransaction(tx, {
+    localProfileId, peerProfileId, pair, proof: requestProof, nowMs: at }));
+  const withdrawalFrame = withdrawalV2.preparePreacceptWithdrawalDeviceV2({ request,
+    issuedAtMs: at });
+  const preparedWithdrawal = withdrawalV2.preparePreacceptWithdrawalV2({ request,
+    issuedAtMs: at, deviceSignature: sign(null, withdrawalFrame,
+      senderDevice.privateKey).toString('base64url') });
+  const proof = { ...preparedWithdrawal.proof,
+    signature: sign(null, preparedWithdrawal.frame, sender.privateKey).toString('base64url') };
+  const target = { deviceId: requestFields.recipientDeviceId,
+    opaqueBearer: randomBytes(32).toString('base64url') };
+  const input = { storage: db, scope, logicalId: id('e'), kind: 'withdraw', proof,
+    requestProof, recipients: [target], verifySenderDevice, verifyRecipientDevice,
+    requireCurrent: () => true, now: () => at + 1, newId: () => id('f'),
+    sealPacket: async () => Buffer.from([2, 7]) };
+  assert.equal((await stagePreacceptEvent({ ...input,
+    recipients: [{ ...target, deviceId: id('9') }] })).status, 'unavailable');
+  assert.equal((await stagePreacceptEvent({ ...input,
+    verifySenderDevice: () => ({ authoritative: false }) })).status, 'unavailable');
+  const first = await stagePreacceptEvent(input);
+  assert.equal(first.status, 'staged');
+  assert.equal((await pairs.readPair(localProfileId, peerProfileId)).pair.requests[0].status, 'withdrawn');
+  await db.close();
+  db = realStore(file, localProfileId);
+  const retry = { ...input, storage: db };
+  assert.equal((await stagePreacceptEvent({ ...retry,
+    sealPacket: () => assert.fail('exact retry reencrypted') })).status, 'already-staged');
+  assert.deepEqual(await listStagedPreacceptEvents({ storage: db, scope,
+    requireCurrent: () => true, now: () => at + 2 }),
+  [{ logicalId: input.logicalId, packets: first.packets }]);
+  assert.equal((await stagePreacceptEvent({ ...retry, logicalId: id('1') })).status, 'unavailable');
 });
 
 test('real protected writer records two signed device reports without claiming global closure', async t => {
