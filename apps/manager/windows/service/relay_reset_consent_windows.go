@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strconv"
 
 	"golang.org/x/sys/windows"
@@ -18,11 +19,12 @@ type windowsRelayResetConsent struct {
 	Schema             int    `json:"schema"`
 	Project            string `json:"project"`
 	Volume             string `json:"volume"`
+	Image              string `json:"image"`
 	PreviousRelayID    string `json:"previousRelayId"`
 	PreviousGeneration string `json:"previousGeneration"`
 	RelayID            string `json:"relayId"`
 	Generation         string `json:"generation"`
-	RestoreOperation   string `json:"restoreOperation"`
+	RestoreOperation   string `json:"restoreOperation,omitempty"`
 	Resume             bool   `json:"resume"`
 	Head               struct {
 		Revision  int64  `json:"revision"`
@@ -47,9 +49,19 @@ type windowsRelayResetConsent struct {
 }
 
 func qualifyWindowsRelayResetConsent(request windowsRelayInstalledPlanRequest, offer windowsRelayResetOffer,
-	fence windows.Handle, raw []byte) (windowsRelayRetirementScope, [sha256.Size]byte, error) {
+	fence windows.Handle, raw []byte, readers ...func(windows.Handle) bool) (windowsRelayRetirementScope, [sha256.Size]byte, error) {
 	denied := windowsRelayRetirementScope{}
 	var noDigest [sha256.Size]byte
+	readOnly := windowsRelayRegistrationAnchorSecurity
+	if len(readers) > 1 {
+		return denied, noDigest, errWindowsRelayResetPlan
+	}
+	if len(readers) == 1 {
+		readOnly = readers[0]
+	}
+	if readOnly == nil {
+		return denied, noDigest, errWindowsRelayResetPlan
+	}
 	plan, err := decodeWindowsRelayInstalledPlan(request, offer.Plan)
 	if err != nil || len(raw) == 0 || len(raw) > windowsRelayRetirementLimit {
 		return denied, noDigest, errWindowsRelayResetPlan
@@ -87,8 +99,14 @@ func qualifyWindowsRelayResetConsent(request windowsRelayInstalledPlanRequest, o
 		return denied, noDigest, errWindowsRelayResetPlan
 	}
 	var consent windowsRelayResetConsent
+	installed, installedErr := readWindowsRelayPlanFile(filepath.Join(request.Root, "var", "lib", "pawtalk-manager", "installed.json"),
+		4*1024*1024, readOnly)
+	installedFields, installedShapeErr := windowsRelayPlanJSONObject(installed)
+	var installedImage string
+	imageOK := installedShapeErr == nil && windowsRelayPlanString(installedFields["image"], &installedImage)
 	if json.Unmarshal(raw, &consent) != nil || consent.Schema != 1 || consent.Resume ||
 		consent.Project != plan.Project || consent.Volume != plan.Volume ||
+		installedErr != nil || !imageOK || consent.Image != installedImage ||
 		consent.PreviousRelayID != plan.RelayID || consent.PreviousGeneration != offer.PreviousGeneration ||
 		consent.RelayID != plan.RelayID || consent.RestoreOperation != offer.RestoreOperation ||
 		!windowsRelayLaunchHex(consent.Generation, 64) || consent.Generation == consent.PreviousGeneration ||

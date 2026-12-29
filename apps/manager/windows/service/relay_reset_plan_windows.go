@@ -50,11 +50,22 @@ func (owner *windowsRelayResidentOwner) inspectResetProposal(ctx context.Context
 		if err != nil {
 			return err
 		}
+		var selected windowsRelayResetOffer
 		diagnostics.windowsRelayResetProposal, err = exchangeWindowsRelayResetProposal(command, request, func(offer windowsRelayResetOffer) error {
 			diagnostics.WipePreflight, err = qualifyWindowsRelayRecoveryDiagnostics(ctx, fence, request, offer,
 				windowsRelayRegistrationAnchorSecurity, windowsRelayPlanDataOwnerSecurity)
+			selected = offer
 			return err
 		})
+		if err != nil {
+			return err
+		}
+		if proposal, protected, checkErr := qualifyWindowsRelayProtectedResetProposal(ctx, root, fence, request, selected); checkErr != nil {
+			return checkErr
+		} else if protected {
+			diagnostics.windowsRelayResetProposal = proposal
+			diagnostics.WipePreflight = windowsRelayWipePreflight{Status: "unavailable"}
+		}
 		return err
 	})
 	if err != nil || ctx.Err() != nil || owner.requireInstalledStartAvailable(ctx) != nil {

@@ -294,11 +294,77 @@ def _inspect_reset_plan(root_arg, fence, incoming, outgoing):
     controller = Controller(root)
     controller.relay_recovery._require_admin()
     with (_inherited_recovery_fence(controller.directory, fence) as stopped,
-          lock(controller.relay_recovery.lock_file, timeout=0),
-          _windows_reset_offer_locked(controller, stopped, request) as (offer, _)):
-        _write_windows_plan(outgoing, offer)
-        if _read_frame(incoming) != b'qualified' or incoming.read(1):
-            raise ValueError('Native Windows Relay reset plan qualification failed')
+          lock(controller.relay_recovery.lock_file, timeout=0)):
+        floor = read_relay_recovery_floor(controller.directory)
+        protected = floor is not None and (floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL or
+                                            has_relay_deny_policy_evidence(controller.directory))
+        offer_context = (_windows_protected_reset_offer_locked if protected else _windows_reset_offer_locked)
+        with offer_context(controller, stopped, request) as (offer, _):
+            _write_windows_plan(outgoing, offer)
+            if _read_frame(incoming) != b'qualified' or incoming.read(1):
+                raise ValueError('Native Windows Relay reset plan qualification failed')
+
+
+@contextmanager
+def _windows_protected_reset_offer_locked(controller, stopped, request):
+    """Read-only plan. The native Host must verify F and policy independently."""
+    from pawtalk_manager.native import _pin_candidate_directory, _windows_file_information
+
+    if not has_relay_native_host_evidence(controller.directory):
+        raise ValueError('Protected Windows reset needs the native Host witness')
+    installed = _read_relay_file(controller.state_file, 4 * 1024 * 1024, 'installed Windows Server state')
+    state = loads(installed.decode('utf-8')) if installed is not None else None
+    floor = read_relay_recovery_floor(controller.directory)
+    if (not isinstance(state, dict) or floor is None or floor['schema'] != 2 or
+            floor['minimumProtocol'] != RELAY_DENY_POLICY_PROTOCOL or floor['project'] != state.get('project') or
+            controller.journal.exists()):
+        raise ValueError('Protected Windows reset has no exact stopped proposal')
+    authority = floor['authority']
+    if (authority.get('quarantined') is not True or authority.get('pending') is not None or
+            authority.get('reset') is not None or authority.get('genesisAvailable') is not None or
+            not _relay_observation_matches(authority.get('relayId'), r'[a-f0-9]{64}') or
+            not _relay_observation_matches(authority.get('generation'), r'[a-f0-9]{64}')):
+        raise ValueError('Protected Windows reset requires clean quarantine')
+    _relay_authority_head(authority['committed'])
+    require_relay_recovery_artifact(floor, state, windows=True)
+    room = controller.runtime.data(state)
+    restore = state.get('relayRoomRestoreOperation', '')
+    if (state['volume'] == state['project']) != (restore == ''):
+        raise ValueError('Protected Windows reset room selection changed')
+    info = _windows_file_information(_windows_kernel(), stopped)
+    fence_identity = {'volumeSerial': f'{info.serial:08x}', 'fileIndex': f'{info.indexHigh:08x}{info.indexLow:08x}'}
+    with _pin_candidate_directory(room) as identity:
+        plan = _windows_installed_plan_locked(controller, request, state, authority)
+        witness = {'fence': fence_identity, 'room': identity, 'installed': plan['installedSHA256'], 'server': plan['serverSHA256']}
+        # This marker is only a transport correlation token. The native Host
+        # computes the operator proposal from its authenticated F and policy.
+        marker = hashlib.sha256(json.dumps({'plan': plan, 'witness': witness, 'restore': restore},
+                                            sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        operation = controller._read_relay_reset_operation()
+        mode = 'new'
+        if operation is not None:
+            expected = {'schema', 'project', 'image', 'volume', 'previousRelayId', 'previousGeneration',
+                        'relayId', 'generation', 'head', 'resume', 'windowsConsent'}
+            if restore:
+                expected.add('restoreOperation')
+            consent = operation.get('windowsConsent') if type(operation) is dict else None
+            if (type(operation) is not dict or operation.keys() != expected or
+                    type(consent) is not dict or consent.keys() != {'proposal', 'witness'} or
+                    consent['witness'] != witness or not _relay_observation_matches(consent['proposal'], r'[a-f0-9]{64}') or
+                    operation['schema'] != 1 or operation['resume'] is not False or
+                    operation['project'] != state['project'] or operation['volume'] != state['volume'] or
+                    operation['image'] != state['image'] or operation['previousRelayId'] != authority['relayId'] or
+                    operation['previousGeneration'] != authority['generation'] or
+                    operation['relayId'] != authority['relayId'] or
+                    operation.get('restoreOperation', '') != restore or
+                    not _relay_observation_matches(operation['generation'], r'[a-f0-9]{64}') or
+                    operation['generation'] == authority['generation'] or
+                    _relay_reset_head(operation['head'])['revision'] != 1):
+                raise ValueError('Protected Windows reset consent changed')
+            marker, mode = consent['proposal'], 'resume'
+        offer = {'proposal': marker, 'mode': mode, 'previousGeneration': authority['generation'],
+                 'plan': plan, 'room': identity, 'restoreOperation': restore}
+        yield offer, witness
 
 
 @contextmanager

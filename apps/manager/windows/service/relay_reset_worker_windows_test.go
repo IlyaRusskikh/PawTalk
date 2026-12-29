@@ -457,12 +457,13 @@ func runWindowsResetFixtureManager(t *testing.T, root, room, python, manager, se
 	if err != nil || json.Unmarshal(proof, &consent) != nil {
 		return nil, fmt.Errorf("read durable reset consent: %w", err)
 	}
-	scope, serverDigest, err := qualifyWindowsRelayResetConsent(request, offer, fence, proof)
+	scope, serverDigest, err := qualifyWindowsRelayResetConsent(request, offer, fence, proof, acl)
 	if err != nil {
 		return nil, err
 	}
 	for name, mutate := range map[string]func(map[string]any){
-		"foreign generation": func(record map[string]any) { record["generation"] = offer.PreviousGeneration },
+		"foreign generation":      func(record map[string]any) { record["generation"] = offer.PreviousGeneration },
+		"foreign installed image": func(record map[string]any) { record["image"] = "foreign-image" },
 		"foreign room": func(record map[string]any) {
 			record["windowsConsent"].(map[string]any)["witness"].(map[string]any)["room"].(map[string]any)["fileIndex"] = strings.Repeat("0", 16)
 		},
@@ -483,7 +484,7 @@ func runWindowsResetFixtureManager(t *testing.T, root, room, python, manager, se
 		if err != nil {
 			return nil, err
 		}
-		if _, _, err := qualifyWindowsRelayResetConsent(request, offer, fence, tampered); err == nil {
+		if _, _, err := qualifyWindowsRelayResetConsent(request, offer, fence, tampered, acl); err == nil {
 			return nil, fmt.Errorf("reset supervisor accepted %s", name)
 		}
 	}
