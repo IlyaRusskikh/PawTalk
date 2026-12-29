@@ -41,7 +41,7 @@ function testStorage() {
   } };
 }
 
-test('continued pages from one Relay cannot starve the next admitted route', async () => {
+test('ordinary first contact without lifecycle signing still serves admitted routes fairly', async () => {
   const profileId = id('a');
   const deviceId = id('b');
   const clock = () => 1_000_000;
@@ -69,7 +69,8 @@ test('continued pages from one Relay cannot starve the next admitted route', asy
       assert.equal(expected.scopes, 2);
       return { relayId: expected.relayId, close() { closed.push(expected.relayId); } };
     },
-    async processPage({ mailbox, cursor, onCommitted }) {
+    async processPage({ mailbox, cursor, onCommitted, recordLifecycleOrigin }) {
+      assert.equal(recordLifecycleOrigin, undefined);
       calls.push({ relay: mailbox.relayId, cursor });
       if (mailbox.relayId === id('1')) return { nextCursor: id('6'), ackDeferred: 0 };
       onCommitted();

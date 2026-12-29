@@ -177,7 +177,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
   }
 
   async function resolvePeer({ address, envelopeId = address?.envelopeId, route: input, temporaryRoom, expectedRouteBinding, routeCarrier,
-    store, signal, requireCurrent }) {
+    store, storageIdentity, signal, requireCurrent }) {
     const { recipientProfileId: profileId, recipientDeviceId: deviceId,
       senderProfileId: peerProfileId, senderDeviceId: peerDeviceId } = address ?? {};
     const room = temporary ? readTemporaryIncomingRoom(temporaryRoom) : null;
@@ -328,7 +328,10 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         stage(...args) { usedOrigin = true; return originReceiver.stage(...args); },
         retry(...args) { usedOrigin = true; return originReceiver.retry(...args); },
       });
-      const freshness = originScope && lifecycleControl?.forStorage(store);
+      // History wraps each delivery in a fresh scoped facade. Live challenge
+      // state belongs to the underlying open SQLCipher store, also used by
+      // the requester; all delivery operations still use the scoped facade.
+      const freshness = originScope && storageIdentity && lifecycleControl?.forStorage(storageIdentity);
       const controlAllowed = () => originAllowed() && Boolean(freshness);
       const controlAddress = { ...address, envelopeId };
       let localProofInput;
@@ -349,6 +352,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
       const challengeReceiver = canSignControl() && typeof freshness?.recordResponse === 'function'
         ? createLifecycleChallengeReceiver({ storage, address: controlAddress, verifyPair: lease.verifyPair,
           requireCurrent: canSignControl, clock,
+          encryptResponse: (tx, replyAddress, answer) => bind(tx).encryptMessage(replyAddress, answer, { requireWhisper: true }),
           signResponse: (input, options) => lifecycleControl.signResponse(input, {
             profileId, deviceId, peerId: peerProfileId, peerDeviceId, rosterProof: localRosterProof, ...options }) }) : null;
       const responseReceiver = controlAllowed() && typeof freshness?.recordResponse === 'function'

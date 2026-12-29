@@ -31,8 +31,10 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
   const registrationId = await storage.transaction(tx => readDMLocalSignalRegistration(tx, address));
   if (!live()) return null;
   const local = { ...address, registrationId };
-  const recordLifecycleOrigin = createLocalLifecycleOriginProvider({ storage, rosters, deviceIdentity: devices,
-    readIdentity: () => identity.get(), localDeviceId: device.deviceId });
+  const recordLifecycleOrigin = typeof devices.signLifecycleOrigin === 'function' &&
+    typeof rosters?.readStoredProof === 'function'
+    ? createLocalLifecycleOriginProvider({ storage, rosters, deviceIdentity: devices,
+      readIdentity: () => identity.get(), localDeviceId: device.deviceId }) : undefined;
   const admissions = new FriendsRelayAdmissions({ storage, profileId, clock });
   const selectedRoom = membership && temporaryRoute && Object.freeze({ serverId: temporaryRoute.serverId,
     expected: Object.freeze({ ...temporaryRoute.expected }) });

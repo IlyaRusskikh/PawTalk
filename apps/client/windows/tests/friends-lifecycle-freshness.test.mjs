@@ -11,6 +11,7 @@ import originProvider from '../electron/friends-lifecycle-origin-provider.cjs';
 import originReceive from '../electron/friends-lifecycle-origin-receive.cjs';
 import challengeReceive from '../electron/friends-lifecycle-challenge-receive.cjs';
 import evidenceReceive from '../electron/friends-lifecycle-evidence-receive.cjs';
+import controlPolicy from '../electron/friends-lifecycle-control-policy.cjs';
 
 const { createLifecycleFreshness, captureLifecycleAuthorsFromTransaction,
   advanceLifecycleAuthorsFromTransaction, readLifecycleAuthorsFromTransaction,
@@ -23,6 +24,27 @@ const { acceptedFriendsEpisode } = episodes;
 const { friendsProfileIdForRoot } = roots;
 const id = character => character.repeat(64);
 const digest = (frame, signature) => createHash('sha256').update(frame).update(Buffer.from(signature, 'base64url')).digest('hex');
+
+test('control freshness follows the open protected store across scoped delivery facades', () => {
+  const policy = controlPolicy.createLifecycleControlPolicy({
+    deviceIdentity: { signLifecycleFreshness() {} }, rosters: { readStoredProof() {} },
+    readIdentity() {}, clock: () => 200,
+  });
+  const opened = { transaction() {} };
+  const reopened = { transaction() {} };
+  const first = policy.forStorage(opened);
+  assert.equal(policy.forStorage(opened), first, 'all scoped deliveries of one store use the requester instance');
+  assert.notEqual(policy.forStorage(reopened), first, 'a reopened store cannot reuse live proof');
+  let current = true;
+  const operation = { profileId: id('a'), peerId: id('b'), episodeId: id('c'),
+    category: 'poll', operationId: id('d'), senderDeviceId: id('e'), recipientDeviceId: id('f'),
+    route: { relayId: id('1'), generationId: id('2') }, role: 'sender', requireCurrent: () => current };
+  const challenge = first.start(operation);
+  assert.ok(challenge?.current());
+  current = false;
+  assert.equal(challenge.current(), false, 'revocation closes an already issued challenge');
+  assert.equal(policy.forStorage(reopened).start({ ...operation, requireCurrent: () => false }), null);
+});
 
 function identity() {
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
@@ -187,7 +209,8 @@ test('authenticated control challenge stages an exact signed reply and imports i
     { ...author, rosterHead: roster.head,
       signature: sign(null, proofFrame(input), author.privateKey).toString('base64url') };
   const incoming = challengeReceive.createLifecycleChallengeReceiver({ storage: responder, address,
-    verifyPair: async () => true, requireCurrent: () => true, clock: () => 200, signResponse: signed });
+    verifyPair: async () => true, requireCurrent: () => true, clock: () => 200, signResponse: signed,
+    encryptResponse: (tx, replyAddress, bytes) => tx.encryptMessage(replyAddress, bytes) });
   const packet = Buffer.from(JSON.stringify({ kind: 'friends-lifecycle-challenge', challenge }));
   await assert.rejects(responder.transaction(tx => incoming.stage(tx, address,
     Buffer.from(JSON.stringify({ kind: 'friends-lifecycle-challenge', challenge: { ...challenge,

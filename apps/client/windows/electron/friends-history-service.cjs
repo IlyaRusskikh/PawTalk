@@ -1098,6 +1098,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           }
           const lookup = scope(store);
           const peer = await provider.resolvePeer({ address, route, envelopeId, signal: operationSignal, requireCurrent,
+            storageIdentity: store,
             store: Object.freeze({ ...lookup,
               ...(typeof store.delivery === 'function' && { delivery: bind => scope(store.delivery(bind), true) }),
             }),

@@ -48,10 +48,11 @@ async function readLifecycleReplyOutbox(tx, address) {
 }
 
 function createLifecycleChallengeReceiver({ storage, address: input, verifyPair, requireCurrent,
-  clock, signResponse }) {
+  clock, signResponse, encryptResponse }) {
   const address = copyDMAddress(input);
   if (typeof verifyPair !== 'function' || typeof requireCurrent !== 'function' ||
-      typeof clock !== 'function' || typeof signResponse !== 'function') throw denied();
+      typeof clock !== 'function' || typeof signResponse !== 'function' ||
+      typeof encryptResponse !== 'function') throw denied();
   const live = async tx => requireCurrent() === true && await verifyPair(tx) === true && requireCurrent() === true;
   async function stage(tx, target, plaintext, digest) {
     if (!same(target, address) || !hex(digest) || !await live(tx)) throw denied();
@@ -86,7 +87,7 @@ function createLifecycleChallengeReceiver({ storage, address: input, verifyPair,
     const answer = Buffer.from(JSON.stringify({ kind: 'friends-lifecycle-response', response }));
     let ciphertext;
     try {
-      ciphertext = await tx.encryptMessage(reverse, answer, { requireWhisper: true });
+      ciphertext = await encryptResponse(tx, reverse, answer);
       if (!Buffer.isBuffer(ciphertext) || ciphertext.length < 2 || ciphertext.length > 8 * 1024 ||
           !await live(tx)) throw denied();
       const saved = { version: 1, address: reverse, challengeId: challenge.id,
