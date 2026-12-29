@@ -22,11 +22,24 @@ const { validateFriendsInteractiveJournalLimits } = require('./friends-interacti
 const { siblingBootstrapEnvelopeId } = require('./friends-sibling-bootstrap-id.cjs');
 const { temporarySiblingSignalState } = require('./friends-temporary-sibling-signal.cjs');
 const { createStockTypingReceiver } = require('./dm-typing-stock-receiver.cjs');
+const { FriendsPairStore } = require('./friends-pair-store.cjs');
+const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
 const stale = () => new Error('Friends direct inbox authority is no longer current');
 const siblingIngressNamespace = 'friends-sibling-signal-ingress';
+
+async function readCurrentTypingEpisodeFromTransaction(tx, { pairs, profileId, peerProfileId,
+  context, verifyPair, requireCurrent }) {
+  if (typeof verifyPair !== 'function' || requireCurrent() !== true ||
+      await verifyPair(tx) !== true) return null;
+  const pair = (await pairs.readPairFromTransaction(tx, profileId, peerProfileId))?.pair;
+  const episode = pair && acceptedFriendsEpisode(pair, profileId, peerProfileId);
+  return pair?.friendSinceMs === context.friendSinceMs && pair.revision === context.pairRevision &&
+    (context.episodeId === undefined || context.episodeId === episode) &&
+    isId(episode) && requireCurrent() === true ? episode : null;
+}
 
 function bindDirectCrypto(tx, binding, { types, bootstrap, current, continueExistingSession, temporary }) {
   if (!bootstrap) return Object.freeze({ ...binding, decryptMessage(target, packet) {
@@ -411,16 +424,31 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
             return true;
           },
         }) : null;
-      // Typing control is carried only by the ordinary confirmed friendship
-      // route. Its conversation scope is the checked friendship episode.
+      // Older ordinary accepted offers need not carry an episode in their
+      // route context. The current signed pair supplies it under the same
+      // protected route authority, and each typing commit checks it again.
       let usedTyping = false;
       const typingAllowed = () => current() && context.kind === undefined && !lease.standby &&
-        isId(context.episodeId) && isId(route.relayId) && isId(route.generationId);
-      const typingReceiver = typingControlEnabled && !temporary && !bootstrap && typingAllowed() && typeof lease.verifyPair === 'function'
+        isId(route.relayId) && isId(route.generationId);
+      const typingPairs = typingControlEnabled && typingAllowed() && !temporary && !bootstrap &&
+        typeof lease.verifyPair === 'function'
+        ? new FriendsPairStore({ storage: store, localProfileId: profileId }) : null;
+      async function exactTypingEpisode(tx) {
+        if (!typingPairs) return null;
+        return readCurrentTypingEpisodeFromTransaction(tx, { pairs: typingPairs, profileId, peerProfileId,
+          context, verifyPair: lease.verifyPair, requireCurrent: typingAllowed });
+      }
+      let typingEpisode = null;
+      if (typingPairs) {
+        try { typingEpisode = await withCurrent(() => store.transaction(exactTypingEpisode)); }
+        catch { /* Typing stays unavailable; ordinary delivery keeps its own authority. */ }
+      }
+      const typingReceiver = isId(typingEpisode)
         ? createStockTypingReceiver({ api, storage, local: { profileId, deviceId, registrationId: local.registrationId },
           peer: { profileId: peerProfileId, deviceId: peerDeviceId }, pinnedIdentity: publicKey,
-          episodeId: context.episodeId, route, expiresAtMs: lease.expiresAtMs,
-          verifyPair: lease.verifyPair, requireCurrent: typingAllowed, clock }) : null;
+          episodeId: typingEpisode, route, expiresAtMs: lease.expiresAtMs,
+          verifyPair: async tx => await exactTypingEpisode(tx) === typingEpisode,
+          requireCurrent: typingAllowed, clock }) : null;
       const typing = typingReceiver && Object.freeze({
         isEstablishedPacket: typingReceiver.isEstablishedPacket,
         stage(...args) { usedTyping = true; return typingReceiver.stage(...args); },
@@ -460,4 +488,5 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
   return Object.freeze({ getDeviceId, resolvePeer, subscribeRoutes });
 }
 
-module.exports = { createNativeFriendsDirectInbox, readPinnedSignalKey };
+module.exports = { createNativeFriendsDirectInbox, readPinnedSignalKey,
+  readCurrentTypingEpisodeFromTransaction };

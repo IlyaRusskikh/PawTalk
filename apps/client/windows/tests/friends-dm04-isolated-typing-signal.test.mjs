@@ -18,6 +18,7 @@ import typingTransport from '../electron/dm-typing-control-transport.cjs';
 import livePulse from '../electron/dm-typing-live-pulse.cjs';
 import liveHTTPS from '../electron/dm-typing-live-https.cjs';
 import qualifiedTyping from '../electron/dm-typing-qualified-provider.cjs';
+import stockSender from '../electron/dm-typing-stock-sender.cjs';
 import relayMailbox from '../electron/dm-relay-mailbox.cjs';
 import stockDelivery from '../electron/dm-message-delivery.cjs';
 import stockTyping from '../electron/dm-typing-stock-receiver.cjs';
@@ -738,8 +739,23 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     assert.deepEqual((await typingWriter.acceptResponse(writerInput(alice, bob),
       responseRecord.outgoingAddress, responseRecord.ciphertext)).ciphertext,
     confirmRecord.ciphertext, 'lost confirmation reuses the saved ciphertext');
-    assert.equal((await typingTransport.submitPreparedTypingControl({ ...transportInput(alice, bob),
-      phase: 'confirm' })).relaySubmitted, true);
+    const stockConsent = { storage: alice.store,
+      profileId: alice.identity.profileId, peerId: bob.identity.profileId,
+      friendSinceMs: 100, pairRevision: 1, episodeId: conversationId,
+      requireCurrent: () => active, verifyPair: async () => active };
+    const stockLease = { context: { localProfileId: alice.identity.profileId,
+      localDeviceId: alice.identity.deviceId, peerProfileId: bob.identity.profileId,
+      peerDeviceId: bob.identity.deviceId, friendSinceMs: 100, pairRevision: 1,
+      route: relay.route }, pin: Buffer.from(bob.publicKey.serialize()).toString('base64url'),
+    mailbox: relay.mailboxes.get(alice.identity.profileId), expiresAtMs: Date.now() + 60_000,
+    requireCurrent: () => active, verifyPair: async () => active,
+    withCurrent: work => active ? work() : null };
+    const stockOutbound = stockSender.createTypingStockSender({ api, storage: alice.store,
+      audience: stockConsent, lease: stockLease, local: alice.identity, peer: bob.identity,
+      pinnedIdentity: bob.publicKey, scope, signal: new AbortController().signal,
+      ordinaryIdle: () => active, clock: Date.now });
+    assert.equal((await stockOutbound.advance('confirm')).relaySubmitted, true);
+    await assert.rejects(stockOutbound.advance('offer'), /phase unavailable/);
     const stagedConfirmation = await bob.store.transaction(async tx => {
       const plaintext = await ordinary(bob, alice)(tx).decryptMessage(confirmRecord.outgoingAddress,
         confirmRecord.ciphertext);
@@ -1010,6 +1026,29 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     await assert.rejects(typingInitiation.preparedInitiation({ ...ordinaryInitiation(alice, bob),
       baseScope: { ...baseScope, conversationId: id('d') } },
       id('f'), Date.now()), /expired|changed/);
+    const freshBase = { ...baseScope, conversationId: id('d') };
+    const freshStock = { api, storage: alice.store,
+      audience: { ...stockConsent, storage: alice.store, episodeId: freshBase.conversationId }, lease: stockLease,
+      local: alice.identity, peer: bob.identity, pinnedIdentity: bob.publicKey,
+      baseScope: freshBase, signal: new AbortController().signal,
+      ordinaryIdle: () => active, clock: Date.now };
+    const firstStockStart = await stockSender.startTypingStockInitiation(freshStock);
+    await alice.store.close();
+    alice.store = alice.open('open');
+    const repeatedStockStart = await stockSender.startTypingStockInitiation({ ...freshStock,
+      storage: alice.store, audience: { ...freshStock.audience, storage: alice.store } });
+    assert.equal(repeatedStockStart.scope.sessionId, firstStockStart.scope.sessionId);
+    assert.equal(repeatedStockStart.envelopeId, firstStockStart.envelopeId,
+      'a SQLCipher reopen uses the protected intent and the original Signal envelope');
+    assert.ok(relay.queued({ ...forward, envelopeId: firstStockStart.envelopeId }, bob));
+    await assert.rejects(stockSender.startTypingStockInitiation({ ...freshStock,
+      storage: alice.store, audience: { ...freshStock.audience, storage: alice.store,
+        episodeId: conversationId } }), /Unqualified typing stock sender/);
+    active = false;
+    await assert.rejects(stockSender.startTypingStockInitiation({ ...freshStock,
+      storage: alice.store, audience: { ...freshStock.audience, storage: alice.store } }),
+    /authority expired/);
+    active = true;
     for (const name of readdirSync(directory)) {
       const disk = readFileSync(join(directory, name));
       assert.equal(disk.includes(Buffer.from('typing-mutual-v1')), false, 'typing state appears on disk');

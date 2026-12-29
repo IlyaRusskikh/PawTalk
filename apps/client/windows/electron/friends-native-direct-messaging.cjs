@@ -68,6 +68,7 @@ class SiblingIntentAuthorityLost extends Error {}
 function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, profileExchange, textMutations, sharedPins, ownSharedUnpins,
   routeDisclosure, probeRelayCandidate, standbyText, lifecycleControl,
   requireCompleteTextRoster = false, enablePendingText = false, enableSiblingBootstrap = false,
+  enableTypingControl = false,
   enableReauthPredecessorCapture = false, enablePeerClosureControl = false,
   enableTemporaryPostAcceptCarrier = false,
   enableSiblingReceiptRecovery = false, enableReadReceipts = false, clock = Date.now,
@@ -1243,6 +1244,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       input.storage.transaction(tx => scope.verifyTargets(tx))) === true;
   }
   const primaryInbox = createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, clock,
+    typingControlEnabled: enableTypingControl === true,
     attachments: files?.incoming, interactive, profileExchange, textMutations, sharedPins, routeDisclosure, lifecycleControl });
   const deliveryWorkers = bindFriendsStandbyDelivery({ outbox: primaryOutbox, inbox: primaryInbox, standby });
 
