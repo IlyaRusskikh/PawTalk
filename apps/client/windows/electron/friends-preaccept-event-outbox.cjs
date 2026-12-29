@@ -4,6 +4,7 @@ const { createHash, randomBytes } = require('node:crypto');
 const { createDMSignalBinding } = require('./dm-signal-binding.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { readFriendsRelationshipRequestFromTransaction } = require('./friends-relationship-proof.cjs');
+const { readPendingWithdrawalFromTransaction } = require('./friends-request-withdraw-pending.cjs');
 const { verifyPrivateFriendRequest, verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
 const { verifyDeadlineRevision } = require('./friends-preaccept-deadline-prototype.cjs');
 
@@ -32,6 +33,15 @@ function outboxKey(scope, logicalId) {
 function audienceKey(scope, deviceId) {
   return [scope.localProfileId, scope.localDeviceId, scope.peerProfileId,
     scope.requestId, scope.relayId, scope.generationId, deviceId].join('.');
+}
+
+async function localRemotePending(tx, scope, requestDigest, proofDigest, requestProof = null) {
+  const marker = await readPendingWithdrawalFromTransaction(tx, {
+    localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId, requestId: scope.requestId,
+  });
+  return marker?.requestDigest === requestDigest &&
+    (requestProof === null || JSON.stringify(marker.requestProof) === JSON.stringify(requestProof)) &&
+    createHash('sha256').update(JSON.stringify({ kind: 'withdraw', proof: marker.withdrawalProof })).digest('hex') === proofDigest;
 }
 
 function indexKey(scope) { return eventScopeFields.map(field => scope[field]).join('.'); }
@@ -158,14 +168,19 @@ async function stagePreacceptEvent({ storage, scope, logicalId, kind, proof, req
     if (!requireCurrent() || now() >= expiresAtMs) return { status: 'unavailable' };
     const existing = canonicalRecord(await tx.getState(namespace, key));
     const snapshot = await pairs.readPairFromTransaction(tx, scope.localProfileId, scope.peerProfileId);
-    const pending = snapshot?.pair?.requests?.find(row => row.requestId === scope.requestId &&
+    const row = snapshot?.pair?.requests?.find(row => row.requestId === scope.requestId &&
       row.senderProfileId === scope.localProfileId && row.recipientProfileId === scope.peerProfileId &&
-      row.requestDigest === original.requestDigest && row.status === 'pending');
+      row.requestDigest === original.requestDigest);
     const retained = await readFriendsRelationshipRequestFromTransaction(tx, {
       localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId, requestId: scope.requestId,
     });
-    if (!pending || snapshot.pair.blocked || JSON.stringify(retained) !== JSON.stringify(requestProof) ||
-        !await verifiedProof(retained, proof, kind, scope, now())) return { status: 'unavailable' };
+    if (!row || snapshot.pair.blocked || !await verifiedProof(requestProof, proof, kind, scope, now())) {
+      return { status: 'unavailable' };
+    }
+    const pending = row.status === 'pending' && JSON.stringify(retained) === JSON.stringify(requestProof);
+    const remotePending = existing && kind === 'withdraw' && row.status === 'withdrawn' &&
+      await localRemotePending(tx, scope, original.requestDigest, proofDigest, requestProof);
+    if (!pending && !remotePending) return { status: 'unavailable' };
     if (existing) {
       if (eventScopeFields.some(field => existing.scope[field] !== scope[field]) || existing.logicalId !== logicalId ||
           existing.requestDigest !== original.requestDigest || existing.proofDigest !== proofDigest ||
@@ -176,6 +191,7 @@ async function stagePreacceptEvent({ storage, scope, logicalId, kind, proof, req
       return { status: 'already-staged', packets: existing.packets.map(packet => ({ ...packet,
         ciphertext: Buffer.from(packet.ciphertext, 'base64url') })) };
     }
+    if (!pending) return { status: 'unavailable' };
     const packets = [];
     const envelopeIds = new Set();
     const index = canonicalIndex(await tx.getState(indexNamespace, indexKey(scope)));
@@ -238,9 +254,11 @@ async function listStagedPreacceptEvents({ storage, scope, requireCurrent, now =
       }
       const current = snapshot.pair.requests.find(row => row.requestId === scope.requestId &&
         row.requestDigest === record.requestDigest && row.senderProfileId === scope.localProfileId &&
-        row.recipientProfileId === scope.peerProfileId && row.status === 'pending');
+        row.recipientProfileId === scope.peerProfileId);
       const at = now();
-      if (current && tick(at) && at < record.expiresAtMs) rows.push({ logicalId,
+      const mayRetry = current && (current.status === 'pending' ||
+        current.status === 'withdrawn' && await localRemotePending(tx, scope, record.requestDigest, record.proofDigest));
+      if (mayRetry && tick(at) && at < record.expiresAtMs) rows.push({ logicalId,
         packets: record.packets.map(packet => ({ ...packet, ciphertext: Buffer.from(packet.ciphertext, 'base64url') })) });
     }
     return rows;

@@ -7,12 +7,16 @@ import requestProofs from '../electron/friends-request-proof.cjs';
 import deadline from '../electron/friends-preaccept-deadline-prototype.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
 import relationship from '../electron/friends-relationship-proof.cjs';
+import withdrawal from '../electron/friends-request-withdraw-pending.cjs';
+import proofService from '../electron/friends-proof-service.cjs';
 
 const { stagePreacceptEvent, listStagedPreacceptEvents, plaintextBytes, maxEventsPerDevice } = outbox;
 const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = requestProofs;
 const { prepareDeadlineRevision } = deadline;
 const { FriendsPairStore } = pairStore;
 const { saveFriendsRelationshipRequestFromTransaction } = relationship;
+const { stagePendingFriendWithdrawal } = withdrawal;
+const { planPrivateFriendProof } = proofService;
 const id = character => character.repeat(64);
 const at = 1_800_000_000_000;
 
@@ -77,7 +81,7 @@ async function fixture() {
     signature: sign(null, withdrawFrame.frame, sender.privateKey).toString('base64url') };
   const recipients = [id('e'), id('f')].map(deviceId => ({ deviceId,
     opaqueBearer: randomBytes(32).toString('base64url') }));
-  return { db, scope, requestProof, shorten, withdraw, recipients, pairs };
+  return { db, scope, requestProof, shorten, withdraw, recipients, pairs, localRoot: senderRoot };
 }
 
 test('one protected writer retains exact two-device packets and quota across retry', async () => {
@@ -129,4 +133,33 @@ test('failed second recipient rolls back all packets and quota; both real kinds 
   assert.deepEqual(outer(withdrawn.packets), outer(shortened.packets));
   assert.equal((await stagePreacceptEvent({ ...args, logicalId: id('4'),
     requireCurrent: () => false, sealPacket })).status, 'unavailable');
+});
+
+test('restart after local withdrawal retains exact remote-pending packets without granting a new event', async () => {
+  const f = await fixture();
+  const args = { storage: f.db, scope: f.scope, logicalId: id('7'), kind: 'withdraw',
+    proof: f.withdraw, requestProof: f.requestProof, recipients: f.recipients,
+    requireCurrent: () => true, now: () => at + 1,
+    sealPacket: async () => Buffer.alloc(2101, 2) };
+  const staged = await stagePreacceptEvent(args);
+  assert.equal(staged.status, 'staged');
+  await f.db.transaction(tx => tx.insertState('friends-proof-outbox',
+    [f.scope.localProfileId, f.scope.peerProfileId, 'request', f.scope.requestId].join('.'), Buffer.of(1)));
+  assert.deepEqual(await stagePendingFriendWithdrawal({ storage: f.db,
+    localProfileId: f.scope.localProfileId, localRoot: f.localRoot,
+    peerProfileId: f.scope.peerProfileId, requestId: f.scope.requestId,
+    issueResolution: async () => ({ status: 'issued-resolution', proof: f.withdraw }),
+    requireCurrent: () => true, now: () => at + 1 }),
+  { status: 'cancelling', requestId: f.scope.requestId });
+  const transition = await planPrivateFriendProof({ store: f.pairs,
+    localProfileId: f.scope.localProfileId, localRoot: f.localRoot,
+    peerProfileId: f.scope.peerProfileId, actorProfileId: f.scope.localProfileId,
+    type: 'resolution', proof: f.withdraw, nowMs: at + 2, maximumRequests: 16 });
+  assert.equal(transition.status, 'withdrawn');
+  assert.equal(await f.pairs.compareAndSetPair(f.scope.localProfileId, f.scope.peerProfileId,
+    transition.transition.previous, transition.transition.next), true);
+  assert.equal((await stagePreacceptEvent({ ...args, now: () => at + 3 })).status, 'already-staged');
+  assert.deepEqual(await listStagedPreacceptEvents({ storage: f.db, scope: f.scope,
+    requireCurrent: () => true, now: () => at + 3 }), [{ logicalId: args.logicalId, packets: staged.packets }]);
+  assert.equal((await stagePreacceptEvent({ ...args, logicalId: id('8'), now: () => at + 3 })).status, 'unavailable');
 });
