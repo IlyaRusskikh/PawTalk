@@ -9,6 +9,8 @@ import roots from '../electron/friends-root-public.cjs';
 import journal from '../electron/friends-lifecycle-journal.cjs';
 import originProvider from '../electron/friends-lifecycle-origin-provider.cjs';
 import originReceive from '../electron/friends-lifecycle-origin-receive.cjs';
+import challengeReceive from '../electron/friends-lifecycle-challenge-receive.cjs';
+import evidenceReceive from '../electron/friends-lifecycle-evidence-receive.cjs';
 
 const { createLifecycleFreshness, captureLifecycleAuthorsFromTransaction,
   advanceLifecycleAuthorsFromTransaction, readLifecycleAuthorsFromTransaction,
@@ -140,6 +142,78 @@ test('all captured lifecycle authors must answer the exact live challenge; closu
   assert.equal(await authorize(), null);
 });
 
+test('authenticated control challenge stages an exact signed reply and imports it only for the live nonce', async () => {
+  const root = identity();
+  const requesterRoot = identity();
+  const author = identity();
+  const profileId = friendsProfileIdForRoot(requesterRoot.deviceKey);
+  const peerId = friendsProfileIdForRoot(root.deviceKey);
+  const roster = signedRoster(root, [author]);
+  const requester = storage();
+  const responder = storage();
+  const pair = { localProfileId: profileId, peerProfileId: peerId, revision: 1, blocked: false,
+    closedThroughMs: 0, friendSinceMs: 100, changedAtMs: 100,
+    requests: [{ requestId: id('1'), requestDigest: id('2'), senderProfileId: profileId,
+      recipientProfileId: peerId, issuedAtMs: 50, expiresAtMs: 1000, status: 'accepted' }] };
+  assert.equal(await new FriendsPairStore({ storage: requester, localProfileId: profileId })
+    .compareAndSetPair(profileId, peerId, null, { peerRoot: root.deviceKey, peerTrust: 'tofu', pair }), true);
+  assert.equal(await new FriendsPairStore({ storage: responder, localProfileId: peerId })
+    .compareAndSetPair(peerId, profileId, null, { peerRoot: requesterRoot.deviceKey, peerTrust: 'tofu',
+      pair: { ...pair, localProfileId: peerId, peerProfileId: profileId } }), true);
+  const episodeId = acceptedFriendsEpisode(pair, profileId, peerId);
+  const scope = { profileId, peerId, episodeId };
+  assert.equal(await requester.transaction(tx => captureLifecycleAuthorsFromTransaction(tx,
+    { ...scope, rosterProof: roster.proof, origin: origin(scope, roster, author),
+      expectedRosterHead: roster.head, nowMs: 200, requireCurrent: () => true })), true);
+  const operation = { ...scope, category: 'poll', operationId: id('3'), senderDeviceId: id('4'),
+    recipientDeviceId: author.deviceId, role: 'sender', route: { relayId: id('6'), generationId: id('7') } };
+  const freshnessService = createLifecycleFreshness({ storage: requester, clock: () => 200,
+    monotonic: () => 0, maxAgeMs: 1000 });
+  const started = freshnessService.start({ ...operation, requireCurrent: () => true });
+  const bound = await requester.transaction(tx => freshnessService.bindRoster(tx, started, scope));
+  const challenge = { version: 1, scope, id: bound.id, rosterHead: bound.rosterHead,
+    contextDigest: bound.contextDigest, issuedAtMs: 200, expiresAtMs: 1200,
+    category: operation.category, operationId: operation.operationId,
+    senderDeviceId: operation.senderDeviceId, recipientDeviceId: operation.recipientDeviceId,
+    role: operation.role, route: operation.route };
+  const address = { envelopeId: id('8'), senderProfileId: profileId, senderDeviceId: id('4'),
+    recipientProfileId: peerId, recipientDeviceId: author.deviceId };
+  let answer;
+  responder.tx.encryptMessage = async (_address, bytes) => {
+    answer = Buffer.from(bytes);
+    return Buffer.of(1, 2);
+  };
+  const signed = input => input.preview === true ? { ...author, rosterHead: roster.head } :
+    { ...author, rosterHead: roster.head,
+      signature: sign(null, proofFrame(input), author.privateKey).toString('base64url') };
+  const incoming = challengeReceive.createLifecycleChallengeReceiver({ storage: responder, address,
+    verifyPair: async () => true, requireCurrent: () => true, clock: () => 200, signResponse: signed });
+  const packet = Buffer.from(JSON.stringify({ kind: 'friends-lifecycle-challenge', challenge }));
+  await assert.rejects(responder.transaction(tx => incoming.stage(tx, address,
+    Buffer.from(JSON.stringify({ kind: 'friends-lifecycle-challenge', challenge: { ...challenge,
+      contextDigest: id('f') } })), id('9'))));
+  assert.deepEqual(await responder.transaction(tx => incoming.stage(tx, address, packet, id('9'))),
+    { kind: 'friends-lifecycle-challenge', duplicate: false });
+  const saved = await responder.transaction(tx => challengeReceive.readLifecycleReplyOutbox(tx,
+    { senderProfileId: peerId, senderDeviceId: author.deviceId,
+      recipientProfileId: profileId, recipientDeviceId: address.senderDeviceId }));
+  assert.equal(saved.challengeId, bound.id);
+  const receipt = await responder.transaction(tx => challengeReceive.readChallengeReceipt(tx, address));
+  assert.deepEqual(await responder.transaction(tx => incoming.retry(tx, address, receipt, id('9'))),
+    { kind: 'friends-lifecycle-challenge', duplicate: true });
+  await assert.rejects(responder.transaction(tx => incoming.retry(tx, address, receipt, id('a'))));
+  const reverse = saved.address;
+  const response = challengeReceive.createLifecycleResponseReceiver({ freshness: freshnessService,
+    address: reverse, verifyPair: async () => true, requireCurrent: () => true, clock: () => 200 });
+  assert.deepEqual(await requester.transaction(tx => response.stage(tx, reverse, answer, id('b'))),
+    { kind: 'friends-lifecycle-response', duplicate: false });
+  assert.equal(typeof await requester.transaction(tx => freshnessService.authorizeEpisode(tx,
+    { ...operation, nowMs: 200 })), 'function');
+  await assert.rejects(requester.transaction(tx => response.stage(tx, reverse,
+    Buffer.from(JSON.stringify({ kind: 'friends-lifecycle-response', response: {
+      ...JSON.parse(answer.toString('utf8')).response, challengeId: id('c') } })), id('c'))));
+});
+
 test('authenticated closure is retained before predecessor reconciliation and blocks later positive proof', async () => {
   const root = identity();
   const author = identity();
@@ -156,7 +230,16 @@ test('authenticated closure is retained before predecessor reconciliation and bl
     deviceId: author.deviceId, deviceKey: author.deviceKey, rosterHead: roster.head,
     action: 'block', pairRevision: 7, sequence: 4, predecessor: id('c'), changedAtMs: 300 };
   const entry = { ...closure, signature: sign(null, journal.closureFrame(closure), author.privateKey).toString('base64url') };
-  assert.equal(await db.transaction(tx => recordSignedLifecycleClosureFromTransaction(tx, { scope, entry })), true);
+  const address = { envelopeId: id('3'), senderProfileId: peerId, senderDeviceId: author.deviceId,
+    recipientProfileId: profileId, recipientDeviceId: id('4') };
+  const receiver = evidenceReceive.createLifecycleEvidenceReceiver({ address,
+    verifyPair: async () => true, requireCurrent: () => true, clock: () => 400 });
+  const packet = Buffer.from(JSON.stringify({ kind: 'friends-lifecycle-evidence', episodeId: scope.episodeId,
+    evidence: { kind: 'closure', entry } }));
+  assert.deepEqual(await db.transaction(tx => receiver.stage(tx, address, packet, id('5'))),
+    { kind: 'friends-lifecycle-evidence', duplicate: false });
+  const receipt = await db.transaction(tx => evidenceReceive.readLifecycleEvidenceReceipt(tx, address));
+  await assert.rejects(db.transaction(tx => receiver.retry(tx, address, receipt, id('6'))));
   assert.equal(await db.transaction(tx => recordSignedLifecycleClosureFromTransaction(tx, { scope, entry })), true);
   const service = createLifecycleFreshness({ storage: db, clock: () => 400, monotonic: () => 1 });
   const selected = { ...scope, category: 'shared-unpin', operationId: id('d'), senderDeviceId: id('e'),
@@ -290,9 +373,27 @@ test('author ledger spans more than sixteen roster revisions and removal without
       requireCurrent: () => true })), true);
   for (let revision = 2; revision <= 18; revision++) {
     const next = nextRoster(roster, writer, revision === 18 ? [writer] : [writer, offline]);
-    assert.equal(await db.transaction(tx => advanceLifecycleAuthorsFromTransaction(tx,
-      { ...scope, previousProof: roster.proof, nextProof: next.proof,
-        nowMs: 300, requireCurrent: () => true })), true);
+    if (revision === 2) {
+      const address = { envelopeId: id('e'), senderProfileId: scope.peerId,
+        senderDeviceId: writer.deviceId, recipientProfileId: scope.profileId,
+        recipientDeviceId: id('f') };
+      const receiver = evidenceReceive.createLifecycleEvidenceReceiver({ address,
+        verifyPair: async () => true, requireCurrent: () => true, clock: () => 150_000 });
+      const packet = Buffer.from(JSON.stringify({ kind: 'friends-lifecycle-evidence', episodeId: scope.episodeId,
+        evidence: { kind: 'transition', previousProof: roster.proof,
+          nextProof: next.proof, retirements: [] } }));
+      assert.deepEqual(await db.transaction(tx => receiver.stage(tx, address, packet, id('1'))),
+        { kind: 'friends-lifecycle-evidence', duplicate: false },
+      'a signed historical step imports after its publication expires');
+      const receipt = await db.transaction(tx => evidenceReceive.readLifecycleEvidenceReceipt(tx, address));
+      assert.deepEqual(await db.transaction(tx => receiver.retry(tx, address, receipt, id('1'))),
+        { kind: 'friends-lifecycle-evidence', duplicate: true });
+      await assert.rejects(db.transaction(tx => receiver.retry(tx, address, receipt, id('2'))));
+    } else {
+      assert.equal(await db.transaction(tx => advanceLifecycleAuthorsFromTransaction(tx,
+        { ...scope, previousProof: roster.proof, nextProof: next.proof,
+          nowMs: 300, requireCurrent: () => true })), true);
+    }
     roster = next;
   }
   const ledger = await db.transaction(tx => readLifecycleAuthorsFromTransaction(tx, scope));
@@ -300,4 +401,26 @@ test('author ledger spans more than sixteen roster revisions and removal without
   assert.equal(ledger.authors.length, 2);
   assert.equal(ledger.authors.find(author => author.deviceId === offline.deviceId).retired, false,
     'a missing terminal retirement keeps the removed offline author mandatory');
+});
+
+test('durable roster archive stays pending until the exact current checkpoint is confirmed', async () => {
+  const root = identity();
+  const author = identity();
+  const db = storage();
+  const scope = { profileId: id('a'), peerId: friendsProfileIdForRoot(root.deviceKey), episodeId: id('b') };
+  const before = signedRoster(root, [author]);
+  const after = nextRoster(before, author, [author]);
+  assert.equal(await db.transaction(tx => captureLifecycleAuthorsFromTransaction(tx,
+    { ...scope, rosterProof: before.proof, origin: origin(scope, before, author),
+      expectedRosterHead: before.head, nowMs: 200, requireCurrent: () => true })), true);
+  const archive = () => db.transaction(tx => freshness.archiveLifecycleRosterChainFromTransaction(tx,
+    { scope, proofs: [before.proof, after.proof], nowMs: 300, requireCurrent: () => true }));
+  assert.equal(await archive(), 'archived');
+  assert.equal((await db.transaction(tx => readLifecycleAuthorsFromTransaction(tx, scope))).checkpointConfirmed, false);
+  assert.equal(await archive(), 'unchanged', 'restart replay of the exact archived step is idempotent');
+  assert.equal(await db.transaction(tx => freshness.confirmLifecycleRosterArchiveFromTransaction(tx,
+    { scope, currentRosterHead: before.head, requireCurrent: () => true })), false);
+  assert.equal(await db.transaction(tx => freshness.confirmLifecycleRosterArchiveFromTransaction(tx,
+    { scope, currentRosterHead: after.head, requireCurrent: () => true })), true);
+  assert.equal((await db.transaction(tx => readLifecycleAuthorsFromTransaction(tx, scope))).checkpointConfirmed, true);
 });

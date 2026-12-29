@@ -239,7 +239,7 @@ async function acceptDMReceipt({ address, ciphertext, storage, temporary }) {
 // pair-bound decrypt authenticates that direction once, in the same transaction
 // that records the text or the receipt for the reverse outgoing address.
 async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, recovery, readReceipt, readReceiptContext, profile,
-  textMutation, sharedPin, routeProposal, lifecycleOrigin, standby, temporary,
+  textMutation, sharedPin, routeProposal, lifecycleOrigin, lifecycleChallenge, lifecycleResponse, lifecycleEvidence, standby, temporary,
   reportNewText = false, reportNewInteractive = false,
   signal, requireExistingAttachment = false,
   requireCurrent = () => signal?.throwIfAborted() }) {
@@ -286,11 +286,35 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       sharedPinRecord = await require('./dm-shared-pin-receive.cjs').readDMSharedPinReceipt(tx, target);
       const proposalReceipt = await require('./friends-relay-route-proposals.cjs').readRelayRouteProposalReceipt(tx, target);
       const originReceipt = await require('./friends-lifecycle-origin-receive.cjs').readLifecycleOriginEnvelopeReceipt(tx, target);
+      const { readChallengeReceipt, readLifecycleResponseReceipt } = require('./friends-lifecycle-challenge-receive.cjs');
+      const challengeReceipt = await readChallengeReceipt(tx, target);
+      const responseReceipt = await readLifecycleResponseReceipt(tx, target);
+      const evidenceReceipt = await require('./friends-lifecycle-evidence-receive.cjs').readLifecycleEvidenceReceipt(tx, target);
       if (temporaryDigest !== null && (file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord ||
-          textMutationRecord || sharedPinRecord || proposalReceipt || originReceipt)) throw new Error('Temporary text conflicts with another DM envelope');
+          textMutationRecord || sharedPinRecord || proposalReceipt || originReceipt || challengeReceipt || responseReceipt || evidenceReceipt))
+        throw new Error('Temporary text conflicts with another DM envelope');
+      if (evidenceReceipt !== null) {
+        if (previous || pending || file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord ||
+            textMutationRecord || sharedPinRecord || proposalReceipt || originReceipt || challengeReceipt || responseReceipt ||
+            requireExistingAttachment || !lifecycleEvidence?.isEstablishedPacket(packet))
+          throw new Error('Conflicting or unavailable lifecycle evidence');
+        const result = await lifecycleEvidence.retry(tx, target, evidenceReceipt, packetDigest);
+        requireCurrent();
+        return result;
+      }
+      if (challengeReceipt !== null || responseReceipt !== null) {
+        const selected = challengeReceipt ? lifecycleChallenge : lifecycleResponse;
+        if (previous || pending || file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord ||
+            textMutationRecord || sharedPinRecord || proposalReceipt || originReceipt ||
+            (challengeReceipt && responseReceipt) || evidenceReceipt || requireExistingAttachment ||
+            !selected?.isEstablishedPacket(packet)) throw new Error('Conflicting or unavailable lifecycle control envelope');
+        const result = await selected.retry(tx, target, challengeReceipt ?? responseReceipt, packetDigest);
+        requireCurrent();
+        return result;
+      }
       if (originReceipt !== null) {
         if (previous || pending || file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord ||
-            textMutationRecord || sharedPinRecord || proposalReceipt || requireExistingAttachment ||
+            textMutationRecord || sharedPinRecord || proposalReceipt || challengeReceipt || responseReceipt || evidenceReceipt || requireExistingAttachment ||
             !lifecycleOrigin?.isEstablishedPacket(packet)) throw new Error('Conflicting or unavailable lifecycle origin');
         const result = await lifecycleOrigin.retry(tx, target, originReceipt, packetDigest);
         requireCurrent();
@@ -298,7 +322,7 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       }
       if (proposalReceipt !== null) {
         if (previous || pending || file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord || textMutationRecord ||
-            sharedPinRecord || originReceipt || requireExistingAttachment || !routeProposal?.isEstablishedPacket(packet)) {
+            sharedPinRecord || originReceipt || challengeReceipt || responseReceipt || evidenceReceipt || requireExistingAttachment || !routeProposal?.isEstablishedPacket(packet)) {
           throw new Error('Conflicting or unavailable incoming Friends Relay proposal');
         }
         const result = await routeProposal.retry(tx, target, proposalReceipt, packetDigest);
@@ -443,6 +467,21 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       }
       if (kind === 'friends-lifecycle-origin' && pending === null && lifecycleOrigin?.isEstablishedPacket(packet)) {
         const result = await lifecycleOrigin.stage(tx, target, plaintext, packetDigest);
+        requireCurrent();
+        return result;
+      }
+      if (kind === 'friends-lifecycle-challenge' && pending === null && lifecycleChallenge?.isEstablishedPacket(packet)) {
+        const result = await lifecycleChallenge.stage(tx, target, plaintext, packetDigest);
+        requireCurrent();
+        return result;
+      }
+      if (kind === 'friends-lifecycle-response' && pending === null && lifecycleResponse?.isEstablishedPacket(packet)) {
+        const result = await lifecycleResponse.stage(tx, target, plaintext, packetDigest);
+        requireCurrent();
+        return result;
+      }
+      if (kind === 'friends-lifecycle-evidence' && pending === null && lifecycleEvidence?.isEstablishedPacket(packet)) {
+        const result = await lifecycleEvidence.stage(tx, target, plaintext, packetDigest);
         requireCurrent();
         return result;
       }

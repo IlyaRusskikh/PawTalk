@@ -1010,6 +1010,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       lifecycle.worker = createRelayInboxWorker({ local: { profileId, deviceId }, mayRead,
         ...(onFileInboxAttempt && { onSelectedAttempt: onFileInboxAttempt }),
         onTextCommitted(kind, notification) {
+          if (kind === 'friends-lifecycle-challenge' || kind === 'friends-lifecycle-response') {
+            if (mayRead()) lease.acceptedConsent?.wake();
+            return;
+          }
           if (kind === 'friends-relay-route-proposal') {
             const port = messaging?.relayCandidates;
             if (notification && typeof port?.proposalReceived === 'function' && mayRead()) {
@@ -1163,6 +1167,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             ...(profile && { profile }),
             ...(peer.routeProposal && { routeProposal: peer.routeProposal }),
             ...(peer.lifecycleOrigin && { lifecycleOrigin: peer.lifecycleOrigin }),
+            ...(peer.lifecycleChallenge && { lifecycleChallenge: peer.lifecycleChallenge }),
+            ...(peer.lifecycleResponse && { lifecycleResponse: peer.lifecycleResponse }),
+            ...(peer.lifecycleEvidence && { lifecycleEvidence: peer.lifecycleEvidence }),
             ...(peer.textMutation && { textMutation: peer.textMutation }),
             ...(peer.sharedPin?.friendSinceMs === pair.friendSinceMs && { sharedPin: peer.sharedPin }),
             ...(fileRecovery && { fileRecovery }),

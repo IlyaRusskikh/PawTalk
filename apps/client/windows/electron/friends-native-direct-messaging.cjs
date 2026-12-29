@@ -5,6 +5,10 @@ const { maxFriendsDirectRoutes, captureFriendsReauthPredecessorFromTransaction, 
   retireFriendsDirectRouteFromTransaction, siblingConsentBinding, trackFriendsConsentFromTransaction } = require('./friends-consent-revocations.cjs');
 const { createNativeFriendsDirectInbox } = require('./friends-native-direct-inbox.cjs');
 const { createLifecycleOriginSender } = require('./friends-lifecycle-origin-send.cjs');
+const { createLifecycleReplySender } = require('./friends-lifecycle-reply-send.cjs');
+const { createLifecycleChallengeSender } = require('./friends-lifecycle-challenge-send.cjs');
+const { createLifecycleEvidenceSender } = require('./friends-lifecycle-evidence-send.cjs');
+const { readLifecycleAuthorsFromTransaction, confirmLifecycleRosterArchiveFromTransaction } = require('./friends-lifecycle-freshness.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { createNativeFriendsDirectOutbox } = require('./friends-native-direct-outbox.cjs');
 const { createNativeFriendsDirectFiles } = require('./friends-native-direct-files.cjs');
@@ -59,7 +63,7 @@ class SiblingIntentAuthorityLost extends Error {}
 // A protected observation can stage text without a Relay connection. An
 // online operation independently reauthorizes the exact offer and device pair.
 function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, profileExchange, textMutations, sharedPins, ownSharedUnpins,
-  routeDisclosure, probeRelayCandidate, standbyText,
+  routeDisclosure, probeRelayCandidate, standbyText, lifecycleControl,
   requireCompleteTextRoster = false, enablePendingText = false, enableSiblingBootstrap = false,
   enableReauthPredecessorCapture = false,
   enableSiblingReceiptRecovery = false, enableReadReceipts = false, clock = Date.now,
@@ -108,6 +112,92 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   }
   const routeProposals = routeDisclosure && createNativeFriendsRouteProposal({ api, devices, acquireRoute, clock, policy: routeDisclosure });
   const lifecycleOrigins = createLifecycleOriginSender({ api, clock });
+  const lifecycleReplies = createLifecycleReplySender({ clock });
+  const lifecycleChallenges = lifecycleControl && createLifecycleChallengeSender({ api, clock });
+  const lifecycleEvidence = createLifecycleEvidenceSender({ api, clock });
+
+  async function publishLifecycleEvidence({ storage, profileId, peerId, episodeId, evidence, signal, requireCurrent }) {
+    if (!storage?.transaction || typeof requireCurrent !== 'function' ||
+        ![profileId, peerId, episodeId].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)))
+      return { status: 'pending' };
+    const live = () => !signal?.aborted && requireCurrent() === true;
+    if (!live()) return { status: 'pending' };
+    const routes = await listFriendsDirectRoutes({ storage, localProfileId: profileId, nowMs: clock() });
+    const targets = routes.filter(item => item.active && item.direct?.context?.peerProfileId === peerId);
+    if (!targets.length) return { status: 'pending' };
+    let submitted = 0;
+    for (const record of targets) {
+      if (!live()) break;
+      const { peerDeviceId, route } = record.direct.context;
+      let lease;
+      try {
+        lease = await acquireRoute({ profileId, peerId, peerDeviceId, route,
+          storage, signal, requireCurrent: live });
+        if (lease?.routeBinding?.digest !== record.digest || !live()) continue;
+        const result = await lifecycleEvidence.send({ storage, lease, episodeId, evidence,
+          signal, requireCurrent: live });
+        if (result.status === 'submitted') submitted++;
+      } catch {
+        // A missing author route leaves the evidence pending for an explicit retry.
+      } finally { lease?.release?.(); }
+    }
+    return { status: submitted === targets.length ? 'submitted' : 'pending' };
+  }
+
+  async function requestLifecycleFreshness({ storage, profileId, peerId, signal, requireCurrent, ...operation }) {
+    if (!lifecycleChallenges || typeof requireCurrent !== 'function' || !storage?.transaction ||
+        ![profileId, peerId].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))) return { status: 'pending' };
+    const live = () => !signal?.aborted && requireCurrent() === true;
+    if (!live()) return { status: 'pending' };
+    const freshness = lifecycleControl.forStorage(storage);
+    const scope = { profileId, peerId, ...operation };
+    const routes = await listFriendsDirectRoutes({ storage, localProfileId: profileId, nowMs: clock() });
+    for (const record of routes.filter(item => item.active && item.direct?.context?.peerProfileId === peerId)) {
+      if (!live()) break;
+      const { peerDeviceId, route } = record.direct.context;
+      let lease;
+      try {
+        lease = await acquireRoute({ profileId, peerId, peerDeviceId, route,
+          storage, signal, requireCurrent: live });
+        if (lease?.routeBinding?.digest !== record.digest || !lease.peerDevice?.rosterHead || !live()) continue;
+        await lease.withCurrent(() => storage.transaction(async tx => {
+          if (!live() || await lease.verifyPair(tx) !== true) return false;
+          return confirmLifecycleRosterArchiveFromTransaction(tx,
+            { scope, currentRosterHead: lease.peerDevice.rosterHead,
+              requireCurrent: () => live() && lease.requireCurrent() === true });
+        }));
+      } catch {
+        // A missing current roster head keeps the episode pending.
+      } finally { lease?.release?.(); }
+    }
+    const challenge = freshness?.start({ ...scope, requireCurrent: live });
+    if (!challenge) return { status: 'pending' };
+    const selected = await storage.transaction(async tx => {
+      const bound = await freshness.bindRoster(tx, challenge, { profileId, peerId, episodeId: scope.episodeId });
+      const ledger = bound && await readLifecycleAuthorsFromTransaction(tx, scope);
+      return bound && ledger ? { challenge: bound,
+        authors: ledger.authors.filter(author => !author.retired).map(author => author.deviceId) } : null;
+    });
+    if (!selected || !live()) return { status: 'pending' };
+    for (const authorId of selected.authors) {
+      if (!live()) break;
+      const record = routes.find(item => item.active && item.direct?.context?.peerProfileId === peerId &&
+        item.direct.context.peerDeviceId === authorId);
+      if (!record) continue;
+      let lease;
+      try {
+        lease = await acquireRoute({ profileId, peerId, peerDeviceId: authorId,
+          route: record.direct.context.route, storage, signal, requireCurrent: live });
+        if (lease?.routeBinding?.digest === record.digest && live()) {
+          await lifecycleChallenges.send({ storage, lease, freshness, challenge: selected.challenge,
+            scope, signal, requireCurrent: live });
+        }
+      } catch {
+        // Missing author delivery leaves the episode pending.
+      } finally { lease?.release?.(); }
+    }
+    return { status: 'pending' };
+  }
   const candidates = probeRelayCandidate && createFriendsRelayCandidates({ acquireCarrier: acquireRoute,
     probe: probeRelayCandidate, readSubmitted: routeProposals?.readSubmitted,
     supportsRendezvous: permission => routeDisclosure?.candidateConsent?.supportsPeer(permission) === true, clock });
@@ -743,6 +833,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       ? await pumpProposalCapabilities({ storage, records: await listFriendsDirectRoutes({ storage, localProfileId: profileId, nowMs: clock() }),
         state, signal, live }) : undefined;
     const originCheck = live() ? await pumpLifecycleOrigins({ storage, records: receiptRoutes, state, signal, live }) : undefined;
+    const replyCheck = lifecycleControl && live()
+      ? await pumpLifecycleReplies({ storage, records: receiptRoutes, signal, live }) : undefined;
     const profilePage = profileOutbox && live()
       ? await profileOutbox.processPage({ storage, profileId, signal, requireCurrent: live, after: state.profileAfter ?? null })
         .catch(() => ({ retry: true, nextAfter: null }))
@@ -757,7 +849,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         .catch(() => ({ retry: true, nextAfter: null }))
       : null;
     if (presencePage && !urgentPresence) state.contactPresenceAfter = presencePage.nextAfter;
-    const checkpoints = [refresh.nextRosterCheckAtMs, readCheck, galleryCheck, previewCheck, proposalCheck, originCheck, presenceCheck?.nextCheck]
+    const checkpoints = [refresh.nextRosterCheckAtMs, readCheck, galleryCheck, previewCheck, proposalCheck, originCheck, replyCheck, presenceCheck?.nextCheck]
       .filter(Number.isSafeInteger);
     return { activeSnapshots, nextRosterCheckAtMs: checkpoints.length ? Math.min(...checkpoints) : undefined,
       ...(receipts?.recovered && { receiptsRecovered: receipts.recovered }),
@@ -839,6 +931,25 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       } finally { lease?.release?.(); }
     }
     return active.length ? Math.max(at + 1000, Math.min(...active.map(record => due.get(record.digest) ?? at))) : undefined;
+  }
+
+  async function pumpLifecycleReplies({ storage, records, signal, live }) {
+    const active = records.filter(record => record.active && record.direct?.context);
+    for (const record of active.slice(0, 4)) {
+      if (!live()) break;
+      const { localProfileId: profileId, peerProfileId: peerId, peerDeviceId, route } = record.direct.context;
+      let lease;
+      try {
+        lease = await acquireRoute({ profileId, peerId, peerDeviceId, route,
+          storage, signal, requireCurrent: live });
+        if (lease?.routeBinding?.digest === record.digest && live()) {
+          await lifecycleReplies.send({ storage, lease, signal, requireCurrent: live });
+        }
+      } catch {
+        // The reply remains protected and exact for the next current route.
+      } finally { lease?.release?.(); }
+    }
+    return active.length ? clock() + 5_000 : undefined;
   }
 
   async function pumpProposalCapabilities({ storage, records, state, signal, live }) {
@@ -1124,7 +1235,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       input.storage.transaction(tx => scope.verifyTargets(tx))) === true;
   }
   const primaryInbox = createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, clock,
-    attachments: files?.incoming, interactive, profileExchange, textMutations, sharedPins, routeDisclosure });
+    attachments: files?.incoming, interactive, profileExchange, textMutations, sharedPins, routeDisclosure, lifecycleControl });
   const deliveryWorkers = bindFriendsStandbyDelivery({ outbox: primaryOutbox, inbox: primaryInbox, standby });
 
   return Object.freeze({ ...(alternateDevices && { alternateDevices: Object.freeze({
@@ -1148,6 +1259,9 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       ...(contactPresenceOutbox && { readPresence: readPeerPresence, stagePresence: contactPresenceOutbox.stage,
         readPresenceProgress: contactPresenceOutbox.readProgress, noteContactActivity }) }) }),
     ...(routeProposals && { routeProposals }),
+    ...(lifecycleChallenges && { lifecycleFreshness: Object.freeze({ request: requestLifecycleFreshness,
+      forStorage: lifecycleControl.forStorage }) }),
+    lifecycleEvidence: Object.freeze({ publish: publishLifecycleEvidence }),
     ...(standby && { standbyText: standby }),
     ...(candidates && { relayCandidates: Object.freeze({ list: listRelayCandidates,
       check: async input => {

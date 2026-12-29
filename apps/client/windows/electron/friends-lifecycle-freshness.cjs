@@ -18,7 +18,9 @@ const watermarkSpace = 'friends-lifecycle-watermarks-v1';
 const responseSpace = 'friends-lifecycle-responses-v1';
 const originSpace = 'friends-lifecycle-origin-v1';
 const controlReceiptSpace = 'friends-lifecycle-control-v1';
+const transitionSpace = 'friends-lifecycle-transitions-v1';
 const maxAuthors = 32;
+const maxArchivedTransitions = 64;
 const maxProofMs = 60_000;
 const maxChallenges = 32;
 let mutationEpoch = 0;
@@ -42,9 +44,10 @@ function readScope(input) {
 }
 
 function readLedger(value, scope) {
-  if (!exact(value, ['version', 'profileId', 'peerId', 'episodeId', 'originDigest', 'rosterHead', 'rosterRevision', 'authors']) ||
+  if (!exact(value, ['version', 'profileId', 'peerId', 'episodeId', 'originDigest', 'rosterHead',
+    'rosterRevision', 'authors', 'checkpointConfirmed']) ||
       value.version !== 1 || !hex(value.rosterHead) || !positive(value.rosterRevision) ||
-      !hex(value.originDigest) ||
+      !hex(value.originDigest) || typeof value.checkpointConfirmed !== 'boolean' ||
       !Array.isArray(value.authors) || value.authors.length < 1 || value.authors.length > maxAuthors ||
       value.profileId !== scope.profileId || value.peerId !== scope.peerId || value.episodeId !== scope.episodeId) throw invalid();
   for (const [index, author] of value.authors.entries()) {
@@ -105,6 +108,86 @@ async function readLifecycleAuthorsFromTransaction(tx, scope) {
   return load(tx, ledgerSpace, scopeKey(selected), value => readLedger(value, selected));
 }
 
+// Invoke only under a trusted current peer-roster lease (or after a confirmed
+// checkpoint read). A signed proof by itself is not a current checkpoint.
+async function confirmLifecycleRosterArchiveFromTransaction(tx, { scope: input,
+  currentRosterHead, requireCurrent }) {
+  const scope = readScope(input);
+  if (!hex(currentRosterHead) || typeof requireCurrent !== 'function' || requireCurrent() !== true) return false;
+  const ledger = await readLifecycleAuthorsFromTransaction(tx, scope);
+  if (!ledger || ledger.rosterHead !== currentRosterHead || requireCurrent() !== true) return false;
+  if (!ledger.checkpointConfirmed) await save(tx, ledgerSpace, scopeKey(scope),
+    readLedger({ ...ledger, checkpointConfirmed: true }, scope));
+  return requireCurrent() === true;
+}
+
+async function readArchivedLifecycleTransitionsFromTransaction(tx, input) {
+  const scope = readScope(input);
+  const raw = await tx.getState(transitionSpace, scopeKey(scope));
+  if (raw === null) return [];
+  try {
+    if (!Buffer.isBuffer(raw) || raw.length < 2 || raw.length > 1024 * 1024) throw invalid();
+    const value = JSON.parse(raw.toString('utf8'));
+    if (!exact(value, ['version', 'transitions']) || value.version !== 1 ||
+        !Array.isArray(value.transitions) || value.transitions.length > maxArchivedTransitions ||
+        !raw.equals(Buffer.from(JSON.stringify(value)))) throw invalid();
+    return value.transitions;
+  } catch { throw invalid(); }
+  finally { raw.fill(0); }
+}
+
+// Store every verified step in SQLCipher before the bounded roster checkpoint
+// may discard its proof. The caller must commit this transaction before it
+// persists the corresponding CredentialStore checkpoint.
+async function archiveLifecycleRosterChainFromTransaction(tx, { scope: input,
+  proofs, retirementsByHead = {}, nowMs, requireCurrent }) {
+  const scope = readScope(input);
+  if (!Array.isArray(proofs) || proofs.length < 2 || proofs.length > 17 ||
+      !positive(nowMs) || typeof requireCurrent !== 'function' || requireCurrent() !== true ||
+      !retirementsByHead || typeof retirementsByHead !== 'object' || Array.isArray(retirementsByHead)) return null;
+  const initial = await readLifecycleAuthorsFromTransaction(tx, scope);
+  if (!initial) return 'legacy';
+  const archived = await readArchivedLifecycleTransitionsFromTransaction(tx, scope);
+  const steps = [];
+  let head = initial.rosterHead;
+  for (let index = 1; index < proofs.length; index++) {
+    const previousProof = rosterPublicationWire(proofs[index - 1]);
+    const nextProof = rosterPublicationWire(proofs[index]);
+    if (!previousProof || !nextProof || previousProof.root !== nextProof.root ||
+        nextProof.record.revision !== previousProof.record.revision + 1 ||
+        !requireCurrent()) throw invalid();
+    const previousWriter = readSignedRosterDevice({ pinnedRoot: previousProof.root, proof: previousProof,
+      deviceId: previousProof.approval.writerDevice, nowMs }, true);
+    const nextWriter = readSignedRosterDevice({ pinnedRoot: nextProof.root, proof: nextProof,
+      deviceId: nextProof.approval.writerDevice, nowMs }, true);
+    if (!previousWriter || !nextWriter || nextProof.record.predecessor !== previousWriter.rosterHead) throw invalid();
+    if (head !== previousWriter.rosterHead) {
+      // Replaying an already archived prefix is safe only when its exact bytes
+      // match the durable copy. Missing intermediate steps remain pending.
+      const old = archived.find(item => item.nextRosterHead === nextWriter.rosterHead);
+      if (!old || old.digest !== hash([previousProof, nextProof, retirementsByHead[nextWriter.rosterHead] ?? []])) throw invalid();
+      continue;
+    }
+    const retirements = retirementsByHead[nextWriter.rosterHead] ?? [];
+    if (!Array.isArray(retirements)) throw invalid();
+    if (!await advanceLifecycleAuthorsFromTransaction(tx, { ...scope, previousProof, nextProof,
+      retirements, nowMs, requireCurrent, historical: true })) throw invalid();
+    const record = { previousProof, nextProof, retirements, nextRosterHead: nextWriter.rosterHead,
+      digest: hash([previousProof, nextProof, retirements]) };
+    steps.push(record);
+    head = nextWriter.rosterHead;
+  }
+  if (!steps.length) return 'unchanged';
+  const transitions = [...archived, ...steps];
+  if (transitions.length > maxArchivedTransitions) throw invalid();
+  const bytes = Buffer.from(JSON.stringify({ version: 1, transitions }));
+  try {
+    if (bytes.length > 1024 * 1024 || requireCurrent() !== true) throw invalid();
+    await tx.putState(transitionSpace, scopeKey(scope), bytes);
+  } finally { bytes.fill(0); }
+  return 'archived';
+}
+
 // Protective evidence can arrive before an open-state challenge or its chain
 // predecessors. Its valid signature and known episode author are enough to
 // deny this episode; missing predecessors still block positive reconciliation.
@@ -148,7 +231,7 @@ async function captureLifecycleAuthorsFromTransaction(tx, { rosterProof, origin,
   const authors = proof.record.devices.map(device => ({ deviceId: device.deviceId, deviceKey: device.deviceKey,
     firstRosterHead: expectedRosterHead, retired: false }));
   const ledger = readLedger({ version: 1, ...scope, originDigest, rosterHead: expectedRosterHead,
-    rosterRevision: proof.record.revision, authors }, scope);
+    rosterRevision: proof.record.revision, authors, checkpointConfirmed: !historical }, scope);
   if (requireCurrent() !== true) return false;
   await save(tx, ledgerSpace, scopeKey(scope), ledger, true);
   invalidateLifecycleFreshness();
@@ -251,7 +334,7 @@ function writerAuthorityId(proof) {
 // reader's bounded proof cache. Removal alone does not retire an author that
 // could have made an offline block; its own signed terminal proof is required.
 async function advanceLifecycleAuthorsFromTransaction(tx, { previousProof, nextProof, retirements = [],
-  nowMs, requireCurrent, ...input }) {
+  nowMs, requireCurrent, historical = false, ...input }) {
   const scope = readScope(input);
   if (!positive(nowMs) || typeof requireCurrent !== 'function' || requireCurrent() !== true ||
       !Array.isArray(retirements) || retirements.length > 10 ||
@@ -259,12 +342,12 @@ async function advanceLifecycleAuthorsFromTransaction(tx, { previousProof, nextP
       previousProof.root !== nextProof?.root) return false;
   const before = rosterPublicationWire(previousProof);
   const after = rosterPublicationWire(nextProof);
-  if (!before || !after || after.record.expiresAtMs <= nowMs ||
+  if (!before || !after || !historical && after.record.expiresAtMs <= nowMs ||
       after.record.revision !== before.record.revision + 1) return false;
   const oldWriter = readSignedRosterDevice({ pinnedRoot: before.root, proof: before,
     deviceId: before.approval.writerDevice, nowMs }, true);
   const newWriter = readSignedRosterDevice({ pinnedRoot: after.root, proof: after,
-    deviceId: after.approval.writerDevice, nowMs });
+    deviceId: after.approval.writerDevice, nowMs }, historical);
   if (!oldWriter || !newWriter || after.record.predecessor !== oldWriter.rosterHead) return false;
   const beforeAuthority = writerAuthorityId(before);
   const afterAuthority = writerAuthorityId(after);
@@ -298,7 +381,7 @@ async function advanceLifecycleAuthorsFromTransaction(tx, { previousProof, nextP
   const authors = [...byId.values()].sort((left, right) => left.deviceId < right.deviceId ? -1 : 1);
   if (requireCurrent() !== true) return false;
   await save(tx, ledgerSpace, scopeKey(scope), readLedger({ ...ledger, rosterHead: newWriter.rosterHead,
-    rosterRevision: after.record.revision, authors }, scope));
+    rosterRevision: after.record.revision, authors, checkpointConfirmed: false }, scope));
   invalidateLifecycleFreshness();
   return true;
 }
@@ -307,6 +390,17 @@ function proofFrame(response) {
   return signatureFrame('pawtalk-friends-lifecycle-freshness-v1', response.profileId, response.peerId,
     response.episodeId, response.deviceId, response.rosterHead, response.challengeId, response.contextDigest,
     String(response.sequence), response.state, response.stateDigest);
+}
+
+function lifecycleContextDigest({ profileId, peerId, episodeId, category, operationId,
+  senderDeviceId, recipientDeviceId, role, route }) {
+  const scope = readScope({ profileId, peerId, episodeId });
+  if (!['shared-unpin', 'text-history', 'thumbnail', 'poll', 'checklist'].includes(category) ||
+      ![operationId, senderDeviceId, recipientDeviceId, route?.relayId, route?.generationId].every(hex) ||
+      !exact(route, ['relayId', 'generationId']) ||
+      !['sender', 'recipient'].includes(role)) throw invalid();
+  return hash([scope, category, operationId, senderDeviceId, recipientDeviceId, role,
+    route.relayId, route.generationId]);
 }
 
 function readResponse(value) {
@@ -418,9 +512,11 @@ function createLifecycleFreshness({ storage, clock = Date.now, monotonic = () =>
     const tick = monotonic();
     if (!positive(wall) || !Number.isFinite(tick) || tick < 0) return null;
     for (const [digest, old] of challenges) if (!old.current()) challenges.delete(digest);
+    const contextDigest = lifecycleContextDigest({ ...scope, category, operationId, senderDeviceId,
+      recipientDeviceId, role, route });
+    const existing = challenges.get(contextDigest);
+    if (existing?.current()) return existing;
     if (challenges.size >= maxChallenges) return null;
-    const contextDigest = hash([scope, category, operationId, senderDeviceId, recipientDeviceId, role,
-      route.relayId, route.generationId]);
     const id = randomBytes(32).toString('hex');
     const epoch = mutationEpoch;
     const challenge = Object.freeze({ id, scopeKey: scopeKey(scope), contextDigest, startedAtMs: wall,
@@ -437,9 +533,11 @@ function createLifecycleFreshness({ storage, clock = Date.now, monotonic = () =>
   }
   async function bindRoster(tx, challenge, scope) {
     const ledger = await readLifecycleAuthorsFromTransaction(tx, scope);
-    if (!ledger || !challenge?.current() || challenges.get(challenge.contextDigest) !== challenge ||
-        challenge.scopeKey !== scopeKey(scope)) return null;
-    const bound = Object.freeze({ ...challenge, rosterHead: ledger.rosterHead });
+    const active = challenges.get(challenge?.contextDigest);
+    if (!ledger?.checkpointConfirmed || !active || active.id !== challenge?.id || !active.current() ||
+        active.scopeKey !== scopeKey(scope) || active.rosterHead && active.rosterHead !== ledger.rosterHead) return null;
+    if (active.rosterHead) return active;
+    const bound = Object.freeze({ ...active, rosterHead: ledger.rosterHead });
     challenges.set(challenge.contextDigest, bound);
     return bound;
   }
@@ -447,12 +545,12 @@ function createLifecycleFreshness({ storage, clock = Date.now, monotonic = () =>
     const scope = readScope(input);
     if (!positive(input.nowMs) || !['sender', 'recipient'].includes(input.role) ||
         clock() < input.nowMs) return null;
-    const contextDigest = hash([scope, input.category, input.operationId, input.senderDeviceId,
-      input.recipientDeviceId, input.role, input.route?.relayId, input.route?.generationId]);
+    let contextDigest;
+    try { contextDigest = lifecycleContextDigest(input); } catch { return null; }
     const challenge = challenges.get(contextDigest);
     if (!challenge?.rosterHead || !challenge.current()) return null;
     const ledger = await readLifecycleAuthorsFromTransaction(tx, scope);
-    if (!ledger || ledger.rosterHead !== challenge.rosterHead) return null;
+    if (!ledger?.checkpointConfirmed || ledger.rosterHead !== challenge.rosterHead) return null;
     const pair = await new FriendsPairStore({ storage, localProfileId: scope.profileId })
       .readPairFromTransaction(tx, scope.profileId, scope.peerId);
     if (acceptedFriendsEpisode(pair?.pair, scope.profileId, scope.peerId) !== scope.episodeId) return null;
@@ -483,5 +581,8 @@ module.exports = { createLifecycleFreshness, captureLifecycleAuthorsFromTransact
   stageLocalLifecycleOriginFromTransaction, readLifecycleOriginFromTransaction,
   importLifecycleOriginFromTransaction,
   advanceLifecycleAuthorsFromTransaction, readLifecycleAuthorsFromTransaction,
+  confirmLifecycleRosterArchiveFromTransaction,
+  archiveLifecycleRosterChainFromTransaction, readArchivedLifecycleTransitionsFromTransaction,
   recordSignedLifecycleClosureFromTransaction, recordLifecycleResponseFromTransaction,
-  createLifecycleResponseFromTransaction, invalidateLifecycleFreshness, originFrame, proofFrame, retirementFrame };
+  createLifecycleResponseFromTransaction, lifecycleContextDigest,
+  invalidateLifecycleFreshness, originFrame, proofFrame, retirementFrame };

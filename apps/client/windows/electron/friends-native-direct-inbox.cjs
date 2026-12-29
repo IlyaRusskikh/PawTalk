@@ -12,6 +12,10 @@ const { createDMInteractiveReceiver } = require('./dm-interactive-receive.cjs');
 const { createDMProfileReceiver } = require('./dm-profile-receive.cjs');
 const { createFriendsRelayProposalReceiver } = require('./friends-relay-route-proposals.cjs');
 const { createLifecycleOriginReceiver } = require('./friends-lifecycle-origin-receive.cjs');
+const { createLifecycleChallengeReceiver, createLifecycleResponseReceiver } = require('./friends-lifecycle-challenge-receive.cjs');
+const { createLifecycleEvidenceReceiver } = require('./friends-lifecycle-evidence-receive.cjs');
+const { rosterPublicationWire, readSignedRosterDevice } = require('./dm-roster-reader.cjs');
+const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { siblingBootstrapEnvelopeId } = require('./friends-sibling-bootstrap-id.cjs');
@@ -148,6 +152,7 @@ function bindInteractive(policy, lease, address, storage, current) {
 // Main provides the previously authenticated exact peer pin and current route
 // gates. Mailbox data alone never grants a device access to protected delivery.
 function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, attachments, interactive, profileExchange, textMutations, sharedPins, routeDisclosure,
+  lifecycleControl,
   temporary = false, clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || !Number.isSafeInteger(api.CiphertextMessageType?.Whisper) ||
       typeof devices?.get !== 'function' || typeof acquireRoute !== 'function' ||
@@ -155,6 +160,9 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
       (profileExchange !== undefined && typeof profileExchange?.supportsPeer !== 'function') ||
       (textMutations !== undefined && typeof textMutations?.supportsPeer !== 'function') ||
       (sharedPins !== undefined && typeof sharedPins?.supportsPeer !== 'function') ||
+      (lifecycleControl !== undefined && (typeof lifecycleControl?.forStorage !== 'function' ||
+        typeof lifecycleControl?.signResponse !== 'function' ||
+        typeof lifecycleControl?.readLocalRosterProof !== 'function')) ||
       typeof temporary !== 'boolean' || typeof clock !== 'function') {
     throw new TypeError('Trusted Friends direct inbox configuration is required');
   }
@@ -320,6 +328,48 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         stage(...args) { usedOrigin = true; return originReceiver.stage(...args); },
         retry(...args) { usedOrigin = true; return originReceiver.retry(...args); },
       });
+      const freshness = originScope && lifecycleControl?.forStorage(store);
+      const controlAllowed = () => originAllowed() && Boolean(freshness);
+      const controlAddress = { ...address, envelopeId };
+      let localProofInput;
+      if (controlAllowed()) {
+        try { localProofInput = await lifecycleControl.readLocalRosterProof({
+          profileId, deviceId, nowMs: clock(), requireCurrent: controlAllowed }); }
+        catch { localProofInput = null; }
+      }
+      let localRosterProof;
+      let localAuthor;
+      try {
+        localRosterProof = localProofInput && rosterPublicationWire(localProofInput);
+        localAuthor = localRosterProof && friendsProfileIdForRoot(localRosterProof.root) === profileId &&
+          readSignedRosterDevice({ pinnedRoot: localRosterProof.root, proof: localRosterProof,
+            deviceId, nowMs: clock() });
+      } catch { localRosterProof = null; localAuthor = null; }
+      const canSignControl = () => controlAllowed() && localAuthor?.rosterHead === lease.localRosterHead;
+      const challengeReceiver = canSignControl() && typeof freshness?.recordResponse === 'function'
+        ? createLifecycleChallengeReceiver({ storage, address: controlAddress, verifyPair: lease.verifyPair,
+          requireCurrent: canSignControl, clock,
+          signResponse: (input, options) => lifecycleControl.signResponse(input, {
+            profileId, deviceId, peerId: peerProfileId, peerDeviceId, rosterProof: localRosterProof, ...options }) }) : null;
+      const responseReceiver = controlAllowed() && typeof freshness?.recordResponse === 'function'
+        ? createLifecycleResponseReceiver({ freshness, address: controlAddress,
+          verifyPair: lease.verifyPair, requireCurrent: controlAllowed, clock }) : null;
+      const evidenceReceiver = originScope
+        ? createLifecycleEvidenceReceiver({ address: controlAddress, verifyPair: lease.verifyPair,
+          requireCurrent: originAllowed, clock }) : null;
+      const lifecyclePacket = receiver => receiver && Object.freeze({
+        isEstablishedPacket: packet => Buffer.isBuffer(packet) && packet[0] === types.Whisper,
+        stage(...args) { usedControl = true; return receiver.stage(...args); },
+        retry(...args) { usedControl = true; return receiver.retry(...args); },
+      });
+      let usedControl = false;
+      const lifecycleChallenge = lifecyclePacket(challengeReceiver);
+      const lifecycleResponse = lifecyclePacket(responseReceiver);
+      const lifecycleEvidence = evidenceReceiver && Object.freeze({
+        isEstablishedPacket: packet => Buffer.isBuffer(packet) && packet[0] === types.Whisper,
+        stage(...args) { usedOrigin = true; return evidenceReceiver.stage(...args); },
+        retry(...args) { usedOrigin = true; return evidenceReceiver.retry(...args); },
+      });
       const mutationScope = !temporary && textMutations && nativeInteractiveScope(lease, false);
       let usedMutation = false;
       const mutationAllowed = () => current() && textMutations.supportsPeer(mutationScope.permission) === true;
@@ -347,7 +397,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
       const peerCurrent = () => current() && (events?.requireCurrent() ?? true) && (!usedProfile || profileAllowed()) &&
         (!usedContactPresence || contactPresenceAllowed()) &&
         (!usedMutation || mutationAllowed()) && (!usedPin || pinAllowed()) && (!usedProposal || proposalAllowed()) &&
-        (!usedOrigin || originAllowed());
+        (!usedOrigin || originAllowed()) && (!usedControl || controlAllowed());
       transferred = true;
       return Object.freeze({ storage, receiptRoute: mailbox, receiptRouteRevision: routeBinding?.sendRevision,
         ...(temporary && { temporary: Object.freeze({ temporaryRoom: room, routeBinding }) }),
@@ -359,6 +409,9 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         ...(profile && { profile }),
         ...(routeProposal && { routeProposal }),
         ...(lifecycleOrigin && { lifecycleOrigin }),
+        ...(lifecycleChallenge && { lifecycleChallenge }),
+        ...(lifecycleResponse && { lifecycleResponse }),
+        ...(lifecycleEvidence && { lifecycleEvidence }),
         ...(textMutation && { textMutation }),
         ...(sharedPin && { sharedPin }),
         requireCurrent: peerCurrent, withCurrent, release,
