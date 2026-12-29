@@ -59,7 +59,7 @@ func (wire *relayResetWorkerPipe) commitDenyPolicyReset(ctx context.Context, aut
 ) error {
 	_, bounded := ctx.Deadline()
 	negotiated, valid := config.denyPolicyPlan()
-	if !bounded || ctx.Err() != nil || !authority.valid() || !valid || negotiated != plan || secret == [32]byte{} || clock == nil ||
+	if !bounded || ctx.Err() != nil || !authority.valid() || !valid || negotiated.normalized() != plan.normalized() || secret == [32]byte{} || clock == nil ||
 		config.Binding != plan.Binding || config.PreviousRelayID != plan.Previous.RelayID ||
 		config.PreviousGeneration != plan.Previous.GenerationID || config.Head != plan.Head || config.Nonce != plan.WorkerNonce ||
 		authority.scope.RelayID != plan.Binding.RelayID || authority.scope.GenerationID != plan.Binding.Generation ||

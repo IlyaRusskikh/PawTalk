@@ -174,6 +174,11 @@ func (plan relayDenyPolicyResetPlan) protocol() int {
 	return plan.Protocol
 }
 
+func (plan relayDenyPolicyResetPlan) normalized() relayDenyPolicyResetPlan {
+	plan.Protocol = plan.protocol()
+	return plan
+}
+
 func (plan relayDenyPolicyResetPlan) valid() bool {
 	return plan.Binding.valid() && plan.Previous.RelayID == plan.Binding.RelayID &&
 		(plan.protocol() == 3 || plan.protocol() == 4) &&

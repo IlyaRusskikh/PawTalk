@@ -118,7 +118,7 @@ func seedRelayDenyPolicyRows(ctx context.Context, tx *sql.Tx, rows []relayDenyPo
 func (projection verifiedRelayDenyPolicyProjection) matchesReset(authority relayAuthorityDatabase,
 	plan relayDenyPolicyResetPlan,
 ) bool {
-	if !authority.valid() || !plan.valid() || projection.plan != plan ||
+	if !authority.valid() || !plan.valid() || projection.plan.normalized() != plan.normalized() ||
 		(plan.protocol() == 4) != (authority.protocol == 4) ||
 		plan.Binding.RelayID != authority.scope.RelayID || plan.Binding.Generation != authority.scope.GenerationID {
 		return false
