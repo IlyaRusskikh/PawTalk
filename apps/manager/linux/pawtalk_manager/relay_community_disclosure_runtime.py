@@ -110,7 +110,7 @@ def _request_fields(request, binding, secret, now_ms):
 
 
 def handle_disclosure_runtime(directory, binding, request, secret, now_ms, verify_projection,
-                              require_live):
+                              require_live, sign_attestation=None):
     """Handle one authenticated request; no reply on any failed verification.
 
     verify_projection(head, action) must return literal True after reading the
@@ -145,8 +145,20 @@ def handle_disclosure_runtime(directory, binding, request, secret, now_ms, verif
     require_live()
     if time.time_ns() // 1_000_000 >= request['expiresAtMs']:
         raise ValueError('Community disclosure Host response expired')
-    return {'schema': 2, 'action': action, 'nonce': request['nonce'],
-            'mac': _mac(secret, action, fields, response=True)}
+    response = {'schema': 2, 'action': action, 'nonce': request['nonce'],
+                'mac': _mac(secret, action, fields, response=True)}
+    if action == 'observe' and sign_attestation is not None:
+        if not callable(sign_attestation):
+            raise ValueError('Community disclosure Host signer unavailable')
+        require_live()
+        response['attestation'] = sign_attestation(scope, request['head'],
+            request['requestDigest'], request['proofNonce'], request['expiresAtMs'])
+        if authority.current(runtime) != _head(request['head']):
+            raise ValueError('Community disclosure authority changed while signing')
+        require_live()
+        if time.time_ns() // 1_000_000 >= request['expiresAtMs']:
+            raise ValueError('Community disclosure Host response expired')
+    return response
 
 
 __all__ = ['handle_disclosure_runtime']

@@ -111,6 +111,25 @@ class CommunityDisclosureRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'action'):
             self.exchange(changed)
 
+    def test_observe_signs_only_current_exact_host_head(self):
+        self.exchange(self.request('beginRuntime', head=self.prior))
+        observe = self.request('observe', head=self.prior,
+                               requestDigest='c' * 64, proofNonce='d' * 64)
+        signed = []
+        def signer(scope, head, request_digest, proof_nonce, expires):
+            signed.append((scope, head, request_digest, proof_nonce, expires))
+            return {'signed': True}
+        response = handle_disclosure_runtime(self.root, self.binding, observe, self.secret,
+            time.time_ns() // 1_000_000, lambda *_: True, lambda: None, signer)
+        self.assertEqual(response['attestation'], {'signed': True})
+        self.assertEqual(signed, [(self.scope, self.prior, 'c' * 64, 'd' * 64,
+                                   observe['expiresAtMs'])])
+        tampered = {**observe, 'head': self.next}
+        with self.assertRaises(ValueError):
+            handle_disclosure_runtime(self.root, self.binding, tampered, self.secret,
+                time.time_ns() // 1_000_000, lambda *_: True, lambda: None, signer)
+        self.assertEqual(len(signed), 1)
+
     def test_existing_runtime_socket_rejects_unqualified_disclosure(self):
         request = self.request('beginRuntime', head=self.prior)
         frame = json.dumps({'operation': 'community-disclosure', 'request': request},

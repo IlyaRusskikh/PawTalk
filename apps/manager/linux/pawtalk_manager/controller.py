@@ -1314,7 +1314,8 @@ class RelayRecoveryAuthority:
             # launcher must supply a pinned-process, same-snapshot verifier;
             # until then this operation fails closed without affecting Community.
             response = handle_disclosure_runtime(self.directory, binding, request, secret,
-                time.time_ns() // 1_000_000, getattr(self, '_community_disclosure_verifier', None), require_live)
+                time.time_ns() // 1_000_000, getattr(self, '_community_disclosure_verifier', None),
+                require_live, getattr(self, '_community_disclosure_signer', None))
         elif operation in _DENY_POLICY_REQUEST_FIELDS:
             response = self.deny_policy_runtime(operation, binding, request, secret, deadline, require_live)
         else:
