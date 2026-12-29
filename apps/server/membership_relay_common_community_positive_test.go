@@ -25,6 +25,20 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	projection := func() string {
+		t.Helper()
+		tx, err := store.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		digest, err := communityDisclosureAuthorityDigest(ctx, tx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return digest
+	}
+	beforeAdmission := projection()
 	invite := access.InviteCreate{ID: strings.Repeat("a", 32), TokenHash: publicKeyID(capability.Public().(ed25519.PublicKey)), PolicyDigest: policy.Digest}
 	actor := access.Principal{ProfileID: owner.ProfileID, DeviceID: owner.DeviceID}
 	inviteFrame, err := protectedInvitationFrame(fixture.runtime.serverID, actor, invite, 1)
@@ -35,6 +49,10 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 	community := access.NewStoreWithClock(store.db, store.now)
 	if _, err := community.CreateInvite(ctx, store.protectedSession(owner.Token), verifyProtectedInvitation, invite); err != nil {
 		t.Fatal(err)
+	}
+	afterInvite := projection()
+	if afterInvite == beforeAdmission {
+		t.Fatal("full Community disclosure projection missed an invite change")
 	}
 	claim := access.InviteRedeem{InviteID: invite.ID, OperationID: strings.Repeat("b", 32), Nickname: "Guest",
 		InvitePublicKey:  b64.EncodeToString(capability.Public().(ed25519.PublicKey)),
@@ -63,6 +81,9 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 	if current.Draft.Revision != policy.Draft.Revision || current.Digest != policy.Digest {
 		t.Fatal("invite admission unexpectedly changed the protected policy head")
 	}
+	if afterAdmission := projection(); afterAdmission == afterInvite {
+		t.Fatal("full Community disclosure projection missed an admission under an unchanged policy head")
+	}
 	friends := [2]testMemberSigner{newTestMemberSigner(74), newTestMemberSigner(75)}
 	communityKeys := [2]ed25519.PrivateKey{fixture.communityKey.device, guestKey.device}
 	profiles := [2]string{owner.ProfileID, guest.ProfileID}
@@ -78,6 +99,26 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
+	beforeEphemeral, err := communityDisclosureAuthorityDigest(ctx, tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT common_community_ephemeral`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE protected_policy SET snapshot=CAST(json_set(snapshot,'$.ArchiveHeads."fixture"',7) AS BLOB) WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	afterEphemeral, err := communityDisclosureAuthorityDigest(ctx, tx)
+	if err != nil || afterEphemeral != beforeEphemeral {
+		t.Fatalf("archive progress changed disclosure authority: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `ROLLBACK TO common_community_ephemeral`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `RELEASE common_community_ephemeral`); err != nil {
+		t.Fatal(err)
+	}
 	for i, party := range parties {
 		roster := signTestRelayRoster(t, friends[i].root, friends[i].device, verifiedRelayRoster{}, fixture.clock)
 		verified := verifiedTestRelayRoster(t, roster)
@@ -97,6 +138,10 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 		request.First, request.Second = request.Second, request.First
 		communityKeys[0], communityKeys[1] = communityKeys[1], communityKeys[0]
 	}
+	beforeGrant, err := communityDisclosureAuthorityDigest(ctx, tx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, party := range [2]relayCommunityDisclosureParty{request.First, request.Second} {
 		if err := relaypolicy.IssueCommunityGrant(ctx, tx, fixture.clock,
 			testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4, ReservedMembers: 2}), 3,
@@ -105,6 +150,10 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 				MembershipIncarnation: party.GrantID, ExpiresAt: fixture.clock.Add(time.Hour)}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	afterGrant, err := communityDisclosureAuthorityDigest(ctx, tx)
+	if err != nil || afterGrant == beforeGrant {
+		t.Fatalf("full Community disclosure projection missed a Relay grant: %v", err)
 	}
 	frame, err := request.frame()
 	if err != nil {
