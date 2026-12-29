@@ -118,6 +118,26 @@ function assertVerifiedSignalAttestation(verified) {
   }]);
 }
 
+function verifySignalAttestationCommand(binary, bundleFile, directory, spawn = spawnSync) {
+  const args = ['attestation', 'verify', binary, '--bundle', bundleFile,
+    '--repo', 'signalapp/libsignal', '--cert-identity', signer, '--source-digest', sourceCommit,
+    '--source-ref', sourceRef, '--format', 'json'];
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const result = spawn('gh', args, { encoding: 'utf8', windowsHide: true,
+      timeout: 30_000, maxBuffer: 1024 * 1024,
+      env: { ...process.env, GH_CONFIG_DIR: directory, GH_HOST: 'github.com' } });
+    // A timed-out verifier has supplied no trustworthy result. Retry the
+    // identical pinned bundle once; every non-network failure remains fatal.
+    if (result.error?.code === 'ETIMEDOUT' && attempt === 0) continue;
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, `Signal release attestation failed: ${result.stderr}`);
+    const verified = JSON.parse(result.stdout);
+    assertVerifiedSignalAttestation(verified);
+    return verified;
+  }
+  throw new Error('Signal release attestation verification did not complete');
+}
+
 async function verify(binary) {
   assert.ok(path.isAbsolute(binary), 'Use the absolute pinned Signal prebuild path');
   const bytes = await readFile(binary);
@@ -129,14 +149,7 @@ async function verify(binary) {
   try {
     const bundleFile = path.join(directory, 'bundle.json');
     await writeFile(bundleFile, JSON.stringify(await fetchBundle()));
-    const result = spawnSync('gh', ['attestation', 'verify', binary, '--bundle', bundleFile,
-      '--repo', 'signalapp/libsignal', '--cert-identity', signer, '--source-digest', sourceCommit,
-      '--source-ref', sourceRef, '--format', 'json'], { encoding: 'utf8', windowsHide: true,
-      timeout: 30_000, maxBuffer: 1024 * 1024,
-      env: { ...process.env, GH_CONFIG_DIR: directory, GH_HOST: 'github.com' } });
-    if (result.error) throw result.error;
-    assert.equal(result.status, 0, `Signal release attestation failed: ${result.stderr}`);
-    assertVerifiedSignalAttestation(JSON.parse(result.stdout));
+    verifySignalAttestationCommand(binary, bundleFile, directory);
     console.log(JSON.stringify({ result: 'FRIENDS_SIGNAL_ATTESTED_PREBUILD_PASS', binarySha256,
       signer, sourceCommit, sourceRun, ...inventory }));
   } finally {
@@ -150,4 +163,4 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   await verify(process.argv[2]);
 }
 
-export { assertVerifiedSignalAttestation, inspectPEImports, verify };
+export { assertVerifiedSignalAttestation, inspectPEImports, verify, verifySignalAttestationCommand };

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { assertVerifiedSignalAttestation } from '../scripts/verify-friends-signal-provenance.mjs';
+import { assertVerifiedSignalAttestation, verifySignalAttestationCommand } from
+  '../scripts/verify-friends-signal-provenance.mjs';
 
 const run = 'https://github.com/signalapp/libsignal/actions/runs/45475493216/attempts/1';
 function verified() {
@@ -35,4 +36,27 @@ test('Signal statement cannot claim a different run than the pinned certificate'
   report[0].verificationResult.statement.predicate.runDetails.metadata.invocationId =
     'https://github.com/signalapp/libsignal/actions/runs/1/attempts/1';
   assert.throws(() => assertVerifiedSignalAttestation(report));
+});
+
+test('Signal attestation retries only a verifier timeout with the identical pinned request', () => {
+  const calls = [];
+  const binary = 'C:\\pinned\\signal.node';
+  const bundle = 'C:\\pinned\\bundle.json';
+  const directory = 'C:\\pinned';
+  const fakeSpawn = (command, args, options) => {
+    calls.push({ command, args, options });
+    return calls.length === 1 ? { error: Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }) } :
+      { status: 0, stdout: JSON.stringify(verified()) };
+  };
+  assert.deepEqual(verifySignalAttestationCommand(binary, bundle, directory, fakeSpawn), verified());
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0], calls[1]);
+  assert.deepEqual(calls[0].args.slice(0, 5), ['attestation', 'verify', binary, '--bundle', bundle]);
+  assert.equal(calls[0].options.env.GH_CONFIG_DIR, directory);
+  let failures = 0;
+  assert.throws(() => verifySignalAttestationCommand(binary, bundle, directory, () => {
+    failures += 1;
+    return { status: 1, stderr: 'unverified' };
+  }), /Signal release attestation failed/);
+  assert.equal(failures, 1);
 });
