@@ -13,7 +13,8 @@ from .controller import (_RELAY_HOST_SOCKET_LIMIT, _RESET_WORKER_ISOLATED_DOMAIN
                          _remaining_relay_host_window, _require_relay_host_secret, _require_reset_worker_receipt,
                          _verify_relay_deny_policy_request)
 from .relay_deny_policy import _encoded
-from .release import RELAY_DENY_POLICY_PROTOCOL, _read_relay_file, read_relay_installation
+from .release import (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL,
+                      _read_relay_file, read_relay_installation)
 
 
 _PAGE_OPERATION = 'deny-policy-reset-page'
@@ -34,6 +35,7 @@ class RelayDenyPolicyResetPlan:
     worker_nonce: str
     restore_operation: str | None = None
     retirement_digest: str | None = None
+    protocol: int = RELAY_DENY_POLICY_PROTOCOL
 
 
 def _validate_plan(plan, generation, windows):
@@ -44,10 +46,12 @@ def _validate_plan(plan, generation, windows):
             or (plan.restore_operation is not None and
                 not _relay_observation_matches(plan.restore_operation, r'[a-f0-9]{64}'))
             or (windows and not _relay_observation_matches(plan.retirement_digest, r'[a-f0-9]{64}'))
-            or (not windows and plan.retirement_digest is not None)):
+            or (not windows and plan.retirement_digest is not None)
+            or type(plan.protocol) is not int or plan.protocol not in
+            (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL)):
         raise ValueError('Invalid isolated Relay deny policy scope')
     return RelayDenyPolicyResetPlan(plan.previous_generation, previous_head, head, plan.policy_digest,
-                                    plan.worker_nonce, plan.restore_operation, plan.retirement_digest)
+                                    plan.worker_nonce, plan.restore_operation, plan.retirement_digest, plan.protocol)
 
 
 def _read_reset_permit_locked(manager, scope, plan, windows, phase):
@@ -57,7 +61,7 @@ def _read_reset_permit_locked(manager, scope, plan, windows, phase):
     floor = manager.relay_recovery._read_scoped(
         project, plan.previous_generation, require_artifact=True, relay_id=relay_id)
     authority = floor['authority']
-    if (floor['minimumProtocol'] != RELAY_DENY_POLICY_PROTOCOL or authority.get('relayId') != relay_id
+    if (floor['minimumProtocol'] != plan.protocol or authority.get('relayId') != relay_id
             or not _relay_authority_quarantined(authority) or authority['pending'] is not None
             or 'genesisAvailable' in authority or _relay_authority_head(authority['committed']) != plan.previous_head
             or _relay_reset_intent(authority) != {'relayId': relay_id, 'generation': generation,
@@ -156,7 +160,7 @@ def _isolated_deny_policy_worker(manager, policy, binding, plan, secret, read_fr
         fields += (plan.restore_operation,)
     if plan.retirement_digest is not None:
         fields += ('windows-ntfs-retirement', plan.retirement_digest)
-    fields += ('relay-deny-policy', str(RELAY_DENY_POLICY_PROTOCOL),
+    fields += ('relay-deny-policy', str(plan.protocol),
                *_relay_deny_head_fields(plan.previous_head), plan.policy_digest)
     with manager.relay_recovery.reset_runtime_lease():
         _require_page_worker_live(deadline, require_live, verify_isolation)

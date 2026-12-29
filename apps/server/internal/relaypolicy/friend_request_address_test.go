@@ -19,6 +19,51 @@ func addressedFriendRequest(claim SignalPreKeyClaim, now time.Time) FriendReques
 	}
 }
 
+func TestOpaqueFriendIssueBasisRequiresPublishedAddressedRequest(t *testing.T) {
+	f := newSignalPreKeyClaimFixture(t)
+	f.publish(t, f.claim.RecipientDeviceID, f.claim.RecipientRosterHead, 8, f.now.Add(5*time.Minute))
+	if claimed, err := f.claimAt(t, f.now, f.claim); err != nil || !claimed.Inserted {
+		t.Fatalf("prekey claim: %+v, %v", claimed, err)
+	}
+	envelope := addressedFriendRequest(f.claim, f.now)
+	envelope.SenderRoster = `{"fixture":"archived sender roster"}`
+	envelope.SenderRosterVerifiedAtMS = f.now.UnixMilli()
+	reserveTestFriendRequest(t, f.db, f.scope, f.now, f.claim.FriendCode, publicationTestQueue(), envelope, nil)
+	read := func(at time.Time, recipient string) (OpaqueFriendIssueBasis, error) {
+		t.Helper()
+		tx, err := f.db.BeginTx(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		return ReadOpaqueFriendIssueBasis(t.Context(), tx, f.scope, at,
+			envelope.RequesterID, envelope.RequestID, recipient)
+	}
+	if _, err := read(f.now, envelope.RecipientID); !errors.Is(err, ErrOpaqueFriendDenied) {
+		t.Fatalf("unpublished request issued capability: %v", err)
+	}
+	broker := &publicationTestBroker{}
+	if _, err := PublishReservedFriendRequest(t.Context(), f.db, broker, f.scope,
+		func() time.Time { return f.now }, envelope); err != nil {
+		t.Fatal(err)
+	}
+	basis, err := read(f.now, envelope.RecipientID)
+	if err != nil || basis.RequesterID != envelope.RequesterID ||
+		basis.RequesterDeviceID != envelope.RequesterDeviceID ||
+		basis.RequesterGrantID != envelope.RequesterGrantID ||
+		basis.RecipientID != envelope.RecipientID ||
+		basis.RecipientDeviceID != envelope.RecipientDeviceID ||
+		basis.RecipientGrantID != f.issue.IssuerGrantID || !basis.ExpiresAt.After(f.now) {
+		t.Fatalf("wrong issued basis: %+v, %v", basis, err)
+	}
+	if _, err := read(f.now, strings.Repeat("d", 64)); !errors.Is(err, ErrOpaqueFriendDenied) {
+		t.Fatalf("wrong recipient issued capability: %v", err)
+	}
+	if _, err := read(basis.ExpiresAt, envelope.RecipientID); !errors.Is(err, ErrOpaqueFriendDenied) {
+		t.Fatalf("expired request issued capability: %v", err)
+	}
+}
+
 func TestRelayFriendRequestAddressRequiresClaimAndBindsRetries(t *testing.T) {
 	f := newSignalPreKeyClaimFixture(t)
 	if _, err := f.db.ExecContext(t.Context(), `DROP TABLE main.relay_friend_request_sender_rosters`); err != nil {

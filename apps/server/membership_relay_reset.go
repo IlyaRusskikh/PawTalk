@@ -239,7 +239,8 @@ func (authority relayAuthorityDatabase) resetGenerationWithProjection(ctx contex
 	if projection == nil {
 		planned, err = planRelayGenesis(ctx, authority.scope, approved.Operation)
 	} else {
-		planned, err = planRelayDenyPolicyGenesis(ctx, authority.scope, approved.Operation, projection.plan.PolicyDigest, projection.rows)
+		planned, err = planRelayDenyPolicyGenesisForProtocol(ctx, authority.scope, approved.Operation,
+			projection.plan.PolicyDigest, projection.rows, projection.plan.protocol())
 	}
 	if err != nil {
 		return err

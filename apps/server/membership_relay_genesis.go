@@ -19,7 +19,16 @@ func planRelayGenesis(ctx context.Context, scope relaypolicy.FriendCodeScope, op
 func planRelayGenesisWithSeed(ctx context.Context, scope relaypolicy.FriendCodeScope, operation string,
 	seed relayAuthorityMutation,
 ) (relayHostAuthorityHead, error) {
+	return planRelayGenesisWithSeedProtocol(ctx, scope, operation, seed, 3)
+}
+
+func planRelayGenesisWithSeedProtocol(ctx context.Context, scope relaypolicy.FriendCodeScope, operation string,
+	seed relayAuthorityMutation, protocol int,
+) (relayHostAuthorityHead, error) {
 	if !validHexID(scope.RelayID, 64) || !validHexID(scope.GenerationID, 64) || !validHexID(operation, 64) {
+		return relayHostAuthorityHead{}, errRelayServerAuthorityMismatch
+	}
+	if protocol != 3 && protocol != 4 {
 		return relayHostAuthorityHead{}, errRelayServerAuthorityMismatch
 	}
 	db, err := sql.Open("sqlite", ":memory:")
@@ -35,17 +44,44 @@ func planRelayGenesisWithSeed(ctx context.Context, scope relaypolicy.FriendCodeS
 	if err := relaypolicy.EnsureSchema(ctx, tx); err != nil {
 		return relayHostAuthorityHead{}, err
 	}
+	if protocol == 4 {
+		if err := ensureRelayPreacceptGenesisSchema(ctx, tx); err != nil {
+			return relayHostAuthorityHead{}, err
+		}
+	}
 	if seed != nil {
 		if err := seed(ctx, tx); err != nil {
 			return relayHostAuthorityHead{}, err
 		}
 	}
-	authority := relayAuthorityDatabase{db: db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
+	authority := relayAuthorityDatabase{db: db, scope: scope, maxRows: relayStartupMaxAuthorityRows, protocol: protocol}
 	digest, err := authority.authorityDigest(ctx, tx)
 	if err != nil {
 		return relayHostAuthorityHead{}, err
 	}
 	return relayHostAuthorityHead{Revision: 1, Operation: operation, Digest: digest}, nil
+}
+
+func ensureRelayPreacceptGenesisSchema(ctx context.Context, tx *sql.Tx) error {
+	var schema int
+	if err := tx.QueryRowContext(ctx, `SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&schema); err != nil {
+		return err
+	}
+	if schema == 1 {
+		present, err := relayOpaqueAuthorityTables(ctx, tx)
+		if err != nil || present {
+			return errRelayServerAuthorityMismatch
+		}
+		if err := relaypolicy.InstallOpaqueFriendPrototypeSchema(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE main.relay_policy_schema SET version=2 WHERE id=1 AND version=1`); err != nil {
+			return err
+		}
+	} else if schema != 2 {
+		return errRelayServerAuthorityMismatch
+	}
+	return relaypolicy.EnsureSchema(ctx, tx)
 }
 
 func verifyOrInitializeRelayStartup(ctx context.Context, store *membershipStore, binding relayHostBinding,

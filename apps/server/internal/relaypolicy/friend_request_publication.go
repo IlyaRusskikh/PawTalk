@@ -44,6 +44,32 @@ type friendRequestPublication struct {
 	settlement friendRequestSettlement
 }
 
+// OpaqueFriendIssueBasis is server-only authority for a narrow event capability.
+// It is derived from one already published addressed request, never from a
+// caller-supplied recipient grant or an unspent friend code. It does not
+// authorize an ordinary DM route.
+type OpaqueFriendIssueBasis struct {
+	RequesterID, RequesterDeviceID, RequesterGrantID string
+	RecipientID, RecipientDeviceID, RecipientGrantID string
+	ExpiresAt                                        time.Time
+}
+
+func ReadOpaqueFriendIssueBasis(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
+	requesterID, requestID, recipientID string) (OpaqueFriendIssueBasis, error) {
+	if tx == nil || !scope.valid() || !validGrantID(requesterID) || !validGrantID(requestID) ||
+		!validGrantID(recipientID) || now.UnixMilli() <= 0 {
+		return OpaqueFriendIssueBasis{}, ErrOpaqueFriendDenied
+	}
+	row, err := readFriendRequestPublication(ctx, tx, scope, now.UnixMilli(), requesterID, requestID, recipientID)
+	if err != nil || row.sequence <= 0 || row.settlement.released || !row.address.valid() {
+		return OpaqueFriendIssueBasis{}, ErrOpaqueFriendDenied
+	}
+	return OpaqueFriendIssueBasis{RequesterID: requesterID,
+		RequesterDeviceID: row.address.RequesterDeviceID, RequesterGrantID: row.address.RequesterGrantID,
+		RecipientID: row.recipient, RecipientDeviceID: row.address.RecipientDeviceID,
+		RecipientGrantID: row.grantID, ExpiresAt: time.UnixMilli(row.expiresMS)}, nil
+}
+
 func readFriendRequestPublication(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, nowMS int64,
 	requesterID, requestID, recipientID string) (friendRequestPublication, error) {
 	row, err := readFriendRequestPublicationRecord(ctx, tx, scope, requesterID, requestID, recipientID)

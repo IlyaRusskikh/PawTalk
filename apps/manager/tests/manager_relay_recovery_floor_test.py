@@ -1367,7 +1367,7 @@ class RecoveryFloorTests(unittest.TestCase):
                 config.save(self.floor, higher)
                 with config.lock(supervisor), config.lock(operation), patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS',
                                                         {'compose': {self.digest: 4}, 'windows': {}}):
-                    with self.assertRaisesRegex(ValueError, 'Unsupported Relay deny policy startup protocol'):
+                    with self.assertRaisesRegex(ValueError, 'Relay pre-accept Host migration is incomplete'):
                         compose.start_relay(self.state, {}, directory, binding)
                 config.save(self.floor, floor)
                 self.assertEqual(launch.call_count, 1)

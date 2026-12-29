@@ -164,10 +164,19 @@ type relayDenyPolicyResetPlan struct {
 	Head         relayHostAuthorityHead
 	WorkerNonce  string
 	PolicyDigest string
+	Protocol     int // zero retains the v3 test/legacy contract
+}
+
+func (plan relayDenyPolicyResetPlan) protocol() int {
+	if plan.Protocol == 0 {
+		return 3
+	}
+	return plan.Protocol
 }
 
 func (plan relayDenyPolicyResetPlan) valid() bool {
 	return plan.Binding.valid() && plan.Previous.RelayID == plan.Binding.RelayID &&
+		(plan.protocol() == 3 || plan.protocol() == 4) &&
 		validHexID(plan.Previous.GenerationID, 64) && plan.Previous.GenerationID != plan.Binding.Generation &&
 		plan.PreviousHead.valid() && plan.Head.valid() && plan.Head.Revision == 1 &&
 		plan.Head.Operation != plan.PreviousHead.Operation && validHexID(plan.WorkerNonce, 64) && validHexID(plan.PolicyDigest, 64)

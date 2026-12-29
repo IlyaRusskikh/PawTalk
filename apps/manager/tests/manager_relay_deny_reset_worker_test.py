@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
-from pawtalk_manager import config, controller, relay_deny_policy, relay_deny_policy_reset, release
+from pawtalk_manager import config, controller, relay_deny_policy, relay_deny_policy_reset, release, runtime
 from manager_relay_authority_test import fixture_mac
 
 
@@ -25,7 +25,7 @@ class RelayDenyResetWorkerTests(unittest.TestCase):
         self.enterContext(patch.object(controller, 'admin', return_value=True))
         image, binary = 'sha256:' + 'a' * 64, 'b' * 64
         self.enterContext(patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {
-            'compose': {image: 3}, 'windows': {binary: 3},
+            'compose': {image: 4}, 'windows': {binary: 4},
         }))
         project, relay_id = 'pawtalk-' + '1' * 12, '2' * 64
         self.binding = dict(project=project, relayId=relay_id, generation='3' * 64, runtimeId='4' * 32)
@@ -80,7 +80,8 @@ class RelayDenyResetWorkerTests(unittest.TestCase):
         if self.plan.retirement_digest is not None:
             fields += ('windows-ntfs-retirement', self.plan.retirement_digest)
         if not legacy:
-            fields += ('relay-deny-policy', '3', *self.head_fields(self.plan.previous_head), self.plan.policy_digest)
+            fields += ('relay-deny-policy', str(self.plan.protocol),
+                       *self.head_fields(self.plan.previous_head), self.plan.policy_digest)
         return {'operation': 'isolated', 'mac': fixture_mac(self.key, fields)}
 
     @staticmethod
@@ -127,6 +128,34 @@ class RelayDenyResetWorkerTests(unittest.TestCase):
             self.assertEqual(reply, {'version': 1, 'rows': rows, 'nextAfterProfileId': cursor, 'mac': expected})
         for path, data in prior.items():
             self.assertEqual(path.read_bytes(), data)
+
+    def test_v4_worker_requires_v4_floor_and_protocol_bound_receipt(self):
+        self.plan = replace(self.plan, protocol=4)
+        output = []
+        with self.assertRaises(relay_deny_policy_reset.RelayDenyPolicyResetDenied):
+            self.serve(iter((self.isolated(), self.page())), output)
+        self.assertEqual(output, [])
+        self.floor['minimumProtocol'] = 4
+        config.save(self.host_file, self.floor)
+        (self.manager.directory / release.RELAY_PREACCEPT_MARKER).write_bytes(b'v4 migration fence')
+        self.serve(iter((self.isolated(), self.page(), self.page(self.rows[15][0]))), output)
+        self.assertEqual(output[1]['rows'] + output[2]['rows'], self.rows)
+        self.floor['minimumProtocol'] = 3
+        config.save(self.host_file, self.floor)
+        with self.assertRaises(relay_deny_policy_reset.RelayDenyPolicyResetDenied):
+            self.serve(iter((self.isolated(), self.page())), [])
+
+    def test_v4_bootstrap_preserves_exact_protocol_and_rejects_unknown(self):
+        bootstrap = {'binding': self.binding, 'previousRelayId': self.binding['relayId'],
+                     'previousGeneration': self.plan.previous_generation, 'head': self.plan.head,
+                     'nonce': self.plan.worker_nonce, 'key': self.key.hex(),
+                     'denyPolicy': {'protocol': 4, 'previousHead': self.plan.previous_head,
+                                    'policyDigest': self.plan.policy_digest}}
+        canonical = runtime._canonical_relay_reset_bootstrap(self.installed, bootstrap)
+        self.assertEqual(canonical['denyPolicy']['protocol'], 4)
+        with self.assertRaises(ValueError):
+            runtime._canonical_relay_reset_bootstrap(self.installed, bootstrap | {
+                'denyPolicy': bootstrap['denyPolicy'] | {'protocol': 5}})
 
     def test_ready_or_mismatched_host_permit_cannot_publish(self):
         for change in ({'phase': 'ready'}, {'generation': 'a' * 64}, {'head': self.head(1, 'a')}):

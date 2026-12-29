@@ -47,9 +47,10 @@ func (config relayResetWorkerInput) denyPolicyPlan() (relayDenyPolicyResetPlan, 
 		Binding: config.Binding, Previous: relaypolicy.FriendCodeScope{
 			RelayID: config.PreviousRelayID, GenerationID: config.PreviousGeneration,
 		},
-		PreviousHead: policy.PreviousHead, Head: config.Head, WorkerNonce: config.Nonce, PolicyDigest: policy.PolicyDigest,
+		PreviousHead: policy.PreviousHead, Head: config.Head, WorkerNonce: config.Nonce,
+		PolicyDigest: policy.PolicyDigest, Protocol: policy.Protocol,
 	}
-	return plan, policy.Protocol == relayResetDenyPolicyProtocol && plan.valid()
+	return plan, (policy.Protocol == relayResetDenyPolicyProtocol || policy.Protocol == 4) && plan.valid()
 }
 
 type relayResetWorkerFrame struct {

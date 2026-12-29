@@ -232,8 +232,13 @@ class RelayDenyPolicyTest(unittest.TestCase):
         confirm(self.second)
         state['minimumProtocol'] = 4
         config.save(self.anchor.path, state)
+        with self.assertRaisesRegex(ValueError, 'Relay pre-accept Host migration is incomplete'):
+            confirm(self.second)
+        marker = self.directory / release.RELAY_PREACCEPT_MARKER
+        marker.write_bytes(b'v4 migration fence')
         with self.assertRaisesRegex(ValueError, 'Server does not meet the Relay recovery protocol floor'):
             confirm(self.second)
+        marker.unlink()
         state['minimumProtocol'] = 3
         config.save(self.anchor.path, state)
 

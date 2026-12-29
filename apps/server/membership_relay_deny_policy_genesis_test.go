@@ -119,6 +119,50 @@ func TestRelayDenyPolicyStoppedRestoreSeedsOnlyTheVerifiedHostProjection(t *test
 	}
 }
 
+func TestRelayPreacceptResetSeedsVersionFourAndRejectsLegacyProjection(t *testing.T) {
+	room := newRelayResetTestFixture(t, newRelayRosterTestFixture(t))
+	room.seedOldAuthority(t, strings.Repeat("a", 64))
+	target := room.successor
+	target.scope.RelayID = room.previous.scope.RelayID
+	target.protocol = 4
+	plan := testRelayDenyPolicyPlan()
+	plan.Previous = room.previous.scope
+	plan.Binding.RelayID = target.scope.RelayID
+	plan.Binding.Generation = target.scope.GenerationID
+	plan.Protocol = 4
+	encoded, policyDigest := testRelayDenyPolicyRows(t, 0)
+	rows := make([]relayDenyPolicyRow, 0)
+	plan.PolicyDigest = policyDigest
+	var err error
+	plan.Head, err = planRelayDenyPolicyGenesisForProtocol(t.Context(), target.scope,
+		plan.Head.Operation, plan.PolicyDigest, rows, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projection := actualResetWorkerDenyProjection(t, plan, encoded)
+	if err := target.resetGenerationWithDenyPolicyPermit(t.Context(), plan, nil,
+		t.Context().Err, projection); err != nil {
+		t.Fatal(err)
+	}
+	tx := room.tx(t)
+	defer tx.Rollback()
+	var version int
+	if err := tx.QueryRowContext(t.Context(), `SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&version); err != nil || version != 2 {
+		t.Fatalf("reset schema=%d, %v", version, err)
+	}
+	if head, err := target.current(t.Context(), tx); err != nil || head != plan.Head {
+		t.Fatalf("reset head=%+v, %v", head, err)
+	}
+	legacy := target
+	legacy.protocol = 3
+	if _, err := legacy.authorityDigest(t.Context(), tx); !errors.Is(err, errRelayServerAuthorityMismatch) {
+		t.Fatalf("v3 accepted v4 reset target: %v", err)
+	}
+	if digest, err := target.authorityDigest(t.Context(), tx); err != nil || digest != plan.Head.Digest {
+		t.Fatalf("v4 reset digest=%s, %v", digest, err)
+	}
+}
+
 func actualResetWorkerDenyProjection(t *testing.T, plan relayDenyPolicyResetPlan, rows [][]any) verifiedRelayDenyPolicyProjection {
 	t.Helper()
 	secret := [32]byte{4, 5}

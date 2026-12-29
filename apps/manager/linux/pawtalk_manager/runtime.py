@@ -15,7 +15,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from .config import lock, lock_held_by_current_thread
-from .release import (DIGEST, IMAGE, RELAY_DENY_POLICY_PROTOCOL, community_start_mode, record_community_only_bridge,
+from .release import (DIGEST, IMAGE, RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL,
+                      community_start_mode, record_community_only_bridge,
                       loads, read_relay_installation,
                       read_relay_recovery_floor, require_compatible_relay_server, require_legacy_relay_authority,
                       require_relay_recovery_artifact)
@@ -150,7 +151,8 @@ def _canonical_relay_reset_bootstrap(state, bootstrap):
     if 'denyPolicy' in bootstrap:
         policy = bootstrap['denyPolicy']
         if (type(policy) is not dict or policy.keys() != {'protocol', 'previousHead', 'policyDigest'}
-                or type(policy['protocol']) is not int or policy['protocol'] != RELAY_DENY_POLICY_PROTOCOL
+                or type(policy['protocol']) is not int or policy['protocol'] not in
+                (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL)
                 or not _relay_reset_hex(policy['policyDigest']) or binding['relayId'] != bootstrap['previousRelayId']):
             raise ValueError('Invalid Relay deny policy worker bootstrap')
         previous = policy['previousHead']

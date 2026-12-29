@@ -82,13 +82,19 @@ func readRelayDenyPolicyRows(ctx context.Context, tx *sql.Tx, limit int) ([]rela
 func planRelayDenyPolicyGenesis(ctx context.Context, scope relaypolicy.FriendCodeScope, operation, policyDigest string,
 	rows []relayDenyPolicyRow,
 ) (relayHostAuthorityHead, error) {
+	return planRelayDenyPolicyGenesisForProtocol(ctx, scope, operation, policyDigest, rows, 3)
+}
+
+func planRelayDenyPolicyGenesisForProtocol(ctx context.Context, scope relaypolicy.FriendCodeScope, operation, policyDigest string,
+	rows []relayDenyPolicyRow, protocol int,
+) (relayHostAuthorityHead, error) {
 	digest, err := relayDenyPolicyRowsDigest(rows, relayStartupMaxAuthorityRows)
 	if err != nil || digest != policyDigest {
 		return relayHostAuthorityHead{}, errRelayDenyPolicyWire
 	}
-	return planRelayGenesisWithSeed(ctx, scope, operation, func(ctx context.Context, tx *sql.Tx) error {
+	return planRelayGenesisWithSeedProtocol(ctx, scope, operation, func(ctx context.Context, tx *sql.Tx) error {
 		return seedRelayDenyPolicyRows(ctx, tx, rows)
-	})
+	}, protocol)
 }
 
 func seedRelayDenyPolicyRows(ctx context.Context, tx *sql.Tx, rows []relayDenyPolicyRow) error {
@@ -113,6 +119,7 @@ func (projection verifiedRelayDenyPolicyProjection) matchesReset(authority relay
 	plan relayDenyPolicyResetPlan,
 ) bool {
 	if !authority.valid() || !plan.valid() || projection.plan != plan ||
+		(plan.protocol() == 4) != (authority.protocol == 4) ||
 		plan.Binding.RelayID != authority.scope.RelayID || plan.Binding.Generation != authority.scope.GenerationID {
 		return false
 	}
@@ -125,6 +132,16 @@ func (authority relayAuthorityDatabase) installDenyPolicyGenesis(ctx context.Con
 ) error {
 	if err := requireEmptyRelayResetTables(ctx, tx); err != nil {
 		return err
+	}
+	if projection.plan.protocol() == 4 {
+		if authority.protocol != 4 {
+			return errRelayServerAuthorityMismatch
+		}
+		if err := ensureRelayPreacceptGenesisSchema(ctx, tx); err != nil {
+			return err
+		}
+	} else if authority.protocol == 4 {
+		return errRelayServerAuthorityMismatch
 	}
 	if err := seedRelayDenyPolicyRows(ctx, tx, projection.rows); err != nil {
 		return err
