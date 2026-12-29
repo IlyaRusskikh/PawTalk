@@ -300,10 +300,11 @@ func TestWindowsProtectedResetCommitRequiresSeededProof(t *testing.T) {
 		Operation string `json:"operation"`
 		MAC       string `json:"mac"`
 	}{"seeded", hex.EncodeToString(seeded)})
-	if err := permit.verifySeeded(receipt, secret, now); err != nil {
+	seededPermit, err := permit.verifySeeded(receipt, secret, now)
+	if err != nil {
 		t.Fatal("authentic seeded receipt denied", err)
 	}
-	if _, err := permit.response(secret, windowsRelayProtectedResetFinalDomain, now); err != nil {
+	if _, err := seededPermit.finalResponse(secret, now); err != nil {
 		t.Fatal(err)
 	}
 	request.PolicyDigest = strings.Repeat("f", 64)
@@ -318,10 +319,10 @@ func TestWindowsProtectedResetCommitRequiresSeededProof(t *testing.T) {
 		Operation string `json:"operation"`
 		MAC       string `json:"mac"`
 	}{"seeded", strings.Repeat("0", 64)})
-	if err := permit.verifySeeded(bad, secret, now); err == nil {
+	if _, err := permit.verifySeeded(bad, secret, now); err == nil {
 		t.Fatal("forged seeded receipt accepted")
 	}
-	if _, err := permit.response(secret, windowsRelayProtectedResetFinalDomain, now.Add(6*time.Second)); err == nil {
+	if _, err := seededPermit.finalResponse(secret, now.Add(6*time.Second)); err == nil {
 		t.Fatal("expired final permit accepted")
 	}
 }

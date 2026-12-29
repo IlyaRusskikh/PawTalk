@@ -34,6 +34,11 @@ type windowsRelayProtectedResetCommitPermit struct {
 	expiresAtMS int64
 }
 
+type windowsRelayProtectedResetSeededPermit struct {
+	fields      []string
+	expiresAtMS int64
+}
+
 func verifyWindowsRelayProtectedResetCommitRequest(raw []byte, scope windowsRelayProtectedResetScope,
 	secret [32]byte, workerNonce string, now time.Time) (windowsRelayProtectedResetCommitPermit, error) {
 	if !scope.valid() || secret == [32]byte{} || !windowsRelayLaunchHex(workerNonce, 64) ||
@@ -86,7 +91,7 @@ func verifyWindowsRelayProtectedResetCommitRequest(raw []byte, scope windowsRela
 func (permit windowsRelayProtectedResetCommitPermit) response(secret [32]byte, domain string,
 	now time.Time) ([]byte, error) {
 	if secret == [32]byte{} || len(permit.fields) == 0 || now.UnixMilli() >= permit.expiresAtMS ||
-		(domain != windowsRelayProtectedResetCommitResponseDomain && domain != windowsRelayProtectedResetFinalDomain) {
+		domain != windowsRelayProtectedResetCommitResponseDomain {
 		return nil, errWindowsRelayProtectedReset
 	}
 	mac, err := windowsRelayHostFrameMAC(secret, domain, permit.fields)
@@ -100,10 +105,10 @@ func (permit windowsRelayProtectedResetCommitPermit) response(secret [32]byte, d
 }
 
 func (permit windowsRelayProtectedResetCommitPermit) verifySeeded(raw []byte, secret [32]byte,
-	now time.Time) error {
+	now time.Time) (windowsRelayProtectedResetSeededPermit, error) {
 	if secret == [32]byte{} || len(permit.fields) == 0 || now.UnixMilli() >= permit.expiresAtMS ||
 		!windowsRelayResetExactObject(raw, "operation", "mac") {
-		return errWindowsRelayProtectedReset
+		return windowsRelayProtectedResetSeededPermit{}, errWindowsRelayProtectedReset
 	}
 	var receipt struct {
 		Operation string `json:"operation"`
@@ -111,12 +116,26 @@ func (permit windowsRelayProtectedResetCommitPermit) verifySeeded(raw []byte, se
 	}
 	if json.Unmarshal(raw, &receipt) != nil || receipt.Operation != "seeded" ||
 		!windowsRelayLaunchHex(receipt.MAC, 64) {
-		return errWindowsRelayProtectedReset
+		return windowsRelayProtectedResetSeededPermit{}, errWindowsRelayProtectedReset
 	}
 	want, err := windowsRelayHostFrameMAC(secret, windowsRelayProtectedResetSeededDomain, permit.fields)
 	actual, decodeErr := hex.DecodeString(receipt.MAC)
 	if err != nil || decodeErr != nil || !hmac.Equal(want, actual) {
-		return errWindowsRelayProtectedReset
+		return windowsRelayProtectedResetSeededPermit{}, errWindowsRelayProtectedReset
 	}
-	return nil
+	return windowsRelayProtectedResetSeededPermit{permit.fields, permit.expiresAtMS}, nil
+}
+
+func (permit windowsRelayProtectedResetSeededPermit) finalResponse(secret [32]byte, now time.Time) ([]byte, error) {
+	if secret == [32]byte{} || len(permit.fields) == 0 || now.UnixMilli() >= permit.expiresAtMS {
+		return nil, errWindowsRelayProtectedReset
+	}
+	mac, err := windowsRelayHostFrameMAC(secret, windowsRelayProtectedResetFinalDomain, permit.fields)
+	if err != nil {
+		return nil, errWindowsRelayProtectedReset
+	}
+	return json.Marshal(struct {
+		Version int    `json:"version"`
+		MAC     string `json:"mac"`
+	}{1, hex.EncodeToString(mac)})
 }
