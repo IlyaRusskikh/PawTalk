@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { readCommonCommunityHostPin, installManuallyConfirmedCommonCommunityHostPin } =
   require('../electron/friends-common-community-host-pin.cjs');
+const { parseCommonCommunityHostBundle } = require('../electron/friends-common-community-host-pin.cjs');
 
 const scope = Object.freeze({ project: 'pawtalk-123456abcdef', serverId: 'a'.repeat(32),
   cutoverDigest: 'b'.repeat(64), relayId: 'c'.repeat(64), generationId: 'd'.repeat(64) });
@@ -21,6 +22,24 @@ function store() {
     Buffer.from(rows.get(namespace + slot)) : null; },
   async putState(namespace, slot, value) { rows.set(namespace + slot, Buffer.from(value)); } } };
 }
+
+test('Manager public bundle is canonical and still needs an independent fingerprint', async () => {
+  const first = key();
+  const bundle = JSON.stringify({ version: 1, scope, ...first });
+  assert.deepEqual(parseCommonCommunityHostBundle(bundle), { scope, ...first });
+  for (const changed of [
+    bundle.replace(first.issuerKeyId, '0'.repeat(64)),
+    JSON.stringify({ version: 1, scope, ...first, extra: true }),
+    JSON.stringify({ scope, version: 1, ...first }),
+    JSON.stringify({ version: 1, scope: { ...scope, generationId: 'f'.repeat(64) },
+      publicKey: first.publicKey, issuerKeyId: '0'.repeat(64) }),
+  ]) assert.throws(() => parseCommonCommunityHostBundle(changed), /Invalid Community Host bundle/);
+  const { tx } = store();
+  const parsed = parseCommonCommunityHostBundle(bundle);
+  await assert.rejects(installManuallyConfirmedCommonCommunityHostPin(tx,
+    { localProfileId: profile, ...parsed, confirmedIssuerKeyId: '0'.repeat(64) }), /confirmed/);
+  assert.equal(await readCommonCommunityHostPin(tx, profile, scope), null);
+});
 
 test('independently confirmed Host key is pinned in protected state for one exact scope', async () => {
   const { tx } = store();

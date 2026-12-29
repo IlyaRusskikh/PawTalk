@@ -27,6 +27,29 @@ function pinSlot(localProfileId, scope) {
     scope.relayId, scope.generationId)).digest('hex');
 }
 
+// This public bundle is copied from the trusted Manager display. Its bytes
+// alone convey no trust; the user must independently enter the displayed
+// issuer fingerprint before installation.
+function parseCommonCommunityHostBundle(input) {
+  if (typeof input !== 'string' || input.length < 2 || input.length > 768) {
+    throw new Error('Invalid Community Host bundle');
+  }
+  try {
+    const value = JSON.parse(input);
+    const scope = value?.scope;
+    const parsed = exactKey(value?.publicKey);
+    if (value?.version !== 1 || !validScope(scope) || !parsed ||
+        value.issuerKeyId !== parsed.issuerKeyId ||
+        input !== JSON.stringify({ version: 1,
+          scope: { project: scope.project, serverId: scope.serverId,
+            cutoverDigest: scope.cutoverDigest, relayId: scope.relayId,
+            generationId: scope.generationId }, ...parsed })) {
+      throw new Error('Invalid Community Host bundle');
+    }
+    return Object.freeze({ scope: Object.freeze({ ...scope }), ...parsed });
+  } catch { throw new Error('Invalid Community Host bundle'); }
+}
+
 async function readCommonCommunityHostPin(tx, localProfileId, scope) {
   if (typeof tx?.getState !== 'function') throw new Error('Protected Host pin store unavailable');
   const raw = await tx.getState(namespace, pinSlot(localProfileId, scope));
@@ -66,4 +89,5 @@ async function installManuallyConfirmedCommonCommunityHostPin(tx, { localProfile
   return Object.freeze(parsed);
 }
 
-module.exports = { readCommonCommunityHostPin, installManuallyConfirmedCommonCommunityHostPin };
+module.exports = { parseCommonCommunityHostBundle, readCommonCommunityHostPin,
+  installManuallyConfirmedCommonCommunityHostPin };
