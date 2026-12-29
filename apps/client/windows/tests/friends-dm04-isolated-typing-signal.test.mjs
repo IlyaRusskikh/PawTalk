@@ -9,6 +9,7 @@ import signal from '../electron/dm-signal-binding.cjs';
 import storageModule from '../electron/dm-transactional-state.cjs';
 import budgetModule from '../electron/dm-typing-isolated-budget.cjs';
 import control from '../electron/dm-typing-mutual-control.cjs';
+import typingWriter from '../electron/dm-typing-mutual-writer.cjs';
 
 const { createDMSignalBinding, provisionDMSignalIdentity, provisionDMSignalPreKeys,
   provisionDMSignalTypingPreKeys,
@@ -86,7 +87,7 @@ test('DM04 control transcript rejects foreign conversation, device, Relay and ch
   assert.throws(() => decodeConfirmation(scope, setup, Buffer.of(2, 9),
     encodeConfirmation(scope, setup, response)), /transcript/);
   assert.throws(() => decodeSetup(scope, Buffer.from(encodeSetup(scope, setup).toString() + ' ')), /encoding/);
-  assert.throws(() => decodeSetup(scope, Buffer.from(JSON.stringify({ version: 1, type: 'setup', scope,
+  assert.throws(() => decodeSetup(scope, Buffer.from(JSON.stringify({ kind: 'friends-typing-control', version: 1, type: 'setup', scope,
     packet: setup.toString('base64url'), extra: true }))), /setup/);
 });
 
@@ -120,6 +121,12 @@ test('DM04 separate native libsignal namespace cannot advance ordinary DM or rec
       return session.encryptMessage(address(alice, bob), Buffer.from('isolated setup'));
     });
     assert.equal(setup[0], api.CiphertextMessageType.PreKey);
+    const reusedSenderID = createDMSignalBinding({ api, local: alice.identity,
+      peer: { ...bob.identity, publicKey: bob.publicKey }, isolatedTyping: {
+        sessionId, conversationId: id('a'), phase: 'setup', relayId, generationId, qualificationDigest,
+      } });
+    await assert.rejects(alice.store.transaction(tx => reusedSenderID(tx).prepareSession(keys.bundle)),
+      /already exists/);
     await assert.rejects(bob.store.transaction(tx => createDMSignalBinding({ api, local: bob.identity,
       peer: { ...alice.identity, publicKey: alice.publicKey } })(tx)
       .decryptMessage(address(alice, bob), setup)), /Required Signal state is missing/);
@@ -129,6 +136,10 @@ test('DM04 separate native libsignal namespace cannot advance ordinary DM or rec
       .decryptMessage(address(alice, bob), setup)), DMSignalPacketRejected);
     assert.equal((await bob.store.transaction(tx => bind(bob, alice)(tx)
       .decryptMessage(address(alice, bob), setup))).toString(), 'isolated setup');
+    await assert.rejects(bob.store.transaction(tx => createDMSignalBinding({ api, local: bob.identity,
+      peer: { ...alice.identity, publicKey: alice.publicKey }, isolatedTyping: {
+        sessionId, conversationId: id('a'), phase: 'setup', relayId, generationId, qualificationDigest,
+      } })(tx).decryptMessage(address(alice, bob), setup)), /already exists/);
     const isolatedKeys = bob.snapshot();
     assert.equal([...isolatedKeys.keys()].some(key => key.startsWith('state.prekey-ec.')), false);
     assert.equal([...isolatedKeys.keys()].some(key => key.startsWith('state.prekey-pq.')), false);
@@ -305,45 +316,61 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     const keys = prekeys(api, bob, 201);
     await bob.store.transaction(tx => provisionDMSignalTypingPreKeys(tx, bob.identity, sessionId, keys.records));
     const scope = { sessionId, conversationId, relayId, generationId, ...forward };
-    const setup = await alice.store.transaction(async tx => {
-      const session = bind(alice, bob)(tx);
-      await session.prepareSession(keys.bundle);
-      return session.encryptMessage(forward, Buffer.from('typing setup'));
-    });
-    const wrappedSetup = await alice.store.transaction(tx => ordinary(alice, bob)(tx)
-      .encryptMessage(forward, encodeSetup(scope, setup), { requireWhisper: true }));
-    const authenticatedSetup = decodeSetup(scope, await bob.store.transaction(tx => ordinary(bob, alice)(tx)
-      .decryptMessage(forward, wrappedSetup)));
-    assert.equal((await bob.store.transaction(tx => bind(bob, alice)(tx)
-      .decryptMessage(forward, authenticatedSetup))).toString(), 'typing setup');
-    const response = await bob.store.transaction(tx => bind(bob, alice)(tx)
-      .encryptMessage(backward, Buffer.from('typing setup response')));
+    let active = true;
+    const writerInput = (local, peer) => ({ api, storage: local.store, scope,
+      bindOrdinary: tx => ordinary(local, peer)(tx), bindTyping: tx => bind(local, peer)(tx),
+      requireCurrent: () => active });
+    const setupRecord = await typingWriter.prepareSetup(writerInput(alice, bob), keys.bundle);
+    assert.deepEqual((await typingWriter.prepareSetup(writerInput(alice, bob), keys.bundle)).ciphertext,
+      setupRecord.ciphertext, 'lost setup response reuses the saved ciphertext');
+    active = false;
+    await assert.rejects(typingWriter.acceptSetup(writerInput(bob, alice),
+      setupRecord.outgoingAddress, setupRecord.ciphertext), /authority/);
+    active = true;
+    const responseRecord = await typingWriter.acceptSetup(writerInput(bob, alice),
+      setupRecord.outgoingAddress, setupRecord.ciphertext);
+    assert.deepEqual((await typingWriter.acceptSetup(writerInput(bob, alice),
+      setupRecord.outgoingAddress, setupRecord.ciphertext)).ciphertext,
+    responseRecord.ciphertext, 'lost response reuses the saved ciphertext');
+    await assert.rejects(typingWriter.acceptSetup({ ...writerInput(bob, alice),
+      scope: { ...scope, recipientDeviceId: id('a') } }, setupRecord.outgoingAddress,
+    setupRecord.ciphertext), /address/);
+    await assert.rejects(typingWriter.acceptSetup(writerInput(bob, alice),
+      { ...setupRecord.outgoingAddress, envelopeId: id('0') }, setupRecord.ciphertext), /Conflicting/);
     const delayedOrdinaryBackward = await bob.store.transaction(tx => ordinary(bob, alice)(tx)
       .encryptMessage(backward, Buffer.from('delayed ordinary backward'), { requireWhisper: true }));
-    const wrappedResponse = await bob.store.transaction(tx => ordinary(bob, alice)(tx)
-      .encryptMessage(backward, encodeResponse(scope, setup, response), { requireWhisper: true }));
-    const authenticatedResponse = decodeResponse(scope, setup,
-      await alice.store.transaction(tx => ordinary(alice, bob)(tx).decryptMessage(backward, wrappedResponse)));
-    assert.equal((await alice.store.transaction(tx => bind(alice, bob)(tx)
-      .decryptMessage(backward, authenticatedResponse))).toString(), 'typing setup response');
-    const wrappedConfirmation = await alice.store.transaction(tx => ordinary(alice, bob)(tx)
-      .encryptMessage(forward, encodeConfirmation(scope, setup, response), { requireWhisper: true }));
-    qualificationDigest = decodeConfirmation(scope, setup, response,
-      await bob.store.transaction(tx => ordinary(bob, alice)(tx).decryptMessage(forward, wrappedConfirmation)));
-    assert.equal(qualificationDigest, verifiedQualificationDigest(scope, setup, response));
+    const confirmRecord = await typingWriter.acceptResponse(writerInput(alice, bob),
+      responseRecord.outgoingAddress, responseRecord.ciphertext);
+    assert.deepEqual((await typingWriter.acceptResponse(writerInput(alice, bob),
+      responseRecord.outgoingAddress, responseRecord.ciphertext)).ciphertext,
+    confirmRecord.ciphertext, 'lost confirmation reuses the saved ciphertext');
+    const confirmed = await typingWriter.acceptConfirmation(writerInput(bob, alice),
+      confirmRecord.outgoingAddress, confirmRecord.ciphertext);
+    assert.equal((await typingWriter.acceptConfirmation(writerInput(bob, alice),
+      confirmRecord.outgoingAddress, confirmRecord.ciphertext)).duplicate, true);
+    qualificationDigest = confirmed.digest;
+    assert.equal(qualificationDigest,
+      verifiedQualificationDigest(scope, setupRecord.setup, responseRecord.response));
     const budgetKey = createHash('sha256').update('pawtalk-typing-budget-scope-v1\n')
       .update([sessionId, conversationId, forward.senderProfileId, forward.senderDeviceId, forward.recipientProfileId,
         forward.recipientDeviceId, relayId, generationId].join('.')).digest('hex');
-    await alice.store.transaction(tx => tx.putState('typing-mutual-v1', budgetKey,
-      Buffer.from(qualificationDigest, 'hex')));
-    await bob.store.transaction(tx => tx.putState('typing-mutual-v1', budgetKey,
-      Buffer.from(qualificationDigest, 'hex')));
+    assert.deepEqual(await alice.store.transaction(tx => tx.getState('typing-mutual-v1', budgetKey)),
+      Buffer.from(qualificationDigest, 'hex'));
+    assert.deepEqual(await bob.store.transaction(tx => tx.getState('typing-mutual-v1', budgetKey)),
+      Buffer.from(qualificationDigest, 'hex'));
     const pulse = await alice.store.transaction(tx => bind(alice, bob, 'live')(tx)
       .encryptTypingPulse(forward, Buffer.from('live pulse')));
     for (const party of parties) {
       await party.store.close();
       party.store = party.open('open');
     }
+    assert.deepEqual((await typingWriter.prepared(writerInput(alice, bob), 'confirm')).ciphertext,
+      confirmRecord.ciphertext, 'restart preserves exact confirmation ciphertext');
+    assert.equal((await typingWriter.acceptConfirmation(writerInput(bob, alice),
+      confirmRecord.outgoingAddress, confirmRecord.ciphertext)).duplicate, true);
+    active = false;
+    await assert.rejects(typingWriter.prepared(writerInput(alice, bob), 'confirm'), /authority/);
+    active = true;
     assert.equal((await bob.store.transaction(tx => bind(bob, alice, 'live')(tx)
       .decryptMessage(forward, pulse))).toString(), 'live pulse');
     assert.equal((await bob.store.transaction(tx => ordinary(bob, alice)(tx)
@@ -357,9 +384,39 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       .encryptMessage(forward, Buffer.from('ordinary still works'), { requireWhisper: true }));
     assert.equal((await bob.store.transaction(tx => ordinary(bob, alice)(tx)
       .decryptMessage(forward, laterOrdinary))).toString(), 'ordinary still works');
+    const revokedScope = { ...scope, sessionId: id('f') };
+    let checks = 0;
+    const revokedInput = { api, storage: alice.store, scope: revokedScope,
+      bindOrdinary: tx => ordinary(alice, bob)(tx),
+      bindTyping: tx => createDMSignalBinding({ api, local: alice.identity,
+        peer: { ...bob.identity, publicKey: bob.publicKey }, isolatedTyping: {
+          sessionId: revokedScope.sessionId, conversationId, phase: 'setup', relayId,
+          generationId, qualificationDigest,
+        } })(tx),
+      requireCurrent: () => ++checks < 4 };
+    await assert.rejects(typingWriter.prepareSetup(revokedInput, keys.bundle), /authority/);
+    assert.equal(checks, 4, 'authority is checked again before the protected commit');
+    assert.equal(await alice.store.transaction(tx => tx.getState('typing-session-id-v1',
+      `${alice.identity.profileId}.${alice.identity.deviceId}:${revokedScope.sessionId}`)), null,
+    'revocation rolled back the one-use session reservation');
+    assert.equal(await typingWriter.prepared({ ...revokedInput, requireCurrent: () => true }, 'setup'), null,
+      'revocation rolled back the exact outbox packet');
     for (const name of readdirSync(directory)) {
       const disk = readFileSync(join(directory, name));
       assert.equal(disk.includes(Buffer.from('typing-mutual-v1')), false, 'typing state appears on disk');
       assert.equal(disk.includes(Buffer.from('live pulse')), false, 'typing plaintext appears on disk');
     }
+    await bob.store.transaction(async tx => {
+      const peerRecord = `${bob.identity.profileId}.${bob.identity.deviceId}:${alice.identity.profileId}.${alice.identity.deviceId}`;
+      const key = createHash('sha256').update('pawtalk-typing-signal-session-v1\n')
+        .update([peerRecord, sessionId, conversationId, relayId, generationId].join('.')).digest('hex');
+      const raw = await tx.getState('typing-session-v1', key);
+      const archived = api.SessionRecord.deserialize(raw);
+      raw.fill(0);
+      archived.archiveCurrentState();
+      await tx.putState('typing-session-v1', key, Buffer.from(archived.serialize()));
+    });
+    await assert.rejects(typingWriter.prepared(writerInput(bob, alice), 'response'), /retired/);
+    await assert.rejects(typingWriter.acceptConfirmation(writerInput(bob, alice),
+      confirmRecord.outgoingAddress, confirmRecord.ciphertext), /retired/);
   });

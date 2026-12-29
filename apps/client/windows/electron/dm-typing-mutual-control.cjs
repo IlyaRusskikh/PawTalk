@@ -10,6 +10,7 @@ const scopeFields = ['sessionId', 'conversationId', 'relayId', 'generationId',
   'senderProfileId', 'senderDeviceId', 'recipientProfileId', 'recipientDeviceId'];
 const maxControlBytes = 8192;
 const maxWireBytes = 4096;
+const controlKind = 'friends-typing-control';
 
 function exactScope(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
@@ -71,34 +72,36 @@ function decode(expectedScope, type, bytes) {
   catch { throw new Error('Invalid typing control'); }
   const scope = exactScope(expectedScope);
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
-      value.version !== 1 || value.type !== type ||
+      value.version !== 1 || value.kind !== controlKind || value.type !== type ||
       JSON.stringify(value.scope) !== JSON.stringify(scope) ||
       !bytes.equals(encode(value))) throw new Error('Typing control scope or encoding changed');
   return { scope, value };
 }
 
 function encodeSetup(scope, setup) {
-  return encode({ version: 1, type: 'setup', scope: exactScope(scope), packet: wireBytes(setup).toString('base64url') });
+  return encode({ kind: controlKind, version: 1, type: 'setup', scope: exactScope(scope),
+    packet: wireBytes(setup).toString('base64url') });
 }
 
 function decodeSetup(scope, bytes) {
   const { value } = decode(scope, 'setup', bytes);
-  if (Object.keys(value).length !== 4) throw new Error('Invalid typing setup');
+  if (Object.keys(value).length !== 5) throw new Error('Invalid typing setup');
   const packet = encodedWire(value.packet);
-  if (!bytes.equals(encode({ version: 1, type: 'setup', scope: exactScope(scope), packet: value.packet }))) {
+  if (!bytes.equals(encode({ kind: controlKind, version: 1, type: 'setup', scope: exactScope(scope),
+    packet: value.packet }))) {
     throw new Error('Invalid typing setup');
   }
   return packet;
 }
 
 function encodeResponse(scope, setup, response) {
-  return encode({ version: 1, type: 'response', scope: exactScope(scope),
+  return encode({ kind: controlKind, version: 1, type: 'response', scope: exactScope(scope),
     setupDigest: digest('setup', wireBytes(setup)), packet: wireBytes(response).toString('base64url') });
 }
 
 function decodeResponse(scope, setup, bytes) {
   const { value } = decode(scope, 'response', bytes);
-  if (Object.keys(value).length !== 5 || value.setupDigest !== digest('setup', wireBytes(setup))) {
+  if (Object.keys(value).length !== 6 || value.setupDigest !== digest('setup', wireBytes(setup))) {
     throw new Error('Typing response does not acknowledge the exact setup');
   }
   const response = encodedWire(value.packet);
@@ -107,17 +110,17 @@ function decodeResponse(scope, setup, bytes) {
 }
 
 function encodeConfirmation(scope, setup, response) {
-  return encode({ version: 1, type: 'confirm', scope: exactScope(scope),
+  return encode({ kind: controlKind, version: 1, type: 'confirm', scope: exactScope(scope),
     transcriptDigest: transcriptDigest(scope, setup, response) });
 }
 
 function decodeConfirmation(scope, setup, response, bytes) {
   const { value } = decode(scope, 'confirm', bytes);
-  if (Object.keys(value).length !== 4 || !bytes.equals(encodeConfirmation(scope, setup, response))) {
+  if (Object.keys(value).length !== 5 || !bytes.equals(encodeConfirmation(scope, setup, response))) {
     throw new Error('Typing confirmation does not match the session transcript');
   }
   return qualificationDigest(scope, setup, response);
 }
 
-module.exports = { encodeSetup, decodeSetup, encodeResponse, decodeResponse,
+module.exports = { exactScope, encodeSetup, decodeSetup, encodeResponse, decodeResponse,
   encodeConfirmation, decodeConfirmation, qualificationDigest };

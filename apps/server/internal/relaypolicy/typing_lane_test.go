@@ -8,7 +8,8 @@ import (
 )
 
 func typingTestAddress() TypingAddress {
-	return TypingAddress{Relay: strings.Repeat("a", 64), Conversation: strings.Repeat("b", 64),
+	return TypingAddress{Relay: strings.Repeat("a", 64), Generation: strings.Repeat("1", 64),
+		Conversation:  strings.Repeat("b", 64),
 		SenderProfile: strings.Repeat("c", 64), SenderDevice: strings.Repeat("d", 64),
 		ReceiverProfile: strings.Repeat("e", 64), ReceiverDevice: strings.Repeat("f", 64)}
 }
@@ -25,13 +26,17 @@ func TestTypingLaneExactSingleUseAndCrash(t *testing.T) {
 		t.Fatal("duplicate waiter")
 	}
 	for _, changed := range []TypingAddress{
+		{Relay: address.Relay, Generation: strings.Repeat("0", 64), Conversation: address.Conversation,
+			SenderProfile: address.SenderProfile, SenderDevice: address.SenderDevice,
+			ReceiverProfile: address.ReceiverProfile, ReceiverDevice: address.ReceiverDevice},
 		{Relay: strings.Repeat("0", 64), Conversation: address.Conversation, SenderProfile: address.SenderProfile,
+			Generation: address.Generation, SenderDevice: address.SenderDevice,
+			ReceiverProfile: address.ReceiverProfile, ReceiverDevice: address.ReceiverDevice},
+		{Relay: address.Relay, Generation: address.Generation, Conversation: strings.Repeat("0", 64), SenderProfile: address.SenderProfile,
 			SenderDevice: address.SenderDevice, ReceiverProfile: address.ReceiverProfile, ReceiverDevice: address.ReceiverDevice},
-		{Relay: address.Relay, Conversation: strings.Repeat("0", 64), SenderProfile: address.SenderProfile,
-			SenderDevice: address.SenderDevice, ReceiverProfile: address.ReceiverProfile, ReceiverDevice: address.ReceiverDevice},
-		{Relay: address.Relay, Conversation: address.Conversation, SenderProfile: address.SenderProfile,
+		{Relay: address.Relay, Generation: address.Generation, Conversation: address.Conversation, SenderProfile: address.SenderProfile,
 			SenderDevice: address.SenderDevice, ReceiverProfile: address.ReceiverProfile, ReceiverDevice: strings.Repeat("0", 64)},
-		{Relay: address.Relay, Conversation: address.Conversation, SenderProfile: address.SenderProfile,
+		{Relay: address.Relay, Generation: address.Generation, Conversation: address.Conversation, SenderProfile: address.SenderProfile,
 			SenderDevice: strings.Repeat("0", 64), ReceiverProfile: address.ReceiverProfile, ReceiverDevice: address.ReceiverDevice},
 	} {
 		if lane.Deliver(changed, challenge, []byte{2, 1}) == nil {

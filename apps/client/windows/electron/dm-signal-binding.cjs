@@ -301,6 +301,7 @@ function createDMSignalBinding({ api, local, peer, continueExistingSession = fal
     .update('pawtalk-typing-signal-session-v1\n')
     .update([peerRecord, typing.sessionId, typing.conversationId, typing.relayId, typing.generationId].join('.'))
     .digest('hex');
+  const typingSessionIDKey = typing === null ? null : localName + ':' + typing.sessionId;
 
   function requireRemote(address) {
     if (address.name() !== remoteName || address.deviceId() !== nativeDevice) {
@@ -500,6 +501,10 @@ function createDMSignalBinding({ api, local, peer, continueExistingSession = fal
           throw new Error('Verified Signal one-time prekey bundle is required');
         }
         if ((await sessions.getSession(remoteAddress))?.hasCurrentState()) throw new Error('Active Signal session already exists');
+        if (typing) {
+          await requireMissing(tx, 'typing-session-id-v1', typingSessionIDKey);
+          await tx.insertState('typing-session-id-v1', typingSessionIDKey, Buffer.from(sessionRecord, 'hex'));
+        }
         await api.processPreKeyBundle(bundle, remoteAddress, localAddress, sessions, identity);
       },
       async encryptMessage(address, plaintext, { requireWhisper = false } = {}) {
@@ -517,6 +522,10 @@ function createDMSignalBinding({ api, local, peer, continueExistingSession = fal
         if (typing && wire?.[0] === api.CiphertextMessageType.PreKey &&
             await sessions.getSession(remoteAddress) !== null) {
           throw new DMSignalPacketRejected('Isolated typing session ID cannot be reused');
+        }
+        if (typing && wire?.[0] === api.CiphertextMessageType.PreKey) {
+          await requireMissing(tx, 'typing-session-id-v1', typingSessionIDKey);
+          await tx.insertState('typing-session-id-v1', typingSessionIDKey, Buffer.from(sessionRecord, 'hex'));
         }
         if (typingLive && (wire?.[0] !== api.CiphertextMessageType.Whisper ||
             (await sessions.getSession(remoteAddress))?.hasCurrentState() !== true)) {

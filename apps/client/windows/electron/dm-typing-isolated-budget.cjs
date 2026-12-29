@@ -61,4 +61,4 @@ async function requireIsolatedTypingQualification(tx, scope, qualificationDigest
   } finally { if (Buffer.isBuffer(confirmed)) confirmed.fill(0); }
 }
 
-module.exports = { reserveIsolatedTypingPulse, requireIsolatedTypingQualification };
+module.exports = { reserveIsolatedTypingPulse, requireIsolatedTypingQualification, scopeKey };

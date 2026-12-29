@@ -1,0 +1,334 @@
+'use strict';
+
+const { createHash, randomBytes } = require('node:crypto');
+const control = require('./dm-typing-mutual-control.cjs');
+const { scopeKey } = require('./dm-typing-isolated-budget.cjs');
+
+// Protected control state, not a live typing transport. The caller provides
+// currently verified ordinary and isolated Signal bindings for the exact pair.
+// A retry reads committed ciphertext; it never re-encrypts a control packet.
+const stateSpace = 'typing-control-state-v1';
+const mutualSpace = 'typing-mutual-v1';
+const hex = /^[a-f0-9]{64}$/;
+const maxRecordBytes = 24 * 1024;
+
+function stateKey(scope, phase) {
+  return createHash('sha256').update('pawtalk-typing-control-state-v1\n')
+    .update(JSON.stringify(control.exactScope(scope))).update('\n').update(phase).digest('hex');
+}
+
+function current(requireCurrent) {
+  if (typeof requireCurrent !== 'function' || requireCurrent() !== true) {
+    throw new Error('Typing control authority unavailable');
+  }
+}
+
+function address(scope, outgoing) {
+  return {
+    envelopeId: randomBytes(32).toString('hex'),
+    senderProfileId: outgoing ? scope.senderProfileId : scope.recipientProfileId,
+    senderDeviceId: outgoing ? scope.senderDeviceId : scope.recipientDeviceId,
+    recipientProfileId: outgoing ? scope.recipientProfileId : scope.senderProfileId,
+    recipientDeviceId: outgoing ? scope.recipientDeviceId : scope.senderDeviceId,
+  };
+}
+
+function checkAddress(scope, value, outgoing) {
+  const expected = addressShape(scope, outgoing);
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Object.keys(value).length !== 5 || typeof value.envelopeId !== 'string' ||
+      !hex.test(value.envelopeId) || !Object.keys(expected).every(key => value[key] === expected[key])) {
+    throw new Error('Typing control address changed');
+  }
+}
+
+function addressShape(scope, outgoing) {
+  return {
+    senderProfileId: outgoing ? scope.senderProfileId : scope.recipientProfileId,
+    senderDeviceId: outgoing ? scope.senderDeviceId : scope.recipientDeviceId,
+    recipientProfileId: outgoing ? scope.recipientProfileId : scope.senderProfileId,
+    recipientDeviceId: outgoing ? scope.recipientDeviceId : scope.senderDeviceId,
+  };
+}
+
+function sameAddress(left, right) {
+  return left.envelopeId === right.envelopeId &&
+    ['senderProfileId', 'senderDeviceId', 'recipientProfileId', 'recipientDeviceId']
+      .every(key => left[key] === right[key]);
+}
+
+function packet(value) {
+  if (!Buffer.isBuffer(value) || value.length < 2 || value.length > 12 * 1024) {
+    throw new Error('Invalid protected typing control packet');
+  }
+  return value;
+}
+
+function packetDigest(value) {
+  return createHash('sha256').update(packet(value)).digest('hex');
+}
+
+function encoded(value) { return packet(value).toString('base64url'); }
+
+function decoded(value) {
+  if (typeof value !== 'string' || value.length > Math.ceil(12 * 1024 * 4 / 3) + 1) {
+    throw new Error('Invalid protected typing control packet');
+  }
+  const bytes = Buffer.from(value, 'base64url');
+  if (bytes.toString('base64url') !== value) throw new Error('Invalid protected typing control packet');
+  return Buffer.from(packet(bytes));
+}
+
+async function read(tx, scope, phase) {
+  const raw = await tx.getState(stateSpace, stateKey(scope, phase));
+  if (raw === null) return null;
+  try {
+    if (!Buffer.isBuffer(raw) || raw.length < 2 || raw.length > maxRecordBytes) {
+      throw new Error('Invalid protected typing control state');
+    }
+    const value = JSON.parse(raw.toString('utf8'));
+    const expected = control.exactScope(scope);
+    if (!value || typeof value !== 'object' || Array.isArray(value) ||
+        value.version !== 1 || value.phase !== phase ||
+        JSON.stringify(value.scope) !== JSON.stringify(expected) ||
+        !raw.equals(Buffer.from(JSON.stringify(value))) ||
+        !hex.test(value.incomingDigest ?? '') ||
+        !hex.test(value.setupDigest ?? '') ||
+        !hex.test(value.responseDigest ?? '') ||
+        (phase === 'confirmed' ? Object.keys(value).length !== 7 : Object.keys(value).length !== 11)) {
+      throw new Error('Invalid protected typing control state');
+    }
+    if (phase === 'confirmed') {
+      checkAddress(expected, value.incomingAddress, true);
+      return value;
+    }
+    if (phase === 'setup') {
+      if (value.incomingAddress !== null) throw new Error('Protected typing input address changed');
+    } else checkAddress(expected, value.incomingAddress, phase === 'response');
+    checkAddress(expected, value.outgoingAddress, phase !== 'response');
+    const ciphertext = decoded(value.ciphertext);
+    const setup = decoded(value.setup);
+    const response = phase === 'setup' ? null : decoded(value.response);
+    if (packetDigest(setup) !== value.setupDigest ||
+        (response && packetDigest(response) !== value.responseDigest) ||
+        (phase === 'setup' && (value.response !== null || value.responseDigest !== '0'.repeat(64)))) {
+      throw new Error('Protected typing transcript changed');
+    }
+    return { ...value, ciphertext, setup, response };
+  } finally { raw.fill(0); }
+}
+
+async function readMutual(tx, scope) {
+  const raw = await tx.getState(mutualSpace, scopeKey(scope));
+  if (raw === null) return null;
+  try {
+    if (!Buffer.isBuffer(raw) || raw.length !== 32) throw new Error('Invalid protected typing qualification');
+    return raw.toString('hex');
+  } finally { raw.fill(0); }
+}
+
+async function write(tx, scope, phase, incoming, incomingAddress, outgoingAddress, ciphertext, setup, response) {
+  const value = { version: 1, phase, scope: control.exactScope(scope), incomingDigest: incoming,
+    setupDigest: packetDigest(setup), responseDigest: response ? packetDigest(response) : '0'.repeat(64),
+    incomingAddress, outgoingAddress, ciphertext: encoded(ciphertext), setup: encoded(setup),
+    response: response ? encoded(response) : null };
+  const raw = Buffer.from(JSON.stringify(value));
+  try {
+    if (raw.length > maxRecordBytes) throw new Error('Oversized protected typing control state');
+    await tx.insertState(stateSpace, stateKey(scope, phase), raw);
+  } finally { raw.fill(0); }
+  return { ...value, ciphertext: Buffer.from(ciphertext), setup: Buffer.from(setup),
+    response: response ? Buffer.from(response) : null };
+}
+
+function ensure(input, phase) {
+  const { storage, scope, bindOrdinary, bindTyping, requireCurrent, api } = input ?? {};
+  if (!storage || typeof storage.transaction !== 'function' || typeof bindOrdinary !== 'function' ||
+      typeof bindTyping !== 'function' || !api?.CiphertextMessageType || typeof requireCurrent !== 'function') {
+    throw new Error('Invalid protected typing control writer');
+  }
+  return { storage, scope: control.exactScope(scope), bindOrdinary, bindTyping, requireCurrent,
+    types: api.CiphertextMessageType, phase };
+}
+
+function setupPlaintext(scope) {
+  return Buffer.from('pawtalk-typing-setup-v1\n' + JSON.stringify(control.exactScope(scope)));
+}
+
+function responsePlaintext(scope, setup) {
+  return Buffer.from('pawtalk-typing-response-v1\n' + JSON.stringify(control.exactScope(scope)) + '\n' + packetDigest(setup));
+}
+
+async function prepared(input, phase) {
+  const { storage, scope, bindOrdinary, bindTyping, requireCurrent } = ensure(input, phase);
+  if (!['setup', 'response', 'confirm'].includes(phase)) throw new Error('Invalid typing control phase');
+  current(requireCurrent);
+  return storage.transaction(async tx => {
+    const record = await read(tx, scope, phase);
+    if (record && (!await bindOrdinary(tx).hasCurrentSession() ||
+        !await bindTyping(tx).hasCurrentSession())) throw new Error('Typing control session retired');
+    return record;
+  }, () => current(requireCurrent));
+}
+
+async function prepareSetup(input, bundle) {
+  const { storage, scope, bindOrdinary, bindTyping, requireCurrent, types } = ensure(input, 'setup');
+  current(requireCurrent);
+  return storage.transaction(async tx => {
+    current(requireCurrent);
+    const prior = await read(tx, scope, 'setup');
+    if (prior) {
+      if (!await bindOrdinary(tx).hasCurrentSession() || !await bindTyping(tx).hasCurrentSession()) {
+        throw new Error('Typing control session retired');
+      }
+      return prior;
+    }
+    const outgoing = address(scope, true);
+    const typing = bindTyping(tx);
+    await typing.prepareSession(bundle);
+    const plain = setupPlaintext(scope);
+    let setup;
+    try { setup = await typing.encryptMessage(outgoing, plain); }
+    finally { plain.fill(0); }
+    if (setup[0] !== types.PreKey) throw new Error('Typing setup requires a fresh PreKey session');
+    const controlPlain = control.encodeSetup(scope, setup);
+    let ciphertext;
+    try { ciphertext = await bindOrdinary(tx).encryptMessage(outgoing, controlPlain, { requireWhisper: true }); }
+    finally { controlPlain.fill(0); }
+    if (ciphertext[0] !== types.Whisper) throw new Error('Typing control requires ordinary Whisper');
+    current(requireCurrent);
+    return write(tx, scope, 'setup', '0'.repeat(64), null, outgoing, ciphertext, setup, null);
+  }, () => current(requireCurrent));
+}
+
+async function acceptSetup(input, incomingAddress, incomingCiphertext) {
+  const { storage, scope, bindOrdinary, bindTyping, requireCurrent, types } = ensure(input, 'response');
+  checkAddress(scope, incomingAddress, true);
+  const incoming = packetDigest(incomingCiphertext);
+  current(requireCurrent);
+  return storage.transaction(async tx => {
+    current(requireCurrent);
+    const prior = await read(tx, scope, 'response');
+    if (prior) {
+      if (prior.incomingDigest !== incoming || !sameAddress(prior.incomingAddress, incomingAddress)) {
+        throw new Error('Conflicting typing setup retry');
+      }
+      if (!await bindOrdinary(tx).hasCurrentSession() || !await bindTyping(tx).hasCurrentSession()) {
+        throw new Error('Typing control session retired');
+      }
+      return prior;
+    }
+    if (incomingCiphertext[0] !== types.Whisper) throw new Error('Typing control requires ordinary Whisper');
+    const plain = await bindOrdinary(tx).decryptMessage(incomingAddress, incomingCiphertext,
+      { requireExistingSession: true });
+    let setup;
+    try { setup = control.decodeSetup(scope, plain); }
+    finally { plain.fill(0); }
+    if (setup[0] !== types.PreKey) throw new Error('Typing setup requires PreKey');
+    const typing = bindTyping(tx);
+    const setupPlain = await typing.decryptMessage(incomingAddress, setup, { requireFreshSession: true });
+    try { if (!setupPlain.equals(setupPlaintext(scope))) throw new Error('Typing setup content changed'); }
+    finally { setupPlain.fill(0); }
+    const outgoing = address(scope, false);
+    const responsePlain = responsePlaintext(scope, setup);
+    let response;
+    try { response = await typing.encryptMessage(outgoing, responsePlain, { requireWhisper: true }); }
+    finally { responsePlain.fill(0); }
+    if (response[0] !== types.Whisper) throw new Error('Typing response requires Whisper');
+    const controlPlain = control.encodeResponse(scope, setup, response);
+    let ciphertext;
+    try { ciphertext = await bindOrdinary(tx).encryptMessage(outgoing, controlPlain, { requireWhisper: true }); }
+    finally { controlPlain.fill(0); }
+    if (ciphertext[0] !== types.Whisper) throw new Error('Typing control requires ordinary Whisper');
+    current(requireCurrent);
+    return write(tx, scope, 'response', incoming, incomingAddress, outgoing, ciphertext, setup, response);
+  }, () => current(requireCurrent));
+}
+
+async function acceptResponse(input, incomingAddress, incomingCiphertext) {
+  const { storage, scope, bindOrdinary, bindTyping, requireCurrent, types } = ensure(input, 'confirm');
+  checkAddress(scope, incomingAddress, false);
+  const incoming = packetDigest(incomingCiphertext);
+  current(requireCurrent);
+  return storage.transaction(async tx => {
+    current(requireCurrent);
+    const prior = await read(tx, scope, 'confirm');
+    if (prior) {
+      if (prior.incomingDigest !== incoming || !sameAddress(prior.incomingAddress, incomingAddress) ||
+          await readMutual(tx, scope) !== control.qualificationDigest(scope, prior.setup, prior.response)) {
+        throw new Error('Conflicting typing response retry');
+      }
+      if (!await bindOrdinary(tx).hasCurrentSession() || !await bindTyping(tx).hasCurrentSession()) {
+        throw new Error('Typing control session retired');
+      }
+      return prior;
+    }
+    const setupRecord = await read(tx, scope, 'setup');
+    if (!setupRecord || incomingCiphertext[0] !== types.Whisper) {
+      throw new Error('Typing response has no exact setup');
+    }
+    const plain = await bindOrdinary(tx).decryptMessage(incomingAddress, incomingCiphertext,
+      { requireExistingSession: true });
+    let response;
+    try { response = control.decodeResponse(scope, setupRecord.setup, plain); }
+    finally { plain.fill(0); }
+    if (response[0] !== types.Whisper) throw new Error('Typing response requires Whisper');
+    const typingPlain = await bindTyping(tx).decryptMessage(incomingAddress, response,
+      { requireExistingSession: true });
+    try {
+      if (!typingPlain.equals(responsePlaintext(scope, setupRecord.setup))) {
+        throw new Error('Typing response content changed');
+      }
+    } finally { typingPlain.fill(0); }
+    const outgoing = address(scope, true);
+    const confirmation = control.encodeConfirmation(scope, setupRecord.setup, response);
+    let ciphertext;
+    try { ciphertext = await bindOrdinary(tx).encryptMessage(outgoing, confirmation, { requireWhisper: true }); }
+    finally { confirmation.fill(0); }
+    if (ciphertext[0] !== types.Whisper) throw new Error('Typing control requires ordinary Whisper');
+    const digest = control.qualificationDigest(scope, setupRecord.setup, response);
+    await tx.insertState(mutualSpace, scopeKey(scope), Buffer.from(digest, 'hex'));
+    current(requireCurrent);
+    return write(tx, scope, 'confirm', incoming, incomingAddress, outgoing, ciphertext, setupRecord.setup, response);
+  }, () => current(requireCurrent));
+}
+
+async function acceptConfirmation(input, incomingAddress, incomingCiphertext) {
+  const { storage, scope, bindOrdinary, bindTyping, requireCurrent, types } = ensure(input, 'confirmed');
+  checkAddress(scope, incomingAddress, true);
+  const incoming = packetDigest(incomingCiphertext);
+  current(requireCurrent);
+  return storage.transaction(async tx => {
+    current(requireCurrent);
+    const prior = await read(tx, scope, 'confirmed');
+    if (prior) {
+      if (prior.incomingDigest !== incoming || !sameAddress(prior.incomingAddress, incomingAddress) ||
+          await readMutual(tx, scope) !== prior.responseDigest) {
+        throw new Error('Conflicting typing confirmation retry');
+      }
+      if (!await bindOrdinary(tx).hasCurrentSession() || !await bindTyping(tx).hasCurrentSession()) {
+        throw new Error('Typing control session retired');
+      }
+      return { digest: prior.responseDigest, duplicate: true };
+    }
+    const responseRecord = await read(tx, scope, 'response');
+    if (!responseRecord || incomingCiphertext[0] !== types.Whisper) {
+      throw new Error('Typing confirmation has no exact response');
+    }
+    if (!await bindTyping(tx).hasCurrentSession()) throw new Error('Typing control session retired');
+    const plain = await bindOrdinary(tx).decryptMessage(incomingAddress, incomingCiphertext,
+      { requireExistingSession: true });
+    let digest;
+    try { digest = control.decodeConfirmation(scope, responseRecord.setup, responseRecord.response, plain); }
+    finally { plain.fill(0); }
+    const value = { version: 1, phase: 'confirmed', scope, incomingDigest: incoming,
+      incomingAddress,
+      setupDigest: responseRecord.setupDigest, responseDigest: digest };
+    await tx.insertState(stateSpace, stateKey(scope, 'confirmed'), Buffer.from(JSON.stringify(value)));
+    await tx.insertState(mutualSpace, scopeKey(scope), Buffer.from(digest, 'hex'));
+    current(requireCurrent);
+    return { digest, duplicate: false };
+  }, () => current(requireCurrent));
+}
+
+module.exports = { prepareSetup, acceptSetup, acceptResponse, acceptConfirmation, prepared };

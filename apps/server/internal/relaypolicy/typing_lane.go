@@ -20,7 +20,7 @@ type TypingLane struct {
 }
 
 type TypingAddress struct {
-	Relay, Conversation, SenderProfile, SenderDevice, ReceiverProfile, ReceiverDevice string
+	Relay, Generation, Conversation, SenderProfile, SenderDevice, ReceiverProfile, ReceiverDevice string
 }
 
 type TypingPulse struct {
@@ -105,7 +105,7 @@ func (l *TypingLane) remove(address TypingAddress, entry *typingWaiter) {
 }
 
 func (a TypingAddress) valid() bool {
-	for _, value := range []string{a.Relay, a.Conversation, a.SenderProfile, a.SenderDevice, a.ReceiverProfile, a.ReceiverDevice} {
+	for _, value := range []string{a.Relay, a.Generation, a.Conversation, a.SenderProfile, a.SenderDevice, a.ReceiverProfile, a.ReceiverDevice} {
 		if len(value) != 64 {
 			return false
 		}

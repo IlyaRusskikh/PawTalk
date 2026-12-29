@@ -6,7 +6,9 @@ The separate `typing-session-v1` now binds the conversation as well as the
 exact pair, Relay, generation and single-use session ID. Its EC, signed and PQ
 setup keys live in `typing-prekey-*-v1`; persistent ID reservations prevent
 reuse by ordinary DM or another typing setup. Ordinary Signal prekeys cannot
-open typing setup, and typing keys cannot provision an ordinary session.
+open typing setup, and typing keys cannot provision an ordinary session. A
+separate durable per-device ID reservation closes reuse of the same session ID
+under another conversation, Relay or generation.
 
 The `dm-typing-mutual-control.cjs` codec binds setup, response and confirmation
 to the exact scope and original Signal packets. A two-device native probe sent
@@ -14,17 +16,23 @@ these three controls inside an already established ordinary libsignal E2EE
 session, established the separate typing session, reopened both real SQLCipher
 stores, and confirmed that the 64-slot budget and ordinary DM session survived.
 It also rejected foreign scope, changed setup, duplicate key IDs and altered
-control bytes. This is a protocol probe, not the production control dispatcher:
-the test supplies the isolated prekey bundle and writes the final mutual record
-after verifying the transcript. Production still lacks authenticated key-offer
-delivery, durable exact control outbox, current-authority rechecks and the
-qualified receive/send provider. No live HTTPS route or UI activation is open.
+control bytes. The protected `dm-typing-mutual-writer.cjs` now stores each
+outgoing control ciphertext and envelope ID before handoff, reuses those exact
+bytes after restart, rejects a changed retry, and writes the mutual record only
+after the original response or confirmation is decrypted and verified. It
+rechecks current authority immediately before commit. The native test revokes
+authority at that boundary and confirms rollback of both the session ID and
+outbox. This is still a protocol probe: the test supplies the isolated prekey
+bundle directly. Production lacks authenticated key-offer delivery, control
+dispatch through the ordinary mailbox, route/Host authority wiring and the
+qualified live provider. No live HTTPS route or UI activation is open.
 
 The production typing flag stays off. `FriendsTyping.tsx` already provides a
 2-second publication interval and 5-second local display lifetime, but has no
 authenticated native provider. The isolated `TypingLane` is a RAM-only,
 4-second, single-use rendezvous prototype; it is not mounted on the HTTP
-mailbox and cannot transmit a pulse.
+mailbox and cannot transmit a pulse. Its exact address now includes the Relay
+generation, so a waiter from one generation cannot claim another's pulse.
 
 The current libsignal binding exposes `hasCurrentSession()` and encrypts into
 the SQLCipher transaction, but does not expose a stable session generation or
@@ -66,10 +74,9 @@ libsignal state change. Ambiguous handoff consumes a slot; there is no automatic
 release or counter reset.
 
 The primitive requires a persisted `typing-mutual-v1` qualification for the
-exact pair, Relay, generation and session ID. **Production code cannot create
-that qualification yet.** The test creates it synthetically only to exercise
-isolation and atomicity. This is not a completed control-message protocol and
-does not enable live pulses.
+exact conversation, pair, Relay, generation and session ID. The isolated
+writer can create this qualification after the protected E2EE control exchange;
+no production dispatcher invokes it yet. This does not enable live pulses.
 
 The next contract is to agree on a fresh ID and exact devices/Relay over the
 ordinary authenticated E2EE channel; publish distinct one-time EC/PQ keys for
