@@ -128,6 +128,19 @@ async function readCurrentTemporaryRouteRendezvousFromTransaction(tx, { storage,
     nowMs < proof.rendezvous.expiresAtMs ? proof : null;
 }
 
+async function readCurrentTemporaryRouteRendezvousForRoomFromTransaction(tx, { storage, profileId, deviceId,
+  peerId, peerDeviceId, carrier, room, nowMs }) {
+  const address = { recipientProfileId: profileId, recipientDeviceId: deviceId,
+    senderProfileId: peerId, senderDeviceId: peerDeviceId };
+  const record = await readRecord(tx, keyFor(address));
+  const signedRoom = record?.proof.room;
+  return record?.proof.carrier === carrier && signedRoom?.serverId === room?.serverId &&
+    signedRoom.relayId === room.relayId && signedRoom.generationId === room.generationId &&
+    readCurrentTemporaryRouteRendezvousFromTransaction(tx, {
+      storage, address: record.proof.address, carrier, room: signedRoom, nowMs });
+}
+
 module.exports = { prepareTemporaryRouteRendezvous, readSignedTemporaryRouteRendezvous,
   encodeTemporaryRouteRendezvous, decodeTemporaryRouteRendezvous,
-  stageTemporaryRouteRendezvousFromTransaction, readCurrentTemporaryRouteRendezvousFromTransaction };
+  stageTemporaryRouteRendezvousFromTransaction, readCurrentTemporaryRouteRendezvousFromTransaction,
+  readCurrentTemporaryRouteRendezvousForRoomFromTransaction };

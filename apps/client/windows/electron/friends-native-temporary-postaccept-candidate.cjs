@@ -1,0 +1,229 @@
+'use strict';
+
+const { openRelayMailbox } = require('./dm-relay-mailbox.cjs');
+const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
+const { acquireTemporaryRoomRoute } = require('./friends-local-relay-route.cjs');
+const { readSignedTemporaryRouteRendezvous,
+  readCurrentTemporaryRouteRendezvousForRoomFromTransaction } = require('./friends-temporary-route-rendezvous.cjs');
+
+const namespace = 'friends-temp-postaccept-route';
+const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const positive = value => Number.isSafeInteger(value) && value > 0;
+const unavailable = Object.freeze({ status: 'unavailable' });
+const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+const keyFor = scope => [scope.profileId, scope.deviceId, scope.peerId, scope.peerDeviceId].join('.');
+
+async function readRecord(tx, scope) {
+  const raw = await tx.getState(namespace, keyFor(scope));
+  if (raw === null) return null;
+  try {
+    if (!Buffer.isBuffer(raw) || !raw.length || raw.length > 4096) throw new Error('Invalid temporary candidate route');
+    const record = JSON.parse(raw.toString('utf8'));
+    const proof = readSignedTemporaryRouteRendezvous(record.proof);
+    if (Object.keys(record).length !== 9 || record.version !== 1 || !id(record.digest) || !id(record.carrierDigest) ||
+        !positive(record.choiceRevision) || !positive(record.sendRevision) || !positive(record.receiveRevision) ||
+        !positive(record.expiresAtMs) || !positive(record.observedAtMs) || !proof ||
+        record.observedAtMs < proof.issuedAtMs ||
+        !(proof.address.senderProfileId === scope.profileId && proof.address.senderDeviceId === scope.deviceId &&
+          proof.address.recipientProfileId === scope.peerId && proof.address.recipientDeviceId === scope.peerDeviceId) &&
+        !(proof.address.recipientProfileId === scope.profileId && proof.address.recipientDeviceId === scope.deviceId &&
+          proof.address.senderProfileId === scope.peerId && proof.address.senderDeviceId === scope.peerDeviceId) ||
+        JSON.stringify(record) !== raw.toString('utf8')) throw new Error('Invalid temporary candidate route');
+    return record;
+  } finally { raw.fill(0); }
+}
+
+async function writeRecord(tx, scope, record) {
+  const raw = Buffer.from(JSON.stringify(record));
+  try { await tx.putState(namespace, keyFor(scope), raw); }
+  finally { raw.fill(0); }
+}
+
+function matchesChoice(proof, choice, localProfileId) {
+  return proof.episodeId === choice.episodeId && proof.room.serverId === choice.serverId &&
+    (proof.address.senderProfileId !== localProfileId || proof.room.authorityId === choice.authorityId) &&
+    proof.room.relayId === choice.relayId &&
+    proof.room.generationId === choice.generationId;
+}
+
+function createNativeTemporaryPostAcceptCandidate({ identity, devices, rosters, membership, api, choice, issuer,
+  acquireCarrier, openTLS, clock = Date.now, acquireRoom = acquireTemporaryRoomRoute }) {
+  if (typeof devices?.get !== 'function' || typeof acquireCarrier !== 'function' ||
+      typeof choice?.readCurrent !== 'function' || typeof choice?.withCurrentHandoff !== 'function' ||
+      typeof choice?.withCurrentTransaction !== 'function' || typeof issuer?.readCurrent !== 'function') {
+    throw new TypeError('Trusted temporary candidate authority required');
+  }
+  async function scoped(input, work, activeRoute = false) {
+    const { storage, profileId, peerId, peerDeviceId, signal, requireCurrent, serverId, expected } = input ?? {};
+    if (![profileId, peerId, peerDeviceId].every(id) || profileId === peerId ||
+        !(signal instanceof AbortSignal) || typeof storage?.transaction !== 'function' ||
+        typeof requireCurrent !== 'function' || typeof serverId !== 'string' || serverId.length !== 32) return null;
+    const local = await devices.get(profileId);
+    if (local?.profileId !== profileId || !id(local.deviceId) || signal.aborted || requireCurrent() !== true) return null;
+    const scope = { ...input, deviceId: local.deviceId };
+    const selected = await choice.readCurrent(scope);
+    if (!selected || signal.aborted || requireCurrent() !== true) return null;
+    const carrier = await acquireCarrier({ profileId, peerId, peerDeviceId, route: input.carrierRoute,
+      signal, requireCurrent, localOnly: true });
+    try {
+      if (!carrier?.pin || typeof carrier.verifyPair !== 'function' || !carrier.requireCurrent() ||
+          !carrier.context?.route || !carrier.routeBinding) return null;
+      const outward = nativeInteractiveScope(carrier, true);
+      const inward = nativeInteractiveScope(carrier, false);
+      if (!outward || !inward) return null;
+      const room = { serverId: selected.serverId, authorityId: selected.authorityId,
+        relayId: selected.relayId, generationId: selected.generationId };
+      const saved = activeRoute && await storage.transaction(async tx =>
+        await carrier.verifyPair(tx) === true && carrier.requireCurrent() ? readRecord(tx, scope) : null);
+      const sent = activeRoute ? null : await issuer.readCurrent(scope);
+      const proof = saved?.proof ?? (sent && sent.carrier === outward.recipientAuthorization &&
+        matchesChoice(sent, selected, profileId) ? sent : await storage.transaction(async tx => {
+          if (await carrier.verifyPair(tx) !== true || !carrier.requireCurrent()) return null;
+          return readCurrentTemporaryRouteRendezvousForRoomFromTransaction(tx, { storage, profileId,
+            deviceId: scope.deviceId, peerId, peerDeviceId, carrier: inward.recipientAuthorization,
+            room, nowMs: clock() });
+        }));
+      const expectedCarrier = proof?.address.senderProfileId === profileId ? outward.recipientAuthorization : inward.recipientAuthorization;
+      if (!proof || proof.carrier !== expectedCarrier || !matchesChoice(proof, selected, profileId) ||
+          (activeRoute ? !saved || saved.choiceRevision !== selected.revision ||
+            saved.carrierDigest !== carrier.routeBinding.digest || saved.expiresAtMs <= clock() :
+            proof.rendezvous.expiresAtMs <= clock()) ||
+          !carrier.requireCurrent()) return null;
+      const lease = await acquireRoom({ identity, devices, rosters, membership, storage,
+        serverId, profileId, deviceId: scope.deviceId, expected, expectedRosterHead: selected.localRosterHead,
+        signal, requireCurrent, openTLS, clock });
+      if (!lease || lease.authorityId !== room.authorityId || lease.route.relayId !== room.relayId ||
+          lease.route.generationId !== room.generationId || !lease.requireCurrent()) {
+        lease?.release?.();
+        return null;
+      }
+      let retained = false;
+      try {
+        const live = () => !signal.aborted && requireCurrent() === true && carrier.requireCurrent() === true &&
+          lease.requireCurrent() === true && clock() < (activeRoute ? saved.expiresAtMs : proof.rendezvous.expiresAtMs);
+        if (!live()) return null;
+        const outcome = await work({ scope, selected, carrier, proof, lease, live, saved });
+        if (outcome?.retainLease === lease) {
+          retained = true;
+          return outcome.value;
+        }
+        return outcome;
+      } finally { if (!retained) lease.release(); }
+    } finally { carrier?.release?.(); }
+  }
+
+  async function withMailbox(state, work) {
+    const { scope, selected, lease, live } = state;
+    let mailbox;
+    try {
+      mailbox = await openRelayMailbox({ origin: lease.route.origin, expected: {
+        profileId: scope.profileId, deviceId: scope.deviceId, relayId: selected.relayId,
+        generationId: selected.generationId, fingerprint: lease.route.tlsFingerprint,
+        rosterHead: lease.rosterHead, scopes: 4 | 8 }, signal: lease.signal,
+      openTLS: lease.openTLS, signChallenge: lease.signChallenge });
+      if (!mailbox?.supportsRouteCandidateConsent || !live()) return null;
+      const guard = { signal: lease.signal, withSend: start => choice.withCurrentHandoff(scope, () => {
+        if (!live()) throw new Error('Temporary candidate authority changed');
+        start();
+      }) };
+      return await work({ ...state, mailbox, guard });
+    } finally { mailbox?.close(); }
+  }
+
+  async function advance(input) {
+    try {
+      return await scoped(input, state => withMailbox(state, async ({ scope, selected, carrier, proof, lease, live,
+        mailbox, guard }) => {
+        const joined = await mailbox.joinRouteCandidateConsent({ rendezvousId: proof.rendezvous.id,
+          expiresAtMs: proof.rendezvous.expiresAtMs, peerProfileId: scope.peerId,
+          peerDeviceId: scope.peerDeviceId }, guard);
+        if (!live() || joined?.status === 'waiting') return { status: 'waiting' };
+        if (joined?.status !== 'ready' || !id(joined.digest)) return unavailable;
+        await mailbox.confirmDirectConsent({ digest: joined.digest }, guard);
+        const active = await mailbox.lookupDirectConsent({ digest: joined.digest }, guard);
+        if (!active?.active || !positive(active.sendRevision) || !positive(active.receiveRevision) ||
+            !positive(active.expiresAtMs) || !live()) return { status: 'waiting' };
+        const saved = await choice.withCurrentTransaction(scope, async ({ tx, selected: checked, current }) => {
+          if (!same(checked, selected) || !current() || !live() ||
+              await carrier.verifyPair(tx) !== true || !live()) return false;
+          await writeRecord(tx, scope, { version: 1, proof, digest: joined.digest,
+            carrierDigest: carrier.routeBinding.digest, choiceRevision: selected.revision,
+            sendRevision: active.sendRevision, receiveRevision: active.receiveRevision,
+            expiresAtMs: Math.min(active.expiresAtMs, selected.expiresAtMs), observedAtMs: clock() });
+          if (!current() || !live()) throw new Error('Temporary candidate authority changed');
+          return true;
+        });
+        return saved === true ? { status: 'active' } : unavailable;
+      })) ?? unavailable;
+    } catch { return unavailable; }
+  }
+
+  async function acquireRoute(input) {
+    const temporaryRoom = input?.temporaryRoom;
+    if (!temporaryRoom || temporaryRoom.serverId !== input.serverId && input.serverId !== undefined) return null;
+    try {
+      return await scoped({ ...input, serverId: temporaryRoom.serverId, expected: temporaryRoom },
+        async ({ scope, selected, carrier, proof, lease, live, saved }) => {
+          let mailbox;
+          try {
+            mailbox = await openRelayMailbox({ origin: lease.route.origin, expected: {
+              profileId: scope.profileId, deviceId: scope.deviceId, relayId: selected.relayId,
+              generationId: selected.generationId, fingerprint: lease.route.tlsFingerprint,
+              rosterHead: lease.rosterHead, scopes: 4 | 8 }, signal: lease.signal,
+            openTLS: lease.openTLS, signChallenge: lease.signChallenge });
+            if (!mailbox?.supportsRouteCandidateConsent || !live()) return null;
+            const handoff = start => choice.withCurrentHandoff(scope, () => {
+              if (!live()) throw new Error('Temporary candidate authority changed');
+              start();
+            });
+            const active = await mailbox.lookupDirectConsent({ digest: saved.digest },
+              { signal: lease.signal, withSend: handoff });
+            if (!active?.active || active.sendRevision !== saved.sendRevision ||
+                active.receiveRevision !== saved.receiveRevision || active.expiresAtMs < saved.expiresAtMs || !live()) return null;
+            const confirmed = await choice.withCurrentTransaction(scope, async ({ tx, selected: checked, current }) => {
+              const record = await readRecord(tx, scope);
+              return same(checked, selected) && current() && live() &&
+                await carrier.verifyPair(tx) === true && record?.digest === saved.digest &&
+                record.choiceRevision === selected.revision && record.carrierDigest === carrier.routeBinding.digest &&
+                record.proof.signature === proof.signature && live();
+            });
+            if (confirmed !== true) return null;
+            const heldMailbox = mailbox;
+            mailbox = null;
+            let released = false;
+            const current = () => !released && live() && clock() < active.expiresAtMs;
+            return { retainLease: lease, value: Object.freeze({ route: lease.route,
+              temporaryRoom, mailbox: heldMailbox, pin: carrier.pin, signal: lease.signal,
+              context: Object.freeze({ localProfileId: scope.profileId, localDeviceId: scope.deviceId,
+                peerProfileId: scope.peerId, peerDeviceId: scope.peerDeviceId, route: lease.route,
+                pairRevision: selected.pairRevision, friendSinceMs: selected.friendSinceMs }),
+              rosterHeads: Object.freeze({ localRosterHead: selected.localRosterHead,
+                peerRosterHead: selected.peerRosterHead }),
+              routeBinding: Object.freeze({ digest: saved.digest, sendRevision: active.sendRevision,
+                receiveRevision: active.receiveRevision }),
+              requireCurrent: current,
+              async verifyPair(tx) {
+                const record = await readRecord(tx, scope);
+                return current() && await carrier.verifyPair(tx) === true && record?.digest === saved.digest &&
+                  record.choiceRevision === selected.revision && record.carrierDigest === carrier.routeBinding.digest;
+              },
+              // The protected B choice owns the synchronous HTTPS start. Do
+              // not nest this call under the room lease's authority lock.
+              withCurrent: work => current() ? work(current) : null,
+              withHandoff: handoff,
+              release() {
+                if (released) return;
+                released = true;
+                heldMailbox.close();
+                lease.release();
+              },
+            }) };
+          } finally { mailbox?.close(); }
+        }, true);
+    } catch { return null; }
+  }
+
+  return Object.freeze({ advance, acquireRoute });
+}
+
+module.exports = { createNativeTemporaryPostAcceptCandidate };

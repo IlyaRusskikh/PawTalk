@@ -187,7 +187,22 @@ function createNativeTemporaryRendezvousSender({ api, identity, devices, acquire
     } finally { sending.delete(key); }
   }
 
-  return Object.freeze({ stage, submit });
+  async function readCurrent(input) {
+    return scoped(input, true, async ({ scope, lease, carrier, live }) => {
+      const selected = await choice.readCurrent(scope);
+      if (!selected || !live()) return null;
+      return lease.withCurrent(() => scope.storage.transaction(async tx => {
+        const packet = await readPacket(tx, scope);
+        return packet?.accepted && clock() < packet.proof.rendezvous.expiresAtMs &&
+          packet.choiceRevision === selected.revision && matchesChoice(packet.proof, selected) &&
+          packet.carrierDigest === lease.routeBinding.digest &&
+          packet.proof.carrier === carrier.recipientAuthorization &&
+          await lease.verifyPair(tx) === true && live() ? packet.proof : null;
+      }));
+    });
+  }
+
+  return Object.freeze({ stage, submit, readCurrent });
 }
 
 module.exports = { createNativeTemporaryRendezvousSender };
