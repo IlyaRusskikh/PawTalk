@@ -84,10 +84,24 @@ messages, receipts and uploads must take priority. Test two installed clients,
 reordered ciphertext, both ratchet directions, hostile Relay, process
 termination, physical storage and ordinary DM regression.
 
-The shared Go Relay HTTP handler `apps/server/membership_relay_mailbox_http.go`
-is untouched by this isolated commit. Its request schema, dispatch, rate
-admission and session/route checks are the precise DM-06 integration overlap;
-make that change as a separate coordinated commit.
+The private Go handler in `membership_relay_typing_http.go` is not mounted on a
+stock listener. Its strict TLS 1.3, HTTP/1.1 `wait`/`challenge`/`pulse` path
+uses the existing TLS exporter binding and session credential. Each operation
+checks the Host witness, exact sender or receiver grant, both current rosters,
+the bilateral route and its exact revision while holding the room fence. The
+receiver supplies a random challenge. The sender can look it up only for the
+same route and can hand off one bounded ciphertext; the receiver is checked
+again before seeing it. The lane stores no durable pulse. A TLS fixture checks
+the private one-shot path, malformed requests, wrong challenge and revision;
+it does not qualify the installed Server or a hostile Relay.
+
+The stock mux must register `/api/dm/v1/typing` only after reserving one wait
+connection per active Relay from the existing global connection budget and
+sharing ordinary short-request slots and rate admission. The Client must use
+the pinned HTTPS route and verify the challenge and packet after isolated
+Signal decrypt. Keep ordinary messages, receipts and uploads ahead of typing.
+The shared mailbox handler is untouched; mount and capability advertisement
+need a coordinated commit after DM-10's mux change and installed acceptance.
 
 ## Isolated Client path after the shared-ratchet audit
 

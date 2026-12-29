@@ -21,11 +21,13 @@ type TypingLane struct {
 
 type TypingAddress struct {
 	Relay, Generation, Conversation, SenderProfile, SenderDevice, ReceiverProfile, ReceiverDevice string
+	RouteRevision                                                                                 int64
 }
 
 type TypingPulse struct {
 	Ciphertext []byte
 	Challenge  string
+	EnvelopeID string
 }
 
 type typingWaiter struct {
@@ -43,14 +45,24 @@ func NewTypingLane(limit int, now func() time.Time) *TypingLane {
 // Register returns a challenge and a single-use receive function. The caller
 // must not expose the receive function to another device or another Relay.
 func (l *TypingLane) Register(address TypingAddress) (string, func(context.Context) (TypingPulse, error), error) {
-	if l == nil || l.now == nil || l.limit <= 0 || !address.valid() {
-		return "", nil, ErrTypingUnavailable
-	}
 	var random [16]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		return "", nil, err
 	}
-	challenge := hex.EncodeToString(random[:])
+	return l.RegisterWithChallenge(address, hex.EncodeToString(random[:]))
+}
+
+// RegisterWithChallenge accepts an unpredictable short-lived challenge made by
+// the receiving device. The Relay sees it only as a transport rendezvous key.
+func (l *TypingLane) RegisterWithChallenge(address TypingAddress, challenge string) (string, func(context.Context) (TypingPulse, error), error) {
+	if l == nil || l.now == nil || l.limit <= 0 || !address.valid() || len(challenge) != 32 {
+		return "", nil, ErrTypingUnavailable
+	}
+	for _, c := range challenge {
+		if c < '0' || c > '9' && c < 'a' || c > 'f' {
+			return "", nil, ErrTypingUnavailable
+		}
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for key, entry := range l.entries {
@@ -81,9 +93,14 @@ func (l *TypingLane) Register(address TypingAddress) (string, func(context.Conte
 
 // Deliver never retains a pulse without a live, exact receiver registration.
 // A failed handoff is discarded and must never be retried.
-func (l *TypingLane) Deliver(address TypingAddress, challenge string, ciphertext []byte) error {
-	if l == nil || !address.valid() || len(ciphertext) == 0 || len(ciphertext) > 4096 {
+func (l *TypingLane) Deliver(address TypingAddress, challenge, envelopeID string, ciphertext []byte) error {
+	if l == nil || l.now == nil || !address.valid() || len(ciphertext) == 0 || len(ciphertext) > 4096 || len(envelopeID) != 64 {
 		return ErrTypingUnavailable
+	}
+	for _, c := range envelopeID {
+		if c < '0' || c > '9' && c < 'a' || c > 'f' {
+			return ErrTypingUnavailable
+		}
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -92,8 +109,23 @@ func (l *TypingLane) Deliver(address TypingAddress, challenge string, ciphertext
 		return ErrTypingUnavailable
 	}
 	delete(l.entries, address)
-	entry.result <- TypingPulse{Ciphertext: append([]byte(nil), ciphertext...), Challenge: challenge}
+	entry.result <- TypingPulse{Ciphertext: append([]byte(nil), ciphertext...), Challenge: challenge, EnvelopeID: envelopeID}
 	return nil
+}
+
+// Lookup exposes only the live receiver challenge for the exact address. The
+// caller authenticates the sender and rechecks the route before calling it.
+func (l *TypingLane) Lookup(address TypingAddress) (string, error) {
+	if l == nil || l.now == nil || !address.valid() {
+		return "", ErrTypingUnavailable
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry := l.entries[address]
+	if entry == nil || !l.now().Before(entry.until) {
+		return "", ErrTypingUnavailable
+	}
+	return entry.challenge, nil
 }
 
 func (l *TypingLane) remove(address TypingAddress, entry *typingWaiter) {
@@ -105,6 +137,9 @@ func (l *TypingLane) remove(address TypingAddress, entry *typingWaiter) {
 }
 
 func (a TypingAddress) valid() bool {
+	if a.RouteRevision <= 0 || a.RouteRevision > 1<<53-1 {
+		return false
+	}
 	for _, value := range []string{a.Relay, a.Generation, a.Conversation, a.SenderProfile, a.SenderDevice, a.ReceiverProfile, a.ReceiverDevice} {
 		if len(value) != 64 {
 			return false
