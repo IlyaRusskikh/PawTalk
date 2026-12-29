@@ -159,7 +159,7 @@ function registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForegrou
         foreground();
         document();
         if (!report || !requireCurrent()) return unavailable;
-        copyReport(report);
+        await copyReport(report);
         return { status: 'copied' };
       }) ?? unavailable;
     } catch { authorized(event); return unavailable; }

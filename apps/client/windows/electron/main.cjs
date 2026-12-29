@@ -405,7 +405,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
       target.once('focus', settle);
       target.once('closed', settle);
     }),
-    onBlocked() { protectedClipboard.clearIfUnchanged(); toasts.clear(); revokeHistory(); },
+    onBlocked() { void protectedClipboard.clearIfUnchanged(); toasts.clear(); revokeHistory(); },
     publish: publishAccess,
     onPolicyLoad: stockQADiagnostics ? logStockQAPolicy : ear14PolicyDiagnostics
       ? state => console.error('EAR14_POLICY', JSON.stringify(state)) : undefined,
@@ -982,7 +982,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
       await new Promise(resolve => setImmediate(resolve));
       requireDocument();
       captureForeground();
-      protectedClipboard.writeText(code);
+      await protectedClipboard.writeText(code);
     },
     async confirmRecovery(profileId) {
       const title = t('Восстановить профиль Paw');
@@ -1405,7 +1405,7 @@ function registerIPC() {
   ipcMain.handle('diagnostic-command-copy', (event, address) => {
     authorized(event);
     if (typeof address !== 'string' || address.length > 14000) throw new Error(t("Неверное приглашение"));
-    clipboard.writeText(diagnosticCommand(address));
+    return clipboard.writeText(diagnosticCommand(address));
   });
   ipcMain.handle('client-performance', (event, stage, ms) => {
     authorized(event);

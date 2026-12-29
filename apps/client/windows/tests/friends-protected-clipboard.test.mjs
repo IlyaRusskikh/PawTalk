@@ -15,14 +15,14 @@ function clipboardFixture() {
   let cleared = 0;
   let rejectWrite = false;
   const clipboard = {
-    writeText(value) {
+    async writeText(value) {
       if (rejectWrite) throw new Error('clipboard unavailable');
       text = value;
       formats = ['text/plain'];
     },
-    readText: () => text,
-    availableFormats: () => formats,
-    clear() { text = ''; formats = []; cleared++; },
+    async readText() { return text; },
+    async read() { return formats.length ? [{ types: formats.slice() }] : []; },
+    async clear() { text = ''; formats = []; cleared++; },
   };
   return { clipboard, get text() { return text; }, get cleared() { return cleared; },
     replace(value, nextFormats = ['text/plain']) { text = value; formats = nextFormats; },
@@ -34,6 +34,7 @@ test('manual Paw lock clears only the unchanged Friends clipboard, not Community
   const os = clipboardFixture();
   const copied = createFriendsProtectedClipboard(os.clipboard);
   let access;
+  let blockedClear;
   const systemAccess = { status: () => 'available', capture: () => () => {}, refresh() {},
     invalidate() {}, dispose() {} };
   const lock = createPawLockController({ adapter: { availability: async () => 'available',
@@ -43,18 +44,20 @@ test('manual Paw lock clears only the unchanged Friends clipboard, not Community
     migration: { resolve: async () => ({ state: 'on', profileId, idleMinutes: 5 }), repair: async () => {} },
     settings: { save: async () => {} }, scope: { window: 'window', session: 'session' },
     focused: () => true, waitForFocus: async () => {},
-    onBlocked() { copied.clearIfUnchanged(); } });
+    onBlocked() { blockedClear = copied.clearIfUnchanged(); } });
   assert.equal(await access.reload(), 'paw-locked');
   assert.equal(await access.unlock(), 'verified');
-  copied.writeText('private Paw message');
+  await copied.writeText('private Paw message');
   assert.equal(access.manualLock(), true);
+  assert.equal(await blockedClear, true);
   assert.equal(os.text, '');
   assert.equal(os.cleared, 1);
 
   assert.equal(await access.unlock(), 'verified');
-  copied.writeText('another Paw message');
+  await copied.writeText('another Paw message');
   os.replace('Community text');
   assert.equal(access.manualLock(), true);
+  assert.equal(await blockedClear, false);
   assert.equal(os.text, 'Community text');
   assert.equal(os.cleared, 1);
 });
@@ -62,43 +65,68 @@ test('manual Paw lock clears only the unchanged Friends clipboard, not Community
 test('system restriction clears an unchanged Friends copy', async () => {
   const os = clipboardFixture();
   const copied = createFriendsProtectedClipboard(os.clipboard);
+  let restrictedClear;
   const lock = createPawLockController({ adapter: { availability: async () => 'available',
     verify: async () => 'verified' }, idleSeconds: () => 0,
   systemAccess: { status: () => 'available', capture: () => () => {} },
-  onRevoke() { copied.clearIfUnchanged(); } });
+  onRevoke() { restrictedClear = copied.clearIfUnchanged(); } });
   lock.select({ profile: profileId, window: 'window', session: 'session', savedSetting: 'on' });
   assert.equal(await lock.verify({ profile: profileId, window: 'window', session: 'session',
     purpose: 'unlock', focused: () => true }), 'verified');
-  copied.writeText('private Paw card');
+  await copied.writeText('private Paw card');
   lock.onSystemRestriction();
+  assert.equal(await restrictedClear, true);
   assert.equal(os.text, '');
   assert.equal(os.cleared, 1);
   assert.equal(lock.status().access, false);
 });
 
-test('failed writes and changed formats do not erase other clipboard data', () => {
+test('failed writes and changed formats do not erase other clipboard data', async () => {
   const os = clipboardFixture();
   const copied = createFriendsProtectedClipboard(os.clipboard);
-  copied.writeText('private Paw card');
-  assert.equal(copied.clearIfUnchanged(), true);
+  await copied.writeText('private Paw card');
+  assert.equal(await copied.clearIfUnchanged(), true);
   assert.equal(os.cleared, 1);
-  copied.writeText('private Paw card');
+  await copied.writeText('private Paw card');
   os.replace('private Paw card', ['image/png', 'text/plain']);
-  assert.equal(copied.clearIfUnchanged(), false);
+  assert.equal(await copied.clearIfUnchanged(), false);
   assert.equal(os.cleared, 1);
   os.rejectNextWrite();
-  assert.throws(() => copied.writeText('failed copy'), /clipboard unavailable/);
-  assert.equal(copied.clearIfUnchanged(), false);
+  await assert.rejects(copied.writeText('failed copy'), /clipboard unavailable/);
+  assert.equal(await copied.clearIfUnchanged(), false);
   assert.equal(os.text, 'private Paw card');
 });
 
-test('failed Friends copy immediately forgets the previous successful copy', () => {
+test('failed Friends copy immediately forgets the previous successful copy', async () => {
   const os = clipboardFixture();
   const copied = createFriendsProtectedClipboard(os.clipboard);
-  copied.writeText('first private Paw card');
+  await copied.writeText('first private Paw card');
   os.rejectNextWrite();
-  assert.throws(() => copied.writeText('second private Paw card'), /clipboard unavailable/);
-  assert.equal(copied.clearIfUnchanged(), false);
+  await assert.rejects(copied.writeText('second private Paw card'), /clipboard unavailable/);
+  assert.equal(await copied.clearIfUnchanged(), false);
   assert.equal(os.text, 'first private Paw card');
   assert.equal(os.cleared, 0);
+});
+
+test('a pending Friends write is cleared after lock, while an intervening foreign copy is preserved', async () => {
+  const os = clipboardFixture();
+  const originalWrite = os.clipboard.writeText;
+  const gate = Promise.withResolvers();
+  os.clipboard.writeText = async value => { await gate.promise; return originalWrite(value); };
+  const copied = createFriendsProtectedClipboard(os.clipboard);
+  const writing = copied.writeText('private Paw card');
+  const locking = copied.clearIfUnchanged();
+  gate.resolve();
+  await writing;
+  assert.equal(await locking, true);
+  assert.equal(os.text, '');
+
+  await copied.writeText('another private Paw card');
+  const originalRead = os.clipboard.read;
+  os.clipboard.read = async () => {
+    os.replace('foreign clipboard text');
+    return originalRead();
+  };
+  assert.equal(await copied.clearIfUnchanged(), false);
+  assert.equal(os.text, 'foreign clipboard text');
 });

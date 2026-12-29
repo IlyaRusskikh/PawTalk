@@ -350,19 +350,19 @@ function fixture(read = async () => page, mayReply = () => true,
   };
 }
 
-test('Friends message copy authorizes the sender, bounds UTF-8 and rechecks foreground before the write', () => {
+test('Friends message copy authorizes the sender, bounds UTF-8 and rechecks foreground before the write', async () => {
   let foreground = true;
   const { copyText, clipboardWrites, event, denied } = fixture(async () => page, () => foreground);
   const text = '🐾'.repeat(16 * 1024);
   assert.equal(Buffer.byteLength(text, 'utf8'), 64 * 1024);
-  assert.equal(copyText(text), undefined);
+  assert.equal(await copyText(text), undefined);
   for (const args of [[], [text, null], [''], [123], [text + 'x'], ['x'.repeat(64 * 1024 + 1)]]) {
-    assert.throws(() => copyText(...args), /FRIENDS_MESSAGE_COPY_INVALID_INPUT/);
+    await assert.rejects(copyText(...args), /FRIENDS_MESSAGE_COPY_INVALID_INPUT/);
   }
   foreground = false;
-  assert.throws(() => copyText('synthetic blocked clipboard text'), /FRIENDS_MESSAGE_COPY_UNAVAILABLE/);
+  await assert.rejects(copyText('synthetic blocked clipboard text'), /FRIENDS_MESSAGE_COPY_UNAVAILABLE/);
   event.allowed = false;
-  assert.throws(() => copyText('synthetic unauthorized clipboard text'), denied);
+  await assert.rejects(copyText('synthetic unauthorized clipboard text'), denied);
   assert.deepEqual(clipboardWrites, [text]);
 });
 

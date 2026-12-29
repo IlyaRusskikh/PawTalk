@@ -175,7 +175,7 @@ function registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity,
     authorized(event);
     confirm();
     if (profile?.profileId !== profileId) throw new Error('FRIENDS_PROFILE_ID_UNAVAILABLE');
-    clipboard.writeText(profileId);
+    await clipboard.writeText(profileId);
   });
 
   async function issueOwnCard(event, profileId, extra, copy = false) {
@@ -205,7 +205,7 @@ function registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity,
     confirm();
     confirmForeground?.();
     if (copy) {
-      clipboard.writeText(shown.text);
+      await clipboard.writeText(shown.text);
       return;
     }
     return shown;
@@ -227,7 +227,7 @@ function registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity,
     if (profile?.profileId !== profileId || inspectContactCard(text, Date.now(), profileId).status !== 'verified-card') {
       throw new Error('FRIENDS_CONTACT_CARD_UNAVAILABLE');
     }
-    clipboard.writeText(text);
+    await clipboard.writeText(text);
   });
 
   ipcMain.handle('friends-contact-card-inspect', (event, text, ...extra) => {

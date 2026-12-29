@@ -5232,14 +5232,14 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
     authorized(event);
     return scope.confirm() && mayReply() ? result : { status: 'locked' };
   });
-  ipcMain.handle('friends-message-text-copy', (event, ...args) => {
+  ipcMain.handle('friends-message-text-copy', async (event, ...args) => {
     authorized(event);
     const [text] = args;
     if (args.length !== 1 || typeof text !== 'string' || !text || text.length > maxClipboardTextBytes ||
         Buffer.byteLength(text, 'utf8') > maxClipboardTextBytes) throw new Error('FRIENDS_MESSAGE_COPY_INVALID_INPUT');
     const mayCopy = history.guardReply();
     if (!mayCopy()) throw new Error('FRIENDS_MESSAGE_COPY_UNAVAILABLE');
-    clipboard.writeText(text);
+    await clipboard.writeText(text);
   });
   for (const [channel, fields, method, success, modal] of [
     ['friends-attachment-save', ['messageId'], 'saveAttachment', 'saved', true],

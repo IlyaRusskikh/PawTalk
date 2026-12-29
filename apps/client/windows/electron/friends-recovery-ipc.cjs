@@ -33,7 +33,7 @@ function registerFriendsRecoveryIPC({ ipcMain, authorized, captureDocument, capt
         document();
         return { status: 'shown' };
       }
-      const code = readRecoveryClipboard();
+      const code = await readRecoveryClipboard();
       const profile = await identity.previewRecovery({ code, requireCurrent });
       if (!requireCurrent()) return { status: 'locked' };
       if (!profile) return { status: 'invalid-code' };

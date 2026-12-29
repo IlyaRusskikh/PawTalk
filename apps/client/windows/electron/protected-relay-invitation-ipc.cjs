@@ -88,7 +88,7 @@ function createInvitationOperatorActions({ client, copyInvite, clock }) {
         if (!live()) fail('NOT_CONNECTED');
         if (review.kind === 'create') {
           if (typeof code !== 'string' || !code) fail('INVALID_API_RESPONSE');
-          try { copyInvite(code); } catch { fail('RELAY_INVITATION_COPY_FAILED'); }
+          try { await copyInvite(code); } catch { fail('RELAY_INVITATION_COPY_FAILED'); }
         }
         return { kind: review.kind };
       } finally {
