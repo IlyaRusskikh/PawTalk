@@ -1,0 +1,72 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { signatureFrame } = require('../../../../shared/framing.mjs');
+const { friendsProfileIdForRoot, verifyFriendsRootSignature } = require('./friends-root-public.cjs');
+
+// New acceptance proof is opt-in and cannot be accepted without an independently
+// verified decision chain. The callback is a trusted internal verifier, never IPC
+// or a Relay claim. The v1 resolution frame cannot validate this signature.
+const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const time = value => Number.isSafeInteger(value) && value > 0;
+const fields = ['version', 'kind', 'requestId', 'requestDigest', 'actorProfileId',
+  'actorRoot', 'decisionEpoch', 'decisionDeviceId', 'decisionHead', 'issuedAtMs', 'signature'];
+const exact = (value, names) => value && typeof value === 'object' && !Array.isArray(value) &&
+  Reflect.ownKeys(value).length === names.length && names.every(name => Object.hasOwn(value, name));
+function canonical(value, length) {
+  if (typeof value !== 'string') return null;
+  const bytes = Buffer.from(value, 'base64url');
+  return bytes.length === length && bytes.toString('base64url') === value ? bytes : null;
+}
+function valid(request, proof) {
+  return request && exact(proof, fields) && proof.version === 2 && proof.kind === 'accept' &&
+    id(request.requestId) && id(request.requestDigest) && id(request.senderProfileId) &&
+    id(request.recipientProfileId) && request.senderProfileId !== request.recipientProfileId &&
+    time(request.issuedAtMs) && time(request.expiresAtMs) &&
+    request.expiresAtMs > request.issuedAtMs &&
+    request.expiresAtMs - request.issuedAtMs <= 30 * 24 * 60 * 60 * 1000 &&
+    proof.requestId === request.requestId && proof.requestDigest === request.requestDigest &&
+    proof.actorProfileId === request.recipientProfileId &&
+    friendsProfileIdForRoot(proof.actorRoot) === proof.actorProfileId &&
+    Number.isSafeInteger(proof.decisionEpoch) && proof.decisionEpoch > 0 &&
+    id(proof.decisionDeviceId) && id(proof.decisionHead) && time(proof.issuedAtMs) &&
+    proof.issuedAtMs >= request.issuedAtMs && proof.issuedAtMs < request.expiresAtMs &&
+    Boolean(canonical(proof.actorRoot, 32));
+}
+function frame(request, proof) {
+  return signatureFrame('pawtalk-friends-private-resolution-v2',
+    proof.kind, proof.requestId, proof.requestDigest, request.senderProfileId,
+    request.recipientProfileId, proof.actorProfileId, proof.actorRoot,
+    String(proof.decisionEpoch), proof.decisionDeviceId, proof.decisionHead,
+    String(proof.issuedAtMs));
+}
+function preparePrivateFriendAcceptanceV2({ request, actorProfileId, actorRoot,
+  decisionEpoch, decisionDeviceId, decisionHead, issuedAtMs }) {
+  const proof = { version: 2, kind: 'accept', requestId: request?.requestId,
+    requestDigest: request?.requestDigest, actorProfileId, actorRoot, decisionEpoch,
+    decisionDeviceId, decisionHead, issuedAtMs, signature: '' };
+  if (!valid(request, proof)) return null;
+  const { signature, ...unsigned } = proof;
+  return { proof: Object.freeze(unsigned), frame: frame(request, proof) };
+}
+async function verifyPrivateFriendAcceptanceV2({ request, proof, pinnedActorRoot,
+  nowMs, verifyDecisionAuthority }) {
+  if (!valid(request, proof) || !time(nowMs) || typeof verifyDecisionAuthority !== 'function' ||
+      !canonical(proof.signature, 64)) return { status: 'malformed' };
+  if (pinnedActorRoot !== null && proof.actorRoot !== pinnedActorRoot) return { status: 'pin-mismatch' };
+  if (proof.issuedAtMs > nowMs || nowMs >= request.expiresAtMs) return { status: 'expired' };
+  const bytes = frame(request, proof);
+  if (!verifyFriendsRootSignature(proof.actorRoot, bytes, canonical(proof.signature, 64))) {
+    return { status: 'invalid-signature' };
+  }
+  const resolutionDigest = createHash('sha256').update(bytes).update(canonical(proof.signature, 64)).digest('hex');
+  const authority = await verifyDecisionAuthority({ request, proof, resolutionDigest });
+  if (authority?.authoritative !== true || authority?.bound !== true ||
+      authority.epoch !== proof.decisionEpoch || authority.deviceId !== proof.decisionDeviceId) {
+    return { status: 'decision-authority-unverified' };
+  }
+  return { status: 'verified', event: Object.freeze({ kind: 'accept',
+    requestId: proof.requestId, requestDigest: proof.requestDigest,
+    actorProfileId: proof.actorProfileId }) };
+}
+module.exports = { preparePrivateFriendAcceptanceV2, verifyPrivateFriendAcceptanceV2 };
