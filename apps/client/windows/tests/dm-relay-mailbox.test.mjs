@@ -802,7 +802,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
   const { friendTargetHeader, directConsentRefreshHeader, directConsentRefreshRosterHeader, directConsentRefreshCompletionHeader,
     refreshedConsentReceiptHeader, alternateConsentHeader, alternateConsentRosterHeader, alternateConsentLookupHeader,
     readReceiptCapabilityHeader, fileGalleryCapabilityHeader, candidateConsentHeader, ownDeviceHeader, relayStorageHeader,
-    sessionMaxAgeHeader,
+    sessionMaxAgeHeader, preacceptEventsHeader,
     temporaryOwnDeviceConsentHeader, temporarySiblingRosterHeader, temporarySiblingReactivationHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
@@ -869,6 +869,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(rosterChain && { 'PawTalk-Friend-Roster-Chain': '1' }),
             ...(friendTargetHeader !== undefined && { 'PawTalk-Friend-Target': friendTargetHeader }),
             ...(friendResolution && { 'PawTalk-Friend-Resolution': '1' }),
+            ...(preacceptEventsHeader !== undefined && { 'PawTalk-Preaccept-Events': preacceptEventsHeader }),
             ...(attachmentHeader !== undefined && { 'PawTalk-Attachments': attachmentHeader }),
             ...(ownDeviceHeader !== undefined && { 'PawTalk-Own-Device-Sync': ownDeviceHeader }),
             ...(resumeHeader !== undefined && { 'PawTalk-Attachment-Resume': resumeHeader }),
@@ -2347,12 +2348,67 @@ test('a relay without response capability leaves the existing request session us
   const mailbox = await relay.open();
   const requestId = hexId('a');
   assert.equal(mailbox.supportsFriendResolution, false);
+  assert.equal(mailbox.supportsPreacceptEvents, false);
+  await assert.rejects(mailbox.issueOpaqueFriendCapability({}), denied);
+  await assert.rejects(mailbox.submitOpaqueFriendEvent({}), denied);
+  await assert.rejects(mailbox.pendingOpaqueFriendEvents(), denied);
+  await assert.rejects(mailbox.fetchOpaqueFriendEvent({}), denied);
+  await assert.rejects(mailbox.ackOpaqueFriendEvent({}), denied);
   await assert.rejects(mailbox.submitFriendResolution({ requesterId: hexId('c'), requestId, expiresAtMs: destination.expiresAtMs,
     ciphertext: bytes }), denied);
   await assert.rejects(mailbox.fetchFriendResolution({ requestId }), denied);
   await assert.rejects(mailbox.acknowledgeFriendResolution({ requestId, digest }), denied);
   assert.deepEqual(await mailbox.pendingFriendRequests(), { items: [], nextCursor: null });
   assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'pendingFriend']);
+});
+
+test('preaccept event transport requires an explicit feature and keeps the semantic kind inside ciphertext', async t => {
+  const recipientId = hexId('a'), recipientDeviceId = hexId('b');
+  const requestId = hexId('c'), envelopeId = hexId('d'), senderId = hexId('e');
+  const opaqueBearer = Buffer.alloc(32, 7).toString('base64url');
+  const ciphertext = Buffer.alloc(2112, 9);
+  const expiresAtMs = 1_800_000_060_000;
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.equal(Object.hasOwn(input, 'kind'), false);
+    if (input.op === 'issueOpaqueFriendCapability') {
+      assert.deepEqual(input, { op: input.op, recipientId, recipientDeviceId, requestId, opaqueBearer, expiresAtMs });
+      reply(response, 200, { expiresAtMs });
+      return true;
+    }
+    if (input.op === 'submitOpaqueFriendEvent') {
+      assert.deepEqual(input, { op: input.op, recipientId, recipientDeviceId, requestId,
+        envelopeId, opaqueBearer, expiresAtMs, ciphertext: ciphertext.toString('base64') });
+      reply(response, 200, { sequence: '1' });
+      return true;
+    }
+    if (input.op === 'pendingOpaqueFriendEvent') {
+      assert.deepEqual(input, { op: input.op, cursor: null });
+      reply(response, 200, { items: [{ senderId, senderDeviceId: hexId('f'), eventId: envelopeId, expiresAtMs }],
+        nextCursor: null });
+      return true;
+    }
+    if (input.op === 'fetchOpaqueFriendEvent') {
+      assert.deepEqual(input, { op: input.op, senderId, envelopeId });
+      reply(response, 200, { ciphertext: ciphertext.toString('base64'), expiresAtMs });
+      return true;
+    }
+    if (input.op === 'ackOpaqueFriendEvent') {
+      assert.deepEqual(input, { op: input.op, senderId, envelopeId, digest: hexId('1') });
+      reply(response, 200, { ok: true });
+      return true;
+    }
+    return false;
+  }, undefined, { scopes: 3, relayStorageHeader: 'persistent', preacceptEventsHeader: '1' });
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsPreacceptEvents, true);
+  assert.deepEqual(await mailbox.issueOpaqueFriendCapability({ recipientId, recipientDeviceId,
+    requestId, opaqueBearer, expiresAtMs }), { expiresAtMs });
+  assert.equal(await mailbox.submitOpaqueFriendEvent({ recipientId, recipientDeviceId,
+    requestId, envelopeId, opaqueBearer, expiresAtMs, ciphertext }), '1');
+  assert.equal((await mailbox.pendingOpaqueFriendEvents()).items[0].eventId, envelopeId);
+  assert.deepEqual(await mailbox.fetchOpaqueFriendEvent({ senderId, envelopeId }), { ciphertext, expiresAtMs });
+  await mailbox.ackOpaqueFriendEvent({ senderId, envelopeId, digest: hexId('1') });
+  assert.equal(relay.seen.length, 7);
 });
 
 test('direct consent sends only the issued digest and exact revocation ID after the local handoff', async t => {

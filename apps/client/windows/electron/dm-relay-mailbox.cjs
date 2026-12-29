@@ -202,6 +202,18 @@ function pendingFriendRequestsFrom(reply, cursor) {
   return reply;
 }
 
+function pendingOpaqueFriendEventsFrom(reply, cursor) {
+  validatePendingPage(reply, cursor);
+  const seen = new Set();
+  for (const item of reply.items) {
+    if (!isShape(item, ['senderId', 'senderDeviceId', 'eventId', 'expiresAtMs']) ||
+        !hex(item.senderId) || !hex(item.senderDeviceId) || !hex(item.eventId) ||
+        !timestamp(item.expiresAtMs) || seen.has(item.eventId)) throw mailboxError('PROTOCOL');
+    seen.add(item.eventId);
+  }
+  return reply;
+}
+
 function signalIdentityProof(proof) {
   if (!isShape(proof, signalIdentityFields)) return null;
   const { version, profileId, deviceId, rosterHead, signalPublicKey, signature } = proof;
@@ -418,7 +430,8 @@ class MailboxAgent extends https.Agent {
 
 function mailboxRateLimitedOperation(op) {
   return ['begin', 'finish', 'submitFriend', 'submitDeviceFriend', 'claimPreKey', 'claimConsentPreKey',
-    'claimOwnDeviceSyncPreKey', 'joinRouteCandidateConsent'].includes(op);
+    'claimOwnDeviceSyncPreKey', 'joinRouteCandidateConsent', 'issueOpaqueFriendCapability',
+    'submitOpaqueFriendEvent'].includes(op);
 }
 
 function readMailboxResponse(response, socket, maxBytes, resolve, reject, allowBusy = false) {
@@ -673,6 +686,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsFriendRosterChain = false;
   let supportsFriendTarget = false;
   let supportsFriendResolution = false;
+  let supportsPreacceptEvents = false;
   let supportsDirectConsent = false;
   let supportsClosureControl = false;
   let supportsTemporaryOwnDeviceConsent = false;
@@ -729,7 +743,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     const submission = authorize && ((
       ['submit', 'submitWithAttachments', 'reserveAttachment', 'reserveAttachmentV2'].includes(payload.op) &&
       (selected.scopes & directScopes.send) !== 0
-    ) || (payload.op === 'submitFriendResolution' && (selected.scopes & friendRequestScopes.receive) !== 0));
+    ) || (payload.op === 'submitFriendResolution' && (selected.scopes & friendRequestScopes.receive) !== 0) ||
+    (payload.op === 'submitOpaqueFriendEvent' && (selected.scopes & friendRequestScopes.submit) !== 0));
     const allowBusy = attachmentControl || submission || mailboxRateLimitedOperation(payload.op);
     let consentPreKeyExpired;
     try {
@@ -760,6 +775,9 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             const friendTarget = response.headersDistinct['pawtalk-friend-target'];
             supportsFriendTarget = friendTarget?.length === 1 && friendTarget[0] === '1';
             supportsFriendResolution = response.headers['pawtalk-friend-resolution'] === '1';
+            supportsPreacceptEvents = storageClass === 'persistent' &&
+              response.headersDistinct['pawtalk-preaccept-events']?.length === 1 &&
+              response.headersDistinct['pawtalk-preaccept-events'][0] === '1';
             const consent = response.headersDistinct['pawtalk-direct-consent'];
             supportsDirectConsent = consent?.length === 1 && consent[0] === '1';
             supportsClosureControl = response.headersDistinct['pawtalk-closure-control']?.length === 1 &&
@@ -1173,6 +1191,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsFriendRosterChain() { return supportsFriendRosterChain; },
     get supportsFriendTarget() { return supportsFriendTarget; },
     get supportsFriendResolution() { return supportsFriendResolution; },
+    get supportsPreacceptEvents() { return !lifetime.signal.aborted && supportsPreacceptEvents; },
     get supportsDirectConsent() { return supportsDirectConsent; },
     get supportsClosureControl() { return supportsClosureControl; },
     get supportsTemporaryOwnDeviceConsent() { return !lifetime.signal.aborted && supportsTemporaryOwnDeviceConsent; },
@@ -1357,6 +1376,49 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       if (!(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
       if (!hex(codeId)) throw mailboxError('INVALID');
       await serial(() => ({ op: 'revokeFriendCode', codeId }), acknowledgementFrom, maxControlBytes, ...sendGuard(guard));
+    },
+    async issueOpaqueFriendCapability(input, guard) {
+      if (!supportsPreacceptEvents || !(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
+      if (!isShape(input, ['recipientId', 'recipientDeviceId', 'requestId', 'opaqueBearer', 'expiresAtMs']) ||
+          ![input.recipientId, input.recipientDeviceId, input.requestId].every(value => hex(value)) ||
+          input.recipientId === selected.profileId || !base64url(input.opaqueBearer, 32) ||
+          !timestamp(input.expiresAtMs)) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'issueOpaqueFriendCapability', ...input }), reply => {
+        if (!isShape(reply, ['expiresAtMs']) || !timestamp(reply.expiresAtMs) ||
+            reply.expiresAtMs !== input.expiresAtMs) throw mailboxError('PROTOCOL');
+        return reply;
+      }, maxControlBytes, ...sendGuard(guard));
+    },
+    async submitOpaqueFriendEvent(input, guard) {
+      if (!supportsPreacceptEvents || !(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
+      if (!isShape(input, ['recipientId', 'recipientDeviceId', 'requestId', 'envelopeId',
+        'opaqueBearer', 'expiresAtMs', 'ciphertext']) ||
+          ![input.recipientId, input.recipientDeviceId, input.requestId, input.envelopeId].every(value => hex(value)) ||
+          input.recipientId === selected.profileId || !base64url(input.opaqueBearer, 32) ||
+          !timestamp(input.expiresAtMs) || !Buffer.isBuffer(input.ciphertext) ||
+          input.ciphertext.length < 2 || input.ciphertext.length > 3072) throw mailboxError('INVALID');
+      const { ciphertext, ...fields } = input;
+      return serial(() => ({ op: 'submitOpaqueFriendEvent', ...fields,
+        ciphertext: ciphertext.toString('base64') }), sequenceFrom, undefined, ...sendGuard(guard));
+    },
+    async pendingOpaqueFriendEvents(cursor = null, guard) {
+      if (!supportsPreacceptEvents || !(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
+      if (cursor !== null && !hex(cursor)) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'pendingOpaqueFriendEvent', cursor }),
+        reply => pendingOpaqueFriendEventsFrom(reply, cursor), maxPendingPageBytes, ...sendGuard(guard));
+    },
+    async fetchOpaqueFriendEvent(input, guard) {
+      if (!supportsPreacceptEvents || !(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
+      if (!isShape(input, ['senderId', 'envelopeId']) || !hex(input.senderId) ||
+          input.senderId === selected.profileId || !hex(input.envelopeId)) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'fetchOpaqueFriendEvent', ...input }), envelopeFrom, maxWireBytes, ...sendGuard(guard));
+    },
+    async ackOpaqueFriendEvent(input, guard) {
+      if (!supportsPreacceptEvents || !(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
+      if (!isShape(input, ['senderId', 'envelopeId', 'digest']) || !hex(input.senderId) ||
+          input.senderId === selected.profileId || !hex(input.envelopeId) || !hex(input.digest)) throw mailboxError('INVALID');
+      await serial(() => ({ op: 'ackOpaqueFriendEvent', ...input }), acknowledgementFrom,
+        maxControlBytes, ...sendGuard(guard));
     },
     async submitFriendRequest(input, { signal: operationSignal, beforeSend, withSend } = {}) {
       if (!(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');

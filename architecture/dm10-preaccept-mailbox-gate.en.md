@@ -1,5 +1,9 @@
 # DM-10: disabled narrow scope for the common E2EE mailbox
 
+## Protected Client outbox
+
+The lower Client layer can now retain one event's exact packets for multiple addressed devices in a single SQLCipher transaction with Signal session changes and a durable event budget. It verifies the original signed request and genuine signed `shorten`/`withdraw` proofs, retains the original expiry, and recovers exact bytes after restart. Both kinds have the same outer shape; the kind remains inside fixed-length Signal plaintext. The sealer requires a current Whisper session and establishes no prekey session. A Client HTTPS adapter exists but requires a separate capability flag that the stock Relay does not advertise. This is not yet a UI or delivery flow: current authority checks on every send/retry/import, receive processing, and encrypted receipts from every device remain unwired.
+
 ## Host v4 and issuer status
 
 The Server can plan a v4 genesis for a new generation, check the independent deny-policy projection, and install empty schema 2 in stopped SQLite under an exact reset permit. The isolated Linux worker and Host page provider distinguish protocol 3 from 4; the version is MAC-bound. Linux Manager has separate stopped planning, staging, exact issued-worker retry, managed restore, and result verification under the Host operation lock. An internal issuer derives its basis only from a published addressed request, checks the exact sender and current grants and rosters, and records a fixed-expiry retryable credential. A narrow HTTPS issuer route calls it, but its stock limit remains nil and denies every request. This does not activate event delivery.

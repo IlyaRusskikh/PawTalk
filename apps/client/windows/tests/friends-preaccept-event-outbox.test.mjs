@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import test from 'node:test';
+import { signatureFrame } from '../../../../shared/framing.mjs';
+import outbox from '../electron/friends-preaccept-event-outbox.cjs';
+import requestProofs from '../electron/friends-request-proof.cjs';
+import deadline from '../electron/friends-preaccept-deadline-prototype.cjs';
+import pairStore from '../electron/friends-pair-store.cjs';
+import relationship from '../electron/friends-relationship-proof.cjs';
+
+const { stagePreacceptEvent, listStagedPreacceptEvents, plaintextBytes, maxEventsPerDevice } = outbox;
+const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = requestProofs;
+const { prepareDeadlineRevision } = deadline;
+const { FriendsPairStore } = pairStore;
+const { saveFriendsRelationshipRequestFromTransaction } = relationship;
+const id = character => character.repeat(64);
+const at = 1_800_000_000_000;
+
+function memory() {
+  let saved = new Map();
+  return {
+    async transaction(work, beforeCommit) {
+      const staged = new Map(saved);
+      const key = (namespace, value) => namespace + '.' + value;
+      const tx = {
+        async getState(namespace, value) { return staged.has(key(namespace, value)) ? Buffer.from(staged.get(key(namespace, value))) : null; },
+        async putState(namespace, value, bytes) { staged.set(key(namespace, value), Buffer.from(bytes)); },
+        async insertState(namespace, value, bytes) {
+          assert.equal(staged.has(key(namespace, value)), false);
+          staged.set(key(namespace, value), Buffer.from(bytes));
+        },
+      };
+      const result = await work(tx);
+      beforeCommit?.();
+      saved = staged;
+      return result;
+    },
+  };
+}
+
+async function fixture() {
+  const sender = generateKeyPairSync('ed25519');
+  const recipient = generateKeyPairSync('ed25519');
+  const senderRoot = sender.publicKey.export({ format: 'jwk' }).x;
+  const recipientRoot = recipient.publicKey.export({ format: 'jwk' }).x;
+  const localProfileId = createHash('sha256').update(signatureFrame('pawtalk-friends-profile-id-v1', senderRoot)).digest('hex');
+  const peerProfileId = createHash('sha256').update(signatureFrame('pawtalk-friends-profile-id-v1', recipientRoot)).digest('hex');
+  const scope = { localProfileId, localDeviceId: id('a'), peerProfileId,
+    requestId: id('b'), relayId: id('c'), generationId: id('d') };
+  const prepared = preparePrivateFriendRequest({ requestId: scope.requestId, senderProfileId: localProfileId,
+    senderRoot, recipientProfileId: peerProfileId, issuedAtMs: at - 100, expiresAtMs: at + 60_000 });
+  assert.ok(prepared);
+  const requestProof = { ...prepared.proof, signature: sign(null, prepared.frame, sender.privateKey).toString('base64url') };
+  const verified = await verifyPrivateFriendRequest({ proof: requestProof, expectedSenderProfileId: localProfileId,
+    expectedRecipientProfileId: peerProfileId, pinnedSenderRoot: senderRoot, nowMs: at });
+  assert.equal(verified.status, 'verified');
+  const request = verified.request;
+  const db = memory();
+  const pairs = new FriendsPairStore({ storage: db, localProfileId });
+  const pair = { localProfileId, peerProfileId, blocked: false, closedThroughMs: 0, revision: 1,
+    changedAtMs: at - 100, friendSinceMs: null, requests: [{ requestId: scope.requestId,
+      requestDigest: request.requestDigest, senderProfileId: localProfileId, recipientProfileId: peerProfileId,
+      issuedAtMs: at - 100, expiresAtMs: at + 60_000, status: 'pending' }] };
+  assert.equal(await pairs.compareAndSetPair(localProfileId, peerProfileId, null,
+    { peerRoot: recipientRoot, peerTrust: 'tofu', pair }), true);
+  await db.transaction(tx => saveFriendsRelationshipRequestFromTransaction(tx, {
+    localProfileId, peerProfileId, pair, proof: requestProof, nowMs: at,
+  }));
+  const revised = prepareDeadlineRevision({ request, senderRoot, issuedAtMs: at,
+    revision: 1, expiresAtMs: at + 30_000 });
+  assert.ok(revised);
+  const shorten = { ...revised.event, signature: sign(null, revised.frame, sender.privateKey).toString('base64url') };
+  const withdrawFrame = preparePrivateFriendResolution({ request, kind: 'withdraw', actorProfileId: localProfileId,
+    actorRoot: senderRoot, issuedAtMs: at });
+  assert.ok(withdrawFrame);
+  const withdraw = { ...withdrawFrame.proof,
+    signature: sign(null, withdrawFrame.frame, sender.privateKey).toString('base64url') };
+  const recipients = [id('e'), id('f')].map(deviceId => ({ deviceId,
+    opaqueBearer: randomBytes(32).toString('base64url') }));
+  return { db, scope, requestProof, shorten, withdraw, recipients, pairs };
+}
+
+test('one protected writer retains exact two-device packets and quota across retry', async () => {
+  const f = await fixture();
+  let seals = 0;
+  const sealPacket = async ({ plaintext }) => {
+    seals++;
+    assert.equal(plaintext.length, plaintextBytes);
+    return Buffer.concat([Buffer.of(2), Buffer.alloc(2100, seals)]);
+  };
+  const args = { storage: f.db, scope: f.scope, logicalId: id('1'), kind: 'shorten',
+    proof: f.shorten, requestProof: f.requestProof, recipients: f.recipients,
+    sealPacket, requireCurrent: () => true, now: () => at };
+  const first = await stagePreacceptEvent(args);
+  assert.equal(first.status, 'staged');
+  assert.equal(first.packets.length, 2);
+  assert.equal(seals, 2);
+  const retry = await stagePreacceptEvent(args);
+  assert.equal(retry.status, 'already-staged');
+  assert.deepEqual(retry.packets, first.packets);
+  assert.equal(seals, 2);
+  assert.deepEqual(await listStagedPreacceptEvents({ storage: f.db, scope: f.scope,
+    requireCurrent: () => true, now: () => at }), [{ logicalId: args.logicalId, packets: first.packets }]);
+  assert.equal((await stagePreacceptEvent({ ...args, kind: 'withdraw', proof: f.withdraw })).status, 'conflict');
+  for (let index = 2; index <= maxEventsPerDevice; index++) {
+    const next = await stagePreacceptEvent({ ...args, logicalId: index.toString(16).padStart(64, '0') });
+    assert.equal(next.status, 'staged');
+  }
+  assert.equal((await stagePreacceptEvent({ ...args, logicalId: id('9') })).status, 'capacity');
+});
+
+test('failed second recipient rolls back all packets and quota; both real kinds keep one outer form', async () => {
+  const f = await fixture();
+  let attempts = 0;
+  const args = { storage: f.db, scope: f.scope, logicalId: id('2'), kind: 'withdraw',
+    proof: f.withdraw, requestProof: f.requestProof, recipients: f.recipients,
+    requireCurrent: () => true, now: () => at };
+  await assert.rejects(stagePreacceptEvent({ ...args, sealPacket: async () => {
+    if (++attempts === 2) throw new Error('Signal failure');
+    return Buffer.alloc(2101, 2);
+  } }), /Signal failure/);
+  const sealPacket = async () => Buffer.alloc(2101, 2);
+  const withdrawn = await stagePreacceptEvent({ ...args, sealPacket });
+  assert.equal(withdrawn.status, 'staged');
+  const shortened = await stagePreacceptEvent({ ...args, logicalId: id('3'), kind: 'shorten', proof: f.shorten, sealPacket });
+  assert.equal(shortened.status, 'staged');
+  const outer = packets => packets.map(({ recipientId, recipientDeviceId, requestId, expiresAtMs, ciphertext }) =>
+    ({ recipientId, recipientDeviceId, requestId, expiresAtMs, bytes: ciphertext.length }));
+  assert.deepEqual(outer(withdrawn.packets), outer(shortened.packets));
+  assert.equal((await stagePreacceptEvent({ ...args, logicalId: id('4'),
+    requireCurrent: () => false, sealPacket })).status, 'unavailable');
+});
