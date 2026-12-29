@@ -35,7 +35,7 @@ type relayAuthorityRows struct {
 // is authority state: restoring an old use could resurrect a spent code.
 // Broker payload, publication and queue cleanup remain separate journals.
 var relayAuthorityProjection = []relayAuthorityRows{
-	{"schema", `SELECT json_array(id,version) FROM relay_policy_schema ORDER BY id`, false},
+	{"schema", `SELECT json_array(id,version) FROM main.relay_policy_schema ORDER BY id`, false},
 	{"grants", `SELECT json_array(grant_id,profile_id,source,membership_incarnation,parent_grant_id,issuer_profile_id,
 		issued_at_ms,expires_at_ms,delegation_depth,revoked_at_ms)
 		FROM relay_admission_grants ORDER BY grant_id`, false},
@@ -294,7 +294,7 @@ func (authority relayAuthorityDatabase) authorityDigestForProtocol(ctx context.C
 	}
 	if protocol == 4 {
 		var schema int
-		if err := tx.QueryRowContext(ctx, `SELECT version FROM relay_policy_schema WHERE id=1`).Scan(&schema); err != nil || schema != 2 {
+		if err := tx.QueryRowContext(ctx, `SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&schema); err != nil || schema != 2 {
 			return "", errors.Join(errRelayServerAuthorityMismatch, err)
 		}
 	}

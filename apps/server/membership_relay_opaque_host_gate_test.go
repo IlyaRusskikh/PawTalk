@@ -116,3 +116,29 @@ func TestRelayOpaqueAuthorityRejectsPartialOrUntrustedMainSchema(t *testing.T) {
 		t.Fatalf("non-strict pre-accept schema accepted: %v", err)
 	}
 }
+
+func TestRelayOpaqueAuthorityIgnoresTemporarySchemaShadow(t *testing.T) {
+	fixture := newRelayRosterTestFixture(t)
+	authority := relayAuthorityDatabase{db: fixture.store.db, scope: fixture.scope, maxRows: 128}
+	tx := fixture.tx(t)
+	defer tx.Rollback()
+	if err := relaypolicy.InstallOpaqueFriendPrototypeSchema(t.Context(), tx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(t.Context(), `UPDATE main.relay_policy_schema SET version=2 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	before, err := authority.authorityDigestForProtocol(t.Context(), tx, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(t.Context(), `CREATE TEMP TABLE relay_policy_schema (id INTEGER,version INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(t.Context(), `INSERT INTO temp.relay_policy_schema VALUES (1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	if digest, err := authority.authorityDigestForProtocol(t.Context(), tx, 4); err != nil || digest != before {
+		t.Fatalf("v4 followed a TEMP schema shadow: digest=%q err=%v", digest, err)
+	}
+}
