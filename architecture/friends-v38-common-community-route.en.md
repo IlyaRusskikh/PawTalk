@@ -41,10 +41,12 @@ also cannot establish membership/admission freshness because those can change
 without a new policy revision. An authority change must close disclosure until
 the independent full authority projection is updated.
 
-Windows Manager currently has only a bounded read-only invocation of the
-installed Server worker through the pinned image, volume path, and live SCM
-process. This checks a projection; it is not Host authority. The durable
-Windows anchor, transitions, issuer key, and local command handler are still
+Windows Manager has a bounded read-only invocation of the installed Server
+worker through the pinned image, volume path, and live SCM process. A separate
+protected Host journal accepts only sequential records; the handler on that
+same pinned local channel checks the exact MAC, runtime, expiry, and projection
+before transitions. Stock Windows arming, the Server writer guard, a public
+proof issuer key, restore checks, and installed SCM acceptance are still
 missing. The Windows public B38 route remains closed.
 
 Activation requires the full Host transition, Client friendship and consent

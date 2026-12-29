@@ -1,0 +1,210 @@
+//go:build windows
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var errWindowsCommunityDisclosureHost = errors.New("Windows Community disclosure Host request denied")
+
+type windowsCommunityDisclosureHostRequest struct {
+	Schema        int                             `json:"schema"`
+	Action        string                          `json:"action"`
+	Scope         windowsCommunityDisclosureScope `json:"scope"`
+	RuntimeID     string                          `json:"runtimeId"`
+	Nonce         string                          `json:"nonce"`
+	Head          *windowsCommunityDisclosureHead `json:"head,omitempty"`
+	Committed     *windowsCommunityDisclosureHead `json:"committed,omitempty"`
+	Predecessor   *windowsCommunityDisclosureHead `json:"predecessor,omitempty"`
+	Successor     *windowsCommunityDisclosureHead `json:"successor,omitempty"`
+	NextSequence  *int64                          `json:"nextSequence,omitempty"`
+	OperationID   string                          `json:"operationId,omitempty"`
+	RequestDigest string                          `json:"requestDigest,omitempty"`
+	ProofNonce    string                          `json:"proofNonce,omitempty"`
+	IssuedAtMS    int64                           `json:"issuedAtMs"`
+	ExpiresAtMS   int64                           `json:"expiresAtMs"`
+	MAC           string                          `json:"mac"`
+}
+
+func (request windowsCommunityDisclosureHostRequest) valid(binding windowsRelayWorkerBinding, now int64) bool {
+	validHead := func(head *windowsCommunityDisclosureHead) bool {
+		return head != nil && head.Sequence > 0 && head.Sequence <= 9007199254740991 &&
+			windowsRelayLaunchHex(head.OperationID, 64) && windowsRelayLaunchHex(head.AuthorityDigest, 64)
+	}
+	if request.Schema != 2 || request.Scope.Project != binding.Project ||
+		request.Scope.RelayID != binding.RelayID || request.Scope.GenerationID != binding.Generation ||
+		!windowsRelayLaunchHex(request.Scope.ServerID, 32) ||
+		!windowsRelayLaunchHex(request.Scope.CutoverDigest, 64) ||
+		request.RuntimeID != binding.RuntimeID || !windowsRelayLaunchHex(request.Nonce, 64) ||
+		!windowsRelayLaunchHex(request.MAC, 64) || request.IssuedAtMS < 1 ||
+		request.IssuedAtMS > now || now >= request.ExpiresAtMS ||
+		request.ExpiresAtMS > 9007199254740991 || request.ExpiresAtMS-request.IssuedAtMS > 5000 {
+		return false
+	}
+	switch request.Action {
+	case "activate", "beginRuntime", "observe":
+		return validHead(request.Head) && request.Committed == nil && request.Predecessor == nil &&
+			request.Successor == nil && request.NextSequence == nil && request.OperationID == "" &&
+			(request.Action != "observe" && request.RequestDigest == "" && request.ProofNonce == "" ||
+				request.Action == "observe" && windowsRelayLaunchHex(request.RequestDigest, 64) &&
+					windowsRelayLaunchHex(request.ProofNonce, 64))
+	case "endRuntime":
+		return validHead(request.Committed) && request.Head == nil && request.Predecessor == nil &&
+			request.Successor == nil && request.NextSequence == nil && request.OperationID == "" &&
+			request.RequestDigest == "" && request.ProofNonce == ""
+	case "prepare":
+		return validHead(request.Predecessor) && request.NextSequence != nil &&
+			*request.NextSequence == request.Predecessor.Sequence+1 && *request.NextSequence <= 9007199254740991 &&
+			windowsRelayLaunchHex(request.OperationID, 64) && request.OperationID != request.Predecessor.OperationID &&
+			request.Head == nil && request.Committed == nil && request.Successor == nil &&
+			request.RequestDigest == "" && request.ProofNonce == ""
+	case "finalize":
+		return validHead(request.Predecessor) && validHead(request.Successor) &&
+			request.Successor.Sequence == request.Predecessor.Sequence+1 &&
+			request.Successor.OperationID != request.Predecessor.OperationID && request.Head == nil &&
+			request.Committed == nil && request.NextSequence == nil && request.OperationID == "" &&
+			request.RequestDigest == "" && request.ProofNonce == ""
+	}
+	return false
+}
+
+func (request windowsCommunityDisclosureHostRequest) mac(secret [32]byte, reply bool) ([]byte, error) {
+	phase := "request"
+	if reply {
+		phase = "response"
+	}
+	fields := []string{request.Action, request.Scope.Project, request.Scope.ServerID,
+		request.Scope.CutoverDigest, request.Scope.RelayID, request.Scope.GenerationID,
+		request.RuntimeID, request.Nonce}
+	appendHead := func(head *windowsCommunityDisclosureHead) {
+		fields = append(fields, strconv.FormatInt(head.Sequence, 10), head.OperationID, head.AuthorityDigest)
+	}
+	switch request.Action {
+	case "activate", "beginRuntime", "observe":
+		appendHead(request.Head)
+		if request.Action == "observe" {
+			fields = append(fields, request.RequestDigest, request.ProofNonce)
+		}
+	case "endRuntime":
+		appendHead(request.Committed)
+	case "prepare":
+		appendHead(request.Predecessor)
+		fields = append(fields, strconv.FormatInt(*request.NextSequence, 10), request.OperationID)
+	case "finalize":
+		appendHead(request.Predecessor)
+		appendHead(request.Successor)
+	default:
+		return nil, errWindowsCommunityDisclosureHost
+	}
+	fields = append(fields, strconv.FormatInt(request.IssuedAtMS, 10), strconv.FormatInt(request.ExpiresAtMS, 10))
+	return windowsRelayHostFrameMAC(secret,
+		"pawtalk-community-disclosure-host-"+request.Action+"-"+phase+"-v1", fields)
+}
+
+type windowsCommunityDisclosureHostEnvelope struct {
+	Operation string                                `json:"operation"`
+	Request   windowsCommunityDisclosureHostRequest `json:"request"`
+}
+
+func decodeWindowsCommunityDisclosureHostRequest(raw []byte, binding windowsRelayWorkerBinding,
+	secret [32]byte, now time.Time) (windowsCommunityDisclosureHostRequest, error) {
+	var denied windowsCommunityDisclosureHostRequest
+	if len(raw) == 0 || len(raw) > 4096 || secret == [32]byte{} || rejectDuplicateJSON(raw) != nil {
+		return denied, errWindowsCommunityDisclosureHost
+	}
+	var envelope windowsCommunityDisclosureHostEnvelope
+	if json.Unmarshal(raw, &envelope) != nil || envelope.Operation != "community-disclosure" ||
+		!envelope.Request.valid(binding, now.UnixMilli()) {
+		return denied, errWindowsCommunityDisclosureHost
+	}
+	canonical, err := json.Marshal(envelope)
+	if err != nil || !bytes.Equal(canonical, raw) {
+		return denied, errWindowsCommunityDisclosureHost
+	}
+	expected, err := envelope.Request.mac(secret, false)
+	provided, decodeErr := hex.DecodeString(envelope.Request.MAC)
+	if err != nil || decodeErr != nil || !hmac.Equal(expected, provided) {
+		return denied, errWindowsCommunityDisclosureHost
+	}
+	return envelope.Request, nil
+}
+
+func answerWindowsCommunityDisclosureHost(ctx context.Context, raw []byte, binding windowsRelayWorkerBinding,
+	secret [32]byte, live func() bool, apply func(context.Context, windowsCommunityDisclosureHostRequest) error,
+) ([]byte, error) {
+	if ctx.Err() != nil || live == nil || !live() || apply == nil {
+		return nil, errWindowsCommunityDisclosureHost
+	}
+	request, err := decodeWindowsCommunityDisclosureHostRequest(raw, binding, secret, time.Now())
+	if err != nil || request.Action == "observe" || !live() {
+		// A schema-2 observe reply cannot authorize a public proof. The issuer
+		// must later return a separately signed, schema-3 artifact.
+		return nil, errWindowsCommunityDisclosureHost
+	}
+	if apply(ctx, request) != nil || !live() || ctx.Err() != nil || time.Now().UnixMilli() >= request.ExpiresAtMS {
+		return nil, errWindowsCommunityDisclosureHost
+	}
+	mac, err := request.mac(secret, true)
+	if err != nil {
+		return nil, errWindowsCommunityDisclosureHost
+	}
+	return json.Marshal(struct {
+		Schema int    `json:"schema"`
+		Action string `json:"action"`
+		Nonce  string `json:"nonce"`
+		MAC    string `json:"mac"`
+	}{2, request.Action, request.Nonce, strings.ToLower(hex.EncodeToString(mac))})
+}
+
+func (owner *windowsRelayResidentOwner) handleCommunityDisclosureHost(ctx context.Context,
+	active *windowsRelayPinnedCommunitySession, raw []byte, live func() bool) ([]byte, error) {
+	if owner == nil || active == nil || active.session == nil || live == nil || !live() {
+		return nil, errWindowsCommunityDisclosureHost
+	}
+	session := active.session
+	session.mu.Lock()
+	issued, binding, secret := session.issued, session.binding, session.secret
+	session.mu.Unlock()
+	if !issued || secret == [32]byte{} {
+		return nil, errWindowsCommunityDisclosureHost
+	}
+	return answerWindowsCommunityDisclosureHost(ctx, raw, binding, secret, live,
+		func(call context.Context, request windowsCommunityDisclosureHostRequest) error {
+			lease, err := acquireWindowsRelayHostOperationLock(call, owner.root)
+			if err != nil {
+				return errWindowsCommunityDisclosureHost
+			}
+			defer lease.close()
+			identity, err := localWindowsRelaySystem()
+			if err != nil || !live() {
+				return errWindowsCommunityDisclosureHost
+			}
+			journal, err := newWindowsCommunityDisclosureJournal(lease.control, identity)
+			if err != nil {
+				return errWindowsCommunityDisclosureHost
+			}
+			verify := func(ctx context.Context, scope windowsCommunityDisclosureScope,
+				head windowsCommunityDisclosureHead) error {
+				if !live() {
+					return errWindowsCommunityDisclosureHost
+				}
+				if err := active.verifyDisclosureProjection(ctx, scope, head); err != nil || !live() {
+					return errWindowsCommunityDisclosureHost
+				}
+				return nil
+			}
+			if err := journal.transition(call, lease, request, verify); err != nil || !live() {
+				return errWindowsCommunityDisclosureHost
+			}
+			return nil
+		})
+}
