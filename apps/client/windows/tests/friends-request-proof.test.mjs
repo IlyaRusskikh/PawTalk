@@ -656,6 +656,10 @@ test('signed resolution binds the request digest, actor, action and effective re
     pinnedActorRoot: sender.root }), { status: 'malformed' });
   assert.deepEqual(await verifyResolution(acceptance, { request: { ...request,
     decisionFloor: 'decision-epoch-v2' } }), { status: 'malformed' });
+  assert.deepEqual(await verifyResolution(acceptance, { request: { ...request,
+    recipientDeviceId: 'f'.repeat(64) } }), { status: 'malformed' });
+  assert.deepEqual(await verifyResolution(acceptance, { request: { ...request,
+    recipientDeviceKey: recipient.root } }), { status: 'malformed' });
 });
 
 

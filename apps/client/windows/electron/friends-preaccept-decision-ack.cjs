@@ -82,19 +82,35 @@ async function verifyPreacceptDecisionAck({ request, intent, proof, nowMs, verif
     { status: 'decision-head-unverified' };
 }
 async function commitPreacceptDecisionAck({ storage, request, intent, proof, nowMs,
-  verifyIntent, requireCurrent, buildWire }) {
+  verifyIntent, requireCurrent, buildWire, withAuthorityLease }) {
   if (typeof requireCurrent !== 'function' || typeof buildWire !== 'function' ||
-      requireCurrent() !== true) return { status: 'unavailable' };
-  const verified = await verifyPreacceptDecisionAck({ request, intent, proof, nowMs, verifyIntent });
-  if (verified.status !== 'verified' || requireCurrent() !== true) return verified;
+      typeof withAuthorityLease !== 'function' || requireCurrent() !== true) {
+    return { status: 'unavailable' };
+  }
+  if (!shape(request, intent, proof)) return { status: 'malformed' };
   const scope = { localProfileId: request.senderProfileId,
     peerProfileId: request.recipientProfileId, requestId: proof.requestId,
     requestDigest: proof.requestDigest };
-  return commitRequesterChoice({ storage, scope, kind: 'transfer-ack',
-    epoch: proof.fromEpoch, head: proof.predecessor,
-    proofDigest: createHash('sha256').update(JSON.stringify(proof)).digest('hex'),
-    // The caller builds one protected Signal packet in the same transaction.
-    buildWire: tx => buildWire(tx, proof), requireCurrent });
+  const intentDigest = proof.intentDigest;
+  // The authority writer must hold this lease across the SQLCipher commit and
+  // serialize every change to the exact decision head and transfer intent.
+  return withAuthorityLease({ scope, epoch: proof.fromEpoch, head: proof.predecessor,
+    intentDigest }, async lease => {
+    const current = () => {
+      if (requireCurrent() !== true || lease?.exclusive !== true) return false;
+      const authority = lease.current?.();
+      return matchesAuthority(authority, proof) && authority.intentDigest === intentDigest;
+    };
+    if (!current()) return { status: 'decision-head-unverified' };
+    const verified = await verifyPreacceptDecisionAck({ request, intent, proof, nowMs, verifyIntent });
+    if (verified.status !== 'verified' || !current()) return verified.status === 'verified' ?
+      { status: 'decision-head-unverified' } : verified;
+    return commitRequesterChoice({ storage, scope, kind: 'transfer-ack',
+      epoch: proof.fromEpoch, head: proof.predecessor,
+      proofDigest: createHash('sha256').update(JSON.stringify(proof)).digest('hex'),
+      // The caller builds one protected Signal packet in the same transaction.
+      buildWire: tx => buildWire(tx, proof), requireCurrent: current });
+  });
 }
 module.exports = { preparePreacceptDecisionAck, verifyPreacceptDecisionAck,
   commitPreacceptDecisionAck, matchesAuthority };

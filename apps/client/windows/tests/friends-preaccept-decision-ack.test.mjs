@@ -56,9 +56,22 @@ test('requester ACK binds exact signed handoff and rejects stale head or substit
   const storage = new state.DMTransactionalState(connection, senderProfileId);
   try {
     let builds = 0;
+    let activeHead = id('1');
+    const withAuthorityLease = async (_expected, run) => run({ exclusive: true,
+      current: () => ({ authoritative: true, head: activeHead, epoch: 1,
+        intentDigest: proof.intentDigest }) });
     const input = { ...common, storage, requireCurrent: () => true,
       verifyIntent: () => ({ authoritative: true, head: id('1'), epoch: 1 }),
+      withAuthorityLease,
       buildWire: () => { builds++; return Buffer.from('protected exact ACK wire'); } };
+    assert.equal((await ack.commitPreacceptDecisionAck({ ...input,
+      withAuthorityLease: undefined })).status, 'unavailable');
+    assert.equal((await ack.commitPreacceptDecisionAck({ ...input,
+      verifyIntent: () => { activeHead = id('2');
+        return { authoritative: true, head: id('1'), epoch: 1 }; } })).status,
+    'decision-head-unverified');
+    assert.equal(builds, 0);
+    activeHead = id('1');
     const first = await ack.commitPreacceptDecisionAck(input);
     assert.equal(first.status, 'committed');
     assert.deepEqual(first.wireBytes, Buffer.from('protected exact ACK wire'));
@@ -71,5 +84,27 @@ test('requester ACK binds exact signed handoff and rejects stale head or substit
       requireCurrent: () => true, buildWire: () => Buffer.from('late acceptance') })).status, 'conflict');
     assert.equal((await ack.commitPreacceptDecisionAck({ ...input,
       proof: { ...proof, toDeviceId: id('2') } })).status, 'malformed');
+    const anotherRequest = { ...request, requestId: id('9') };
+    const anotherIntent = { ...intent, scope: { ...intent.scope, requestId: id('9') } };
+    const anotherPrepared = ack.preparePreacceptDecisionAck({ request: anotherRequest,
+      intent: anotherIntent, issuedAtMs: 300 });
+    const anotherProof = { ...anotherPrepared.proof,
+      signature: sign(null, anotherPrepared.frame, keys.privateKey).toString('base64url') };
+    const originalBuilds = builds;
+    await assert.rejects(ack.commitPreacceptDecisionAck({ ...input, request: anotherRequest,
+      intent: anotherIntent, proof: anotherProof,
+      withAuthorityLease: async (_expected, run) => run({ exclusive: true,
+        current: () => ({ authoritative: true, head: activeHead, epoch: 1,
+          intentDigest: anotherProof.intentDigest }) }),
+      buildWire: () => { activeHead = id('2'); builds++; return Buffer.from('rollback me'); } }),
+    /Requester authority lost before commit/);
+    assert.equal(builds, originalBuilds + 1);
+    activeHead = id('1');
+    assert.equal((await ack.commitPreacceptDecisionAck({ ...input, request: anotherRequest,
+      intent: anotherIntent, proof: anotherProof,
+      withAuthorityLease: async (_expected, run) => run({ exclusive: true,
+        current: () => ({ authoritative: true, head: activeHead, epoch: 1,
+          intentDigest: anotherProof.intentDigest }) }),
+      buildWire: () => Buffer.from('valid after rollback') })).status, 'committed');
   } finally { await storage.close(); }
 });

@@ -31,6 +31,7 @@ function validResolutionRequest(request) {
   // A root-only v1 resolution must never downgrade that floor at another entry.
   return request && request.decisionFloor === undefined &&
     (request.version === undefined || request.version === 1) &&
+    request.recipientDeviceId === undefined && request.recipientDeviceKey === undefined &&
     isId(request.requestId) && isId(request.requestDigest) &&
     isId(request.senderProfileId) && isId(request.recipientProfileId) &&
     request.senderProfileId !== request.recipientProfileId && requestWindow(request.issuedAtMs, request.expiresAtMs);
