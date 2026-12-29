@@ -1,0 +1,11 @@
+# DM-10 pending decision handoff contract
+
+Status: guarded prototype. Production remote withdrawal and terminal status remain disabled.
+
+The signed v2 request pins one initial recipient device. Its root-authorized roster proof and request digest must be verified before creating the signed decision genesis. The recipient's decision holder writes a signed transfer intent to protected storage and immediately stops issuing acceptance. The proposed successor remains unable to accept until the original requester durably acknowledges the exact intent, predecessor, next epoch and device. A confirmation signed by the successor completes the transfer. Every operation is bound to the original request and expires with it.
+
+The requester must serialize acceptance and transfer ACK in one protected per-request writer. Whichever commits first fences the other. A locally signed acceptance cannot become bilateral friendship before requester acknowledgement. The requester retains the exact acknowledged head independently from its DM snapshot. A verified continuation must include the full signed chain from its pinned head; a fork, missing intent or rollback leaves the outcome unknown. Offline transfer pauses acceptance, which is the intended availability cost.
+
+The new Client credential checkpoint prototype stores the verified epoch, head and pending-intent digest outside the DM SQLCipher snapshot. It detects rollback or a competing transfer on the same installation after restart. It is not a network witness and does not survive rollback of all local data. The current prototype has no issuer, delivery, requester ACK, roster freshness or terminal proof wiring. Its result is always non-authoritative.
+
+For global withdrawal, the requester needs a terminal checkpoint covering its serialized acceptance/transfer order, verified closure for every historical epoch that could accept, and no unacknowledged handoff. Existing per-device application receipts remain in the protected outcome ledger. They cannot be replaced by Relay ACK. Both shortening and withdrawal must retain an indistinguishable complete Relay-visible transcript, including ACK and later polling. Until these gates pass, report `unknown`.
