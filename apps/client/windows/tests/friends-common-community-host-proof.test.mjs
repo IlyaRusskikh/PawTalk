@@ -4,7 +4,7 @@ import test from 'node:test';
 import { signatureFrame } from '../../../../shared/framing.mjs';
 import hostProof from '../electron/friends-common-community-host-proof.cjs';
 
-const { verifyCommonCommunityHostProof } = hostProof;
+const { verifyCommonCommunityHostProof, verifyCommonCommunityReplyBinding } = hostProof;
 const seed = Buffer.alloc(32, 0x71);
 const privateKey = createPrivateKey({ key: Buffer.concat([
   Buffer.from('302e020100300506032b657004220420', 'hex'), seed]), format: 'der', type: 'pkcs8' });
@@ -14,12 +14,12 @@ const scope = { project: 'pawtalk-012345abcdef', serverId: '1'.repeat(32),
 const head = { sequence: 4, operationId: '5'.repeat(64), authorityDigest: '6'.repeat(64) };
 const requestDigest = '7'.repeat(64), proofNonce = '8'.repeat(64);
 const keyId = createHash('sha256').update(publicKey).digest('hex');
-function artifact(expiresAtMs) {
-  const item = { schema: 1, scope, head, requestDigest, proofNonce,
+function artifact(expiresAtMs, digest = requestDigest, nonce = proofNonce) {
+  const item = { schema: 1, scope, head, requestDigest: digest, proofNonce: nonce,
     expiresAtMs, issuerKeyId: keyId };
   const frame = signatureFrame('pawtalk-community-disclosure-client-attestation-v1',
     ...Object.values(scope), String(head.sequence), head.operationId, head.authorityDigest,
-    requestDigest, proofNonce, String(expiresAtMs), keyId);
+    digest, nonce, String(expiresAtMs), keyId);
   return { item: { ...item, signature: sign(null, frame, privateKey).toString('base64url') }, frame };
 }
 
@@ -29,6 +29,42 @@ test('Client frame and signature match the fixed Go and Linux Manager Host vecto
     'd99c4a9af3ea992029ef6833783d5c50f95fe9cfd48170e7c59acba5555a45b8');
   assert.equal(vector.item.signature,
     'PdjtAVjBTRtCp_gwDtgsDLZL77gYJPZlinXNjxH0zFr0v3rQIbJE_rDZK__SQoU0dvlLYFXGaUrNSM_jm4WAAA');
+});
+
+test('Client binds the full two-consent request to the Relay proof and Host signature', () => {
+  const nowMs = 1_700_000_000_000;
+  const party = digit => ({ friendsProfileId: digit.repeat(64), friendsDeviceId: digit.repeat(64),
+    friendsRosterHead: digit.repeat(64), grantId: `grant-${digit}`,
+    communityProfileId: digit.repeat(64), communityDeviceId: digit.repeat(64),
+    signature: 'A'.repeat(86) });
+  const request = { serverId: scope.serverId, cutoverDigest: scope.cutoverDigest,
+    relayId: scope.relayId, generationId: scope.generationId, policyRevision: 3,
+    policyDigest: 'a'.repeat(64), nonce: 'b'.repeat(64), expiresAtMs: nowMs + 30_000,
+    first: party('c'), second: party('d') };
+  const consent = signatureFrame('pawtalk-common-community-disclosure-v2',
+    request.serverId, request.cutoverDigest, request.relayId, request.generationId,
+    '3', request.policyDigest, request.nonce, String(request.expiresAtMs),
+    ...[request.first, request.second].flatMap(value => [value.friendsProfileId,
+      value.friendsDeviceId, value.friendsRosterHead, value.grantId,
+      value.communityProfileId, value.communityDeviceId]));
+  const digest = createHash('sha256').update(signatureFrame('pawtalk-common-community-proof-request-v2',
+    Buffer.from(consent).toString('utf8'), request.first.signature, request.second.signature)).digest('hex');
+  const strip = value => ({ ...value, signature: '' });
+  const proof = { serverId: request.serverId, cutoverDigest: request.cutoverDigest,
+    policyRevision: request.policyRevision, policyDigest: request.policyDigest,
+    requestDigest: digest, nonce: request.nonce, first: strip(request.first),
+    second: strip(request.second), expiresAtMs: nowMs + 20_000 };
+  const input = { request, proof, hostAttestation: artifact(nowMs + 4000, digest, proof.nonce).item,
+    pinnedHostKey: publicKey, expectedScope: scope, nowMs };
+  assert.equal(verifyCommonCommunityReplyBinding(input), true);
+  for (const change of [
+    { proof: { ...proof, first: { ...proof.first, communityProfileId: 'e'.repeat(64) } } },
+    { request: { ...request, first: { ...request.first, signature: 'B'.repeat(86) } } },
+    { request: { ...request, expiresAtMs: request.expiresAtMs + 1 } },
+    { proof: { ...proof, expiresAtMs: request.expiresAtMs + 1 } },
+    { hostAttestation: artifact(nowMs + 4000, 'f'.repeat(64), proof.nonce).item },
+    { pinnedHostKey: Buffer.alloc(32) },
+  ]) assert.equal(verifyCommonCommunityReplyBinding({ ...input, ...change }), false);
 });
 
 test('Host proof requires an independently pinned key and exact short-lived binding', () => {

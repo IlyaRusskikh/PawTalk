@@ -13,6 +13,12 @@ const scopeFields = ['project', 'serverId', 'cutoverDigest', 'relayId', 'generat
 const headFields = ['sequence', 'operationId', 'authorityDigest'];
 const artifactFields = ['schema', 'scope', 'head', 'requestDigest', 'proofNonce',
   'expiresAtMs', 'issuerKeyId', 'signature'];
+const requestFields = ['serverId', 'cutoverDigest', 'relayId', 'generationId', 'policyRevision',
+  'policyDigest', 'nonce', 'expiresAtMs', 'first', 'second'];
+const proofFields = ['serverId', 'cutoverDigest', 'policyRevision', 'policyDigest',
+  'requestDigest', 'nonce', 'first', 'second', 'expiresAtMs'];
+const partyFields = ['friendsProfileId', 'friendsDeviceId', 'friendsRosterHead', 'grantId',
+  'communityProfileId', 'communityDeviceId', 'signature'];
 
 function validScope(scope) {
   return exact(scope, scopeFields) && /^pawtalk-[a-f0-9]{12}$/.test(scope.project) &&
@@ -26,6 +32,14 @@ function validHead(head) {
 
 function equalFields(left, right, fields) {
   return fields.every(key => left[key] === right[key]);
+}
+
+function validParty(party, signed) {
+  return exact(party, partyFields) && ['friendsProfileId', 'friendsDeviceId',
+    'friendsRosterHead', 'communityProfileId', 'communityDeviceId'].every(key => hex64(party[key])) &&
+    typeof party.grantId === 'string' && party.grantId.length > 0 && party.grantId.length <= 128 &&
+    (signed ? typeof party.signature === 'string' && /^[A-Za-z0-9_-]{86}$/.test(party.signature) :
+      party.signature === '');
 }
 
 // This verifies only the independent Host signature and its exact response
@@ -55,4 +69,36 @@ function verifyCommonCommunityHostProof({ artifact, pinnedPublicKey, expectedSco
   } catch { return false; }
 }
 
-module.exports = { verifyCommonCommunityHostProof };
+// Binding is necessary but does not authorize disclosure: Community-device
+// signatures, current membership and the friendship episode are separate gates.
+function verifyCommonCommunityReplyBinding({ request, proof, hostAttestation,
+  pinnedHostKey, expectedScope, nowMs }) {
+  if (!exact(request, requestFields) || !exact(proof, proofFields) ||
+      !validScope(expectedScope) || !hex64(request.policyDigest) || !hex64(request.nonce) ||
+      !Number.isSafeInteger(request.policyRevision) || request.policyRevision < 1 ||
+      !Number.isSafeInteger(nowMs) || !Number.isSafeInteger(request.expiresAtMs) ||
+      request.expiresAtMs <= nowMs || request.expiresAtMs > nowMs + 60_000 ||
+      !Number.isSafeInteger(proof.expiresAtMs) || proof.expiresAtMs <= nowMs ||
+      proof.expiresAtMs > request.expiresAtMs ||
+      request.serverId !== expectedScope.serverId || request.cutoverDigest !== expectedScope.cutoverDigest ||
+      request.relayId !== expectedScope.relayId || request.generationId !== expectedScope.generationId ||
+      request.first?.friendsProfileId >= request.second?.friendsProfileId ||
+      !validParty(request.first, true) || !validParty(request.second, true) ||
+      !validParty(proof.first, false) || !validParty(proof.second, false) ||
+      !equalFields(proof, request, ['serverId', 'cutoverDigest', 'policyRevision', 'policyDigest', 'nonce']) ||
+      !equalFields(proof.first, request.first, partyFields.filter(field => field !== 'signature')) ||
+      !equalFields(proof.second, request.second, partyFields.filter(field => field !== 'signature'))) return false;
+  const consentFrame = signatureFrame('pawtalk-common-community-disclosure-v2',
+    request.serverId, request.cutoverDigest, request.relayId, request.generationId,
+    String(request.policyRevision), request.policyDigest, request.nonce, String(request.expiresAtMs),
+    ...['first', 'second'].flatMap(side => partyFields.filter(field => field !== 'signature')
+      .map(field => request[side][field])));
+  const boundFrame = signatureFrame('pawtalk-common-community-proof-request-v2',
+    Buffer.from(consentFrame).toString('utf8'), request.first.signature, request.second.signature);
+  const digest = createHash('sha256').update(boundFrame).digest('hex');
+  return proof.requestDigest === digest && verifyCommonCommunityHostProof({ artifact: hostAttestation,
+    pinnedPublicKey: pinnedHostKey, expectedScope, expectedRequestDigest: digest,
+    expectedProofNonce: proof.nonce, proofExpiresAtMs: proof.expiresAtMs, nowMs });
+}
+
+module.exports = { verifyCommonCommunityHostProof, verifyCommonCommunityReplyBinding };

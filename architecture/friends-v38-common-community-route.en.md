@@ -19,9 +19,9 @@ alone does not establish friendship.
 
 The Client `friends-common-community-host-proof.cjs` module verifies the exact
 short-lived Host artifact signature against an independently pinned key and
-binds it to the request, Relay generation and expiry. Its format matches the
+binds the full two-consent request to the reply, Relay generation and expiry. Its format matches the
 fixed Go Server and Linux Manager vector. It is not connected to the Community
-card yet and does not verify consents, friendship or the current local episode.
+card yet and does not verify consent signatures, friendship or the current local episode.
 Stock key pinning and installed Client verification remain open.
 
 The stock Relay has no Community-policy freshness Host witness installed, so
