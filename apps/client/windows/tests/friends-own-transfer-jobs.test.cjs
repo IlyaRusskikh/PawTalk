@@ -91,6 +91,38 @@ test('own transfer job storage rejects conflicting or corrupt protected rows', a
     { storage, approval: thumbnail, nowMs: 3000 })), { code: 'DM_OWN_TRANSFER_JOB_INVALID' });
 });
 
+test('queuing one consent preserves other live category and device-pair jobs', async () => {
+  const storage = store();
+  const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+  await pairs.compareAndSetPair(profileId, peerId, null, { peerRoot, peerTrust: 'tofu', pair: pair() });
+  const review = expiresAtMs => ({ snapshotDigest: id('c'), rowCount: 1, expiresAtMs,
+    selectedKeys: [`incoming.${id('d')}`] });
+  const first = await storage.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
+    { storage, approval, role: 'sender', peerId, reviewedText: review(9000), nowMs: 2000, expiresAtMs: 9000 }));
+  const thumbnail = { ...approval, category: 'thumbnail', consentDigest: id('e'),
+    deviceId: id('f'), peerDeviceId: id('a') };
+  const second = await storage.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
+    { storage, approval: thumbnail, role: 'sender', peerId, messageId: id('b'), nowMs: 2000, expiresAtMs: 15000 }));
+  assert.deepEqual(await storage.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,
+    { storage, approval, nowMs: 3000 })), [first]);
+  assert.deepEqual(await storage.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,
+    { storage, approval: thumbnail, nowMs: 3000 })), [second]);
+  const another = { ...approval, consentDigest: id('f') };
+  const third = await storage.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
+    { storage, approval: another, role: 'sender', peerId, reviewedText: review(12000), nowMs: 3000,
+      expiresAtMs: 12000 }));
+  assert.ok(third);
+  assert.deepEqual(await storage.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,
+    { storage, approval, nowMs: 4000 })), [first]);
+  assert.deepEqual(await storage.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,
+    { storage, approval: thumbnail, nowMs: 4000 })), [second]);
+  assert.deepEqual(await storage.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,
+    { storage, approval: another, nowMs: 4000 })), [third]);
+  assert.equal(await storage.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
+    { storage, approval: another, role: 'sender', peerId, reviewedText: review(13000), nowMs: 4000,
+      expiresAtMs: 13000 })), null, 'the exact approval still rejects a conflicting active job');
+});
+
 test('reviewed text offer is accepted only for an exact recipient job and survives store reopen', async () => {
   const sender = store();
   const recipient = store();
@@ -117,7 +149,12 @@ test('reviewed text offer is accepted only for an exact recipient job and surviv
     'same revision cannot replace a different reviewed snapshot');
   const newer = { ...offer, transferId: ownTransferOfferFromJob(sendJob, 2).transferId,
     snapshotDigest: id('e') };
+  const skipped = { ...offer, transferId: ownTransferOfferFromJob(sendJob, 3).transferId,
+    snapshotDigest: id('f') };
+  assert.equal(await accept(reverse, skipped, 3), null, 'exported acceptance helper rejects revision gaps');
   assert.equal(await accept(reverse, newer, 2), 'applied');
+  assert.equal(await accept(reverse, { ...skipped, transferId: ownTransferOfferFromJob(sendJob, 4).transferId }, 4), null,
+    'a newer revision must not skip the next protected offer');
   assert.equal(await accept(reverse, offer, 1), null, 'older offer cannot roll back accepted review');
   assert.equal(await accept(reverse, offer, 2), null, 'same revision cannot fork accepted review');
   assert.deepEqual(await recipient.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,

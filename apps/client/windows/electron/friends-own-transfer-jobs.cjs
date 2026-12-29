@@ -107,7 +107,9 @@ async function enqueueOwnTransferJobFromTransaction(tx, { storage, approval: inp
   const jobs = await readJobs(tx, approval.profileId);
   const previous = jobs.find(item => item.operationId === job.operationId);
   if (previous) return JSON.stringify(previous) === JSON.stringify(job) ? previous : null;
-  const active = jobs.filter(item => item.expiresAtMs > nowMs && item.approval.consentDigest === approval.consentDigest);
+  // Expiry is the only safe global pruning rule here. A new consent must not
+  // erase another still-live category or device pair's protected job.
+  const active = jobs.filter(item => item.expiresAtMs > nowMs);
   if (active.some(item => item.role === role && JSON.stringify(item.approval) === JSON.stringify(approval))) return null;
   active.push(job);
   active.sort((left, right) => left.operationId < right.operationId ? -1 : 1);
@@ -177,6 +179,7 @@ async function acceptOwnTransferOfferFromTransaction(tx, { storage, approval: in
           !raw.equals(Buffer.from(JSON.stringify(previous)))) throw invalid();
       if (revision <= previous.revision) return revision === previous.revision &&
         raw.equals(Buffer.from(JSON.stringify(record))) ? 'duplicate' : null;
+      if (revision !== previous.revision + 1) return null;
       await tx.putState(offers, key, Buffer.from(JSON.stringify(record)));
       return 'applied';
     }
