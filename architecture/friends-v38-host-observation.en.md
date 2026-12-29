@@ -70,8 +70,10 @@ read-only SQLite snapshot and rejects a different head, scope, marker or trigger
 definition. Linux Manager calls it only through the pinned process, image and
 volume. Container identity, image, mount and process liveness are checked
 again after the worker replies. A separate bounded Server client now verifies
-the Host replies to begin/prepare/finalize/end; it is not connected to the
-stock lifecycle yet. The Server still does not open a stock Host session or
+the Host replies to begin/prepare/finalize/end. A guarded runtime helper holds
+the SQLite writer lock from projection check through Host begin and guard
+registration, then closes the Host under the same writer fence. It is not
+connected to the stock lifecycle yet. The Server still does not open a stock Host session or
 populate the HTTP proof providers.
 Activation still requires the signed client artifact and freshness checks,
 complete writer and restore audits, installed Server and Manager tests, power
