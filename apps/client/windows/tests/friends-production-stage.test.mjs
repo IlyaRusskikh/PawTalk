@@ -43,6 +43,7 @@ test('ordinary Client keeps Friends native assets dormant unless an exact stage 
   assert.equal(stock.extraMetadata.pawtalkFriendsNativeMessaging, undefined);
   assert.ok(stock.extraResources.every(resource => !/^(?:friends-signal|friends-native-receipt\.json|pawtalk_(?:friends_dpapi|dm_storage)\.node)/u
     .test(resource.to)));
+  assert.ok(stock.extraResources.every(resource => resource.to !== 'pawtalk_hello.node'));
   const activeQa = spawnSync(process.execPath, ['-e', `require(${JSON.stringify(sourceQaBuilder)})`], {
     env: cleanEnv, encoding: 'utf8', windowsHide: true,
   });
@@ -120,9 +121,11 @@ test('source-qualified stage copies complete runtime and rejects a later byte ch
     const map = path.join(temp, 'source-built.map');
     const storage = path.join(temp, 'storage.node');
     const dpapi = path.join(temp, 'dpapi.node');
+    const hello = path.join(temp, 'hello.node');
     await Promise.all([
       cp(publishedSignal, binary), writeFile(map, 'synthetic linker map'),
       writeFile(storage, 'synthetic storage'), writeFile(dpapi, 'synthetic DPAPI'),
+      writeFile(hello, 'synthetic Hello'),
     ]);
     const binaryDigest = digest(await readFile(binary));
     const sourceReceipt = {
@@ -151,9 +154,11 @@ test('source-qualified stage copies complete runtime and rejects a later byte ch
     const output = path.join(root, 'release', 'friends-production-stage');
     const manifest = prepareFriendsProductionStage({ root, output, sourceReceipt,
       sourceBinary: binary, sourceMap: map, storageReceipt, storageAddon: storage,
-      dpapiAddon: dpapi, env });
+      dpapiAddon: dpapi, helloAddon: hello, env });
     assert.equal(manifest.productionActivation, false);
+    assert.equal(manifest.pawLockActivation, false);
     assert.equal(manifest.signalNativeSha256, binaryDigest);
+    assert.equal(manifest.helloSha256, digest('synthetic Hello'));
     assert.equal(existsSync(path.join(output, 'friends-signal/node_modules/@signalapp/types/node_modules/.bin')), false,
       'Install-time npm command shims are outside the installed Signal runtime');
     assert.deepEqual(assertFriendsProductionStage(output, env), manifest);
@@ -168,15 +173,21 @@ test('source-qualified stage copies complete runtime and rejects a later byte ch
     const packageConfig = withPreparedFriendsNative({ extraMetadata: {}, extraResources: [] }, {
       root, env: { ...env, PAWTALK_FRIENDS_PRODUCTION_STAGE: 'prepared-source-native' },
     });
+    assert.equal(packageConfig.extraMetadata.pawtalkPawLockNativeQualified, false);
+    assert.ok(packageConfig.extraResources.some(resource => resource.to === 'pawtalk_hello.node'));
     assert.deepEqual(packageConfig.extraMetadata.pawtalkFriendsNativeMessaging,
       createFriendsStagedBuildProfile({ stage: output, policy: productionPolicy, env }));
-    assert.deepEqual(packageConfig.extraResources.slice(2, -1), signalPackages.map(name => ({
+    assert.deepEqual(packageConfig.extraResources.slice(3, -1), signalPackages.map(name => ({
       from: path.join(output, 'friends-signal', 'node_modules', name),
       to: `friends-signal/node_modules/${name}`,
     })));
     assert.ok(packageConfig.extraResources.every(resource =>
       resource.from !== path.join(output, 'friends-signal')),
     'Do not copy a root node_modules tree through electron-builder');
+    const stagedHello = path.join(output, 'pawtalk_hello.node');
+    await writeFile(stagedHello, 'modified Hello');
+    assert.throws(() => assertFriendsProductionStage(output, env), /helloSha256 differs/);
+    await writeFile(stagedHello, 'synthetic Hello');
     const copiedManifest = path.join(output, 'friends-signal/node_modules/@signalapp/libsignal-client/package.json');
     await writeFile(copiedManifest, `${await readFile(copiedManifest, 'utf8')}\n`);
     assert.throws(() => assertFriendsProductionStage(output, env), /runtime closure differs/);

@@ -7,9 +7,10 @@ const digest = 'a'.repeat(64);
 const other = 'b'.repeat(64);
 const run = { id: '123', attempt: '2', sha: 'c'.repeat(40), version: '0.16.1' };
 const stage = { githubRunId: run.id, githubRunAttempt: run.attempt,
-  githubHeadSha: run.sha, productionActivation: false,
+  githubHeadSha: run.sha, productionActivation: false, pawLockActivation: false,
   stageTreeSha256: digest, signalLinkerMapSha256: digest,
-  signalNativeSha256: digest, storageSha256: digest, dpapiSha256: digest };
+  signalNativeSha256: digest, storageSha256: digest, dpapiSha256: digest,
+  helloSha256: digest };
 const ordinary = { result: 'FRIENDS_ORDINARY_INSTALLER_ACTIVE_MAIN_PASS',
   stockFriendsActivation: true, installerSha256: digest };
 const relay = { result: 'FRIENDS_STOCK_INSTALLED_NATIVE_PASS',
@@ -27,11 +28,13 @@ test('unpublished Friends source candidate binds exact hosted run and installer 
   assert.equal(record.githubHeadSha, run.sha);
   assert.equal(record.installerSha256, digest);
   assert.equal(record.nativeStageTreeSha256, digest);
+  assert.equal(record.helloSha256, digest);
   assert.equal(record.releaseEligible, false);
   assert.deepEqual(Object.keys(record.sourceDigests).sort(), [...sourceFiles].sort());
   for (const bad of [
     { stage: { ...stage, githubHeadSha: 'd'.repeat(40) } },
     { stage: { ...stage, productionActivation: true } },
+    { stage: { ...stage, pawLockActivation: true } },
     { sums: `${other}  PawTalk.Setup.${run.version}.exe` },
     { relay: { ...relay, sourceStageQualified: false } },
     { relay: { ...relay, installerSha256: other } },

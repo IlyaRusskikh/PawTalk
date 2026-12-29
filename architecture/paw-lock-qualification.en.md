@@ -5,8 +5,10 @@ This development tree connects the Main-side controller in
 access gate. A stored `on` policy closes protected Main operations and displays
 an unlock action. The profile page now displays local lock controls; an actual
 enable requires an interactive verified Hello result and a current Main access
-generation. The ordinary installer does not include the Hello addon, so enabling
-remains unavailable in production clients. The controller tests access generations,
+generation. The unstaged ordinary installer does not include the Hello addon;
+the source-qualified candidate now carries it with a byte receipt. Interactive
+installed Hello and update/downgrade qualification still block production enablement.
+The controller tests access generations,
 profile/window/session binding, timer-driven idle revocation, late results,
 duplicate requests and the system-dialog focus transition using a synthetic adapter.
 
@@ -57,8 +59,12 @@ copies that result into the QA installer. It no longer accepts a prebuilt Hello
 module from the working checkout. The installed Electron probe checks the
 copied binary hash, loads the module, calls availability and rejects an invalid
 HWND. The recipe checks tracked native inputs against the selected commit and
-requires the ordinary unpacked installer to omit Hello; the ordinary package
-smoke enforces that omission too. Manual Client CI run
+requires the unstaged ordinary unpacked installer to omit Hello. The source-qualified
+ordinary candidate now includes the same-run MSVC-built Hello module in its native
+stage receipt; the packaged and installed verifiers compare its exact bytes and
+probe availability and invalid HWND without opening a user prompt. Installed Main
+still rejects Hello unless an explicit build metadata gate is true; this candidate
+sets it to false. Manual Client CI run
 [`49043259271`](https://github.com/IlyaRusskikh/PawTalk/actions/runs/49043259271)
 completed successfully on exact source `a459fac8e7706d6eed43f8898b6af0087dc254ca`
 with official Windows 2022 and 2025 MSVC/WinSDK toolchains. Both isolated
@@ -68,7 +74,9 @@ the archived-source native build and installed QA probe on that commit. A
 configured Hello user, a real window prompt, stock Friends windows, and
 installed Main behavior remain open. This run covers the recovery and device-link
 late-reply guards committed at that source revision. The ordinary PawTalk
-installer still does not activate Paw Lock.
+installer still does not activate Paw Lock. The new source-qualified composition
+requires a fresh exact-SHA hosted qualification; the older run does not qualify
+these packaging changes.
 
 `paw-lock-native-adapter.cjs` now binds the controller-facing API to one Main-owned
 BrowserWindow. It obtains that window's actual native handle only after checking

@@ -30,6 +30,7 @@ const manifest = prepareFriendsProductionStage({
   storageReceipt: JSON.parse(await readFile(path.join(storageWork, 'qualification-result.json'), 'utf8')),
   storageAddon: path.join(root, 'apps/client/windows/native/dm-storage/build/Release/pawtalk_dm_storage.node'),
   dpapiAddon: path.join(root, 'apps/client/windows/native/friends-protection/build/Release/pawtalk_friends_dpapi.node'),
+  helloAddon: path.join(root, 'apps/client/windows/native/build/Release/pawtalk_hello.node'),
 });
 console.log(JSON.stringify({ result: 'FRIENDS_PRODUCTION_NATIVE_STAGE_PREPARED',
   output: path.join(root, 'release', 'friends-production-stage'), manifest }));

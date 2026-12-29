@@ -137,11 +137,12 @@ function assertPinnedSignalNpm(root) {
 }
 
 function prepareFriendsProductionStage({ root, output, sourceReceipt, sourceBinary, sourceMap,
-  storageReceipt, storageAddon, dpapiAddon, env = process.env }) {
+  storageReceipt, storageAddon, dpapiAddon, helloAddon, env = process.env }) {
   const run = assertHostedBuild(env);
   if (!path.isAbsolute(root) || !path.isAbsolute(output) ||
       !path.isAbsolute(sourceBinary) || !path.isAbsolute(sourceMap) ||
-      !path.isAbsolute(storageAddon) || !path.isAbsolute(dpapiAddon)) {
+      !path.isAbsolute(storageAddon) || !path.isAbsolute(dpapiAddon) ||
+      typeof helloAddon !== 'string' || !path.isAbsolute(helloAddon)) {
     throw new Error('Friends production paths must be absolute');
   }
   const release = path.join(root, 'release');
@@ -160,15 +161,18 @@ function prepareFriendsProductionStage({ root, output, sourceReceipt, sourceBina
   assertSourceQualification(sourceReceipt, env, sourceBinary, sourceMap);
   assertStorageQualification(storageReceipt, env, storageAddon, electronVersion);
   assertRegularFile(dpapiAddon);
+  assertRegularFile(helloAddon);
   assertPinnedSignalNpm(root);
   fs.mkdirSync(release, { recursive: true });
   fs.mkdirSync(output);
   const dpapi = path.join(output, 'pawtalk_friends_dpapi.node');
   const storage = path.join(output, 'pawtalk_dm_storage.node');
+  const hello = path.join(output, 'pawtalk_hello.node');
   const modules = path.join(output, 'friends-signal', 'node_modules');
   fs.mkdirSync(modules, { recursive: true });
   fs.copyFileSync(dpapiAddon, dpapi);
   fs.copyFileSync(storageAddon, storage);
+  fs.copyFileSync(helloAddon, hello);
   for (const name of runtimePackages) {
     const source = path.join(root, 'node_modules', name);
     const destination = path.join(modules, name);
@@ -191,8 +195,9 @@ function prepareFriendsProductionStage({ root, output, sourceReceipt, sourceBina
     sqlcipherVersion: '4.20.0', opensslVersion: '3.5.9', electronVersion,
     sqlcipherArchiveSha256, opensslArchiveSha256,
     signalLinkerMapSha256: sourceReceipt.rebuiltLinkerMapSha256,
-    productionActivation: false,
+    productionActivation: false, pawLockActivation: false,
     dpapiSha256: sha256(dpapi), storageSha256: sha256(storage),
+    helloSha256: sha256(hello),
     signalNativeSha256: sha256(stagedSignal),
     signalRuntimeClosureSha256: friendsRuntimeClosureDigest(modules),
     stageTreeSha256: treeDigest(output),
@@ -217,11 +222,12 @@ function assertFriendsProductionStage(output, env = process.env) {
     ...run, sourceCommit, sourceArchiveSha256, cargoLockSha256,
     sqlcipherVersion: '4.20.0', opensslVersion: '3.5.9', electronVersion: '45.2.1',
     sqlcipherArchiveSha256, opensslArchiveSha256,
-    productionActivation: false,
+    productionActivation: false, pawLockActivation: false,
   }, 'Friends native stage');
   const files = {
     dpapiSha256: path.join(output, 'pawtalk_friends_dpapi.node'),
     storageSha256: path.join(output, 'pawtalk_dm_storage.node'),
+    helloSha256: path.join(output, 'pawtalk_hello.node'),
     signalNativeSha256: path.join(output, 'friends-signal/node_modules/@signalapp/libsignal-client-win32/prebuilds/win32-x64',
       '@signalapp+libsignal-client.node'),
   };

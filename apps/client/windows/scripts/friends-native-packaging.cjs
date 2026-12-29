@@ -23,6 +23,8 @@ const friendsNativeResources = Object.freeze([
     to: 'pawtalk_friends_dpapi.node' }),
   Object.freeze({ from: 'apps/client/windows/native/dm-storage/build/Release/pawtalk_dm_storage.node',
     to: 'pawtalk_dm_storage.node' }),
+  Object.freeze({ from: 'apps/client/windows/native/build/Release/pawtalk_hello.node',
+    to: 'pawtalk_hello.node' }),
   ...signalPackages.map(name => Object.freeze({
     from: `node_modules/${name}`, to: `friends-signal/node_modules/${name}`,
   })),
@@ -30,10 +32,12 @@ const friendsNativeResources = Object.freeze([
 
 function assertOrdinaryFriendsDisabled(config) {
   if (config?.extraMetadata?.pawtalkFriendsNativeMessaging !== undefined ||
+      config?.extraMetadata?.pawtalkPawLockNativeQualified === true ||
       !Array.isArray(config?.extraResources) ||
       config.extraResources.some(resource => typeof resource?.to !== 'string' ||
         resource.to === 'pawtalk_friends_dpapi.node' ||
         resource.to === 'pawtalk_dm_storage.node' ||
+        resource.to === 'pawtalk_hello.node' ||
         resource.to === 'friends-signal' || resource.to.startsWith('friends-signal/'))) {
     throw new Error('Ordinary Friends packaging requires a separately qualified production policy');
   }
@@ -55,6 +59,7 @@ function withPreparedFriendsNative(config, { root, env = process.env } = {}) {
   return {
     ...config,
     extraMetadata: { ...config.extraMetadata,
+      pawtalkPawLockNativeQualified: false,
       pawtalkFriendsNativeMessaging: createFriendsStagedBuildProfile({
         stage, policy: productionPolicy, env }),
     },
@@ -62,6 +67,7 @@ function withPreparedFriendsNative(config, { root, env = process.env } = {}) {
       ...config.extraResources,
       { from: path.join(stage, 'pawtalk_friends_dpapi.node'), to: 'pawtalk_friends_dpapi.node' },
       { from: path.join(stage, 'pawtalk_dm_storage.node'), to: 'pawtalk_dm_storage.node' },
+      { from: path.join(stage, 'pawtalk_hello.node'), to: 'pawtalk_hello.node' },
       // electron-builder excludes a root node_modules directory when copying
       // a whole extraResources tree. Copy the pinned package roots directly.
       // electron-builder also excludes nested node_modules inside each copied

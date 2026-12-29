@@ -31,6 +31,7 @@ export function verifyFriendsNativePreflightReceipt(receipt, env) {
   assert.equal(receipt.githubRunAttempt, env.GITHUB_RUN_ATTEMPT);
   assert.equal(receipt.githubHeadSha, env.GITHUB_SHA);
   assert.equal(receipt.productionActivation, false);
+  assert.equal(receipt.pawLockActivation, false);
   assert.equal(receipt.sourceCommit, '68ba4f58a6c41553ac31c955d34d961b181e062b');
   assert.equal(receipt.sourceArchiveSha256,
     '37fc8da102d0abee52692757fd6af7631c6837e5c22fc5e121aa88fe116ef8ec');
@@ -44,7 +45,7 @@ export function verifyFriendsNativePreflightReceipt(receipt, env) {
   assert.equal(receipt.opensslArchiveSha256,
     '603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a');
   for (const key of ['signalLinkerMapSha256', 'signalNativeSha256',
-    'storageSha256', 'dpapiSha256', 'signalRuntimeClosureSha256',
+    'storageSha256', 'dpapiSha256', 'helloSha256', 'signalRuntimeClosureSha256',
     'stageTreeSha256']) assert.match(receipt[key] ?? '', hex, key);
 }
 

@@ -43,6 +43,8 @@ const productionPolicy = require('./friends-stock-production-policy.cjs');
 const { assertFriendsProductionStage } = require('./friends-production-stage.cjs');
 const { friendsRuntimeClosureDigest, runtimePackages } = require('../electron/friends-runtime-closure.cjs');
 const metadata = JSON.parse(packagedFile('package.json').toString('utf8'));
+assert.notEqual(metadata.pawtalkPawLockNativeQualified, true,
+  'Unpublished Friends candidate must not enable Paw Lock');
 const profile = parseStockProfile(metadata.pawtalkFriendsNativeMessaging);
 const expectedProfile = sourceStage || ordinaryStage
   ? createFriendsStagedBuildProfile({ stage, policy: ordinaryStage ? productionPolicy : qaPolicy })
@@ -77,6 +79,7 @@ const native = {
   storage: 'pawtalk_dm_storage.node',
   signal: path.join('friends-signal', 'node_modules', '@signalapp',
     'libsignal-client-win32', 'prebuilds', 'win32-x64', '@signalapp+libsignal-client.node'),
+  hello: 'pawtalk_hello.node',
 };
 const source = {
   dpapi: sourceStage || ordinaryStage ? path.join(stage, native.dpapi) :
@@ -86,6 +89,8 @@ const source = {
   signal: sourceStage || ordinaryStage ? path.join(stage, native.signal) :
     path.join(root, 'node_modules', '@signalapp', 'libsignal-client-win32',
       'prebuilds', 'win32-x64', '@signalapp+libsignal-client.node'),
+  hello: sourceStage || ordinaryStage ? path.join(stage, native.hello) :
+    path.join(root, 'apps/client/windows/native/build/Release', native.hello),
 };
 const digest = async file => createHash('sha256').update(await readFile(file)).digest('hex');
 async function treeManifest(directory) {
@@ -147,16 +152,19 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { selectFriendsMessaging } = require(process.argv[5]);
+const { selectFriendsMessaging } = require(process.argv[6]);
 // Exercise the same byte gate as packaged Main before any native module runs.
 (async () => {
 const selected = await selectFriendsMessaging({ packaged: true, platform: process.platform,
-  appPath: process.argv[6], resourcesPath: process.argv[7],
+  appPath: process.argv[7], resourcesPath: process.argv[8],
   loadDPAPI: () => require(process.argv[1]),
   fallback() { throw new Error('Build-authored stock profile fell back to ordinary Friends'); } });
 const dpapi = require(process.argv[1]);
 const storage = require(process.argv[2]);
 const signal = require(process.argv[3]);
+const hello = require(process.argv[4]);
+assert.match(await hello.availability(), /^(available|unavailable|device-missing|not-configured|policy-denied|busy|error)$/);
+assert.equal(await hello.verify('0'), 'unavailable');
 assert.ok(Object.keys(signal).length > 0);
 const input = Buffer.from('synthetic Friends stock candidate');
 const entropy = Buffer.alloc(32, 13);
@@ -189,14 +197,14 @@ try {
     fs.realpathSync(os.tmpdir()).toLowerCase());
   fs.rmSync(scratch, { recursive: true });
 }
-const api = await import(pathToFileURL(process.argv[4]).href);
+const api = await import(pathToFileURL(process.argv[5]).href);
 assert.equal(typeof api.PrivateKey?.generate, 'function');
 assert.equal(typeof api.signalEncrypt, 'function');
 assert.equal(selected.firstContactRequests.nativeSignal.api, api);
 assert.equal(selected.firstContactRequests.nativeSignal.requireCompleteTextRoster, true);
 process.stdout.write(JSON.stringify({ electron: process.versions.electron,
   arch: process.arch, platform: process.platform, dpapi: true, storage: true,
-  signal: true, signalJs: true, stockProvider: true }) + '\\n');
+  signal: true, signalJs: true, hello: true, stockProvider: true }) + '\\n');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 `;
 const signalJs = path.join(signalRoot, '@signalapp/libsignal-client/dist/index.js');
@@ -210,7 +218,7 @@ if (result.error) throw result.error;
 assert.equal(result.status, 0, `Stock candidate native probe failed: ${result.stderr}`);
 assert.deepEqual(JSON.parse(result.stdout.trim()), {
   electron: '45.2.1', arch: 'x64', platform: 'win32',
-  dpapi: true, storage: true, signal: true, signalJs: true, stockProvider: true,
+  dpapi: true, storage: true, signal: true, signalJs: true, hello: true, stockProvider: true,
 });
 console.log(JSON.stringify({ result: 'FRIENDS_STOCK_CANDIDATE_NATIVE_PASS',
   packageDir, hashes, sourceStageQualified: sourceStage || ordinaryStage }));

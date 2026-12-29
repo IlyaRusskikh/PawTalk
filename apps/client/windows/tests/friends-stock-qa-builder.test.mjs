@@ -11,7 +11,7 @@ const profileBuilderPath = path.resolve(import.meta.dirname, '../scripts/friends
 const stock = require(stockPath);
 const { assertOrdinaryFriendsDisabled, friendsNativeResources } =
   require('../scripts/friends-native-packaging.cjs');
-const nativeNames = ['pawtalk_friends_dpapi.node', 'pawtalk_dm_storage.node'];
+const nativeNames = ['pawtalk_friends_dpapi.node', 'pawtalk_dm_storage.node', 'pawtalk_hello.node'];
 const signalPackages = [
   '@signalapp/libsignal-client', '@signalapp/libsignal-client-win32',
   '@signalapp/libsignal-client/node_modules/type-fest',
@@ -32,6 +32,9 @@ test('ordinary Client package excludes unqualified Friends native resources', ()
 
 test('ordinary Client packaging fails closed on a Friends profile or native resource', () => {
   assert.equal(assertOrdinaryFriendsDisabled(stock), stock);
+  assert.throws(() => assertOrdinaryFriendsDisabled({ ...stock, extraMetadata: {
+    ...stock.extraMetadata, pawtalkPawLockNativeQualified: true,
+  } }), /separately qualified production policy/);
   assert.throws(() => assertOrdinaryFriendsDisabled({ ...stock, extraMetadata: {
     ...stock.extraMetadata, pawtalkFriendsNativeMessaging: { version: 1 },
   } }), /separately qualified production policy/);
@@ -89,11 +92,13 @@ process.stdout.write(JSON.stringify(require(${JSON.stringify(qaPath)})));`;
     ['dpapi', 'storage', 'signalNative', 'signalJavaScript', 'signalManifest', 'platformManifest'].sort());
   assert.equal(config.directories.output, 'release/friends-stock-qa');
   const added = config.extraResources.slice(stock.extraResources.length);
-  assert.deepEqual(added.slice(0, 2).map(resource => resource.to), nativeNames);
-  for (const resource of added.slice(0, 2)) {
-    assert.match(resource.from, /^apps\/client\/windows\/native\/[^/]+\/build\/Release\/[^/]+\.node$/);
-  }
-  assert.deepEqual(added.slice(2), signalPackages.map(name => ({
+  assert.deepEqual(added.slice(0, 3).map(resource => resource.to), nativeNames);
+  assert.deepEqual(added.slice(0, 3).map(resource => resource.from), [
+    'apps/client/windows/native/friends-protection/build/Release/pawtalk_friends_dpapi.node',
+    'apps/client/windows/native/dm-storage/build/Release/pawtalk_dm_storage.node',
+    'apps/client/windows/native/build/Release/pawtalk_hello.node',
+  ]);
+  assert.deepEqual(added.slice(3), signalPackages.map(name => ({
     from: `node_modules/${name}`, to: `friends-signal/node_modules/${name}`,
   })));
 });

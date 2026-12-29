@@ -93,6 +93,7 @@ const { createPawLockController } = require('./paw-lock-controller.cjs');
 const { createPawLockSettings } = require('./paw-lock-settings.cjs');
 const { createPawLockProfileMigration } = require('./paw-lock-profile-migration.cjs');
 const { createPawLockNativeAdapter } = require('./paw-lock-native-adapter.cjs');
+const { shouldLoadPawHello } = require('./paw-lock-native-policy.cjs');
 const { createPawLockAccess } = require('./paw-lock-access.cjs');
 const { createFriendsProtectedClipboard } = require('./friends-protected-clipboard.cjs');
 const { registerFriendsProfileDetailsIPC, loadFriendsProfileDetails } = require('./friends-profile-details.cjs');
@@ -172,8 +173,12 @@ function loadFriendsDPAPI() {
   return friendsDPAPI;
 }
 let pawHello;
-try { pawHello = require(app.isPackaged ? path.join(process.resourcesPath, 'pawtalk_hello.node')
-  : '../native/build/Release/pawtalk_hello.node'); } catch {}
+// A staged binary is only a qualified asset. Main must not offer Paw Lock in
+// installed clients until interactive Hello acceptance explicitly enables it.
+if (shouldLoadPawHello(app.isPackaged, require('../../../../package.json'))) {
+  try { pawHello = require(app.isPackaged ? path.join(process.resourcesPath, 'pawtalk_hello.node')
+    : '../native/build/Release/pawtalk_hello.node'); } catch {}
+}
 function friendsProtection(scope) {
   return createFriendsProtection({ native: friendsDPAPI, legacy: safeStorage, scope });
 }

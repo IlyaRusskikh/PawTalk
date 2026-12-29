@@ -20,6 +20,8 @@ export const sourceFiles = Object.freeze([
   'apps/client/windows/native/dm-storage/README.md',
   'apps/client/windows/native/dm-storage/tests/qualify-msvc.ps1',
   'apps/client/windows/native/dm-storage/tests/inspect-signal-link-msvc.ps1',
+  'apps/client/windows/native/binding.gyp',
+  'apps/client/windows/native/paw-lock/hello.cc',
 ]);
 
 export function friendsSourceCandidateReceipt({ run, stage, installerSha256, sums,
@@ -34,11 +36,13 @@ export function friendsSourceCandidateReceipt({ run, stage, installerSha256, sum
   assert.equal(stage.githubRunAttempt, run.attempt);
   assert.equal(stage.githubHeadSha, run.sha);
   assert.equal(stage.productionActivation, false);
+  assert.equal(stage.pawLockActivation, false);
   assert.match(stage.stageTreeSha256, hex);
   assert.match(stage.signalLinkerMapSha256, hex);
   assert.match(stage.signalNativeSha256, hex);
   assert.match(stage.storageSha256, hex);
   assert.match(stage.dpapiSha256, hex);
+  assert.match(stage.helloSha256, hex);
   assert.deepEqual(Object.keys(sourceDigests).sort(), [...sourceFiles].sort());
   for (const digest of Object.values(sourceDigests)) assert.match(digest, hex);
   assert.equal(ordinary.result, 'FRIENDS_ORDINARY_INSTALLER_ACTIVE_MAIN_PASS');
@@ -64,6 +68,8 @@ export function friendsSourceCandidateReceipt({ run, stage, installerSha256, sum
     signalLinkerMapSha256: stage.signalLinkerMapSha256,
     signalNativeSha256: stage.signalNativeSha256,
     storageSha256: stage.storageSha256, dpapiSha256: stage.dpapiSha256,
+    helloSha256: stage.helloSha256,
+    pawLockActivation: false,
     activeQaInstallerSha256: active.installerSha256,
     releaseEligible: false,
   };

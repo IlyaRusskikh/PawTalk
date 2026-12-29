@@ -14,17 +14,16 @@ const profile = await mkdtemp(path.join(os.tmpdir(), 'pawtalk-packaged-'));
 const packagedServer = path.resolve(process.env.PAWTALK_PACKAGED_DIR || 'release/win-unpacked','resources/server');
 const packagedResources = path.dirname(packagedServer);
 const resourceNames = await readdir(packagedResources);
-assert.ok(!resourceNames.includes('pawtalk_hello.node'),
-  'ordinary installer must not activate unqualified Windows Hello');
 const stagedFriends = process.env.PAWTALK_FRIENDS_PRODUCTION_STAGE === 'prepared-source-native';
 if (stagedFriends) {
   for (const name of ['friends-signal', 'pawtalk_friends_dpapi.node', 'pawtalk_dm_storage.node',
-    'friends-native-receipt.json']) {
+    'pawtalk_hello.node', 'friends-native-receipt.json']) {
     assert.ok(resourceNames.includes(name), `Qualified ordinary installer is missing ${name}`);
   }
 } else {
   assert.ok(!resourceNames.includes('friends-signal') && !resourceNames.includes('pawtalk_friends_dpapi.node') &&
-    !resourceNames.includes('pawtalk_dm_storage.node') && !resourceNames.includes('friends-native-receipt.json'),
+    !resourceNames.includes('pawtalk_dm_storage.node') && !resourceNames.includes('pawtalk_hello.node') &&
+    !resourceNames.includes('friends-native-receipt.json'),
   'ordinary installer must not include unqualified Friends resources');
 }
 assert.ok(!hasUnqualifiedFriendsPackage(listPackage(path.join(packagedResources, 'app.asar'))),

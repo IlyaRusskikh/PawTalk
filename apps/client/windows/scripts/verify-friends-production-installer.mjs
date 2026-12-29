@@ -28,6 +28,7 @@ assert.ok((await stat(installer)).size > 0);
 
 const native = {
   dpapi: 'pawtalk_friends_dpapi.node', storage: 'pawtalk_dm_storage.node',
+  hello: 'pawtalk_hello.node',
   signal: 'friends-signal/node_modules/@signalapp/libsignal-client-win32/prebuilds/win32-x64/@signalapp+libsignal-client.node',
 };
 const digest = file => readFile(file).then(bytes => createHash('sha256').update(bytes).digest('hex'));
@@ -63,6 +64,8 @@ async function verifyPackage(packageDir) {
   }
   const metadata = JSON.parse(packagedFile('package.json'));
   assert.equal(metadata.version, version);
+  assert.equal(metadata.pawtalkPawLockNativeQualified, false,
+    'Staging Hello must not enable Paw Lock before interactive qualification');
   assert.deepEqual(metadata.pawtalkFriendsNativeMessaging, expectedProfile,
     'Ordinary Friends profile differs from its source-qualified policy and bytes');
   for (const relative of ['apps/client/windows/electron/main.cjs',
@@ -93,6 +96,9 @@ const { pathToFileURL } = require('node:url');
 (async () => {
   const dpapi = require(process.argv[1]);
   const storage = require(process.argv[2]);
+  const hello = require(process.argv[7]);
+  assert.match(await hello.availability(), /^(available|unavailable|device-missing|not-configured|policy-denied|busy|error)$/);
+  assert.equal(await hello.verify('0'), 'unavailable');
   assert.equal(path.resolve(require(process.argv[5]).resolve(process.argv[6])),
     path.resolve(process.argv[4]), 'Signal loader selected a different native addon');
   const signal = await import(pathToFileURL(process.argv[3]).href);
@@ -130,7 +136,8 @@ const { pathToFileURL } = require('node:url');
     path.join(resources, 'friends-signal/node_modules/@signalapp/libsignal-client/dist/index.js'),
     path.join(resources, native.signal),
     path.join(resources, 'friends-signal/node_modules/node-gyp-build/index.js'),
-    path.join(resources, 'friends-signal/node_modules/@signalapp/libsignal-client-win32')], {
+    path.join(resources, 'friends-signal/node_modules/@signalapp/libsignal-client-win32'),
+    path.join(resources, native.hello)], {
     cwd: packageDir, env: friendsStockProbeEnv(process.env, { ELECTRON_RUN_AS_NODE: '1' }),
     encoding: 'utf8', windowsHide: true, timeout: 60_000, maxBuffer: 1024 * 1024,
   });
