@@ -36,7 +36,7 @@ requirement	dag_area	status	verification_reference	revision
 В35	A4	partial	E-195	466b713
 В36	A4	partial	E-45	-
 В37	A3, A4	partial	acceptance: scoped addresses and metadata-only queue records	b059482a
-В38	A4	partial	Owner requires first-release acceptance; 6fcc32cf: default-denied exact-consent route; 63c86565: invite admission bypasses policy head; 815ca516: guarded Community ledger and independent Host wire are not production registered; acceptance still needs complete writer coverage, verified Host freshness, proof path and platform tests	6fcc32cf, 63c86565, 815ca516
+В38	A4	partial	Owner requires first-release acceptance; exact-consent route and guarded Community ledger exist; 83e1786a verifies a short-lived signed Host artifact and strict response MAC, while 1d1b651e/9f9691c2 stage Linux signing; stock Host/Client key pinning, verified runtime, restore, public proof path and native platform tests remain open	6fcc32cf, 815ca516, 83e1786a, 1d1b651e, 9f9691c2
 В39	A3	partial	E-28, E-38, E-46	-
 В40	A3, A7	partial	E-28, E-38, E-46	-
 В41	A3	partial	E-28, E-38, E-46	-
