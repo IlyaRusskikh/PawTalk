@@ -357,6 +357,35 @@ test('request signing uses the existing root and resolution signing requires the
   assert.equal(issuedV2.status, 'issued-request');
   assert.equal(issuedV2.proof.decisionFloor, 'decision-epoch-v2');
   assert.equal(issuedV2.proof.recipientDeviceId, recipientDeviceId);
+  const { verifyPrivateFriendRequestV2 } = createRequire(import.meta.url)('../electron/friends-request-v2.cjs');
+  const verifiedV2 = await verifyPrivateFriendRequestV2({ proof: issuedV2.proof,
+    expectedSenderProfileId: profileId, expectedRecipientProfileId: recipientProfileId,
+    pinnedSenderRoot: issuedV2.proof.senderRoot, nowMs: time,
+    verifyRecipientDevice: () => ({ authoritative: true, deviceId: recipientDeviceId,
+      deviceKey }) });
+  assert.equal(verifiedV2.status, 'verified');
+  const v2Request = verifiedV2.request;
+  const successorKey = generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x;
+  const successorId = createHash('sha256').update(Buffer.from(successorKey, 'base64url')).digest('hex');
+  const intent = { version: 1, scope: { localProfileId: recipientProfileId,
+    peerProfileId: profileId, requestId, requestDigest: v2Request.requestDigest },
+    fromEpoch: 1, toEpoch: 2, fromDeviceId: recipientDeviceId,
+    toDeviceId: successorId, toDeviceKey: successorKey,
+    rosterHead: 'd'.repeat(64), predecessor: 'e'.repeat(64),
+    issuedAtMs: time + 1, expiresAtMs: time + 80, signature: 'signed-intent' };
+  const ackInput = { expectedProfileId: profileId, request: v2Request, intent,
+    issuedAtMs: time + 2, requireCurrent: () => true };
+  assert.deepEqual(await signer.issuePreacceptDecisionAck(ackInput), { status: 'authority-required' });
+  assert.deepEqual(await signer.issuePreacceptDecisionAck({ ...ackInput,
+    verifyIntent: () => ({ authoritative: false }) }), { status: 'decision-head-unverified' });
+  const ackIssued = await signer.issuePreacceptDecisionAck({ ...ackInput,
+    verifyIntent: () => ({ authoritative: true, head: intent.predecessor, epoch: 1 }) });
+  assert.equal(ackIssued.status, 'issued-decision-ack');
+  const { verifyPreacceptDecisionAck } = createRequire(import.meta.url)('../electron/friends-preaccept-decision-ack.cjs');
+  assert.equal((await verifyPreacceptDecisionAck({ request: v2Request, intent,
+    proof: ackIssued.proof, nowMs: time + 3,
+    verifyIntent: () => ({ authoritative: true, head: intent.predecessor, epoch: 1 }) })).status,
+    'verified');
 
   const { verifyPrivateFriendRequest } = createRequire(import.meta.url)('../electron/friends-request-proof.cjs');
   const { request } = await verifyPrivateFriendRequest({ proof: issued.proof, expectedSenderProfileId: profileId,

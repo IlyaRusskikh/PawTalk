@@ -8,6 +8,7 @@ const presenceAssignment = require('./presence/friends-presence-assignment.cjs')
 
 const { preparePrivateFriendRequest, preparePrivateFriendResolution } = require('./friends-request-proof.cjs');
 const { preparePrivateFriendRequestV2 } = require('./friends-request-v2.cjs');
+const { preparePreacceptDecisionAck, matchesAuthority } = require('./friends-preaccept-decision-ack.cjs');
 
 const rootCredential = 'pawtalk:friends:root:v1';
 const initializingByCredentials = new WeakMap();
@@ -382,6 +383,25 @@ class FriendsIdentity {
     const signature = sign(null, prepared.frame, root.privateKey).toString('base64url');
     if (requireCurrent() !== true) return { status: 'roster-required' };
     return { status: 'issued-request', proof: Object.freeze({ ...prepared.proof, signature }) };
+  }
+
+  async issuePreacceptDecisionAck({ expectedProfileId, request, intent, issuedAtMs,
+    requireCurrent, verifyIntent }) {
+    if (typeof requireCurrent !== 'function' || typeof verifyIntent !== 'function' ||
+        requireCurrent() !== true) return { status: 'authority-required' };
+    const root = await this.#loadBoundRoot(expectedProfileId);
+    if (root.status) return root;
+    if (!root.privateKey || root.recovered || request?.senderProfileId !== root.profileId ||
+        request?.senderRoot !== root.profileKey || requireCurrent() !== true) {
+      return { status: 'root-authority-required' };
+    }
+    const prepared = preparePreacceptDecisionAck({ request, intent, issuedAtMs });
+    if (!prepared || requireCurrent() !== true) return { status: 'invalid-decision-ack' };
+    if (!matchesAuthority(await verifyIntent({ request, intent, proof: prepared.proof }),
+        prepared.proof) || requireCurrent() !== true) return { status: 'decision-head-unverified' };
+    const signature = sign(null, prepared.frame, root.privateKey).toString('base64url');
+    if (requireCurrent() !== true) return { status: 'authority-required' };
+    return { status: 'issued-decision-ack', proof: Object.freeze({ ...prepared.proof, signature }) };
   }
 
   async issueRelayRouteProposal({ expectedProfileId, claim, requireCurrent }) {
