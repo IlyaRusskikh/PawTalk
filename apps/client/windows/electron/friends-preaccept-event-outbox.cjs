@@ -8,9 +8,11 @@ const { readPendingWithdrawalFromTransaction } = require('./friends-request-with
 const { verifyPrivateFriendRequest, verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
 const { verifyDeadlineRevision } = require('./friends-preaccept-deadline-prototype.cjs');
 
-const namespace = 'friends-preaccept-event-outbox-v1';
-const budgetNamespace = 'friends-preaccept-event-budget-v1';
-const indexNamespace = 'friends-preaccept-event-index-v1';
+// DMTransactionalState limits namespaces to 32 chars and keys to 400 chars.
+// No stock Client has written these gated records under the earlier names.
+const namespace = 'friends-preaccept-outbox-v1';
+const budgetNamespace = 'friends-preaccept-budget-v1';
+const indexNamespace = 'friends-preaccept-index-v1';
 const maxRecipients = 16;
 const maxEventsPerDevice = 8;
 const plaintextBytes = 2048;
@@ -27,12 +29,16 @@ const validBearer = value => typeof value === 'string' && Buffer.from(value, 'ba
 function outboxKey(scope, logicalId) {
   if (!exact(scope, eventScopeFields) || !eventScopeFields.every(field => hex(scope[field])) ||
       scope.localProfileId === scope.peerProfileId || !hex(logicalId)) throw new Error('Invalid preaccept event scope');
-  return [...eventScopeFields.map(field => scope[field]), logicalId].join('.');
+  return compactKey('outbox', [...eventScopeFields.map(field => scope[field]), logicalId]);
 }
 
 function audienceKey(scope, deviceId) {
-  return [scope.localProfileId, scope.localDeviceId, scope.peerProfileId,
-    scope.requestId, scope.relayId, scope.generationId, deviceId].join('.');
+  return compactKey('budget', [...eventScopeFields.map(field => scope[field]), deviceId]);
+}
+
+function compactKey(kind, fields) {
+  return createHash('sha256').update('pawtalk-friends-preaccept-event-state-v1\x00')
+    .update(kind).update('\x00').update(JSON.stringify(fields)).digest('hex');
 }
 
 async function localRemotePending(tx, scope, requestDigest, proofDigest, requestProof = null) {
@@ -44,7 +50,7 @@ async function localRemotePending(tx, scope, requestDigest, proofDigest, request
     createHash('sha256').update(JSON.stringify({ kind: 'withdraw', proof: marker.withdrawalProof })).digest('hex') === proofDigest;
 }
 
-function indexKey(scope) { return eventScopeFields.map(field => scope[field]).join('.'); }
+function indexKey(scope) { return compactKey('index', eventScopeFields.map(field => scope[field])); }
 
 function canonicalIndex(raw) {
   if (raw === null) return [];
@@ -63,9 +69,9 @@ function canonicalRecord(raw) {
   try {
     if (!Buffer.isBuffer(raw) || raw.length > 200_000) throw new Error();
     const record = JSON.parse(raw.toString('utf8'));
-    if (!exact(record, ['version', 'scope', 'logicalId', 'requestDigest', 'proofDigest', 'expiresAtMs', 'packets']) ||
+    if (!exact(record, ['version', 'scope', 'logicalId', 'kind', 'requestDigest', 'proofDigest', 'expiresAtMs', 'packets']) ||
         record.version !== 1 || !hex(record.logicalId) || !hex(record.requestDigest) ||
-        !hex(record.proofDigest) || !tick(record.expiresAtMs) ||
+        !['shorten', 'withdraw'].includes(record.kind) || !hex(record.proofDigest) || !tick(record.expiresAtMs) ||
         outboxKey(record.scope, record.logicalId) === '' || !Array.isArray(record.packets) ||
         record.packets.length < 1 || record.packets.length > maxRecipients) throw new Error();
     let previous = '';
@@ -183,6 +189,7 @@ async function stagePreacceptEvent({ storage, scope, logicalId, kind, proof, req
     if (!pending && !remotePending) return { status: 'unavailable' };
     if (existing) {
       if (eventScopeFields.some(field => existing.scope[field] !== scope[field]) || existing.logicalId !== logicalId ||
+          existing.kind !== kind ||
           existing.requestDigest !== original.requestDigest || existing.proofDigest !== proofDigest ||
           existing.expiresAtMs !== expiresAtMs ||
           existing.packets.length !== targets.length ||
@@ -218,7 +225,7 @@ async function stagePreacceptEvent({ storage, scope, logicalId, kind, proof, req
         expiresAtMs, ciphertext: ciphertext.toString('base64url') });
       await tx.putState(budgetNamespace, budgetKey, Buffer.from(String(count + 1), 'ascii'));
     }
-    const record = { version: 1, scope, logicalId, requestDigest: original.requestDigest,
+    const record = { version: 1, scope, logicalId, kind, requestDigest: original.requestDigest,
       proofDigest, expiresAtMs, packets };
     await tx.insertState(namespace, key, Buffer.from(JSON.stringify(record)));
     await tx.putState(indexNamespace, indexKey(scope), Buffer.from(JSON.stringify([...index, logicalId])));
@@ -265,5 +272,13 @@ async function listStagedPreacceptEvents({ storage, scope, requireCurrent, now =
   });
 }
 
+async function readStagedPreacceptEventFromTransaction(tx, scope, logicalId) {
+  if (!tx || typeof tx.getState !== 'function') throw new Error('Invalid protected preaccept event reader');
+  const record = canonicalRecord(await tx.getState(namespace, outboxKey(scope, logicalId)));
+  if (!record || record.logicalId !== logicalId ||
+      eventScopeFields.some(field => record.scope[field] !== scope[field])) return null;
+  return record;
+}
+
 module.exports = { createPreacceptSignalSealer, stagePreacceptEvent, listStagedPreacceptEvents,
-  plaintextBytes, maxEventsPerDevice };
+  readStagedPreacceptEventFromTransaction, plaintextBytes, maxEventsPerDevice };

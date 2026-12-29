@@ -1,0 +1,193 @@
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { signatureFrame } from '../../../../shared/framing.mjs';
+import receiver from '../electron/friends-preaccept-receive.cjs';
+import receipts from '../electron/friends-preaccept-receipt.cjs';
+import requests from '../electron/friends-request-proof.cjs';
+import deadlines from '../electron/friends-preaccept-deadline-prototype.cjs';
+import pairs from '../electron/friends-pair-store.cjs';
+import relationship from '../electron/friends-relationship-proof.cjs';
+import transactional from '../electron/dm-transactional-state.cjs';
+
+const { commitPreacceptEventAndReceipt, readPreacceptDeadlineFromTransaction, plaintextBytes } = receiver;
+const { verifyPreacceptReceipt } = receipts;
+const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = requests;
+const { prepareDeadlineRevision } = deadlines;
+const { FriendsPairStore } = pairs;
+const { saveFriendsRelationshipRequestFromTransaction } = relationship;
+const { DMTransactionalState } = transactional;
+const at = 1_800_000_000_000;
+const id = character => character.repeat(64);
+
+function openStore(profileId) {
+  const db = new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE records (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL) STRICT, WITHOUT ROWID');
+  const get = db.prepare('SELECT value FROM records WHERE key=?');
+  const put = db.prepare('INSERT INTO records VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+  const insert = db.prepare('INSERT INTO records VALUES (?, ?)');
+  const remove = db.prepare('DELETE FROM records WHERE key=?');
+  return new DMTransactionalState({
+    begin() { db.exec('BEGIN IMMEDIATE'); }, commit() { db.exec('COMMIT'); }, rollback() { db.exec('ROLLBACK'); },
+    get(key) { const row = get.get(key); return row ? Buffer.from(row.value) : null; },
+    put(key, value, insertOnly) { (insertOnly ? insert : put).run(key, value); },
+    remove(key) { remove.run(key); }, close() { db.close(); },
+  }, profileId);
+}
+
+async function fixture() {
+  const sender = generateKeyPairSync('ed25519');
+  const local = generateKeyPairSync('ed25519');
+  const device = generateKeyPairSync('ed25519');
+  const senderRoot = sender.publicKey.export({ format: 'jwk' }).x;
+  const localRoot = local.publicKey.export({ format: 'jwk' }).x;
+  const localDeviceKey = device.publicKey.export({ format: 'jwk' }).x;
+  const profile = root => createHash('sha256').update(signatureFrame('pawtalk-friends-profile-id-v1', root)).digest('hex');
+  const scope = { localProfileId: profile(localRoot),
+    localDeviceId: createHash('sha256').update(Buffer.from(localDeviceKey, 'base64url')).digest('hex'),
+    peerProfileId: profile(senderRoot), peerDeviceId: id('a'), relayId: id('b'),
+    generationId: id('c'), requestId: id('d') };
+  const prepared = preparePrivateFriendRequest({ requestId: scope.requestId,
+    senderProfileId: scope.peerProfileId, senderRoot, recipientProfileId: scope.localProfileId,
+    issuedAtMs: at - 100, expiresAtMs: at + 60_000 });
+  assert.ok(prepared);
+  const requestProof = { ...prepared.proof, signature: sign(null, prepared.frame, sender.privateKey).toString('base64url') };
+  const original = await verifyPrivateFriendRequest({ proof: requestProof,
+    expectedSenderProfileId: scope.peerProfileId, expectedRecipientProfileId: scope.localProfileId,
+    pinnedSenderRoot: senderRoot, nowMs: at });
+  assert.equal(original.status, 'verified');
+  const db = openStore(scope.localProfileId);
+  const pair = { localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId,
+    blocked: false, closedThroughMs: 0, revision: 1, changedAtMs: at - 100,
+    friendSinceMs: null, requests: [{ requestId: scope.requestId,
+      requestDigest: original.request.requestDigest, senderProfileId: scope.peerProfileId,
+      recipientProfileId: scope.localProfileId, issuedAtMs: at - 100,
+      expiresAtMs: at + 60_000, status: 'pending' }] };
+  const store = new FriendsPairStore({ storage: db, localProfileId: scope.localProfileId });
+  assert.equal(await store.compareAndSetPair(scope.localProfileId, scope.peerProfileId, null,
+    { peerRoot: senderRoot, peerTrust: 'tofu', pair }), true);
+  await db.transaction(tx => saveFriendsRelationshipRequestFromTransaction(tx, {
+    localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId,
+    pair, proof: requestProof, nowMs: at,
+  }));
+  const preparedShorten = prepareDeadlineRevision({ request: original.request, senderRoot,
+    issuedAtMs: at, revision: 1, expiresAtMs: at + 30_000 });
+  assert.ok(preparedShorten);
+  const shorten = { ...preparedShorten.event,
+    signature: sign(null, preparedShorten.frame, sender.privateKey).toString('base64url') };
+  const preparedWithdraw = preparePrivateFriendResolution({ request: original.request,
+    kind: 'withdraw', actorProfileId: scope.peerProfileId, actorRoot: senderRoot, issuedAtMs: at + 1 });
+  assert.ok(preparedWithdraw);
+  const withdraw = { ...preparedWithdraw.proof,
+    signature: sign(null, preparedWithdraw.frame, sender.privateKey).toString('base64url') };
+  const makeEvent = (proof, eventId) => {
+    const raw = Buffer.from(JSON.stringify({ version: 1, type: 'preaccept-event',
+      relayId: scope.relayId, generationId: scope.generationId,
+      senderId: scope.peerProfileId, senderDeviceId: scope.peerDeviceId,
+      recipientId: scope.localProfileId, recipientDeviceId: scope.localDeviceId,
+      requestId: scope.requestId, envelopeId: eventId, proof }));
+    assert.ok(raw.length < plaintextBytes);
+    const padded = Buffer.alloc(plaintextBytes, 0x20);
+    raw.copy(padded);
+    return padded;
+  };
+  return { db, store, scope, original: original.request, localRoot, senderRoot, localDeviceKey, device,
+    shorten, withdraw, makeEvent };
+}
+
+test('protected receiver persists shorten and signed reverse receipt, exact retry does not reenter Signal', async () => {
+  const f = await fixture();
+  try {
+    const eventId = id('e');
+    const event = f.makeEvent(f.shorten, eventId);
+    let opens = 0;
+    const input = { storage: f.db, scope: f.scope, eventId, expiresAtMs: at + 60_000,
+      ciphertext: Buffer.from([2, 7]), localRoot: f.localRoot, senderRoot: f.senderRoot,
+      localDeviceKey: f.localDeviceKey, requireCurrent: () => true,
+      now: () => at + 2, newId: () => id('f'),
+      signReceipt: frame => sign(null, frame, f.device.privateKey).toString('base64url'),
+      openAndSeal: async ({ tx, plaintext }) => {
+        opens++;
+        await tx.putState('fixture-signal', 'session', Buffer.from([opens]));
+        const reply = await plaintext(Buffer.from(event));
+        assert.equal(reply.length, plaintextBytes);
+        return Buffer.concat([Buffer.of(2), Buffer.alloc(2100, 7)]);
+      } };
+    const first = await commitPreacceptEventAndReceipt(input);
+    assert.equal(first.status, 'committed');
+    assert.equal(first.outcome, 'shortened');
+    assert.equal(first.packet.requestId, eventId);
+    const expected = { requesterProfileId: f.scope.peerProfileId,
+      requesterDeviceId: f.scope.peerDeviceId, recipientProfileId: f.scope.localProfileId,
+      recipientDeviceId: f.scope.localDeviceId, relayId: f.scope.relayId,
+      generationId: f.scope.generationId, requestId: f.scope.requestId,
+      eventId, receiptId: id('f'), requestDigest: f.original.requestDigest,
+      eventDigest: createHash('sha256').update(input.ciphertext).digest('hex'),
+      expiresAtMs: input.expiresAtMs };
+    assert.equal(verifyPreacceptReceipt({ proof: first.proof, expected,
+      deviceKey: f.localDeviceKey, nowMs: at + 2, eventKind: 'shorten' }).outcome, 'shortened');
+    const retry = await commitPreacceptEventAndReceipt({ ...input,
+      openAndSeal() { assert.fail('exact retry entered Signal'); } });
+    assert.equal(retry.status, 'already-committed');
+    assert.deepEqual(retry.packet, first.packet);
+    assert.equal(opens, 1);
+    await f.db.transaction(async tx => {
+      const state = await readPreacceptDeadlineFromTransaction(tx, f.scope, f.original);
+      assert.equal(state.expiresAtMs, at + 30_000);
+      assert.equal((await tx.getState('fixture-signal', 'session'))[0], 1);
+    });
+  } finally { await f.db.close(); }
+});
+
+test('invalid signed event rolls back Signal state and issues no receipt', async () => {
+  const f = await fixture();
+  try {
+    const eventId = id('e');
+    const damaged = { ...f.shorten, signature: 'A'.repeat(86) };
+    const event = f.makeEvent(damaged, eventId);
+    const input = { storage: f.db, scope: f.scope, eventId, expiresAtMs: at + 60_000,
+      ciphertext: Buffer.from([2, 8]), localRoot: f.localRoot, senderRoot: f.senderRoot,
+      localDeviceKey: f.localDeviceKey, requireCurrent: () => true, now: () => at + 2,
+      newId: () => id('f'), signReceipt: frame => sign(null, frame, f.device.privateKey).toString('base64url'),
+      openAndSeal: async ({ tx, plaintext }) => {
+        await tx.putState('fixture-signal', 'session', Buffer.from([1]));
+        await plaintext(Buffer.from(event));
+        return Buffer.from([2, 8]);
+      } };
+    await assert.rejects(commitPreacceptEventAndReceipt(input), /Invalid preaccept deadline proof/);
+    await f.db.transaction(async tx => {
+      assert.equal(await tx.getState('fixture-signal', 'session'), null);
+      const indexKey = createHash('sha256').update('pawtalk-friends-preaccept-receive-state-v1\x00')
+        .update('index').update('\x00').update(JSON.stringify(Object.values(f.scope))).digest('hex');
+      assert.equal(await tx.getState('friends-preaccept-recv-index-v1', indexKey), null);
+    });
+  } finally { await f.db.close(); }
+});
+
+test('valid withdrawal commits local closure and encrypted receipt in one writer', async () => {
+  const f = await fixture();
+  try {
+    const eventId = id('e');
+    const event = f.makeEvent(f.withdraw, eventId);
+    const result = await commitPreacceptEventAndReceipt({ storage: f.db, scope: f.scope,
+      eventId, expiresAtMs: at + 60_000, ciphertext: Buffer.from([2, 9]),
+      localRoot: f.localRoot, senderRoot: f.senderRoot, localDeviceKey: f.localDeviceKey,
+      requireCurrent: () => true, now: () => at + 2, newId: () => id('f'),
+      policy: 'community-members', maximumRequests: 8,
+      signReceipt: frame => sign(null, frame, f.device.privateKey).toString('base64url'),
+      openAndSeal: async ({ tx, plaintext }) => {
+        await tx.putState('fixture-signal', 'withdraw-session', Buffer.from([1]));
+        const reply = await plaintext(Buffer.from(event));
+        assert.equal(reply.length, plaintextBytes);
+        return Buffer.concat([Buffer.of(2), Buffer.alloc(2100, 9)]);
+      } });
+    assert.equal(result.status, 'committed');
+    assert.equal(result.outcome, 'closed');
+    assert.equal((await f.store.readPair(f.scope.localProfileId, f.scope.peerProfileId))
+      .pair.requests[0].status, 'withdrawn');
+    await f.db.transaction(async tx => {
+      assert.equal((await tx.getState('fixture-signal', 'withdraw-session'))[0], 1);
+    });
+  } finally { await f.db.close(); }
+});

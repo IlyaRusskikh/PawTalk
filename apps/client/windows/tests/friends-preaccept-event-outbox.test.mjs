@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { signatureFrame } from '../../../../shared/framing.mjs';
 import outbox from '../electron/friends-preaccept-event-outbox.cjs';
@@ -9,6 +13,9 @@ import pairStore from '../electron/friends-pair-store.cjs';
 import relationship from '../electron/friends-relationship-proof.cjs';
 import withdrawal from '../electron/friends-request-withdraw-pending.cjs';
 import proofService from '../electron/friends-proof-service.cjs';
+import transactional from '../electron/dm-transactional-state.cjs';
+import outcomes from '../electron/friends-preaccept-outcome.cjs';
+import receiptProofs from '../electron/friends-preaccept-receipt.cjs';
 
 const { stagePreacceptEvent, listStagedPreacceptEvents, plaintextBytes, maxEventsPerDevice } = outbox;
 const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = requestProofs;
@@ -17,6 +24,9 @@ const { FriendsPairStore } = pairStore;
 const { saveFriendsRelationshipRequestFromTransaction } = relationship;
 const { stagePendingFriendWithdrawal } = withdrawal;
 const { planPrivateFriendProof } = proofService;
+const { DMTransactionalState } = transactional;
+const { commitPreacceptApplicationReceipt } = outcomes;
+const { preparePreacceptReceipt } = receiptProofs;
 const id = character => character.repeat(64);
 const at = 1_800_000_000_000;
 
@@ -42,7 +52,22 @@ function memory() {
   };
 }
 
-async function fixture() {
+function realStore(file, profileId) {
+  const db = new DatabaseSync(file);
+  db.exec('CREATE TABLE IF NOT EXISTS records (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL) STRICT, WITHOUT ROWID');
+  const get = db.prepare('SELECT value FROM records WHERE key=?');
+  const put = db.prepare('INSERT INTO records VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+  const insert = db.prepare('INSERT INTO records VALUES (?, ?)');
+  const remove = db.prepare('DELETE FROM records WHERE key=?');
+  return new DMTransactionalState({
+    begin() { db.exec('BEGIN IMMEDIATE'); }, commit() { db.exec('COMMIT'); }, rollback() { db.exec('ROLLBACK'); },
+    get(key) { const row = get.get(key); return row ? Buffer.from(row.value) : null; },
+    put(key, value, insertOnly) { (insertOnly ? insert : put).run(key, value); },
+    remove(key) { remove.run(key); }, close() { db.close(); },
+  }, profileId);
+}
+
+async function fixture(open = () => memory()) {
   const sender = generateKeyPairSync('ed25519');
   const recipient = generateKeyPairSync('ed25519');
   const senderRoot = sender.publicKey.export({ format: 'jwk' }).x;
@@ -59,7 +84,7 @@ async function fixture() {
     expectedRecipientProfileId: peerProfileId, pinnedSenderRoot: senderRoot, nowMs: at });
   assert.equal(verified.status, 'verified');
   const request = verified.request;
-  const db = memory();
+  const db = open(localProfileId);
   const pairs = new FriendsPairStore({ storage: db, localProfileId });
   const pair = { localProfileId, peerProfileId, blocked: false, closedThroughMs: 0, revision: 1,
     changedAtMs: at - 100, friendSinceMs: null, requests: [{ requestId: scope.requestId,
@@ -83,6 +108,79 @@ async function fixture() {
     opaqueBearer: randomBytes(32).toString('base64url') }));
   return { db, scope, requestProof, shorten, withdraw, recipients, pairs, localRoot: senderRoot };
 }
+
+test('real protected writer accepts compact outbox namespaces and recovers exact bytes after reopen', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'pawtalk-preaccept-outbox-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const file = join(home, 'sender.db');
+  const f = await fixture(profileId => realStore(file, profileId));
+  const args = { storage: f.db, scope: f.scope, logicalId: id('1'), kind: 'shorten',
+    proof: f.shorten, requestProof: f.requestProof, recipients: f.recipients,
+    sealPacket: async () => Buffer.alloc(2101, 2), requireCurrent: () => true, now: () => at };
+  const staged = await stagePreacceptEvent(args);
+  assert.equal(staged.status, 'staged');
+  await f.db.close();
+  const reopened = realStore(file, f.scope.localProfileId);
+  try {
+    assert.deepEqual(await listStagedPreacceptEvents({ storage: reopened, scope: f.scope,
+      requireCurrent: () => true, now: () => at + 1 }),
+    [{ logicalId: args.logicalId, packets: staged.packets }]);
+    assert.equal((await stagePreacceptEvent({ ...args, storage: reopened, now: () => at + 1 })).status,
+      'already-staged');
+  } finally { await reopened.close(); }
+});
+
+test('real protected writer records two signed device reports without claiming global closure', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'pawtalk-preaccept-outcome-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const file = join(home, 'sender.db');
+  const f = await fixture(profileId => realStore(file, profileId));
+  try {
+    const devices = [generateKeyPairSync('ed25519'), generateKeyPairSync('ed25519')]
+      .map(keys => ({ ...keys, key: keys.publicKey.export({ format: 'jwk' }).x }));
+    const recipients = devices.map(device => ({ deviceId: createHash('sha256')
+      .update(Buffer.from(device.key, 'base64url')).digest('hex'),
+    opaqueBearer: randomBytes(32).toString('base64url') }));
+    const logicalId = id('1');
+    const staged = await stagePreacceptEvent({ storage: f.db, scope: f.scope, logicalId,
+      kind: 'shorten', proof: f.shorten, requestProof: f.requestProof, recipients,
+      sealPacket: async () => Buffer.alloc(2101, 2), requireCurrent: () => true, now: () => at });
+    assert.equal(staged.status, 'staged');
+    for (let index = 0; index < staged.packets.length; index++) {
+      const packet = staged.packets[index];
+      const device = devices.find(item => createHash('sha256').update(Buffer.from(item.key, 'base64url'))
+        .digest('hex') === packet.recipientDeviceId);
+      assert.ok(device);
+      const receiptId = index.toString(16).padStart(64, '0');
+      const value = { version: 1, requesterProfileId: f.scope.localProfileId,
+        requesterDeviceId: f.scope.localDeviceId, recipientProfileId: f.scope.peerProfileId,
+        recipientDeviceId: packet.recipientDeviceId, relayId: f.scope.relayId,
+        generationId: f.scope.generationId, requestId: f.scope.requestId,
+        eventId: packet.envelopeId, receiptId, requestDigest: f.shorten.requestDigest,
+        eventDigest: createHash('sha256').update(packet.ciphertext).digest('hex'),
+        outcome: 'shortened', issuedAtMs: at + 1, expiresAtMs: packet.expiresAtMs };
+      const prepared = preparePreacceptReceipt(value);
+      assert.ok(prepared);
+      const proof = { ...value, signature: sign(null, prepared.frame, device.privateKey).toString('base64url') };
+      const plain = Buffer.from(JSON.stringify({ version: 1, type: 'preaccept-receipt', proof }));
+      const padded = Buffer.alloc(2048, 0x20);
+      plain.copy(padded);
+      const input = { storage: f.db, scope: f.scope, logicalId, eventId: packet.envelopeId,
+        receiptId, senderDeviceId: packet.recipientDeviceId, deviceKey: device.key,
+        expiresAtMs: packet.expiresAtMs, ciphertext: Buffer.from([2, index + 1]),
+        openPacket: async ({ tx }) => {
+          await tx.putState('fixture-signal', 'receipt-' + index, Buffer.of(index + 1));
+          return Buffer.from(padded);
+        }, requireCurrent: () => true, now: () => at + 2 };
+      const result = await commitPreacceptApplicationReceipt(input);
+      assert.equal(result.status, 'committed');
+      assert.equal(result.addressed, index === 0 ? 'unconfirmed' : 'all-addressed-shortened');
+      assert.deepEqual(await commitPreacceptApplicationReceipt({ ...input,
+        openPacket() { assert.fail('exact receipt retry entered Signal'); } }),
+      { status: 'already-committed', addressed: result.addressed });
+    }
+  } finally { await f.db.close(); }
+});
 
 test('one protected writer retains exact two-device packets and quota across retry', async () => {
   const f = await fixture();
