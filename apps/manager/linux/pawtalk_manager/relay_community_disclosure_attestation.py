@@ -10,6 +10,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from tempfile import TemporaryDirectory
 import time
 
 from .relay_community_disclosure_authority import _head
+from .platforms import sync_directory
 
 
 DOMAIN = 'pawtalk-community-disclosure-client-attestation-v1'
@@ -99,6 +101,55 @@ def _openssl(args, *, input=None):
     return result.stdout
 
 
+def provision_host_key(directory):
+    """Create one non-overwritable Host issuer key; return only its public identity.
+
+    This is an explicit provisioning operation, never a signer fallback. A
+    partial or missing key after activation requires operator recovery.
+    """
+    if sys.platform != 'linux':
+        raise ValueError('Linux Community disclosure key provisioning unavailable')
+    root = Path(directory)
+    if not root.is_absolute() or root.is_symlink() or not root.is_dir():
+        raise ValueError('Invalid Community disclosure Host key directory')
+    root_stat = root.stat()
+    if root_stat.st_uid != os.geteuid() or root_stat.st_mode & 0o022:
+        raise ValueError('Unprotected Community disclosure Host key directory')
+    name = 'relay-community-disclosure-key.pem'
+    target = root / name
+    temporary = root / ('.disclosure-key-' + secrets.token_hex(16))
+    descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        try:
+            executable = OPENSSL.lstat()
+            if not stat.S_ISREG(executable.st_mode) or executable.st_uid != 0 or executable.st_mode & 0o022:
+                raise ValueError('Untrusted Community disclosure Host signer binary')
+            result = subprocess.run([str(OPENSSL), 'genpkey', '-algorithm', 'ED25519'],
+                                    stdout=descriptor, stderr=subprocess.DEVNULL, timeout=5, check=False)
+            if result.returncode:
+                raise ValueError('Community disclosure Host key generation failed')
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        # Hard-link publication is create-only. A concurrent or restored key
+        # cannot be silently replaced by this operation.
+        os.link(temporary, target, follow_symlinks=False)
+        temporary.unlink()
+        sync_directory(root)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+    key = _host_private_key(root, name)
+    public = _openssl(['pkey', '-in', str(key), '-pubout', '-outform', 'DER'])
+    if len(public) != 44 or not public.startswith(PUBLIC_DER_PREFIX):
+        raise ValueError('Invalid Community disclosure Host signing key')
+    raw = public[len(PUBLIC_DER_PREFIX):]
+    return {'issuerKeyId': hashlib.sha256(raw).hexdigest(),
+            'publicKey': base64.urlsafe_b64encode(raw).rstrip(b'=').decode('ascii')}
+
+
 def sign_attestation(directory, scope, head, request_digest, proof_nonce, expires_at_ms, *, now_ms=None):
     """Sign only an already-authorized exact proof using a preprovisioned key."""
     current = time.time_ns() // 1_000_000 if now_ms is None else now_ms
@@ -127,4 +178,4 @@ def sign_attestation(directory, scope, head, request_digest, proof_nonce, expire
     return artifact
 
 
-__all__ = ['attestation_frame', 'sign_attestation']
+__all__ = ['attestation_frame', 'provision_host_key', 'sign_attestation']

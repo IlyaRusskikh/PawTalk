@@ -12,7 +12,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager.relay_community_disclosure_attestation import (
-    attestation_frame, sign_attestation,
+    attestation_frame, provision_host_key, sign_attestation,
 )
 
 
@@ -34,6 +34,26 @@ class CommunityDisclosureAttestationTests(unittest.TestCase):
                         {**artifact, 'scope': {**self.scope, 'other': 'x'}}):
             with self.assertRaises(ValueError):
                 attestation_frame(invalid)
+
+    @unittest.skipUnless(sys.platform == 'linux' and shutil.which('openssl'), 'Linux OpenSSL required')
+    def test_explicit_key_provisioning_never_replaces_existing_identity(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            identity = provision_host_key(root)
+            self.assertEqual(set(identity), {'issuerKeyId', 'publicKey'})
+            raw = base64.urlsafe_b64decode(identity['publicKey'] + '==')
+            self.assertEqual(len(raw), 32)
+            self.assertEqual(identity['issuerKeyId'], hashlib.sha256(raw).hexdigest())
+            key = root / 'relay-community-disclosure-key.pem'
+            original = key.read_bytes()
+            self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(FileExistsError):
+                provision_host_key(root)
+            self.assertEqual(key.read_bytes(), original)
+            self.assertEqual(list(root.glob('.disclosure-key-*')), [])
+            os.chmod(root, 0o777)
+            with self.assertRaisesRegex(ValueError, 'Unprotected'):
+                provision_host_key(root)
 
     @unittest.skipUnless(sys.platform == 'linux' and shutil.which('openssl'), 'Linux OpenSSL required')
     def test_fixed_vector_signs_without_exporting_private_key(self):

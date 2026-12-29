@@ -44,9 +44,10 @@ decimal `expiresAtMs`, and `issuerKeyId`, which is lowercase SHA-256 of the
 32-byte public key. The 64-byte signature is unpadded base64url. The Server
 and Client verify it against an **independently pinned** Host public key. A
 key supplied in the same response does not authorize itself. Linux Manager
-now has a read-only verifier call in the exact pinned container and a signer
-that requires a separately protected key. Stock key provisioning and pinning,
-Server runtime and the Client pin are still absent, so HTTP proof remains closed.
+now has a read-only verifier call in the exact pinned container, explicit
+create-only protected issuer provisioning, and a signer that requires that
+key. Stock provisioning invocation, Server runtime and the Client pin are
+still absent, so HTTP proof remains closed.
 
 The Host signature is the linearization point for proof issuance. The client
 artifact lives for at most five seconds; the Server checks it again before
