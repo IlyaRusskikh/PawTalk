@@ -180,6 +180,7 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 		t.Fatal("installed QA Relay lacks its required encrypted attachment gallery and addressed preview")
 	}
 	var originalFetches atomic.Int64
+	var previewPublishAttempts atomic.Int64
 	mailboxHTTP := newRelayMailboxHTTPHandler(mailbox, 8).(*relayMailboxHTTPHandler)
 	if mailboxHTTP.storageClass != "persistent" {
 		t.Fatalf("installed QA Relay did not authenticate persistent mailbox storage: %q", mailboxHTTP.storageClass)
@@ -199,8 +200,13 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 			var request struct {
 				Op string `json:"op"`
 			}
-			if json.Unmarshal(body, &request) == nil && request.Op == "fetchAttachment" {
-				originalFetches.Add(1)
+			if json.Unmarshal(body, &request) == nil {
+				switch request.Op {
+				case "fetchAttachment":
+					originalFetches.Add(1)
+				case "publishFilePreviewCapability":
+					previewPublishAttempts.Add(1)
+				}
 			}
 		}
 		protected.ServeHTTP(w, r)
@@ -229,6 +235,27 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 			table = "relay_friend_resolutions"
 		case "/original-count":
 			_, _ = w.Write([]byte(strconv.FormatInt(originalFetches.Load(), 10)))
+			return
+		case "/preview-count":
+			device := r.URL.Query().Get("device")
+			if len(device) != 64 {
+				http.Error(w, "invalid device", http.StatusBadRequest)
+				return
+			}
+			if _, err := hex.DecodeString(device); err != nil {
+				http.Error(w, "invalid device", http.StatusBadRequest)
+				return
+			}
+			var count int
+			err := community.store.db.QueryRowContext(r.Context(),
+				`SELECT COUNT(*) FROM main.relay_file_preview_capabilities
+				 WHERE relay_id=? AND generation_id=? AND device_id=? AND json_extract(proof,'$.supported')=1`,
+				fixture.scope.RelayID, fixture.scope.GenerationID, device).Scan(&count)
+			if err != nil {
+				http.Error(w, "preview check unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write([]byte(strconv.Itoa(count)))
 			return
 		case "/ack-count":
 			sender := r.URL.Query().Get("sender")
@@ -291,8 +318,11 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 		gate.runtime.mu.Lock()
 		active, pending := len(gate.runtime.active), len(gate.runtime.pending)
 		gate.runtime.mu.Unlock()
-		t.Fatalf("installed stock Friends Relay E2E failed: %v (active sessions %d/%d, pending %d/%d)\n%s",
-			err, active, gate.runtime.limits.MaxActive, pending, gate.runtime.limits.MaxPending, output)
+		t.Fatalf("installed stock Friends Relay E2E failed: %v (active sessions %d/%d, pending %d/%d, preview publish attempts %d)\n%s",
+			err, active, gate.runtime.limits.MaxActive, pending, gate.runtime.limits.MaxPending, previewPublishAttempts.Load(), output)
+	}
+	if previewPublishAttempts.Load() == 0 {
+		t.Fatal("installed stock Friends Relay never received a signed preview capability publication")
 	}
 	t.Log(strings.TrimSpace(string(output)))
 }

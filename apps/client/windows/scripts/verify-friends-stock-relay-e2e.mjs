@@ -87,6 +87,17 @@ async function readOriginalFetchCount() {
   return count;
 }
 
+async function readRelayPreviewCount(deviceId) {
+  if (managed) return null;
+  const url = new URL('/preview-count', publicationProbe);
+  url.searchParams.set('device', deviceId);
+  const response = await fetch(url, { signal: AbortSignal.timeout(1500) });
+  if (!response.ok) throw new Error(`Relay preview publication probe returned ${response.status}`);
+  const count = Number(await response.text());
+  if (!Number.isSafeInteger(count) || count < 0) throw new Error('Invalid Relay preview publication count');
+  return count;
+}
+
 function approveModal(pid) {
   const command = `
 $ErrorActionPreference = 'Stop'
@@ -840,6 +851,20 @@ try {
     return readCurrentDeliveryStatus();
   }, receiptDelivered,
   'authenticated device receipt', managed ? 240_000 : 90_000);
+  if (!managed) {
+    const roster = await receiver.call('listFriendsOwnDevices', receiver.identity.profileId);
+    assert.equal(roster.status, 'ready', 'installed receiver roster unavailable for preview publication check');
+    const localDevices = roster.devices.filter(device => device.current === true);
+    assert.equal(localDevices.length, 1, 'installed receiver must identify exactly one current device');
+    try {
+      await eventually(() => readRelayPreviewCount(localDevices[0].deviceId), count => count > 0,
+        'installed signed receiver preview capability publication', 30_000);
+    } catch (error) {
+      const stages = receiver.stderr.match(/FRIENDS_STOCK_QA_PREVIEW [^\r\n]*/gu)?.slice(-8) ?? [];
+      throw new Error(`${error.message}; receiver preview stages: ${JSON.stringify(stages)}`, { cause: error });
+    }
+    assert.equal(await readOriginalFetchCount(), 0, 'preview capability publication fetched the encrypted original');
+  }
   if (managed) {
     writeFileSync(path.join(input.barrierDir, 'text-received'), 'ready', { flag: 'wx' });
     await eventually(() => existsSync(path.join(input.barrierDir, 'continue-attachment-send')), Boolean,
