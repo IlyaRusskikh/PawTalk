@@ -37,6 +37,7 @@ const { createNativeFriendsOwnDeviceBootstrapWorker } = require('../electron/fri
 const { probeTemporaryRoomEnrollment } = require('../electron/friends-relay-capabilities.cjs');
 const { acquireTemporaryRoomRoute } = require('../electron/friends-local-relay-route.cjs');
 const { createLocalRelayEnrollmentAdmissions } = require('../electron/friends-local-relay-admissions.cjs');
+const { createNativeTemporaryPostAcceptChoice } = require('../electron/friends-temporary-postaccept-choice.cjs');
 const { createNativeTemporaryOwnDeviceConsentControl } = require('../electron/friends-native-temporary-own-device-consent.cjs');
 const { readTemporaryOwnDeviceChoice, beginTemporaryOwnDeviceChoice,
   settleTemporaryOwnDeviceChoice, acquireTemporaryOwnDeviceApproval,
@@ -1887,9 +1888,34 @@ async function qualifyTemporaryOwnFriendship({ room, branded, roomTLS, api, reci
     lease.release();
   }
   if (process.env.PAWTALK_QUALIFY_POST_ACCEPT_CANDIDATE === '1') {
+    const choiceFor = (party, peer) => ({ storage: party.storage, profileId: party.local.profileId,
+      deviceId: party.local.deviceId, peerId: peer.local.profileId, peerDeviceId: peer.local.deviceId,
+      serverId, expected: rooms.get(party), signal, requireCurrent: current });
+    const siblingChoice = createNativeTemporaryPostAcceptChoice({ identity: sibling.identity, devices: sibling.devices,
+      rosters: sibling.rosters, membership, clock, openTLS: roomTLS });
+    assert.equal(await siblingChoice.select({ ...choiceFor(sibling, sender), expectedRevision: 0 }), null,
+      'room admission and own-device membership cannot invent a friendship before original evidence is imported');
+    const selected = [];
+    for (const [party, peer] of [[recipient, sender], [sender, recipient]]) {
+      const localChoices = createNativeTemporaryPostAcceptChoice({ identity: party.identity, devices: party.devices,
+        rosters: party.rosters, membership, clock, openTLS: roomTLS });
+      const input = choiceFor(party, peer);
+      const choice = await localChoices.select({ ...input, expectedRevision: 0 });
+      assert.equal(choice?.episodeId, acceptedFriendsEpisode((await new FriendsPairStore({ storage: party.storage,
+        localProfileId: party.local.profileId }).readPair(party.local.profileId, peer.local.profileId)).pair,
+      party.local.profileId, peer.local.profileId), 'selection must retain the current signed episode');
+      assert.equal((await localChoices.readCurrent(input))?.revision, 1);
+      assert.equal(await localChoices.select({ ...input, expectedRevision: 0 }), null,
+        'a stale user choice cannot overwrite the protected revision');
+      assert.equal(await localChoices.readCurrent({ ...input,
+        expected: { ...input.expected, authorityId: 'f'.repeat(64) } }), null,
+      'a copied choice cannot authorize another room authority');
+      selected.push({ localChoices, input });
+    }
     const sessions = [];
     try {
       for (const party of [recipient, sender]) {
+        const selectedChoice = selected[party === recipient ? 0 : 1];
         const lease = await acquireTemporaryRoomRoute({ identity: party.identity, devices: party.devices,
           rosters: party.rosters, membership, storage: party.storage,
           profileId: party.local.profileId, deviceId: party.local.deviceId,
@@ -1903,9 +1929,11 @@ async function qualifyTemporaryOwnFriendship({ room, branded, roomTLS, api, reci
         assert.equal(mailbox.supportsRouteCandidateConsent, true,
           'temporary room must advertise the existing bilateral candidate protocol');
         sessions.push({ party, lease, mailbox, guard: { signal: lease.signal,
-          withSend: start => lease.withAuthority(requireAuthority => {
-            if (current() && requireAuthority()) start();
-          }) } });
+          withSend: start => selectedChoice.localChoices.withCurrentHandoff(selectedChoice.input,
+            () => {
+              if (!current() || !lease.requireCurrent()) throw new Error('Temporary candidate authority changed');
+              start();
+            }) } });
       }
       const [first, second] = sessions;
       const rendezvousId = randomBytes(32).toString('hex');
@@ -1932,6 +1960,14 @@ async function qualifyTemporaryOwnFriendship({ room, branded, roomTLS, api, reci
       for (const actor of sessions) {
         assert.equal((await actor.mailbox.lookupDirectConsent({ digest: ready.digest }, actor.guard)).active, false,
           'the exact route must close for both devices after an explicit revoke');
+      }
+      for (const { localChoices, input } of selected) {
+        assert.equal((await localChoices.revoke({ ...input, expectedRevision: 1 }))?.revoked, true);
+        assert.equal(await localChoices.readCurrent(input), null,
+          'local explicit revocation must also close the protected selection');
+        let handedOff = false;
+        assert.equal(await localChoices.withCurrentHandoff(input, () => { handedOff = true; }), false);
+        assert.equal(handedOff, false, 'a revoked choice must never start another network handoff');
       }
     } finally {
       for (const { mailbox, lease } of sessions.reverse()) { mailbox.close(); lease.release(); }
