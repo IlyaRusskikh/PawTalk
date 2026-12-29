@@ -1,5 +1,5 @@
 requirement	dag_area	status	verification_reference	revision
-В1	A4	partial	acceptance: packaged native Friends on Go HTTPS and JetStream	b0339267
+В1	A4	partial	CI 52482376641: installed text and receipt passed, file denied; 1fbfa4f2 credential refresh passed locally, installed rerun pending	1fbfa4f2
 В2	A4	partial	acceptance: native signed contact card and separate contact code	8d936294
 В3	A4	partial	acceptance: two exact current device consents and first-contact address scope	b059482a
 В4	A4	partial	E-516, acceptance: independent reserve route while the primary is unavailable	cd2e82a, 870bb337
