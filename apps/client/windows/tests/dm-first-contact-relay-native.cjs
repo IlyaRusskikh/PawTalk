@@ -11,9 +11,10 @@ const path = require('node:path');
 const { app, nativeImage, safeStorage } = require('electron');
 const { CredentialStore } = require('../electron/credentials.cjs');
 const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
-const { processRelayOutboxPage } = require('../electron/dm-relay-delivery.cjs');
+const { processRelayOutboxPage, processRelayInboxPage } = require('../electron/dm-relay-delivery.cjs');
 const { createRelayInboxWorker } = require('../electron/dm-relay-inbox-worker.cjs');
 const { readStandbyPacketDigest } = require('../electron/dm-standby-packet.cjs');
+const { listStagedOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
 const { readActiveAutoRoute } = require('../electron/friends-relay-auto-route-state.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
@@ -47,6 +48,10 @@ const { createNativeTemporaryRendezvousSender } = require('../electron/friends-n
 const { createTemporaryRouteRendezvousReceiver } = require('../electron/friends-temporary-route-rendezvous-receive.cjs');
 const { createNativeTemporaryPostAcceptCandidate } = require('../electron/friends-native-temporary-postaccept-candidate.cjs');
 const { createNativeTemporaryDirectRoute } = require('../electron/friends-native-temporary-direct-route.cjs');
+const { createNativeFriendsDirectOutbox } = require('../electron/friends-native-direct-outbox.cjs');
+const { createNativeFriendsDirectInbox } = require('../electron/friends-native-direct-inbox.cjs');
+const { createNativeTemporarySiblingSignalBootstrap, publishTemporarySiblingSignalPreKey } =
+  require('../electron/friends-temporary-sibling-signal.cjs');
 const { createNativeTemporarySiblingConsent, readNativeTemporarySiblingConsent } =
   require('../electron/friends-native-temporary-sibling-consent.cjs');
 const { createNativeTemporaryOwnDeviceConsentControl } = require('../electron/friends-native-temporary-own-device-consent.cjs');
@@ -2128,7 +2133,8 @@ async function qualifyTemporaryOwnFriendship({ room, branded, roomTLS, carrierRo
       assert.equal(recovered.requireCurrent(), false, 'release must close the retained authority');
       if (process.env.PAWTALK_QUALIFY_POST_ACCEPT_SIBLING === '1') {
         postAcceptCandidate = { digest: ready.digest, expiresAtMs: ready.routeExpiresAtMs,
-          senderChoice: selected[1], proposal: proposals.sender, senderCandidate };
+          senderChoice: selected[1], recipientChoice: selected[0], proposal: proposals.sender,
+          senderCandidate, recipientCandidate };
       } else {
         const held = await senderCandidate.acquireRoute({ ...candidateInput(sender, selected[1]),
           temporaryRoom: rooms.get(sender) });
@@ -2344,6 +2350,8 @@ async function installCandidateSiblingFriendship({ room, roomTLS, api, recipient
     assert.equal(await sender.storage.transaction(tx => cohort.verifyTargets(tx)), true);
     return 'ready';
   }), 'ready', 'the original candidate and separately confirmed sibling route form one full cohort');
+  await qualifyPostAcceptOrdinaryDelivery({ api, room, roomTLS, sender, recipient, sibling,
+    approved, stockTemporary, senderPair, signal });
   const choice = approved.postAcceptCandidate.senderChoice;
   const lease = await acquireTemporaryRoomRoute({ identity: sender.identity, devices: sender.devices,
     rosters: sender.rosters, membership: approved.membership, storage: sender.storage,
@@ -2376,6 +2384,73 @@ async function installCandidateSiblingFriendship({ room, roomTLS, api, recipient
     localProfileId: sibling.local.profileId }).readPair(sibling.local.profileId, sender.local.profileId))?.peerRoot,
   sender.root.profileKey, 'revoking transport must not erase the locally verified friendship');
   return pair;
+}
+
+async function qualifyPostAcceptOrdinaryDelivery({ api, room, roomTLS, sender, recipient, sibling,
+  approved, stockTemporary, senderPair, signal }) {
+  const live = approved.current;
+  assert.equal(await publishTemporarySiblingSignalPreKey({ api, identity: sibling.identity,
+    devices: sibling.devices, rosters: sibling.rosters, membership: approved.membership,
+    storage: sibling.storage, temporaryRoom: approved.rooms.get(sibling),
+    profileId: sibling.local.profileId, deviceId: sibling.local.deviceId,
+    rosterHead: sibling.expected.rosterHead, signal, requireCurrent: live,
+    lifetimeMs: 30_000, slots: 1, openTLS: roomTLS, clock }), true);
+  const text = createNativeFriendsDirectOutbox({ api, devices: sender.devices,
+    acquireRoute: stockTemporary.acquireRoute, withTextRecipients: stockTemporary.withTextRecipients,
+    requireCompleteTextRoster: true, temporaryRoute: true, textTTL: 25_000,
+    prepareTemporarySiblingBootstrap: createNativeTemporarySiblingSignalBootstrap({ api,
+      acquireRoute: stockTemporary.acquireRoute, clock }), clock });
+  const messageId = randomBytes(32).toString('hex');
+  const scope = { store: sender.storage, profileId: sender.local.profileId,
+    peerId: recipient.local.profileId, expectedPairRevision: senderPair.pair.revision,
+    friendSinceMs: senderPair.pair.friendSinceMs, temporaryRoom: approved.rooms.get(sender),
+    signal, requireCurrent: live, messageId, text: 'Native post-accept B full roster' };
+  assert.deepEqual(await text.stage(scope), { status: 'staged' });
+  const page = await listStagedOutgoingDMText({ storage: sender.storage,
+    senderProfileId: sender.local.profileId, senderDeviceId: sender.local.deviceId, nowMs: clock() });
+  const targets = page.items.filter(item => item.address.recipientProfileId === recipient.local.profileId);
+  assert.deepEqual(targets.map(item => item.address.recipientDeviceId).sort(),
+    [recipient.local.deviceId, sibling.local.deviceId].sort());
+  const published = await processRelayOutboxPage({ storage: sender.storage,
+    local: { profileId: sender.local.profileId, deviceId: sender.local.deviceId }, signal,
+    mayProceed: live, now: clock,
+    resolveRoute: (address, operationSignal) => text.outbox.resolveRoute(address, operationSignal,
+      { storage: sender.storage, requireCurrent: live }) });
+  assert.equal(published.accepted, 2, 'both exact B ciphertext copies must reach the Relay');
+  for (const party of [recipient, sibling, sender]) {
+    const provider = party === sender ? stockTemporary : createNativeTemporaryDirectRoute({
+      identity: party.identity, devices: party.devices, rosters: party.rosters,
+      membership: approved.membership, api, openTLS: roomTLS, clock,
+      ...(party === recipient && { postAcceptCandidate: approved.postAcceptCandidate.recipientCandidate }),
+    });
+    const local = { profileId: party.local.profileId, deviceId: party.local.deviceId };
+    const reverse = party === sender ? recipient : sender;
+    const probe = await provider.acquireRoute({ storage: party.storage, profileId: local.profileId,
+      peerId: reverse.local.profileId, peerDeviceId: reverse.local.deviceId,
+      temporaryRoom: approved.rooms.get(party), signal, requireCurrent: live });
+    assert.ok(probe, `the ${party === sender ? 'sender' : party === sibling ? 'sibling' : 'recipient'} B peer route must be live`);
+    probe.release();
+    const inbox = await openRelayMailbox({ origin: room.origin, expected: { ...local,
+      relayId: room.relayId, generationId: room.generationId, fingerprint: room.tlsFingerprint,
+      rosterHead: party.expected.rosterHead, scopes: 4 | 8 }, signal, openTLS: roomTLS,
+    signChallenge: challenge => party.devices.signRelayChallenge({ ...challenge, clock }) });
+    const resolver = createNativeFriendsDirectInbox({ api, devices: party.devices, temporary: true,
+      acquireRoute: provider.acquireRoute, subscribeRoutes: () => () => {}, clock });
+    try {
+      const result = await processRelayInboxPage({ inbox, local, signal, mayProceed: live,
+        resolvePeer: (address, operationSignal, _fetchIdentity, route, envelopeId) =>
+          resolver.resolvePeer({ address, envelopeId, route, temporaryRoom: approved.rooms.get(party),
+            store: party.storage, signal: operationSignal, requireCurrent: live }) });
+      assert.equal(result.failed, 0, 'B inbox cannot reject a freshly authorized native packet');
+      assert.equal(result.processed, party === sender ? 2 : 1,
+        `B device must process its exact text or receipt copies: ${JSON.stringify(result)}`);
+    } finally { inbox.close(); }
+  }
+  for (const { address } of targets) {
+    const saved = await sender.storage.transaction(tx => tx.getOutgoing(address));
+    assert.match(saved?.receiptDigest ?? '', /^[a-f0-9]{64}$/,
+      'each device must provide its own cryptographic delivery receipt');
+  }
 }
 
 async function transferOriginalFriendshipToSibling({ room, roomTLS, api, recipient, sibling, sender, signal, approved }) {
