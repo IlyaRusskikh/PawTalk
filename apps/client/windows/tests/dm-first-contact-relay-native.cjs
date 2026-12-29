@@ -39,7 +39,8 @@ const { acquireTemporaryRoomRoute } = require('../electron/friends-local-relay-r
 const { createLocalRelayEnrollmentAdmissions } = require('../electron/friends-local-relay-admissions.cjs');
 const { createNativeTemporaryOwnDeviceConsentControl } = require('../electron/friends-native-temporary-own-device-consent.cjs');
 const { readTemporaryOwnDeviceChoice, beginTemporaryOwnDeviceChoice,
-  settleTemporaryOwnDeviceChoice, acquireTemporaryOwnDeviceApproval } = require('../electron/friends-temporary-own-device-choice.cjs');
+  settleTemporaryOwnDeviceChoice, acquireTemporaryOwnDeviceApproval,
+  closeTemporaryOwnDeviceChoice, acknowledgeTemporaryOwnDeviceRevocation } = require('../electron/friends-temporary-own-device-choice.cjs');
 const { acquireNativeTemporaryOwnDeviceRelay } = require('../electron/friends-native-temporary-own-device-relay.cjs');
 const { openOwnDeviceRelayMailbox } = require('../electron/dm-own-device-relay-mailbox.cjs');
 const { createDMOwnDeviceSync } = require('../electron/dm-own-device-sync.cjs');
@@ -2053,6 +2054,23 @@ async function transferOriginalFriendshipToSibling({ room, roomTLS, api, recipie
     assert.equal(await new FriendsPairStore({ storage: sibling.storage,
       localProfileId: sibling.local.profileId }).readPair(sibling.local.profileId, sender.local.profileId), null,
     'verified staging must not activate friendship without an independently confirmed sibling route');
+    const siblingScope = scopeFor(sibling);
+    const selected = await readTemporaryOwnDeviceChoice(siblingScope);
+    const closed = await closeTemporaryOwnDeviceChoice(siblingScope, {
+      expectedRevision: selected.revision, digest: selected.digest });
+    assert.equal(closed?.status, 'closed');
+    const control = createNativeTemporaryOwnDeviceConsentControl({ identity: sibling.identity, devices: sibling.devices,
+      rosters: sibling.rosters, membership, storage: sibling.storage, openTLS: roomTLS, clock });
+    const requestId = createHash('sha256').update('pawtalk-temporary-own-device-revoke-v1\0')
+      .update(selected.digest).digest('hex');
+    assert.equal((await control.revoke({ ...siblingScope, serverId: room.serverId, expected: rooms.get(sibling),
+      expectedRosterHead: sibling.expected.rosterHead, digest: selected.digest, requestId }, () => current()))?.status,
+    'revoked');
+    assert.equal((await acknowledgeTemporaryOwnDeviceRevocation(siblingScope, {
+      expectedRevision: closed.revision, digest: selected.digest }))?.revocationPending, false);
+    assert.equal(await withCurrentStagedFriendsRelationship({ storage: sibling.storage, capability: receiverCapability,
+      localRoot: sibling.root.profileKey, peerRoot: sender.root.profileKey, signal, requireCurrent: current, clock },
+    () => assert.fail('revoked sibling choice exposed an old staged proof')), null);
     return staged;
   } finally {
     for (const close of resources.reverse()) await close();
