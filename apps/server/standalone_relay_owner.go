@@ -546,13 +546,9 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 	// plan alone is not evidence that Signal session isolation is qualified.
 	if relayStockTypingNativeQualified && policy.qualifiedCapacity != nil &&
 		policy.qualifiedCapacity.typingEnabled {
-		capacity := policy.qualifiedCapacity
-		typing, ok := newRelayTypingHTTPHandlerWithBudget(mailbox, handler.slots, handler.requestRate,
-			int(capacity.maxTypingWaiters), int(capacity.maxTypingConnections)).(*relayTypingHTTPHandler)
-		if !ok {
+		if attachQualifiedRelayTypingHTTP(handler, *policy.qualifiedCapacity, policy.maxInFlight) != nil {
 			return nil, nil, errRelayCapacityApplication
 		}
-		handler.typing = typing
 	}
 	ready = true
 	return handler, func() {

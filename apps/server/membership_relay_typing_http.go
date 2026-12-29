@@ -53,6 +53,27 @@ func newRelayTypingHTTPHandlerWithBudget(mailbox relayDeviceMailbox, sharedShort
 	return handler
 }
 
+// Reserve the one long wait inside the existing mailbox request budget before
+// exposing the handler. Ordinary requests and short typing calls share the
+// remaining slots. A larger Host budget is not a stock activation grant.
+func attachQualifiedRelayTypingHTTP(handler *relayMailboxHTTPHandler,
+	capacity relayCapacitySnapshot, maxInFlight int) error {
+	if handler == nil || handler.typing != nil || maxInFlight < 2 ||
+		cap(handler.slots) != maxInFlight || len(handler.slots) != 0 ||
+		!capacity.typingEnabled || capacity.maxTypingWaiters != 1 ||
+		capacity.maxTypingConnections != 2 {
+		return errRelayCapacityApplication
+	}
+	short := make(chan struct{}, maxInFlight-1)
+	typing, ok := newRelayTypingHTTPHandlerWithBudget(handler.mailbox, short, handler.requestRate, 1, 2).(*relayTypingHTTPHandler)
+	if !ok {
+		return errRelayCapacityApplication
+	}
+	handler.slots = short
+	handler.typing = typing
+	return nil
+}
+
 func (mailbox relayDeviceMailbox) withAuthorizedTypingEffect(ctx context.Context, binding [32]byte,
 	credential string, address relaypolicy.TypingAddress, receiver bool, effect func() error) error {
 	if mailbox.gate == nil || mailbox.authorize == nil ||

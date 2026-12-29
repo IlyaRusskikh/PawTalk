@@ -437,8 +437,14 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	handler := newRelayMailboxHTTPHandler(mailbox, maxInFlight)
 	if typingNative {
 		stock := handler.(*relayMailboxHTTPHandler)
-		stock.typing = newRelayTypingHTTPHandlerWithBudget(mailbox, stock.slots, stock.requestRate, 2, 3)
-		if _, ok := stock.typing.(*relayTypingHTTPHandler); !ok {
+		if attachQualifiedRelayTypingHTTP(stock, relayCapacitySnapshot{
+			typingEnabled: true, maxTypingWaiters: 2, maxTypingConnections: 3,
+		}, maxInFlight) == nil || stock.typing != nil || cap(stock.slots) != maxInFlight {
+			t.Fatal("oversized Host typing budget changed the ordinary mailbox budget")
+		}
+		budget := relayCapacitySnapshot{typingEnabled: true, maxTypingWaiters: 1, maxTypingConnections: 2}
+		if attachQualifiedRelayTypingHTTP(stock, budget, maxInFlight) != nil ||
+			cap(stock.slots)+cap(stock.typing.(*relayTypingHTTPHandler).waitSlots) != maxInFlight {
 			t.Fatal("qualified Go typing fixture did not mount")
 		}
 	}
