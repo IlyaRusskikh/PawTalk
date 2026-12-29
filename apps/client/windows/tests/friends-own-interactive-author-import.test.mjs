@@ -60,7 +60,7 @@ function connection(rows) {
   };
 }
 
-async function fixture(t, native) {
+async function fixture(t, native, kind = 'poll') {
   const directory = native && await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-own-interactive-'));
   const database = directory && path.join(directory, 'import.db');
   const key = Buffer.alloc(32, 63);
@@ -72,15 +72,26 @@ async function fixture(t, native) {
   await pairs.compareAndSetPair(profileId, peerId, null, { peerRoot, peerTrust: 'tofu', pair });
   const importer = importerModule.createOwnInteractiveAuthorImporter({ storage, profileId, limits,
     requireCurrent: () => true, resolveObject: () => null });
-  const job = { approval, peerId, episodeId, scope, body, originAuthorization, definitionDigest,
-    pairRevision: 1, friendSinceMs: 1000, bodyDigest: digest(body),
-    operationId: authorJobs.ownInteractiveAuthorOperationId(approval, peerId, episodeId, root.id),
+  const authorApproval = kind === 'poll' ? approval : { ...approval, category: 'checklist' };
+  const receiverApproval = kind === 'poll' ? recipientApproval : { ...recipientApproval, category: 'checklist' };
+  const itemId = id('a');
+  const original = kind === 'poll' ? body : { ...body,
+    event: { id: scope.rootEventId, parents: [], actorProfileId: profileId, type: 'checklist.create',
+      items: [{ itemId, text: 'First task' }] },
+    definition: { title: 'Original checklist' } };
+  const originalDefinitionDigest = kind === 'poll' ? definitionDigest :
+    history.digestDMInteractiveDefinition({ kind: 'checklist', items: original.event.items });
+  const job = { approval: authorApproval, peerId, episodeId, scope, body: original, originAuthorization,
+    definitionDigest: originalDefinitionDigest,
+    pairRevision: 1, friendSinceMs: 1000, bodyDigest: digest(original),
+    operationId: authorJobs.ownInteractiveAuthorOperationId(authorApproval, peerId, episodeId, root.id),
     createdAtMs: 2000, expiresAtMs: 9000 };
-  const accepted = { job: { role: 'recipient', peerId, episodeId, approval: recipientApproval },
+  const accepted = { job: { role: 'recipient', peerId, episodeId, approval: receiverApproval },
     transferId: '1'.repeat(32), eventId: root.id };
   t.after(async () => { await raw.close(); key.fill(0); if (directory) await fs.rm(directory, { recursive: true, force: true }); });
-  return { job, accepted, storage, pairs, apply: (candidate = job, extras = {}) => storage.transaction(tx => importer.apply(tx,
-    candidate, { approval: recipientApproval, accepted, authorDeviceId, nowMs: 3000, current: () => true, ...extras })),
+  return { job, accepted, storage, pairs, title: original.definition.title,
+    apply: (candidate = job, extras = {}) => storage.transaction(tx => importer.apply(tx,
+    candidate, { approval: receiverApproval, accepted, authorDeviceId, nowMs: 3000, current: () => true, ...extras })),
   async reopen() { await raw.close(); raw = open('open'); },
   async history() { return storage.transaction(tx => tx.readConversationInteractiveItem({ profileId, peerId,
     messageId: scope.rootMessageId, direction: 'outgoing', nowMs: 3000 })); },
@@ -88,20 +99,20 @@ async function fixture(t, native) {
     direction: 'outgoing', messageId: scope.rootMessageId })); } };
 }
 
-async function verifyImport(t, native) {
-  const f = await fixture(t, native);
+async function verifyImport(t, native, kind = 'poll') {
+  const f = await fixture(t, native, kind);
   assert.equal(await f.apply(f.job, { authorDeviceId: id('0') }).then(() => 'accepted', () => 'rejected'), 'rejected');
   assert.equal(await f.apply({ ...f.job, episodeId: id('0') }).then(() => 'accepted', () => 'rejected'), 'rejected');
   assert.equal(await f.apply(f.job, { accepted: { ...f.accepted, eventId: id('0') } })
     .then(() => 'accepted', () => 'rejected'), 'rejected');
   assert.equal(await f.apply(), 'applied');
-  assert.equal((await f.history())?.text, 'Original poll');
+  assert.equal((await f.history())?.text, f.title);
   assert.deepEqual(await f.storage.transaction(tx => tx.readIncomingUnread({ profileId, peerId })),
     { head: 0, readThrough: 0 }, 'author import does not create an incoming notification');
   assert.equal(await f.apply(), 'duplicate');
   await f.reopen();
   assert.equal(await f.apply(), 'duplicate');
-  assert.equal((await f.history())?.text, 'Original poll');
+  assert.equal((await f.history())?.text, f.title);
 }
 
 test('deleted original remains deleted and a local block rejects a fresh import', async t => {
@@ -122,6 +133,9 @@ test('deleted original remains deleted and a local block rejects a fresh import'
 });
 
 test('original Signal author import is atomic and idempotent', t => verifyImport(t));
+test('original checklist author import is atomic and idempotent', t => verifyImport(t, null, 'checklist'));
 const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
 test('SQLCipher reopens the authenticated original author import', { skip: !nativePath },
   t => verifyImport(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+test('SQLCipher reopens the authenticated original checklist import', { skip: !nativePath },
+  t => verifyImport(t, createRequire(import.meta.url)(path.resolve(nativePath)), 'checklist'));

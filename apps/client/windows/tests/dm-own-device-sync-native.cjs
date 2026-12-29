@@ -1186,6 +1186,69 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
         await delay(100, undefined, { signal });
       } while (requireCurrent() && clock() < pollWait);
       assert.deepEqual(phases, [['active', 'poll', 'ready'], ['active', 'poll', 'ready']]);
+      const eventSender = await openSync(writer, 'sender', 'poll');
+      const eventReceiver = await openSync(replica, 'recipient', 'poll');
+      const eventScope = { peerId: id(), episodeId: id(), transferId: randomBytes(16).toString('hex'), eventId: id() };
+      const originalEvent = { version: 1, eventId: eventScope.eventId, text: 'Original author event '.repeat(170) };
+      const eventBytes = Buffer.from(JSON.stringify(originalEvent));
+      const expectedDigest = sha(eventBytes);
+      const currentEvent = () => requireCurrent();
+      const eventSend = createDMOwnDeviceSync({ api, storage: writer.storage, capability: eventSender.capability, clock,
+        interactive: { ...eventScope, requireCurrent: currentEvent, authorizeInTransaction: async () => true,
+          check: currentEvent, capture: async () => originalEvent } });
+      const eventReceive = createDMOwnDeviceSync({ api, storage: replica.storage, capability: eventReceiver.capability, clock,
+        interactive: { ...eventScope, requireCurrent: currentEvent, authorizeInTransaction: async () => true,
+          check: currentEvent, apply: async (tx, received) => {
+            assert.deepEqual(received, originalEvent);
+            const old = await tx.getState('test-own-interactive-page', eventScope.eventId);
+            if (old !== null) {
+              try { assert.equal(sha(old), expectedDigest); return 'duplicate'; }
+              finally { old.fill(0); }
+            }
+            await tx.insertState('test-own-interactive-page', eventScope.eventId, eventBytes);
+            return 'applied';
+          } } });
+      const eventDeadline = Math.min(clock() + 15_000, eventSender.capability.context.expiresAtMs);
+      let eventPages = 0;
+      let finalReference;
+      for (;;) {
+        const progress = await eventSend.readHistoryProgress();
+        assert.equal(progress.status, 'progress');
+        if (progress.complete) break;
+        assert.ok(eventPages < 16, 'bounded original event page count');
+        assert.deepEqual(await eventSend.stageInteractive({ operationId: randomBytes(16).toString('hex'),
+          expectedRevision: eventPages, expiresAtMs: eventDeadline }),
+          { status: 'staged', revision: eventPages + 1 });
+        assert.deepEqual(await eventSend.sendPending({ transport: eventSender.mailbox, signal }),
+          { status: 'relay-accepted', revision: eventPages + 1 });
+        const pending = (await eventReceiver.mailbox.pending()).items;
+        assert.equal(pending.length, 1);
+        if (eventPages === 0) {
+          const wrongEpisode = createDMOwnDeviceSync({ api, storage: replica.storage,
+            capability: eventReceiver.capability, clock, interactive: { ...eventScope, episodeId: id(),
+              requireCurrent: currentEvent, authorizeInTransaction: async () => true,
+              check: currentEvent, apply: async () => { throw new Error('Foreign episode cannot apply'); } } });
+          assert.deepEqual(await wrongEpisode.receive({ reference: pending[0], transport: eventReceiver.mailbox, signal }),
+            { status: 'retry' }, 'foreign episode cannot consume an original event page');
+        }
+        const delivered = await eventReceive.receive({ reference: pending[0], transport: eventReceiver.mailbox, signal });
+        assert.equal(delivered.acknowledged, true);
+        assert.ok(['page-staged', 'applied'].includes(delivered.status));
+        finalReference = pending[0];
+        eventPages++;
+      }
+      assert.ok(eventPages > 1, 'original event actually traverses multiple Signal pages');
+      assert.deepEqual(await eventReceive.receive({ reference: finalReference, transport: eventReceiver.mailbox, signal }),
+        { status: 'duplicate', acknowledged: true });
+      const importedEvent = await replica.storage.transaction(tx => tx.getState('test-own-interactive-page', eventScope.eventId));
+      try { assert.equal(sha(importedEvent), expectedDigest); }
+      finally { importedEvent.fill(0); }
+      assert.deepEqual(await replica.storage.transaction(tx => eventReceive.readCompletedInteractiveInTransaction(tx)),
+        { ...eventScope, snapshotDigest: expectedDigest });
+      eventBytes.fill(0);
+      eventSender.mailbox.close();
+      eventReceiver.mailbox.close();
+      console.log('PASS native multi-page original event crosses pinned HTTPS with exact episode and replay rejection (synthetic author)');
       const ackSender = await openSync(replica, 'sender', 'poll');
       const ackReceiver = await openSync(writer, 'recipient', 'poll');
       const completed = { peerId: id(), episodeId: id(), transferId: randomBytes(16).toString('hex'),
