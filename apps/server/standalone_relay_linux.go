@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"log"
 	"net"
+	"time"
 
 	"pawtalk/server/internal/relaypolicy"
 )
@@ -78,7 +80,33 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 			},
 		}
 	}
-	return prepareStandaloneRelay(ctx, store, binding, genesis, secret, transport, policy)
+	handler, release, err := prepareStandaloneRelay(ctx, store, binding, genesis, secret, transport, policy)
+	if err != nil {
+		return nil, nil, err
+	}
+	plan, present, err := configuredCommunityDisclosureLaunchPlan(binding)
+	if err != nil || !present || verifyCommunityDisclosureLaunchScope(ctx, store.db, plan.Scope) != nil {
+		return handler, release, nil
+	}
+	client := communityDisclosureHostRuntimeClient{scope: plan.Scope, runtimeID: binding.RuntimeID,
+		secret: secret, clock: time.Now, exchange: transport.exchangeCommunityDisclosureHost}
+	var closeGuard func(context.Context) error
+	if plan.OperationID == nil {
+		closeGuard, err = openCommunityDisclosureGuard(ctx, store.db, plan.Scope, client)
+	} else {
+		closeGuard, err = installCommunityDisclosureGenesisUnderGuard(ctx, store.db, plan.Scope, *plan.OperationID, client)
+	}
+	if err != nil || closeGuard == nil {
+		// A failed V38 Host operation is an independent quarantine. Ordinary
+		// Relay and Community stay available under their own Host rules.
+		return handler, release, nil
+	}
+	return handler, func() {
+		release()
+		if err := closeGuard(context.Background()); err != nil {
+			log.Printf("Community disclosure Host runtime close failed: %v", err)
+		}
+	}, nil
 }
 
 func openLinuxStandaloneRelayPayload(roomDir string, scope relaypolicy.FriendCodeScope) (standaloneRelayEmbeddedPayload, error) {

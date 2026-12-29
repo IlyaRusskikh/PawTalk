@@ -67,6 +67,32 @@ func TestCommunityDisclosureVerifyWorkerReadsIndependentSnapshot(t *testing.T) {
 	wrong.Scope.GenerationID = strings.Repeat("d", 64)
 	bad, _ = json.Marshal(wrong)
 	verify(bad, false)
+	// The head row cannot self-assert a different room identity. The worker
+	// checks protected Server activation and the current Relay generation.
+	wrong = request
+	wrong.Scope.ServerID = strings.Repeat("e", 32)
+	if _, err := store.db.ExecContext(ctx, `UPDATE community_disclosure_authority SET server_id=? WHERE id=1`,
+		wrong.Scope.ServerID); err != nil {
+		t.Fatal(err)
+	}
+	bad, _ = json.Marshal(wrong)
+	verify(bad, false)
+	if _, err := store.db.ExecContext(ctx, `UPDATE community_disclosure_authority SET server_id=? WHERE id=1`,
+		scope.ServerID); err != nil {
+		t.Fatal(err)
+	}
+	wrong = request
+	wrong.Scope.GenerationID = strings.Repeat("d", 64)
+	if _, err := store.db.ExecContext(ctx, `UPDATE community_disclosure_authority SET generation_id=? WHERE id=1`,
+		wrong.Scope.GenerationID); err != nil {
+		t.Fatal(err)
+	}
+	bad, _ = json.Marshal(wrong)
+	verify(bad, false)
+	if _, err := store.db.ExecContext(ctx, `UPDATE community_disclosure_authority SET generation_id=? WHERE id=1`,
+		scope.GenerationID); err != nil {
+		t.Fatal(err)
+	}
 	// An actual authority change, including a direct writer, invalidates the
 	// original head even if the caller retries the same nonce.
 	if _, err := store.db.ExecContext(ctx, `INSERT INTO relay_admission_profile_bans

@@ -2279,6 +2279,15 @@ class Controller:
                                 lambda candidate: candidate == stopped)
                 _invalidate_checkpoint_for_writer_launch_locked(self, monotonic() + 5)
                 launch_options = dict(capacity_options)
+                from .relay_community_disclosure_authority import read_community_disclosure_launch_plan
+                try:
+                    disclosure_plan = read_community_disclosure_launch_plan(self.directory, binding)
+                except (OSError, ValueError):
+                    # A damaged or unclosed V38 Host anchor disables only
+                    # common-Community disclosure, not ordinary Community.
+                    disclosure_plan = None
+                if disclosure_plan is not None:
+                    launch_options['community_disclosure_plan'] = disclosure_plan
                 if launch_options:
                     launch_options['capacity_observation_only'] = capacity_observation_only
                 try:

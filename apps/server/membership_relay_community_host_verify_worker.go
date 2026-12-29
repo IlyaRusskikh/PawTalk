@@ -26,6 +26,34 @@ type communityDisclosureVerifyReceipt struct {
 	Head   relayCommunityAuthorityHead `json:"head"`
 }
 
+func verifyCommunityDisclosureScopeSnapshot(ctx context.Context, tx *sql.Tx,
+	scope relayCommunityAuthorityScope) error {
+	var serverID string
+	var schema int
+	if tx.QueryRowContext(ctx, `SELECT server_id FROM main.server_state WHERE id=1`).Scan(&serverID) != nil ||
+		tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&schema) != nil || serverID != scope.ServerID {
+		return errCommunityDisclosureVerifyWorker
+	}
+	store := &membershipStore{}
+	if schema == protectedStandaloneSchemaVersion {
+		if tx.QueryRowContext(ctx, `SELECT json_extract(receipt,'$.binding')
+			FROM main.protected_standalone_bootstrap WHERE id=1`).Scan(&store.protectedBinding) != nil ||
+			!validHexID(store.protectedBinding, 64) {
+			return errCommunityDisclosureVerifyWorker
+		}
+	}
+	cutover, err := store.readProtectedRelayCutover(ctx, tx, schema, serverID)
+	if err != nil || cutover != scope.CutoverDigest {
+		return errCommunityDisclosureVerifyWorker
+	}
+	var present bool
+	if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM main.relay_server_authority
+		WHERE id=1 AND relay_id=? AND generation_id=?)`, scope.RelayID, scope.GenerationID).Scan(&present) != nil || !present {
+		return errCommunityDisclosureVerifyWorker
+	}
+	return nil
+}
+
 // Host invokes this helper only from the verified installed Server image, on
 // the exact selected room volume. It independently opens a read-only SQLite
 // snapshot; a Server-supplied cached head is never accepted as freshness.
@@ -61,6 +89,9 @@ func verifyCommunityDisclosureSnapshot(ctx context.Context, path string, raw []b
 		return denied, errCommunityDisclosureVerifyWorker
 	}
 	defer tx.Rollback()
+	if verifyCommunityDisclosureScopeSnapshot(ctx, tx, request.Scope) != nil {
+		return denied, errCommunityDisclosureVerifyWorker
+	}
 	observed, err := readCommunityDisclosureHead(ctx, tx, request.Scope, true)
 	if err != nil || observed != request.Head || tx.Commit() != nil || ctx.Err() != nil {
 		return denied, errCommunityDisclosureVerifyWorker

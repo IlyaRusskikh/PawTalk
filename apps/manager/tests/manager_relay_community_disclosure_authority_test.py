@@ -7,7 +7,9 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager.config import save
-from pawtalk_manager.relay_community_disclosure_authority import CommunityDisclosureAuthority, FILE, ACTIVATED
+from pawtalk_manager.relay_community_disclosure_authority import (
+    CommunityDisclosureAuthority, FILE, ACTIVATED, read_community_disclosure_launch_plan,
+)
 
 
 class CommunityDisclosureAuthorityTests(unittest.TestCase):
@@ -110,6 +112,28 @@ class CommunityDisclosureAuthorityTests(unittest.TestCase):
             self.anchor.begin_runtime(self.runtime, genesis)
         with self.assertRaisesRegex(ValueError, 'verified recovery'):
             self.anchor.finish_initialization(self.runtime, genesis, lambda _: True)
+
+    def test_launch_plan_never_inherits_pending_or_unclosed_runtime(self):
+        binding = {'project': self.scope[0], 'relayId': self.scope[3],
+                   'generation': self.scope[4], 'runtimeId': self.runtime}
+        plan = lambda: read_community_disclosure_launch_plan(self.root, binding)
+        self.assertIsNone(plan())
+        genesis = {'sequence': 1, 'operationId': 'a' * 64, 'authorityDigest': 'b' * 64}
+        self.anchor.arm_initialization(genesis['operationId'])
+        self.assertEqual(plan(), {'scope': self.anchor.scope, 'operationId': genesis['operationId']})
+        with self.assertRaisesRegex(ValueError, 'scope changed'):
+            read_community_disclosure_launch_plan(self.root, {**binding, 'generation': 'f' * 64})
+        self.anchor.finish_initialization(self.runtime, genesis, lambda _: True)
+        self.assertIsNone(plan())  # Runtime remains bound until a clean end.
+        self.anchor.end_runtime(self.runtime, genesis, lambda _: True)
+        self.assertEqual(plan(), {'scope': self.anchor.scope, 'operationId': None})
+        save(self.root / FILE, {'schema': 2, 'scope': self.anchor.scope, 'phase': 'prepared',
+             'committed': genesis, 'pending': {'nextSequence': 2, 'operationId': 'c' * 64},
+             'runtimeId': self.runtime})
+        self.assertIsNone(plan())
+        (self.root / ACTIVATED).unlink()
+        with self.assertRaisesRegex(ValueError, 'lacks activation'):
+            plan()
 
     def test_old_policy_floor_cannot_become_authority(self):
         self.seed(schema=1)

@@ -267,3 +267,50 @@ class CommunityDisclosureAuthority:
             record = self._read()
             record.update(phase='closed', pending=None)
             save(self.path, record)
+
+
+def read_community_disclosure_launch_plan(directory, binding):
+    """Return only an explicitly armed or clean Host scope for one launch.
+
+    A missing, prepared, unclosed or damaged Host state never asks Server to
+    open disclosure. The ordinary Community launch may continue separately.
+    """
+    if (type(binding) is not dict or set(binding) !=
+            {'project', 'relayId', 'generation', 'runtimeId'}
+            or not _hex(binding['project'], _PROJECT)
+            or not _hex(binding['relayId']) or not _hex(binding['generation'])
+            or not _hex(binding['runtimeId'], _HEX32)):
+        raise ValueError('Invalid Community disclosure launch binding')
+    root = Path(directory)
+    marker = _read_relay_record(root / ACTIVATED, 1024,
+                                'Community disclosure activation marker')
+    if marker is None:
+        try:
+            (root / FILE).lstat()
+        except FileNotFoundError:
+            return None
+        raise ValueError('Community disclosure Host authority lacks activation marker')
+    scope = marker.get('scope') if type(marker) is dict else None
+    if (type(scope) is not dict or set(scope) !=
+            {'project', 'serverId', 'cutoverDigest', 'relayId', 'generationId'}
+            or scope['project'] != binding['project'] or scope['relayId'] != binding['relayId']
+            or scope['generationId'] != binding['generation']):
+        raise ValueError('Community disclosure launch scope changed')
+    authority = CommunityDisclosureAuthority(root, scope['project'], scope['serverId'],
+                                             scope['cutoverDigest'], scope['relayId'], scope['generationId'])
+    if (type(marker['schema']) is int and marker['schema'] == 2
+            and set(marker) == {'schema', 'scope', 'operationId'}):
+        if not _hex(marker['operationId']):
+            raise ValueError('Invalid Community disclosure activation intent')
+        try:
+            (root / FILE).lstat()
+        except FileNotFoundError:
+            return {'scope': scope, 'operationId': marker['operationId']}
+        raise ValueError('Community disclosure activation was interrupted')
+    if (type(marker['schema']) is int and marker['schema'] == 1
+            and set(marker) == {'schema', 'scope'}):
+        record = authority._read()
+        if record['phase'] == 'clean' and record['runtimeId'] is None:
+            return {'scope': scope, 'operationId': None}
+        return None
+    raise ValueError('Invalid Community disclosure activation marker')

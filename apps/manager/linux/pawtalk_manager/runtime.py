@@ -523,7 +523,7 @@ def _pin_relay_capacity_directory(directory):
         os.close(descriptor)
 
 
-def _require_relay_launch_identity(info, run_directory, binding):
+def _require_relay_launch_identity(info, run_directory, binding, community_disclosure_plan=None):
     """Match the exact Host mount and runtime binding in Docker's own snapshot."""
     if not _relay_binding_valid(binding) or not _relay_authority_mount_matches(info, run_directory):
         raise ValueError('Relay Server does not match the read-only authority mount')
@@ -540,6 +540,21 @@ def _require_relay_launch_identity(info, run_directory, binding):
         raise ValueError('Relay Server has no exact Host runtime binding') from None
     if observed != binding or type(observed) is not dict or not _relay_binding_valid(observed):
         raise ValueError('Relay Server has no exact Host runtime binding')
+    disclosure_prefix = 'PAWTALK_RELAY_COMMUNITY_DISCLOSURE_PLAN='
+    disclosure_values = [entry[len(disclosure_prefix):] for entry in environment
+                         if isinstance(entry, str) and entry.startswith(disclosure_prefix)]
+    if community_disclosure_plan is None:
+        if disclosure_values:
+            raise ValueError('Unexpected Community disclosure launch plan')
+    else:
+        if len(disclosure_values) != 1:
+            raise ValueError('Relay Server lacks the exact Community disclosure launch plan')
+        try:
+            disclosure_observed = loads(disclosure_values[0])
+        except (ValueError, TypeError):
+            raise ValueError('Invalid Community disclosure launch plan') from None
+        if disclosure_observed != community_disclosure_plan:
+            raise ValueError('Relay Server changed the Community disclosure launch plan')
 
 
 def _require_terminal_relay_container(info, volume, *, allow_automatic_restart=False):
@@ -1512,6 +1527,7 @@ class Runtime:
                     process.close()
 
     def start_relay(self, state, config, run_directory, binding, *, genesis_operation=None, checkpoint_directory=None,
+                    community_disclosure_plan=None,
                     capacity_directory=None, capacity_observation_only=False,
                     capacity_plan_bytes=None, checkpoint_state_binding=None, terminal_checkpoint=False):
         """Recreate the Server with read-only Relay authority and optional isolated staging."""
@@ -1528,6 +1544,17 @@ class Runtime:
         self.pinned_image(state)
         if not _relay_binding_valid(binding) or binding['project'] != state['project']:
             raise ValueError('Invalid Relay Compose binding')
+        if community_disclosure_plan is not None:
+            from .relay_community_disclosure_attestation import _scope
+            plan = community_disclosure_plan
+            if (type(plan) is not dict or set(plan) != {'scope', 'operationId'}
+                    or _scope(plan['scope']) != plan['scope']
+                    or plan['scope']['project'] != binding['project']
+                    or plan['scope']['relayId'] != binding['relayId']
+                    or plan['scope']['generationId'] != binding['generation']
+                    or plan['operationId'] is not None and
+                    (type(plan['operationId']) is not str or not re.fullmatch(r'[a-f0-9]{64}', plan['operationId']))):
+                raise ValueError('Community disclosure launch plan is not exact')
         require_compatible_relay_server(self.control, state, windows=False)
         floor = read_relay_recovery_floor(self.control)
         if floor is None or floor['schema'] != 2 or floor['authority'].get('generation') != binding['generation']:
@@ -1564,6 +1591,9 @@ class Runtime:
         environment = {'PAWTALK_RELAY_HOST_BINDING': binding_json}
         if genesis_operation is not None:
             environment['PAWTALK_RELAY_GENESIS_OPERATION'] = genesis_operation
+        if community_disclosure_plan is not None:
+            environment['PAWTALK_RELAY_COMMUNITY_DISCLOSURE_PLAN'] = json.dumps(
+                community_disclosure_plan, sort_keys=True, separators=(',', ':'))
         if checkpoint_state_binding is not None:
             environment[_RELAY_CHECKPOINT_STATE_ENV] = checkpoint_state_binding
         # The trusted supervisor has already validated the fresh directory.
@@ -1599,7 +1629,7 @@ class Runtime:
                          _override=json.dumps(override, separators=(',', ':')).encode('utf-8'))
             info = self.container(state, config)
             require_stage()
-            _require_relay_launch_identity(info, path, binding)
+            _require_relay_launch_identity(info, path, binding, community_disclosure_plan)
             _require_relay_checkpoint_mount(info, stage, checkpoint_state_binding, binding)
             try:
                 require_exact_capacity()
@@ -1617,7 +1647,7 @@ class Runtime:
                              _override=json.dumps(override, separators=(',', ':')).encode('utf-8'))
                 info = self.container(state, config)
                 require_stage()
-                _require_relay_launch_identity(info, path, binding)
+                _require_relay_launch_identity(info, path, binding, community_disclosure_plan)
                 _require_relay_checkpoint_mount(info, stage, checkpoint_state_binding, binding)
                 _require_relay_capacity_mount(info, None)
                 info = dict(info)
