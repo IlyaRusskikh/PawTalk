@@ -22,16 +22,18 @@ import (
 // STAGE_RESET must reuse these bytes; deriving a new predecessor from the
 // changed F would silently drop the original deny-policy contract.
 type windowsRelayProtectedResetRecord struct {
-	Schema             int                            `json:"schema"`
-	ConsentSHA256      string                         `json:"consentSHA256"`
-	Project            string                         `json:"project"`
-	RelayID            string                         `json:"relayId"`
-	PreviousGeneration string                         `json:"previousGeneration"`
-	Generation         string                         `json:"generation"`
-	PreviousHead       windowsRelayDenyTransitionHead `json:"previousHead"`
-	Head               windowsRelayDenyTransitionHead `json:"head"`
-	PolicyDigest       string                         `json:"policyDigest"`
-	Proposal           string                         `json:"proposal"`
+	Schema             int                              `json:"schema"`
+	ConsentSHA256      string                           `json:"consentSHA256"`
+	Project            string                           `json:"project"`
+	RelayID            string                           `json:"relayId"`
+	PreviousGeneration string                           `json:"previousGeneration"`
+	Generation         string                           `json:"generation"`
+	PreviousHead       windowsRelayDenyTransitionHead   `json:"previousHead"`
+	Head               windowsRelayDenyTransitionHead   `json:"head"`
+	PolicyDigest       string                           `json:"policyDigest"`
+	Proposal           string                           `json:"proposal"`
+	Request            windowsRelayInstalledPlanRequest `json:"request"`
+	Offer              windowsRelayResetOffer           `json:"offer"`
 }
 
 func (record windowsRelayProtectedResetRecord) scope(runtimeID string) (windowsRelayProtectedResetScope, error) {
@@ -49,7 +51,7 @@ func decodeWindowsRelayProtectedResetRecord(raw, consentRaw []byte, runtimeID st
 	var denied windowsRelayProtectedResetRecord
 	if len(raw) == 0 || len(raw) > windowsRelayRetirementLimit || len(consentRaw) == 0 ||
 		!windowsRelayResetExactObject(raw, "schema", "consentSHA256", "project", "relayId",
-			"previousGeneration", "generation", "previousHead", "head", "policyDigest", "proposal") {
+			"previousGeneration", "generation", "previousHead", "head", "policyDigest", "proposal", "request", "offer") {
 		return denied, errWindowsRelayProtectedReset
 	}
 	var record windowsRelayProtectedResetRecord
@@ -68,8 +70,17 @@ func decodeWindowsRelayProtectedResetRecord(raw, consentRaw []byte, runtimeID st
 	if json.Unmarshal(consentRaw, &consent) != nil || record.Project != consent.Project ||
 		record.RelayID != consent.RelayID || record.PreviousGeneration != consent.PreviousGeneration ||
 		record.Generation != consent.Generation || record.Proposal != consent.WindowsConsent.Proposal ||
+		record.Offer.Proposal != record.Proposal || record.Offer.PreviousGeneration != record.PreviousGeneration ||
+		record.Offer.RestoreOperation != consent.RestoreOperation ||
+		record.Offer.Room != consent.WindowsConsent.Witness.Room ||
 		record.Head.Revision != uint64(consent.Head.Revision) ||
 		record.Head.Operation != consent.Head.Operation || record.Head.Digest != consent.Head.Digest {
+		return denied, errWindowsRelayProtectedReset
+	}
+	plan, err := decodeWindowsRelayInstalledPlan(record.Request, record.Offer.Plan)
+	if err != nil || plan.Project != record.Project || plan.RelayID != record.RelayID ||
+		plan.Generation != record.PreviousGeneration || plan.InstalledSHA256 != consent.WindowsConsent.Witness.Installed ||
+		plan.ServerSHA256 != consent.WindowsConsent.Witness.Server || plan.Volume != consent.Volume {
 		return denied, errWindowsRelayProtectedReset
 	}
 	return record, nil
@@ -138,7 +149,7 @@ func writeWindowsRelayProtectedResetRecordHeld(ctx context.Context, lease *windo
 		Generation: consent.Generation, PreviousHead: prior,
 		Head: windowsRelayDenyTransitionHead{Revision: uint64(consent.Head.Revision),
 			Operation: consent.Head.Operation, Digest: consent.Head.Digest},
-		PolicyDigest: digest, Proposal: offer.Proposal}
+		PolicyDigest: digest, Proposal: offer.Proposal, Request: request, Offer: offer}
 	scope, err := record.scope(strings.Repeat("0", 32))
 	if err != nil || !scope.matchesFloor(&floor, relayfloor.StageReset) {
 		return errWindowsRelayProtectedReset

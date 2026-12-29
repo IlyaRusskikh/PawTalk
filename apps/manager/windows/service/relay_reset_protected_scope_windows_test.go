@@ -11,10 +11,25 @@ import (
 )
 
 func TestWindowsProtectedResetRecordBindsConsentAndPolicy(t *testing.T) {
-	consent := windowsRelayResetConsent{Schema: 1, Project: "pawtalk-" + strings.Repeat("1", 12),
-		RelayID: strings.Repeat("2", 64), PreviousGeneration: strings.Repeat("3", 64),
+	request, err := newWindowsRelayInstalledPlanRequest(windowsRelayQualifiedTestDirectory(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := fixtureWindowsRelayInstalledPlanFields(request)
+	plan["genesis"] = ""
+	plan["volume"] = plan["project"]
+	offer := windowsRelayResetOffer{windowsRelayResetProposal: windowsRelayResetProposal{
+		Proposal: strings.Repeat("5", 64), Mode: "new", PreviousGeneration: plan["generation"]},
+		Plan: fixtureWindowsRelayPlanJSON(t, plan)}
+	offer.Room.VolumeSerial, offer.Room.FileIndex = "00000001", "0000000000000001"
+	consent := windowsRelayResetConsent{Schema: 1, Project: plan["project"],
+		RelayID: plan["relayId"], PreviousGeneration: plan["generation"],
 		Generation: strings.Repeat("4", 64)}
 	consent.WindowsConsent.Proposal = strings.Repeat("5", 64)
+	consent.WindowsConsent.Witness.Installed = plan["installedSHA256"]
+	consent.WindowsConsent.Witness.Server = plan["serverSHA256"]
+	consent.WindowsConsent.Witness.Room = offer.Room
+	consent.Volume = plan["volume"]
 	consent.Head.Revision = 1
 	consent.Head.Operation, consent.Head.Digest = strings.Repeat("6", 64), strings.Repeat("7", 64)
 	consentRaw, err := json.Marshal(consent)
@@ -27,7 +42,7 @@ func TestWindowsProtectedResetRecordBindsConsentAndPolicy(t *testing.T) {
 		Generation: consent.Generation, Proposal: consent.WindowsConsent.Proposal,
 		PreviousHead: windowsRelayDenyTransitionHead{Revision: 7, Operation: strings.Repeat("8", 64), Digest: strings.Repeat("9", 64)},
 		Head:         windowsRelayDenyTransitionHead{Revision: 1, Operation: consent.Head.Operation, Digest: consent.Head.Digest},
-		PolicyDigest: strings.Repeat("a", 64)}
+		PolicyDigest: strings.Repeat("a", 64), Request: request, Offer: offer}
 	raw, err := json.Marshal(record)
 	if err != nil {
 		t.Fatal(err)
