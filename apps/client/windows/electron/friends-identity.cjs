@@ -7,6 +7,7 @@ const { createFriendsIdentityLink, readLinkedFriendsAnchor, readLinkedFriendsRoo
 const presenceAssignment = require('./presence/friends-presence-assignment.cjs');
 
 const { preparePrivateFriendRequest, preparePrivateFriendResolution } = require('./friends-request-proof.cjs');
+const { preparePrivateFriendRequestV2 } = require('./friends-request-v2.cjs');
 
 const rootCredential = 'pawtalk:friends:root:v1';
 const initializingByCredentials = new WeakMap();
@@ -362,6 +363,24 @@ class FriendsIdentity {
     });
     if (!prepared) return { status: 'invalid-request' };
     const signature = sign(null, prepared.frame, root.privateKey).toString('base64url');
+    return { status: 'issued-request', proof: Object.freeze({ ...prepared.proof, signature }) };
+  }
+
+  // Only a caller holding the exact verified recipient device proof may invoke
+  // this after roster lookup. The stock pre-directory v1 issuer is unchanged.
+  async issuePrivateFriendRequestV2({ expectedProfileId, recipientProfileId,
+    recipientDeviceId, recipientDeviceKey, requestId, issuedAtMs, expiresAtMs,
+    requireCurrent }) {
+    if (typeof requireCurrent !== 'function' || requireCurrent() !== true) return { status: 'roster-required' };
+    const root = await this.#loadBoundRoot(expectedProfileId);
+    if (root.status) return root;
+    if (!root.privateKey || root.recovered || requireCurrent() !== true) return { status: 'root-authority-required' };
+    const prepared = preparePrivateFriendRequestV2({ requestId, senderProfileId: root.profileId,
+      senderRoot: root.profileKey, recipientProfileId, recipientDeviceId,
+      recipientDeviceKey, issuedAtMs, expiresAtMs });
+    if (!prepared || requireCurrent() !== true) return { status: 'invalid-request' };
+    const signature = sign(null, prepared.frame, root.privateKey).toString('base64url');
+    if (requireCurrent() !== true) return { status: 'roster-required' };
     return { status: 'issued-request', proof: Object.freeze({ ...prepared.proof, signature }) };
   }
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createPrivateKey, generateKeyPairSync } from 'node:crypto';
+import { createHash, createPrivateKey, generateKeyPairSync } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import test from 'node:test';
@@ -348,6 +348,15 @@ test('request signing uses the existing root and resolution signing requires the
   const issued = await signer.issuePrivateFriendRequest({ ...fields, expectedProfileId: profileId });
   assert.equal(issued.status, 'issued-request');
   assert.equal(issued.proof.senderProfileId, profileId);
+  const deviceKey = generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x;
+  const recipientDeviceId = createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex');
+  const v2Fields = { ...fields, expectedProfileId: profileId, recipientDeviceId,
+    recipientDeviceKey: deviceKey };
+  assert.deepEqual(await signer.issuePrivateFriendRequestV2(v2Fields), { status: 'roster-required' });
+  const issuedV2 = await signer.issuePrivateFriendRequestV2({ ...v2Fields, requireCurrent: () => true });
+  assert.equal(issuedV2.status, 'issued-request');
+  assert.equal(issuedV2.proof.decisionFloor, 'decision-epoch-v2');
+  assert.equal(issuedV2.proof.recipientDeviceId, recipientDeviceId);
 
   const { verifyPrivateFriendRequest } = createRequire(import.meta.url)('../electron/friends-request-proof.cjs');
   const { request } = await verifyPrivateFriendRequest({ proof: issued.proof, expectedSenderProfileId: profileId,
