@@ -170,6 +170,12 @@ func (transport relayWindowsHostTransport) exchangeDenyPolicy(ctx context.Contex
 	return transport.exchangeFrame(ctx, wire)
 }
 
+// V38 uses the same pinned Manager process and bounded one-frame pipe. The
+// separate authenticated Host runtime must still authorize the operation.
+func (transport relayWindowsHostTransport) exchangeCommunityDisclosureHost(ctx context.Context, wire []byte) ([]byte, error) {
+	return transport.exchangeFrame(ctx, wire)
+}
+
 func (transport relayWindowsHostTransport) exchangeFrame(ctx context.Context, body []byte) ([]byte, error) {
 	if ctx.Err() != nil || !transport.alive() || len(body) == 0 || len(body) > relayWindowsFrameLimit {
 		return nil, errRelayHostObservationDenied
