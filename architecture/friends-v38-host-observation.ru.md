@@ -33,6 +33,17 @@ issuedAtMs,expiresAtMs,mac}`. Host проверяет MAC, свежий nonce и
 она ожидала бы уже удерживаемую Server-транзакцию. Перед выдачей клиенту Server
 повторно проверяет срок proof, состояние транзакции и отсутствие отзыва.
 
+Клиентский артефакт Host подписывается Ed25519 без новой production-зависимости.
+Frame использует 4-байтовую big-endian длину каждого UTF-8 поля: domain
+`pawtalk-community-disclosure-client-attestation-v1`, затем пять полей scope,
+три поля head (sequence в десятичной записи), `requestDigest`, `proofNonce`,
+`expiresAtMs` в десятичной записи и `issuerKeyId` = lowercase SHA-256 от
+32-байтового публичного ключа. Подпись — 64 байта в base64url без padding.
+Server и Client проверяют подпись по **независимо закреплённому** Host public
+key. Ключ, присланный в том же ответе, сам себя не авторизует. Сейчас ни
+Host issuer, ни Client pin не подключены к штатному пути, поэтому HTTP proof
+закрыт.
+
 Модель доверия здесь явно допускает **доверенный Server binary и закреплённый
 процесс**, а не злонамеренный Server или администратор ОС. Host принимает
 вычисление projection только от такого процесса в его аутентифицированной

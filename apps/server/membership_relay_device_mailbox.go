@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"database/sql"
 	"errors"
@@ -34,24 +35,26 @@ type relayDeviceBroker interface {
 }
 
 type relayDeviceMailbox struct {
-	gate                   *relayAuthorityGate
-	qualifiedCapacity      *relayCapacitySnapshot
-	broker                 relayDeviceBroker
-	limits                 relaypolicy.FriendRequestQueueLimits
-	admissionCapacity      *relaypolicy.Capacity // qualified limits for admission, nil when enrollment is unavailable
-	maxTTL                 time.Duration         // trusted operator policy
-	authorize              authorizeRelayDirectRoute
-	friendRequests         *relayFriendRequestPolicy
-	signalPreKeys          *relaySignalPreKeyPolicy
-	attachments            *relayAttachmentMailbox
-	directConsent          *relayDirectConsentHTTPPolicy
-	closureControlCapacity int // explicit operator quota; zero disables the stock lane
-	rosterPublisher        *relayRosterPublisher
-	commonCommunityWitness func(context.Context) (relayCommunityPolicyFloor, error)
-	opaqueFriendLimits     *relaypolicy.OpaqueFriendLimits // nil until Host v4 and receipt path qualify
-	ownRosterRead          bool
-	ownDeviceRevision      int64  // set only on the per-operation own-device mailbox view
-	ownDeviceSender        string // exact sender for own-device receive/discovery
+	gate                       *relayAuthorityGate
+	qualifiedCapacity          *relayCapacitySnapshot
+	broker                     relayDeviceBroker
+	limits                     relaypolicy.FriendRequestQueueLimits
+	admissionCapacity          *relaypolicy.Capacity // qualified limits for admission, nil when enrollment is unavailable
+	maxTTL                     time.Duration         // trusted operator policy
+	authorize                  authorizeRelayDirectRoute
+	friendRequests             *relayFriendRequestPolicy
+	signalPreKeys              *relaySignalPreKeyPolicy
+	attachments                *relayAttachmentMailbox
+	directConsent              *relayDirectConsentHTTPPolicy
+	closureControlCapacity     int // explicit operator quota; zero disables the stock lane
+	rosterPublisher            *relayRosterPublisher
+	commonCommunityWitness     func(context.Context) (relayCommunityPolicyFloor, error)
+	commonCommunityHostObserve func(context.Context, relayCommunityAuthorityHead, string, string, int64) (relayCommunityClientAttestation, error)
+	commonCommunityHostKey     ed25519.PublicKey               // pinned independently; nil keeps public proof closed
+	opaqueFriendLimits         *relaypolicy.OpaqueFriendLimits // nil until Host v4 and receipt path qualify
+	ownRosterRead              bool
+	ownDeviceRevision          int64  // set only on the per-operation own-device mailbox view
+	ownDeviceSender            string // exact sender for own-device receive/discovery
 }
 
 type relayDeviceSubmission struct {

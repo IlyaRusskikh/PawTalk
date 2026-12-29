@@ -88,17 +88,19 @@ func (gate *relayAuthorityGate) commonCommunityProof(ctx context.Context,
 	witness func(context.Context) (relayCommunityPolicyFloor, error),
 	verifyRoute relayCommonCommunityRouteVerifier, request relayCommonCommunityRequest,
 ) (relayCommonCommunityProof, error) {
-	return gate.commonCommunityProofWithAuthentication(ctx, witness, verifyRoute, request, nil, nil)
+	return gate.commonCommunityProofWithAuthentication(ctx, witness, verifyRoute, request, nil, nil, nil)
 }
 
 func (gate *relayAuthorityGate) commonCommunityProofWithAuthentication(ctx context.Context,
 	witness func(context.Context) (relayCommunityPolicyFloor, error),
 	verifyRoute relayCommonCommunityRouteVerifier, request relayCommonCommunityRequest,
 	authenticate func(context.Context, *sql.Tx) error,
-	handoff func(context.Context, relayCommonCommunityProof) error,
+	observe func(context.Context, *sql.Tx, relayCommonCommunityProof) (relayCommunityClientAttestation, error),
+	handoff func(context.Context, relayCommonCommunityProof, relayCommunityClientAttestation) error,
 ) (relayCommonCommunityProof, error) {
 	denied := relayCommonCommunityProof{}
-	if gate == nil || gate.runtime == nil || gate.clock == nil || witness == nil || verifyRoute == nil {
+	if gate == nil || gate.runtime == nil || gate.clock == nil || witness == nil || verifyRoute == nil ||
+		(handoff != nil && observe == nil) {
 		return denied, errRelayCommonCommunityDenied
 	}
 	held, observation, release, err := gate.holdCurrent(ctx)
@@ -107,6 +109,7 @@ func (gate *relayAuthorityGate) commonCommunityProofWithAuthentication(ctx conte
 	}
 	defer release()
 	var proof relayCommonCommunityProof
+	var attestation relayCommunityClientAttestation
 	// The membership database uses an immediate SQLite writer transaction.
 	// Retain it through the bounded response handoff so an ordinary Community
 	// writer cannot change membership after verification but before disclosure.
@@ -135,12 +138,19 @@ func (gate *relayAuthorityGate) commonCommunityProofWithAuthentication(ctx conte
 		if err != nil {
 			return err
 		}
-		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
+		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
+			return err
+		}
+		if observe != nil {
+			attestation, err = observe(ctx, tx, proof)
+			return err
+		}
+		return nil
 	}(held)
 	if err != nil || held.Err() != nil || gate.clock().UnixMilli() >= proof.ExpiresAtMS {
 		return denied, errRelayCommonCommunityDenied
 	}
-	if handoff != nil && handoff(held, proof) != nil {
+	if handoff != nil && handoff(held, proof, attestation) != nil {
 		return denied, errRelayCommonCommunityDenied
 	}
 	return proof, nil

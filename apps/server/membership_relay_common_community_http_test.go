@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -64,5 +65,14 @@ func TestCommonCommunityHTTPStockRouteFailsClosedWithoutHostWitness(t *testing.T
 		"invalid", func(any) error { called = true; return nil })
 	if !errors.Is(err, errRelayCommonCommunityDenied) || called {
 		t.Fatalf("stock route exposed Community without Host freshness: reply=%v, err=%v", called, err)
+	}
+	mailbox.commonCommunityWitness = func(context.Context) (relayCommunityPolicyFloor, error) {
+		return relayCommunityPolicyFloor{}, nil
+	}
+	mailbox.commonCommunityHostKey = make([]byte, 32)
+	err = mailbox.proveCommonCommunityHTTP(t.Context(), http.NewResponseController(nil), request, binding,
+		"invalid", func(any) error { called = true; return nil })
+	if !errors.Is(err, errRelayCommonCommunityDenied) || called {
+		t.Fatal("legacy policy floor alone opened the public proof path")
 	}
 }

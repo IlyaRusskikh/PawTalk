@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"database/sql"
 	"encoding/json"
 	"net/http"
@@ -37,7 +38,8 @@ func decodeRelayCommonCommunityRequest(raw json.RawMessage) (relayCommonCommunit
 func (mailbox relayDeviceMailbox) proveCommonCommunityHTTP(ctx context.Context,
 	controller *http.ResponseController, request relayCommonCommunityRequest, binding [32]byte,
 	credential string, reply func(any) error) error {
-	if mailbox.gate == nil || mailbox.commonCommunityWitness == nil || mailbox.authorize == nil ||
+	if mailbox.gate == nil || mailbox.commonCommunityWitness == nil || mailbox.commonCommunityHostObserve == nil ||
+		len(mailbox.commonCommunityHostKey) != ed25519.PublicKeySize || mailbox.authorize == nil ||
 		binding == [32]byte{} || controller == nil || reply == nil {
 		return errRelayCommonCommunityDenied
 	}
@@ -71,15 +73,36 @@ func (mailbox relayDeviceMailbox) proveCommonCommunityHTTP(ctx context.Context,
 		}
 		return nil
 	}
+	observe := func(held context.Context, tx *sql.Tx, proof relayCommonCommunityProof) (relayCommunityClientAttestation, error) {
+		var denied relayCommunityClientAttestation
+		scope := relayCommunityAuthorityScope{Project: mailbox.gate.project,
+			ServerID: proof.ServerID, CutoverDigest: proof.CutoverDigest,
+			RelayID:      mailbox.gate.authority.scope.RelayID,
+			GenerationID: mailbox.gate.authority.scope.GenerationID}
+		var artifact relayCommunityClientAttestation
+		head, err := observeCommunityDisclosureHeld(held, tx, scope, proof.RequestDigest, proof.Nonce,
+			func(ctx context.Context, current relayCommunityAuthorityHead, digest, nonce string) error {
+				var exchangeErr error
+				artifact, exchangeErr = mailbox.commonCommunityHostObserve(ctx, current, digest, nonce, proof.ExpiresAtMS)
+				return exchangeErr
+			})
+		if err != nil || !artifact.binds(scope, head, proof, mailbox.gate.clock()) ||
+			!artifact.verifySignature(mailbox.commonCommunityHostKey) {
+			return denied, errRelayCommonCommunityDenied
+		}
+		return artifact, nil
+	}
 	_, err := mailbox.gate.commonCommunityProofWithAuthentication(ctx, mailbox.commonCommunityWitness,
-		verifyRoute, request, authenticate, func(held context.Context, proof relayCommonCommunityProof) error {
+		verifyRoute, request, authenticate, observe,
+		func(held context.Context, proof relayCommonCommunityProof, artifact relayCommunityClientAttestation) error {
 			if !proof.matchesRequest(request) || !time.UnixMilli(proof.ExpiresAtMS).After(mailbox.gate.clock()) {
 				return errRelayCommonCommunityDenied
 			}
 			return relayMailboxHandoff(held, controller, func() error {
 				return reply(struct {
-					Proof relayCommonCommunityProof `json:"proof"`
-				}{Proof: proof})
+					Proof           relayCommonCommunityProof       `json:"proof"`
+					HostAttestation relayCommunityClientAttestation `json:"hostAttestation"`
+				}{Proof: proof, HostAttestation: artifact})
 			})
 		})
 	return err

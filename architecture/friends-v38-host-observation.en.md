@@ -36,6 +36,17 @@ does not open a second SQLite writer, which would wait for the transaction
 already held by the Server. Before responding, the Server rechecks the proof
 deadline, transaction state, and revocation.
 
+The Host signs the client artifact with Ed25519 using existing platform
+capabilities. Its frame uses a four-byte big-endian length before every UTF-8
+field: domain `pawtalk-community-disclosure-client-attestation-v1`, five scope
+fields, three head fields (decimal sequence), `requestDigest`, `proofNonce`,
+decimal `expiresAtMs`, and `issuerKeyId`, which is lowercase SHA-256 of the
+32-byte public key. The 64-byte signature is unpadded base64url. The Server
+and Client verify it against an **independently pinned** Host public key. A
+key supplied in the same response does not authorize itself. Neither the Host
+issuer nor the Client pin is connected to the stock path, so HTTP proof is
+still closed.
+
 The threat model explicitly trusts the **Server binary and pinned process**;
 it does not cover a malicious Server or OS administrator. The Host accepts a
 projection calculation only from that process in its authenticated runtime
