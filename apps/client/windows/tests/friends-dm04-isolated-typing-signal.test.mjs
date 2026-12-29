@@ -813,10 +813,11 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     withCurrent: work => active ? work() : null,
     verifyPair: async () => active });
     const liveAbort = new AbortController();
+    let ordinaryReady = true;
     const openQualified = (local, peer, overrides = {}) => qualifiedTyping.openQualifiedTypingPair({
       api, storage: local.store, audience: audience(local, peer), lease: lease(local, peer),
       local: local.identity, peer: peer.identity, pinnedIdentity: peer.publicKey,
-      scope, qualificationDigest, signal: liveAbort.signal, ...overrides });
+      scope, qualificationDigest, signal: liveAbort.signal, ordinaryIdle: () => ordinaryReady, ...overrides });
     const qualifiedSender = await openQualified(alice, bob);
     const qualifiedReceiver = await openQualified(bob, alice);
     t.after(() => { liveAbort.abort(); qualifiedSender.close(); qualifiedReceiver.close(); });
@@ -824,6 +825,14 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       /Unqualified live typing route/);
     await assert.rejects(openQualified(alice, bob, { pinnedIdentity: alice.publicKey }),
       /Unqualified live typing route/);
+    await assert.rejects(openQualified(alice, bob, { ordinaryIdle: undefined }),
+      /Unqualified live typing route/);
+    await assert.rejects(openQualified(alice, bob, { audience: {
+      ...audience(alice, bob), storage: bob.store,
+    } }), /Unqualified live typing route/);
+    await assert.rejects(openQualified(alice, bob, { lease: {
+      ...lease(alice, bob), standby: true,
+    } }), /Unqualified live typing route/);
     await assert.rejects(openQualified(alice, bob, { audience: {
       ...audience(alice, bob), verifyPair: async () => false,
     } }), /qualification unavailable/);
@@ -841,6 +850,33 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     }
     assert.deepEqual(qualifiedPublished, { attempted: true });
     assert.ok((await qualifiedWait).expiresAtMs > Date.now());
+    const beforePriority = relay.observed.length;
+    ordinaryReady = false;
+    await assert.rejects(qualifiedSender.publish(), /authority expired/);
+    await assert.rejects(qualifiedReceiver.receiveOnce(), /authority expired/);
+    assert.equal(relay.observed.length, beforePriority,
+      'ordinary work preempts typing before requesting a receiver challenge');
+    ordinaryReady = true;
+    let interruptedHandoffs = 0;
+    const preempted = await openQualified(alice, bob, { openHTTPS: async () => ({
+      challenge: async () => { ordinaryReady = false; return 'a'.repeat(32); },
+      send: async () => { interruptedHandoffs++; }, close() {},
+    }) });
+    const beforePreemption = await alice.store.transaction(tx => tx.getState('typing-loss-budget-v1', budgetKey));
+    await assert.rejects(preempted.publish(), /authority expired/);
+    assert.equal(interruptedHandoffs, 0);
+    assert.deepEqual(await alice.store.transaction(tx => tx.getState('typing-loss-budget-v1', budgetKey)),
+      beforePreemption, 'ordinary preemption before encryption does not consume a loss slot');
+    preempted.close();
+    ordinaryReady = true;
+    let lostHandoffs = 0;
+    const lost = await openQualified(alice, bob, { openHTTPS: async () => ({
+      challenge: async () => 'b'.repeat(32),
+      send: async () => { lostHandoffs++; throw new Error('ambiguous Relay handoff'); }, close() {},
+    }) });
+    await assert.rejects(lost.publish(), /ambiguous Relay handoff/);
+    assert.equal(lostHandoffs, 1, 'a failed handoff never retransmits the typing pulse');
+    lost.close();
     active = false;
     await assert.rejects(qualifiedSender.publish(), /authority expired/);
     active = true;
@@ -931,7 +967,7 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     assert.equal((await alice.store.transaction(tx => ordinary(alice, bob)(tx)
       .decryptMessage(backward, delayedOrdinaryBackward))).toString(), 'delayed ordinary backward');
     assert.deepEqual(await alice.store.transaction(tx => tx.getState('typing-loss-budget-v1', budgetKey)),
-      Buffer.from([1, 3]), 'qualified, direct HTTPS and postrestart pulses each consume a durable loss slot');
+      Buffer.from([1, 4]), 'qualified, lost handoff, direct HTTPS and postrestart pulses each consume a durable loss slot');
     assert.equal(await alice.store.transaction(tx => ordinary(alice, bob)(tx).hasCurrentSession()), true);
     const laterOrdinary = await alice.store.transaction(tx => ordinary(alice, bob)(tx)
       .encryptMessage(forward, Buffer.from('ordinary still works'), { requireWhisper: true }));

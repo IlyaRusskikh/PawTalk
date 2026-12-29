@@ -12,7 +12,7 @@ const hex = /^[a-f0-9]{64}$/;
 // Private main-process boundary for one already qualified direction. It
 // neither creates a session nor promotes a local active session to mutual.
 async function openQualifiedTypingPair({ api, storage, audience, lease, local, peer, pinnedIdentity,
-  scope: scopeInput, qualificationDigest, signal, now = Date.now, openHTTPS = openRelayTypingHTTPS }) {
+  scope: scopeInput, qualificationDigest, signal, ordinaryIdle, now = Date.now, openHTTPS = openRelayTypingHTTPS }) {
   const scope = exactScope(scopeInput);
   const localSends = local?.profileId === scope.senderProfileId && local?.deviceId === scope.senderDeviceId &&
     peer?.profileId === scope.recipientProfileId && peer?.deviceId === scope.recipientDeviceId;
@@ -24,13 +24,14 @@ async function openQualifiedTypingPair({ api, storage, audience, lease, local, p
   if ((!localSends && !localReceives) || !hex.test(qualificationDigest) ||
       !api?.PublicKey || !(pinnedIdentity instanceof api.PublicKey) ||
       Buffer.from(pinnedIdentity.serialize()).toString('base64url') !== lease?.pin || !signal || signal.aborted ||
-      typeof now !== 'function' || typeof openHTTPS !== 'function' ||
+      typeof now !== 'function' || typeof openHTTPS !== 'function' || typeof ordinaryIdle !== 'function' ||
       typeof storage?.transaction !== 'function' || typeof lease?.withCurrent !== 'function' ||
       typeof lease?.requireCurrent !== 'function' ||
       typeof lease?.verifyPair !== 'function' || typeof audience?.requireCurrent !== 'function' ||
-      typeof audience?.verifyPair !== 'function' || audience.episodeId !== scope.conversationId ||
+      typeof audience?.verifyPair !== 'function' || audience.storage !== storage ||
+      audience.episodeId !== scope.conversationId ||
       audience.profileId !== local.profileId || audience.peerId !== peer.profileId ||
-      context.kind !== undefined ||
+      context.kind !== undefined || lease.standby ||
       (context.episodeId !== undefined && context.episodeId !== scope.conversationId) ||
       context.localProfileId !== local.profileId || context.localDeviceId !== local.deviceId ||
       context.peerProfileId !== peer.profileId || context.peerDeviceId !== peer.deviceId ||
@@ -45,7 +46,7 @@ async function openQualifiedTypingPair({ api, storage, audience, lease, local, p
       !Number.isSafeInteger(lease.routeBinding?.receiveRevision)) {
     throw new Error('Unqualified live typing route');
   }
-  const live = () => !signal.aborted && audience.requireCurrent() === true &&
+  const live = () => !signal.aborted && ordinaryIdle() === true && audience.requireCurrent() === true &&
     lease.requireCurrent() === true && now() < lease.expiresAtMs;
   const operation = localSends ? 'send' : 'receive';
   const authenticatedRoute = readAuthenticatedDirectMailboxRoute(lease.mailbox,
@@ -88,12 +89,14 @@ async function openQualifiedTypingPair({ api, storage, audience, lease, local, p
     requireCurrent: live,
     async publish() {
       if (!localSends) throw new Error('Live typing direction unavailable');
+      if (!live()) throw new Error('Live typing authority expired');
       const challenge = await transport.challenge(scope, signal);
       if (!live()) throw new Error('Live typing authority expired');
       return pulse.send(scope, challenge);
     },
     async receiveOnce() {
       if (!localReceives) throw new Error('Live typing direction unavailable');
+      if (!live()) throw new Error('Live typing authority expired');
       const waited = await transport.wait(scope, signal);
       try {
         if (!live()) throw new Error('Live typing authority expired');
