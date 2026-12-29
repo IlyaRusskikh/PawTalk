@@ -56,10 +56,14 @@ field. The stock hook is not implemented in the current integration tree.
 
 The production typing flag stays off. `FriendsTyping.tsx` already provides a
 2-second publication interval and 5-second local display lifetime, but has no
-authenticated native provider. The isolated `TypingLane` is a RAM-only,
-4-second, single-use rendezvous prototype; it is not mounted on the HTTP
-mailbox and cannot transmit a pulse. Its exact address now includes the Relay
-generation, so a waiter from one generation cannot claim another's pulse.
+authenticated native provider. The closed `dm-typing-live-pulse.cjs` primitive
+binds a receiver challenge, exact scope and short lifetime inside isolated
+Signal, reserves the protected loss slot with encryption, limits sends in RAM
+and makes one handoff without retry. It is not connected to the UI or a live
+HTTPS route. The isolated `TypingLane` is a RAM-only, 4-second, single-use
+rendezvous prototype; it is not mounted on the HTTP mailbox. Its exact address
+includes the Relay generation, so a waiter from one generation cannot claim
+another's pulse.
 
 The ordinary libsignal session has no stable generation or authenticated
 forward-chain progress witness. Relay ACK is only transport evidence. The

@@ -15,6 +15,7 @@ import control from '../electron/dm-typing-mutual-control.cjs';
 import typingWriter from '../electron/dm-typing-mutual-writer.cjs';
 import typingInitiation from '../electron/dm-typing-initiation.cjs';
 import typingTransport from '../electron/dm-typing-control-transport.cjs';
+import livePulse from '../electron/dm-typing-live-pulse.cjs';
 import relayMailbox from '../electron/dm-relay-mailbox.cjs';
 
 const { createDMSignalBinding, provisionDMSignalIdentity, provisionDMSignalPreKeys,
@@ -314,6 +315,42 @@ test('DM04 separate native libsignal namespace cannot advance ordinary DM or rec
     assert.equal(pulse[0], api.CiphertextMessageType.Whisper);
     assert.equal((await bob.store.transaction(tx => bind(bob, alice, 'live')(tx)
       .decryptMessage(address(alice, bob), pulse))).toString(), 'prototype only');
+    const pulseScope = { sessionId, conversationId, relayId, generationId,
+      senderProfileId: alice.identity.profileId, senderDeviceId: alice.identity.deviceId,
+      recipientProfileId: bob.identity.profileId, recipientDeviceId: bob.identity.deviceId };
+    const challenge = 'a'.repeat(32);
+    let captured;
+    let submittedWire;
+    const sender = livePulse.createLiveTypingPulse({ storage: alice.store,
+      bindTyping: tx => bind(alice, bob, 'live')(tx), requireCurrent: () => true,
+      submit: async packet => { captured = { ...packet, ciphertext: Buffer.from(packet.ciphertext) };
+        submittedWire = packet.ciphertext; } });
+    const recipient = livePulse.createLiveTypingPulse({ storage: bob.store,
+      bindTyping: tx => bind(bob, alice, 'live')(tx), requireCurrent: () => true,
+      submit: async () => { throw new Error('recipient cannot send this direction'); } });
+    assert.deepEqual(await sender.send(pulseScope, challenge), { attempted: true });
+    assert.equal(submittedWire.every(byte => byte === 0), true, 'handoff buffer survives only until submit completes');
+    await assert.rejects(recipient.receive(pulseScope, captured.address, 'b'.repeat(32),
+      captured.ciphertext), /challenge/);
+    const observed = await recipient.receive(pulseScope, captured.address, challenge,
+      captured.ciphertext);
+    assert.ok(observed.expiresAtMs > Date.now() && observed.expiresAtMs <= Date.now() + 5_000);
+    captured.ciphertext.fill(0);
+    await assert.rejects(sender.send(pulseScope, challenge), /busy/);
+    const budgetBeforeHandoffFailure = await alice.store.transaction(tx =>
+      tx.getState('typing-loss-budget-v1', qualificationKey(direction)));
+    let handoffs = 0;
+    const failingSender = livePulse.createLiveTypingPulse({ storage: alice.store,
+      bindTyping: tx => bind(alice, bob, 'live')(tx), requireCurrent: () => true,
+      submit: async () => { handoffs++; throw new Error('network result ambiguous'); } });
+    await assert.rejects(failingSender.send(pulseScope, challenge), /network result ambiguous/);
+    const budgetAfterHandoffFailure = await alice.store.transaction(tx =>
+      tx.getState('typing-loss-budget-v1', qualificationKey(direction)));
+    assert.equal(handoffs, 1, 'a failed handoff never retransmits the typing pulse');
+    assert.equal(budgetAfterHandoffFailure[1], budgetBeforeHandoffFailure[1] + 1,
+      'an ambiguous handoff retains the protected lost-pulse slot');
+    budgetBeforeHandoffFailure.fill(0);
+    budgetAfterHandoffFailure.fill(0);
     const beforeRevocation = alice.snapshot();
     await assert.rejects(alice.store.transaction(tx => bind(alice, bob, 'live')(tx)
       .encryptTypingPulse(direction, Buffer.from('revoked before commit')),
