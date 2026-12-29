@@ -18,6 +18,7 @@ const (
 	windowsRelayProtectedResetPrepared windowsRelayProtectedResetPhase = iota + 1
 	windowsRelayProtectedResetReady
 	windowsRelayProtectedResetIssued
+	windowsRelayProtectedResetCommitPending
 	windowsRelayProtectedResetCommitted
 )
 
@@ -35,8 +36,11 @@ func classifyWindowsRelayProtectedResetPhase(scope windowsRelayProtectedResetSco
 	if scope.matchesFloor(&floor, relayfloor.CommitReset) && floor.Authority.Generation == scope.Generation {
 		changed, err := document.commitGenerationReset(scope.PreviousGeneration, scope.Generation,
 			scope.PreviousHead, scope.Head, scope.PolicyDigest)
-		if err != nil || changed {
+		if err != nil {
 			return 0, errWindowsRelayProtectedReset
+		}
+		if changed {
+			return windowsRelayProtectedResetCommitPending, nil
 		}
 		return windowsRelayProtectedResetCommitted, nil
 	}

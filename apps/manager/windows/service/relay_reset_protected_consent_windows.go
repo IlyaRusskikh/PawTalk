@@ -59,7 +59,7 @@ func prepareWindowsRelayProtectedResetConsentHeld(ctx context.Context, lease *wi
 		if err != nil || scope.Proposal != confirmedProposal || !authorized() || ctx.Err() != nil {
 			return nil, errWindowsRelayProtectedReset
 		}
-		if writeWindowsRelayProtectedResetRecordHeld(ctx, lease, root, request, offer, raw, owner) != nil || !authorized() {
+		if writeWindowsRelayProtectedResetRecordHeld(ctx, lease, root, fence, request, offer, raw, owner) != nil || !authorized() {
 			return nil, errWindowsRelayProtectedReset
 		}
 		return raw, nil
@@ -127,7 +127,7 @@ func prepareWindowsRelayProtectedResetConsentHeld(ctx context.Context, lease *wi
 	if err != nil || !bytes.Equal(saved, raw) || !authorized() || ctx.Err() != nil {
 		return nil, errWindowsRelayProtectedReset
 	}
-	if writeWindowsRelayProtectedResetRecordHeld(ctx, lease, root, request, offer, saved, owner) != nil || !authorized() {
+	if writeWindowsRelayProtectedResetRecordHeld(ctx, lease, root, fence, request, offer, saved, owner) != nil || !authorized() {
 		return nil, errWindowsRelayProtectedReset
 	}
 	return saved, nil

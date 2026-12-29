@@ -68,8 +68,8 @@ func TestWindowsProtectedResetResumeRequiresMatchingHostAndPolicyPhase(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if phase, err := classifyWindowsRelayProtectedResetPhase(scope, floor, &doc); err == nil || phase != 0 {
-		t.Fatal("accepted committed F with old pending policy")
+	if phase, err := classifyWindowsRelayProtectedResetPhase(scope, floor, &doc); err != nil || phase != windowsRelayProtectedResetCommitPending {
+		t.Fatal("did not isolate exact committed F with pending policy")
 	}
 	if changed, err := doc.commitGenerationReset(scope.PreviousGeneration, scope.Generation,
 		scope.PreviousHead, scope.Head, scope.PolicyDigest); err != nil || !changed {

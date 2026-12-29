@@ -36,6 +36,14 @@ type windowsRelayProtectedResetRecord struct {
 	Offer              windowsRelayResetOffer           `json:"offer"`
 }
 
+func (record windowsRelayProtectedResetRecord) sameDurableDecision(other windowsRelayProtectedResetRecord) bool {
+	return record.Schema == other.Schema && record.ConsentSHA256 == other.ConsentSHA256 &&
+		record.Project == other.Project && record.RelayID == other.RelayID &&
+		record.PreviousGeneration == other.PreviousGeneration && record.Generation == other.Generation &&
+		record.PreviousHead == other.PreviousHead && record.Head == other.Head &&
+		record.PolicyDigest == other.PolicyDigest && record.Proposal == other.Proposal
+}
+
 func (record windowsRelayProtectedResetRecord) scope(runtimeID string) (windowsRelayProtectedResetScope, error) {
 	scope := windowsRelayProtectedResetScope{Project: record.Project, RelayID: record.RelayID,
 		PreviousGeneration: record.PreviousGeneration, Generation: record.Generation,
@@ -101,7 +109,7 @@ func readWindowsRelayProtectedResetRecordHeld(lease *windowsRelayHostOperationLe
 }
 
 func writeWindowsRelayProtectedResetRecordHeld(ctx context.Context, lease *windowsRelayHostOperationLease,
-	root string, request windowsRelayInstalledPlanRequest, offer windowsRelayResetOffer,
+	root string, fence windows.Handle, request windowsRelayInstalledPlanRequest, offer windowsRelayResetOffer,
 	consentRaw []byte, owner *windows.SID) error {
 	if ctx == nil || ctx.Err() != nil || lease == nil || lease.file == 0 || owner == nil || !owner.IsValid() {
 		return errWindowsRelayProtectedReset
@@ -161,7 +169,13 @@ func writeWindowsRelayProtectedResetRecordHeld(ctx context.Context, lease *windo
 	path := filepath.Join(lease.control, "relay-reset-protected-scope.json")
 	authorize := func(handle windows.Handle) bool { return windowsRelayFloorKeySecurity(handle, owner, false) }
 	if existing, err := readWindowsRelayPlanFileWithControlShare(path, windowsRelayRetirementLimit, authorize, true); err == nil {
-		if !bytes.Equal(existing, encoded) {
+		persisted, err := decodeWindowsRelayProtectedResetRecord(existing, consentRaw, strings.Repeat("0", 32))
+		if err != nil || !persisted.sameDurableDecision(record) ||
+			qualifyWindowsRelayResetOffer(persisted.Request, persisted.Offer,
+				windowsRelayRegistrationAnchorSecurity, windowsRelayPlanDataOwnerSecurity) != nil {
+			return errWindowsRelayProtectedReset
+		}
+		if _, _, err := qualifyWindowsRelayResetConsent(persisted.Request, persisted.Offer, fence, consentRaw); err != nil {
 			return errWindowsRelayProtectedReset
 		}
 		return nil

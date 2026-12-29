@@ -49,6 +49,18 @@ func TestWindowsProtectedResetServerPeerRejectsUnboundedOrUnprivilegedLaunch(t *
 	}
 }
 
+func TestWindowsProtectedResetSupervisorRequiresStoppedFence(t *testing.T) {
+	root := windowsRelayQualifiedTestDirectory(t)
+	verify, close, err := openWindowsRelayProtectedResetStoppedVerifier(root, 0)
+	if err == nil || verify != nil || close != nil {
+		t.Fatal("accepted missing stopped Server fence")
+	}
+	var owner *windowsRelayResidentOwner
+	if phase, err := owner.drivePreparedProtectedReset(t.Context(), strings.Repeat("a", 64), func() bool { return true }); err == nil || phase != 0 {
+		t.Fatal("nil resident authority drove reset")
+	}
+}
+
 func TestWindowsProtectedResetBootstrapRequiresDenyPolicyAndRetirement(t *testing.T) {
 	scope := windowsRelayProtectedResetScope{Project: "pawtalk-" + strings.Repeat("1", 12), RelayID: strings.Repeat("2", 64),
 		PreviousGeneration: strings.Repeat("3", 64), Generation: strings.Repeat("4", 64), RuntimeID: strings.Repeat("5", 32),

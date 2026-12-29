@@ -43,6 +43,16 @@ func TestWindowsProtectedResetRecordBindsConsentAndPolicy(t *testing.T) {
 		PreviousHead: windowsRelayDenyTransitionHead{Revision: 7, Operation: strings.Repeat("8", 64), Digest: strings.Repeat("9", 64)},
 		Head:         windowsRelayDenyTransitionHead{Revision: 1, Operation: consent.Head.Operation, Digest: consent.Head.Digest},
 		PolicyDigest: strings.Repeat("a", 64), Request: request, Offer: offer}
+	freshInspection := record
+	freshInspection.Request.Nonce = strings.Repeat("d", 32)
+	freshInspection.Request.RuntimeID = strings.Repeat("e", 32)
+	if !record.sameDurableDecision(freshInspection) {
+		t.Fatal("fresh read-only inspection invalidated the same durable decision")
+	}
+	freshInspection.PolicyDigest = strings.Repeat("f", 64)
+	if record.sameDurableDecision(freshInspection) {
+		t.Fatal("changed deny-policy accepted as the same durable decision")
+	}
 	raw, err := json.Marshal(record)
 	if err != nil {
 		t.Fatal(err)
