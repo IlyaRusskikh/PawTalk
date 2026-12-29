@@ -53,8 +53,10 @@ virgin installed SQLite scope through the pinned read-only Server worker,
 creates a protected issuer and durable one-use genesis intent. The next exact
 SCM process receives the intent through its pinned Host bootstrap; Server
 registers the guard before first commit and requires Host activation after it.
-Trusted public bundle export, restore checks, and installed SCM acceptance
-are still missing. Windows Host can now
+Windows Manager also exports the strict public bundle only for a clean journal,
+the exact live runtime and a reverified projection; it never learns the key
+from a Relay reply. Restore checks and installed SCM acceptance are still
+missing. Windows Host can now
 sign a short-lived proof only after validating the clean journal, exact
 runtime, and independent projection, if the operator has provisioned its
 protected issuer key; ordinary startup never generates a key. The Windows public B38 route remains

@@ -908,6 +908,12 @@ func main() {
 				_, err = fmt.Fprintln(os.Stdout, result)
 			}
 		}
+	} else if len(args) == 2 && args[0] == "relay-community-disclosure-bundle-native" {
+		var result string
+		result, err = requestWindowsRelayRecoveryAction(args[1], windowsRelayReadCommunityDisclosureBundle, "")
+		if err == nil {
+			_, err = fmt.Fprintln(os.Stdout, result)
+		}
 	} else if len(args) == 2 && args[0] == "relay-capacity-continue-native" {
 		var input []byte
 		input, err = io.ReadAll(io.LimitReader(os.Stdin, windowsRelayOperatorCommandLimit+1))

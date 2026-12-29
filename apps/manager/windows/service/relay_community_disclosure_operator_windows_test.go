@@ -3,10 +3,37 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 	"testing"
 )
+
+func TestWindowsCommunityDisclosureBundleIsStrictIndependentPin(t *testing.T) {
+	scope := windowsCommunityDisclosureScope{Project: "pawtalk-012345abcdef", ServerID: strings.Repeat("1", 32),
+		CutoverDigest: strings.Repeat("2", 64), RelayID: strings.Repeat("3", 64), GenerationID: strings.Repeat("4", 64)}
+	seed := make([]byte, ed25519.SeedSize)
+	seed[0] = 7
+	public := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	actual, err := windowsCommunityDisclosurePublicBundle(scope, public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyID := sha256.Sum256(public)
+	expected := `{"version":1,"scope":{"project":"` + scope.Project + `","serverId":"` + scope.ServerID +
+		`","cutoverDigest":"` + scope.CutoverDigest + `","relayId":"` + scope.RelayID +
+		`","generationId":"` + scope.GenerationID + `"},"publicKey":"` +
+		base64.RawURLEncoding.EncodeToString(public) + `","issuerKeyId":"` + hex.EncodeToString(keyID[:]) + `"}`
+	if string(actual) != expected {
+		t.Fatalf("Client bundle contract changed: %s", actual)
+	}
+	if _, err := windowsCommunityDisclosurePublicBundle(scope, public[:31]); err == nil {
+		t.Fatal("short issuer key exported")
+	}
+}
 
 func TestWindowsCommunityDisclosureArmRequiresExactElevatedCommand(t *testing.T) {
 	command := windowsCommunityDisclosureArmCommand{Action: "arm",

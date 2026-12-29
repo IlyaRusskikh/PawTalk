@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -137,4 +138,71 @@ func (owner *windowsRelayResidentOwner) armCommunityDisclosure(ctx context.Conte
 		OperationID string                          `json:"operationId"`
 		IssuerKeyID string                          `json:"issuerKeyId"`
 	}{"ARMED", command.Scope, operationID, hex.EncodeToString(keyID[:])})
+}
+
+// Export is read-only and available only for a currently pinned, independently
+// verified CLEAN Host runtime. Client imports this bundle through an operator
+// controlled path, never from an untrusted Relay HTTP response.
+func (owner *windowsRelayResidentOwner) communityDisclosureBundle(ctx context.Context) ([]byte, error) {
+	if owner == nil || ctx == nil || ctx.Err() != nil || owner.life.Err() != nil {
+		return nil, errWindowsCommunityDisclosureOperator
+	}
+	active := owner.communityCurrent.Load()
+	if active == nil || !active.live() || !active.plan.native {
+		return nil, errWindowsCommunityDisclosureOperator
+	}
+	lease, err := acquireWindowsRelayHostOperationLock(ctx, owner.root)
+	if err != nil {
+		return nil, errWindowsCommunityDisclosureOperator
+	}
+	defer lease.close()
+	identity, err := localWindowsRelaySystem()
+	if err != nil {
+		return nil, errWindowsCommunityDisclosureOperator
+	}
+	journal, err := newWindowsCommunityDisclosureJournal(lease.control, identity)
+	if err != nil {
+		return nil, errWindowsCommunityDisclosureOperator
+	}
+	record, err := journal.read()
+	if err != nil || record.Phase != "clean" || record.Committed == nil ||
+		record.RuntimeID != active.plan.binding.RuntimeID ||
+		record.Scope.Project != active.plan.binding.Project ||
+		record.Scope.RelayID != active.plan.binding.RelayID ||
+		record.Scope.GenerationID != active.plan.binding.Generation ||
+		active.verifyDisclosureProjection(ctx, record.Scope, *record.Committed) != nil || !active.live() {
+		return nil, errWindowsCommunityDisclosureOperator
+	}
+	seed, err := windowsCommunityDisclosureReadIssuer(lease.control, identity)
+	if err != nil {
+		return nil, errWindowsCommunityDisclosureOperator
+	}
+	defer clear(seed)
+	private := ed25519.NewKeyFromSeed(seed)
+	public := bytes.Clone(private.Public().(ed25519.PublicKey))
+	clear(private)
+	bundle, err := windowsCommunityDisclosurePublicBundle(record.Scope, public)
+	if err != nil || !active.live() || ctx.Err() != nil {
+		return nil, errWindowsCommunityDisclosureOperator
+	}
+	return bundle, nil
+}
+
+func windowsCommunityDisclosurePublicBundle(scope windowsCommunityDisclosureScope,
+	public ed25519.PublicKey) ([]byte, error) {
+	if !strings.HasPrefix(scope.Project, "pawtalk-") ||
+		!windowsRelayLaunchHex(strings.TrimPrefix(scope.Project, "pawtalk-"), 12) ||
+		!windowsRelayLaunchHex(scope.ServerID, 32) ||
+		!windowsRelayLaunchHex(scope.CutoverDigest, 64) ||
+		!windowsRelayLaunchHex(scope.RelayID, 64) ||
+		!windowsRelayLaunchHex(scope.GenerationID, 64) || len(public) != ed25519.PublicKeySize {
+		return nil, errWindowsCommunityDisclosureOperator
+	}
+	keyID := sha256.Sum256(public)
+	return json.Marshal(struct {
+		Version     int                             `json:"version"`
+		Scope       windowsCommunityDisclosureScope `json:"scope"`
+		PublicKey   string                          `json:"publicKey"`
+		IssuerKeyID string                          `json:"issuerKeyId"`
+	}{1, scope, base64.RawURLEncoding.EncodeToString(public), hex.EncodeToString(keyID[:])})
 }

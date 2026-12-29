@@ -19,6 +19,7 @@ import (
 const windowsRelayRecoveryOperatorAccess = 0x00120183
 const windowsRelayCapacityOperatorTimeout = 45 * time.Second
 const windowsRelayProtectedResetOperatorTimeout = 180 * time.Second
+const windowsRelayDisclosureBundleTimeout = 10 * time.Second
 
 type windowsRelayRecoveryAction byte
 
@@ -43,13 +44,14 @@ const (
 	windowsRelayConfirmProtectedReset
 	windowsRelayReadProtectedResetProgress
 	windowsRelayArmCommunityDisclosure
+	windowsRelayReadCommunityDisclosureBundle
 )
 
 func (action windowsRelayRecoveryAction) readOnly() bool {
 	return action == windowsRelayObserveRuntime || action == windowsRelayReadResetProposal ||
 		action == windowsRelayReadProtectedResetProgress ||
 		action == windowsRelayObserveOperations || action == windowsRelayObserveInventory ||
-		action == windowsRelayObserveCapacityCutover
+		action == windowsRelayObserveCapacityCutover || action == windowsRelayReadCommunityDisclosureBundle
 }
 
 func (action windowsRelayRecoveryAction) returnsPayload() bool {
@@ -184,6 +186,9 @@ func (owner *windowsRelayResidentOwner) openRecoveryPipe(ctx context.Context, sy
 						return windowsRelayPipeTokenAllowed(pipe, windowsRelayRecoveryOperatorToken)
 					})
 					return result
+				}, func(ctx context.Context, _ string) []byte {
+					result, _ := owner.communityDisclosureBundle(ctx)
+					return result
 				})
 		})
 	}()
@@ -257,7 +262,7 @@ func exchangeWindowsRelayRecoveryActions(ctx context.Context, transport *windows
 			action != windowsRelayBeginSuccessorCapacityOpen && action != windowsRelayConfirmProtectedReset &&
 			action != windowsRelayArmCommunityDisclosure && count != windowsRelayResidentFrame) ||
 		(action != windowsRelaySelectCapacityPlan && count > windowsRelayResidentFrame+windowsRelayOperatorCommandLimit) ||
-		action < windowsRelaySelectRoom || action > windowsRelayArmCommunityDisclosure ||
+		action < windowsRelaySelectRoom || action > windowsRelayReadCommunityDisclosureBundle ||
 		[windowsRelayResidentNonce]byte(request[1:windowsRelayResidentRoot]) == ([windowsRelayResidentNonce]byte{}) ||
 		[32]byte(request[windowsRelayResidentRoot:windowsRelayResidentRunID]) != windowsRelayResidentRootDigest(root) || !authorize() || ctx.Err() != nil {
 		return
@@ -268,6 +273,8 @@ func exchangeWindowsRelayRecoveryActions(ctx context.Context, transport *windows
 		timeout := windowsRelayRuntimeStatusTimeout
 		if action == windowsRelayReadResetProposal {
 			timeout = windowsRelayResetProposalTimeout
+		} else if action == windowsRelayReadCommunityDisclosureBundle {
+			timeout = windowsRelayDisclosureBundleTimeout
 		} else if action == windowsRelayConfirmProtectedReset {
 			timeout = windowsRelayProtectedResetOperatorTimeout
 		} else if action == windowsRelayAssignOperator {
@@ -373,6 +380,8 @@ func exchangeWindowsRelayRecoveryActions(ctx context.Context, transport *windows
 				return
 			}
 			payload = controls[12](call, command)
+		case action == windowsRelayReadCommunityDisclosureBundle && len(controls) >= 14 && controls[13] != nil:
+			payload = controls[13](call, "")
 		}
 		if len(payload) == 0 || len(payload) > windowsRelayRuntimeStatusLimit || call.Err() != nil {
 			return
@@ -462,6 +471,8 @@ func requestWindowsRelayRecoveryAction(root string, action windowsRelayRecoveryA
 	timeout := 350 * time.Second
 	if action == windowsRelayReadResetProposal {
 		timeout = windowsRelayResetProposalTimeout + time.Second
+	} else if action == windowsRelayReadCommunityDisclosureBundle {
+		timeout = windowsRelayDisclosureBundleTimeout + time.Second
 	} else if action == windowsRelayConfirmProtectedReset {
 		timeout = windowsRelayProtectedResetOperatorTimeout + time.Second
 	} else if action.returnsPayload() {
@@ -543,7 +554,8 @@ func callWindowsRelayRecoveryAction(ctx context.Context, name string, process wi
 	switch action {
 	case windowsRelayCaptureRoom, windowsRelayObserveRuntime, windowsRelayReadResetProposal,
 		windowsRelayReadProtectedResetProgress,
-		windowsRelayObserveOperations, windowsRelayObserveCapacityCutover:
+		windowsRelayObserveOperations, windowsRelayObserveCapacityCutover,
+		windowsRelayReadCommunityDisclosureBundle:
 		if operation != "" {
 			return "", errWindowsRelayRecoveryOperator
 		}
