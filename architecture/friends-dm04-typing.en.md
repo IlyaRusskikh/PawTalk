@@ -39,20 +39,18 @@ saved-byte submit, fetch and ACK. The native test moves all five control phases
 between two real SQLCipher profiles over a pinned loopback HTTPS fixture,
 including a duplicate offer, altered ciphertext, wrong route, wrong identity
 and changed envelope expiry. This fixture models the Relay mailbox; it is not
-the installed Go Relay. Production still lacks ordinary inbox dispatch for
-these controls, route/Host authority wiring and the qualified live provider.
+the installed Go Relay. Ordinary inbox dispatch is implemented behind a
+disabled Client option; route/Host authority wiring and the qualified live provider remain open.
 No live typing HTTPS route or UI activation is open.
 
-The stock inbox hook must attempt initiation in the same ordered receive lane
-before ordinary payload parsing, with failed control decoding rolling back its
-ordinary Signal transaction. The initiation and mutual control writers now
-expose protected envelope lookups and stage operations for plaintext already
-decrypted inside that transaction. The native test checks all five phases,
-exact duplicate lookup and conflicting packet rejection without a second
-Signal decrypt. The stock inbox must first resolve the bounded initiation
-scope for that pair and route, then acknowledge an envelope only after one
-protected handler commits. It must not classify the event by a Relay-visible
-field. The stock hook is not implemented in the current integration tree.
+The stock inbox derives the conversation ID from the verified friendship
+episode and stages all five controls in its ordinary ordered Signal/SQLCipher
+transaction. A protected exact-envelope receipt resolves retries before a
+second Signal decrypt; it is written only with control state. A failed stage,
+changed expiry, revoked pair or failed commit rolls back the ordinary ratchet.
+The native two-profile probe covers the full control exchange and exact retry
+through this hook. The Client option remains off by default. Installed Go Relay
+and stock UI/provider qualification remain open.
 
 The production typing flag stays off. `FriendsTyping.tsx` already provides a
 2-second publication interval and 5-second local display lifetime, but has no
@@ -122,13 +120,14 @@ release or counter reset.
 The primitive requires a persisted `typing-mutual-v1` qualification for the
 exact conversation, pair, Relay, generation and session ID. The isolated
 writer can create this qualification after the protected E2EE control exchange;
-no production dispatcher invokes it yet. This does not enable live pulses.
+the stock inbox can write it when explicitly enabled, but no production
+dispatcher enables that option yet. This does not enable live pulses.
 
 The isolated writer and HTTPS fixture now exercise agreement on a fresh ID,
 distinct EC/PQ setup keys, peer-authenticated confirmation and protected
-bilateral qualification. A production inbox hook must run these controls
-through the normal E2EE receive transaction and recheck friendship, exact
-devices and Relay authority. Revoke, retry and restart still need installed
+bilateral qualification. The stock inbox runs these controls through the normal
+E2EE receive transaction and rechecks friendship, exact devices and Relay
+authority. Revoke, retry and restart still need installed
 verification. A replacement session gets a new ID and budget; archived state
 is never accepted. The short-challenge RAM-only HTTPS lane remains closed.
 

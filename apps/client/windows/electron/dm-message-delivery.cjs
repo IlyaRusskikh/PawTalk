@@ -1,5 +1,7 @@
 'use strict';
 
+const { readTypingStockReceipt, stageTypingStockReceipt } = require('./dm-typing-stock-receive.cjs');
+
 const { createHash } = require('node:crypto');
 const { readDMReplyReference } = require('./dm-reply-reference.cjs');
 const { readStandbyPacketDigest, bindStandbyPacket, validStandbyDigest } = require('./dm-standby-packet.cjs');
@@ -239,7 +241,7 @@ async function acceptDMReceipt({ address, ciphertext, storage, temporary }) {
 // pair-bound decrypt authenticates that direction once, in the same transaction
 // that records the text or the receipt for the reverse outgoing address.
 async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, recovery, readReceipt, readReceiptContext, profile,
-  textMutation, sharedPin, routeProposal, temporaryRendezvous, lifecycleOrigin, lifecycleChallenge, lifecycleResponse, lifecycleEvidence, standby, temporary,
+  textMutation, sharedPin, routeProposal, temporaryRendezvous, lifecycleOrigin, lifecycleChallenge, lifecycleResponse, lifecycleEvidence, typing, standby, temporary,
   authorizeRoute,
   reportNewText = false, reportNewInteractive = false,
   signal, requireExistingAttachment = false,
@@ -294,6 +296,18 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       const challengeReceipt = await readChallengeReceipt(tx, target);
       const responseReceipt = await readLifecycleResponseReceipt(tx, target);
       const evidenceReceipt = await require('./friends-lifecycle-evidence-receive.cjs').readLifecycleEvidenceReceipt(tx, target);
+      if (typing && typeof tx.getState !== 'function') throw new Error('Protected typing inbox state unavailable');
+      const typingReceipt = typeof tx.getState === 'function' ? await readTypingStockReceipt(tx, target) : null;
+      if (typingReceipt !== null) {
+        if (previous || pending || file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord ||
+            textMutationRecord || sharedPinRecord || proposalReceipt || temporaryRendezvousReceipt ||
+            originReceipt || challengeReceipt || responseReceipt || evidenceReceipt || requireExistingAttachment ||
+            temporaryDigest !== null || standby || typing?.isEstablishedPacket(packet) !== true ||
+            typingReceipt !== packetDigest) throw new Error('Conflicting or unavailable typing control');
+        const result = await typing.retry(tx, target, packetDigest, packet);
+        requireCurrent();
+        return result;
+      }
       if (temporaryDigest !== null && (file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord ||
           textMutationRecord || sharedPinRecord || proposalReceipt || temporaryRendezvousReceipt ||
           originReceipt || challengeReceipt || responseReceipt || evidenceReceipt))
@@ -503,6 +517,16 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       }
       if (kind === 'friends-lifecycle-evidence' && pending === null && lifecycleEvidence?.isEstablishedPacket(packet)) {
         const result = await lifecycleEvidence.stage(tx, target, plaintext, packetDigest);
+        requireCurrent();
+        return result;
+      }
+      if (kind === 'friends-typing-control' && pending === null && !requireExistingAttachment &&
+          typing?.isEstablishedPacket(packet) === true) {
+        const result = await typing.stage(tx, target, plaintext, packet, packetDigest);
+        if (result?.kind !== 'friends-typing-control' || result.duplicate !== false) {
+          throw new Error('Invalid typing control stage');
+        }
+        await stageTypingStockReceipt(tx, target, packetDigest);
         requireCurrent();
         return result;
       }

@@ -31,6 +31,64 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const messageDigest = sha256(messageCiphertext);
 const receiptDigest = sha256(receiptCiphertext);
 
+test('typing control uses one protected incoming decrypt and exact saved replay without a message receipt', async () => {
+  const receiver = createFixture({ discovered: true, hasOutgoing: false });
+  receiver.options.discoveredPlaintext = Buffer.from('{"kind":"friends-typing-control"}');
+  let stages = 0;
+  let retries = 0;
+  let permitted = true;
+  const typing = {
+    isEstablishedPacket: () => true,
+    async stage(tx, target, plaintext, packet, digest) {
+      assert.deepEqual(target, address);
+      assert.equal(plaintext.toString(), '{"kind":"friends-typing-control"}');
+      assert.deepEqual(packet, messageCiphertext);
+      assert.equal(digest, messageDigest);
+      if (!permitted) throw new Error('typing authority expired');
+      stages++;
+      await tx.insertState('fixture-typing-stage', address.envelopeId, Buffer.of(1));
+      return { kind: 'friends-typing-control', duplicate: false };
+    },
+    async retry(_tx, target, digest) {
+      assert.deepEqual(target, address);
+      assert.equal(digest, messageDigest);
+      if (!permitted) throw new Error('typing authority expired');
+      retries++;
+      return { kind: 'friends-typing-control', duplicate: true };
+    },
+  };
+  const receive = (ciphertext = messageCiphertext, handler = typing) => acceptDiscoveredDMEnvelope({
+    address, ciphertext, storage: receiver.storage, typing: handler,
+  });
+  assert.deepEqual(await receive(), { kind: 'friends-typing-control', duplicate: false });
+  assert.deepEqual(await receive(), { kind: 'friends-typing-control', duplicate: true });
+  assert.equal(stages, 1);
+  assert.equal(retries, 1);
+  assert.equal(receiver.durable().messageRatchetSteps, 1);
+  await assert.rejects(receive(Buffer.from('different encrypted typing packet')), /Conflicting or unavailable typing control/);
+  await assert.rejects(receive(messageCiphertext, null), /Conflicting or unavailable typing control/);
+  permitted = false;
+  await assert.rejects(receive(), /typing authority expired/);
+  assert.equal(receiver.durable().messageRatchetSteps, 1);
+});
+
+test('typing control and ordinary ratchet both roll back when protected commit fails', async () => {
+  const receiver = createFixture({ discovered: true, hasOutgoing: false });
+  receiver.options.discoveredPlaintext = Buffer.from('{"kind":"friends-typing-control"}');
+  receiver.options.commitError = new Error('injected protected commit failure');
+  const typing = { isEstablishedPacket: () => true,
+    stage: async () => ({ kind: 'friends-typing-control', duplicate: false }),
+    retry: async () => ({ kind: 'friends-typing-control', duplicate: true }) };
+  const receive = () => acceptDiscoveredDMEnvelope({ address, ciphertext: messageCiphertext,
+    storage: receiver.storage, typing });
+  await assert.rejects(receive(), /injected protected commit failure/);
+  assert.equal(receiver.durable().messageRatchetSteps, 0);
+  receiver.options.commitError = null;
+  receiver.options.discoveredPlaintext = Buffer.from('{"kind":"friends-typing-control"}');
+  assert.deepEqual(await receive(), { kind: 'friends-typing-control', duplicate: false });
+  assert.equal(receiver.durable().messageRatchetSteps, 1);
+});
+
 const temporaryScope = { temporaryRoom: { serverId: '4'.repeat(32), authorityId: '5'.repeat(64),
   relayId: '6'.repeat(64), generationId: '7'.repeat(64) }, routeBinding: { digest: '8'.repeat(64), sendRevision: 17, receiveRevision: 18 } };
 

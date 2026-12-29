@@ -18,6 +18,8 @@ import typingTransport from '../electron/dm-typing-control-transport.cjs';
 import livePulse from '../electron/dm-typing-live-pulse.cjs';
 import liveHTTPS from '../electron/dm-typing-live-https.cjs';
 import relayMailbox from '../electron/dm-relay-mailbox.cjs';
+import stockDelivery from '../electron/dm-message-delivery.cjs';
+import stockTyping from '../electron/dm-typing-stock-receiver.cjs';
 
 const { createDMSignalBinding, provisionDMSignalIdentity, provisionDMSignalPreKeys,
   provisionDMSignalTypingPreKeys,
@@ -864,16 +866,24 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
         alternate.expiresAtMs - 1, Date.now()); }
       finally { plaintext.fill(0); }
     }), /expiry changed/, 'a failed in-transaction stage rolls back the ordinary ratchet');
-    const stagedAlternate = await bob.store.transaction(async tx => {
-      const plaintext = await ordinary(bob, alice)(tx).decryptMessage(alternate.address, alternate.ciphertext);
-      try { return await typingInitiation.stageDecryptedInitiationFromTransaction(tx,
-        alternateInput(bob, alice), alternate.address, alternate.ciphertext, plaintext,
-        alternate.expiresAtMs, Date.now()); }
-      finally { plaintext.fill(0); }
+    const stockReceiver = episodeId => stockTyping.createStockTypingReceiver({ api, storage: bob.store,
+      local: bob.identity, peer: alice.identity, pinnedIdentity: alice.publicKey,
+      episodeId, route: { relayId, generationId }, expiresAtMs: alternate.expiresAtMs + 1000,
+      verifyPair: async () => active, requireCurrent: () => active });
+    const stockStorage = bob.store.delivery(tx => ordinary(bob, alice)(tx));
+    const stockReceive = (typing, ciphertext = alternate.ciphertext) => stockDelivery.acceptDiscoveredDMEnvelope({
+      address: alternate.address, ciphertext, storage: stockStorage,
+      typing: { ...typing, stage: (tx, address, plaintext, packet, digest) =>
+        typing.stage(tx, address, plaintext, packet, digest, alternate.expiresAtMs) },
     });
-    assert.deepEqual(stagedAlternate.scope, alternate.scope);
-    assert.equal(Object.hasOwn(stagedAlternate, 'ciphertext'), false,
-      'the stock inbox stage must not return a second packet copy');
+    await assert.rejects(stockReceive(stockReceiver(id('e'))), /episode or Relay changed/);
+    const stock = stockReceiver(alternateBase.conversationId);
+    assert.deepEqual(await stockReceive(stock), { kind: 'friends-typing-control', duplicate: false });
+    assert.deepEqual(await stockReceive(stock), { kind: 'friends-typing-control', duplicate: true });
+    await assert.rejects(stockReceive(stock, Buffer.of(2, 0)), /Conflicting or unavailable typing control/);
+    active = false;
+    await assert.rejects(stockReceive(stock), /authority expired/);
+    active = true;
     const alternateReceipt = await bob.store.transaction(tx =>
       typingInitiation.readInitiationEnvelopeFromTransaction(tx, alternateBase, alternate.address));
     assert.equal(alternateReceipt.packetDigest,
@@ -881,6 +891,48 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     assert.deepEqual((await typingInitiation.acceptInitiation(alternateInput(bob, alice),
       alternate.address, alternate.ciphertext, alternate.expiresAtMs, Date.now())).scope,
     alternate.scope, 'the generic inbox duplicate resolves before a second Signal decrypt');
+    const altScope = alternate.scope;
+    const altExpiry = alternate.expiresAtMs + 1000;
+    const altWriterInput = (local, peer) => ({ api, storage: local.store, scope: altScope,
+      bindOrdinary: tx => ordinary(local, peer)(tx),
+      bindTyping: tx => createDMSignalBinding({ api, local: local.identity,
+        peer: { ...peer.identity, publicKey: peer.publicKey }, isolatedTyping: {
+          sessionId: altScope.sessionId, conversationId: altScope.conversationId, phase: 'setup',
+          relayId, generationId, qualificationDigest: id('0'),
+        } })(tx),
+      pinnedIdentity: peer.publicKey, nowMs: Date.now(), controlExpiresAtMs: altExpiry,
+      requireCurrent: () => active });
+    const stockControl = (recipient, sender, record, envelopeExpiresAtMs) => {
+      const receiver = stockTyping.createStockTypingReceiver({ api, storage: recipient.store,
+        local: recipient.identity, peer: sender.identity, pinnedIdentity: sender.publicKey,
+        episodeId: altScope.conversationId, route: { relayId, generationId }, expiresAtMs: altExpiry,
+        verifyPair: async () => active, requireCurrent: () => active });
+      const address = record.address ?? record.outgoingAddress;
+      return stockDelivery.acceptDiscoveredDMEnvelope({ address, ciphertext: record.ciphertext,
+        storage: recipient.store.delivery(tx => ordinary(recipient, sender)(tx)),
+        typing: { ...receiver, stage: (tx, target, plaintext, packet, digest) =>
+          receiver.stage(tx, target, plaintext, packet, digest, envelopeExpiresAtMs) } });
+    };
+    const altOffer = await typingWriter.prepareOffer(altWriterInput(bob, alice), bob.identity, Date.now());
+    assert.deepEqual(await stockControl(alice, bob, altOffer, altOffer.offer.expiresAtMs),
+      { kind: 'friends-typing-control', duplicate: false });
+    assert.deepEqual(await stockControl(alice, bob, altOffer, altOffer.offer.expiresAtMs),
+      { kind: 'friends-typing-control', duplicate: true });
+    const altSetup = await typingWriter.prepareSetup(altWriterInput(alice, bob));
+    await assert.rejects(stockControl(bob, alice, altSetup, altOffer.offer.expiresAtMs - 1), /expiry changed/);
+    assert.equal((await stockControl(bob, alice, altSetup, altOffer.offer.expiresAtMs)).duplicate, false);
+    const altResponse = await typingWriter.prepared(altWriterInput(bob, alice), 'response');
+    assert.equal((await stockControl(alice, bob, altResponse, altOffer.offer.expiresAtMs)).duplicate, false);
+    const altConfirmation = await typingWriter.prepared(altWriterInput(alice, bob), 'confirm');
+    assert.equal((await stockControl(bob, alice, altConfirmation, altOffer.offer.expiresAtMs)).duplicate, false);
+    assert.equal((await stockControl(bob, alice, altConfirmation, altOffer.offer.expiresAtMs)).duplicate, true);
+    assert.equal((await typingWriter.acceptConfirmation(altWriterInput(bob, alice),
+      altConfirmation.outgoingAddress, altConfirmation.ciphertext)).duplicate, true);
+    for (const record of [altOffer, altSetup, altResponse, altConfirmation]) {
+      record.ciphertext.fill(0);
+      record.setup?.fill(0);
+      record.response?.fill(0);
+    }
     const revokedScope = { ...scope, sessionId: id('f') };
     let checks = 0;
     const revokedInput = { api, storage: bob.store, scope: revokedScope,

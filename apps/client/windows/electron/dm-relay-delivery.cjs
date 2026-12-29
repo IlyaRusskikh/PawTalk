@@ -405,6 +405,12 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
       const lifecycleChallenge = !exact && peer.lifecycleChallenge;
       const lifecycleResponse = !exact && peer.lifecycleResponse;
       const lifecycleEvidence = !exact && peer.lifecycleEvidence;
+      const typing = !exact && peer.typing && {
+        isEstablishedPacket: peer.typing.isEstablishedPacket,
+        stage: (tx, address, plaintext, packet, digest) => peer.typing.stage(tx, address, plaintext, packet, digest,
+          reference.expiresAtMs),
+        retry: (tx, address, digest, packet) => peer.typing.retry(tx, address, digest, packet),
+      };
       const reportNotification = !exact && Boolean(peer.notificationPair) && typeof onTextCommitted === 'function';
       const notificationTarget = notification => reportNotification && notification ? {
         peerId: target.senderProfileId, ...notification, ...peer.notificationPair,
@@ -413,6 +419,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
         authorizeRoute: peer.authorizeRoute,
         interactive: peer.interactive, recovery, readReceipt, profile: exact ? undefined : peer.profile,
         textMutation, sharedPin, routeProposal, temporaryRendezvous, lifecycleOrigin, lifecycleChallenge, lifecycleResponse, lifecycleEvidence,
+        typing,
         standby: peer.standby, temporary: peer.temporary, signal, requireCurrent: verifyPacket, reportNewText: true,
         reportNewInteractive: reportNotification,
         ...(peer.readReceiptFriendSinceMs > 0 && peer.readReceiptFriendSinceMs < reference.expiresAtMs && {

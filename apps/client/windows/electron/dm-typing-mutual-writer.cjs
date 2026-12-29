@@ -279,6 +279,14 @@ async function readOfferEnvelopeFromTransaction(tx, scopeInput, incomingAddress)
   } finally { saved.ciphertext.fill(0); }
 }
 
+async function readOfferExpiryFromTransaction(tx, scopeInput, role) {
+  if (!['offer-inbox', 'offer-outbox'].includes(role)) throw new Error('Invalid typing offer role');
+  const saved = await readOffer(tx, control.exactScope(scopeInput), role);
+  if (!saved) return null;
+  try { return saved.offer.expiresAtMs; }
+  finally { saved.ciphertext.fill(0); }
+}
+
 async function readReceivedControlEnvelopeFromTransaction(tx, scopeInput, incomingAddress,
   incomingCiphertext) {
   const scope = control.exactScope(scopeInput);
@@ -636,6 +644,7 @@ async function acceptConfirmation(input, incomingAddress, incomingCiphertext) {
 }
 
 module.exports = { prepareOffer, acceptOffer, preparedOffer, prepareSetup, acceptSetup, acceptResponse,
-  acceptConfirmation, prepared, readOfferEnvelopeFromTransaction, stageDecryptedOfferFromTransaction,
+  acceptConfirmation, prepared, readOfferEnvelopeFromTransaction, readOfferExpiryFromTransaction,
+  stageDecryptedOfferFromTransaction,
   stageDecryptedSetupFromTransaction, stageDecryptedResponseFromTransaction,
   stageDecryptedConfirmationFromTransaction, readReceivedControlEnvelopeFromTransaction };

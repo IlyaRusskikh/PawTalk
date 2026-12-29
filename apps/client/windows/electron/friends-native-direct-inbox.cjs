@@ -21,6 +21,7 @@ const { nativeInteractiveScope } = require('./friends-native-interactive-scope.c
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { siblingBootstrapEnvelopeId } = require('./friends-sibling-bootstrap-id.cjs');
 const { temporarySiblingSignalState } = require('./friends-temporary-sibling-signal.cjs');
+const { createStockTypingReceiver } = require('./dm-typing-stock-receiver.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -154,7 +155,7 @@ function bindInteractive(policy, lease, address, storage, current) {
 // gates. Mailbox data alone never grants a device access to protected delivery.
 function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, attachments, interactive, profileExchange, textMutations, sharedPins, routeDisclosure,
   lifecycleControl,
-  temporary = false, clock = Date.now }) {
+  temporary = false, typingControlEnabled = false, clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || !Number.isSafeInteger(api.CiphertextMessageType?.Whisper) ||
       typeof devices?.get !== 'function' || typeof acquireRoute !== 'function' ||
       typeof subscribeRoutes !== 'function' || (attachments !== undefined && typeof attachments !== 'function') ||
@@ -164,7 +165,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
       (lifecycleControl !== undefined && (typeof lifecycleControl?.forStorage !== 'function' ||
         typeof lifecycleControl?.signResponse !== 'function' ||
         typeof lifecycleControl?.readLocalRosterProof !== 'function')) ||
-      typeof temporary !== 'boolean' || typeof clock !== 'function') {
+      typeof temporary !== 'boolean' || typeof typingControlEnabled !== 'boolean' || typeof clock !== 'function') {
     throw new TypeError('Trusted Friends direct inbox configuration is required');
   }
   const interactivePolicy = readInteractivePolicy(interactive);
@@ -410,11 +411,26 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
             return true;
           },
         }) : null;
+      // Typing control is carried only by the ordinary confirmed friendship
+      // route. Its conversation scope is the checked friendship episode.
+      let usedTyping = false;
+      const typingAllowed = () => current() && context.kind === undefined && !lease.standby &&
+        isId(context.episodeId) && isId(route.relayId) && isId(route.generationId);
+      const typingReceiver = typingControlEnabled && !temporary && !bootstrap && typingAllowed() && typeof lease.verifyPair === 'function'
+        ? createStockTypingReceiver({ api, storage, local: { profileId, deviceId, registrationId: local.registrationId },
+          peer: { profileId: peerProfileId, deviceId: peerDeviceId }, pinnedIdentity: publicKey,
+          episodeId: context.episodeId, route, expiresAtMs: lease.expiresAtMs,
+          verifyPair: lease.verifyPair, requireCurrent: typingAllowed, clock }) : null;
+      const typing = typingReceiver && Object.freeze({
+        isEstablishedPacket: typingReceiver.isEstablishedPacket,
+        stage(...args) { usedTyping = true; return typingReceiver.stage(...args); },
+        retry(...args) { usedTyping = true; return typingReceiver.retry(...args); },
+      });
       const peerCurrent = () => current() && (events?.requireCurrent() ?? true) && (!usedProfile || profileAllowed()) &&
         (!usedContactPresence || contactPresenceAllowed()) &&
         (!usedMutation || mutationAllowed()) && (!usedPin || pinAllowed()) && (!usedProposal || proposalAllowed()) &&
         (!usedOrigin || originAllowed()) && (!usedControl || controlAllowed()) &&
-        (!usedTemporaryRendezvous || temporaryRendezvousAllowed());
+        (!usedTemporaryRendezvous || temporaryRendezvousAllowed()) && (!usedTyping || typingAllowed());
       transferred = true;
       return Object.freeze({ storage, receiptRoute: mailbox, receiptRouteRevision: routeBinding?.sendRevision,
         ...(temporary && { temporary: Object.freeze({ temporaryRoom: room, routeBinding }) }),
@@ -433,6 +449,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         ...(lifecycleEvidence && { lifecycleEvidence }),
         ...(textMutation && { textMutation }),
         ...(sharedPin && { sharedPin }),
+        ...(typing && { typing }),
         requireCurrent: peerCurrent, withCurrent, release,
         beforeCommit() { if (!peerCurrent()) throw stale(); } });
     } finally {
