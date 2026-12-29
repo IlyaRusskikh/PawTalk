@@ -22,6 +22,7 @@ from .relay_community_disclosure_authority import _head
 DOMAIN = 'pawtalk-community-disclosure-client-attestation-v1'
 SCOPE_FIELDS = ('project', 'serverId', 'cutoverDigest', 'relayId', 'generationId')
 PUBLIC_DER_PREFIX = bytes.fromhex('302a300506032b6570032100')
+OPENSSL = Path('/usr/bin/openssl')
 HEX64 = re.compile(r'[a-f0-9]{64}\Z')
 HEX32 = re.compile(r'[a-f0-9]{32}\Z')
 PROJECT = re.compile(r'pawtalk-[a-f0-9]{12}\Z')
@@ -87,7 +88,11 @@ def _host_private_key(directory, name):
 
 
 def _openssl(args, *, input=None):
-    result = subprocess.run(['openssl', *args], input=input, capture_output=True, timeout=5,
+    executable = OPENSSL.lstat()
+    if (not stat.S_ISREG(executable.st_mode) or executable.st_uid != 0
+            or executable.st_mode & 0o022):
+        raise ValueError('Untrusted Community disclosure Host signer binary')
+    result = subprocess.run([str(OPENSSL), *args], input=input, capture_output=True, timeout=5,
                             check=False)
     if result.returncode:
         raise ValueError('Community disclosure Host signing failed')
