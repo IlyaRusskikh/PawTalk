@@ -34,21 +34,22 @@ type relayDeviceBroker interface {
 }
 
 type relayDeviceMailbox struct {
-	gate              *relayAuthorityGate
-	qualifiedCapacity *relayCapacitySnapshot
-	broker            relayDeviceBroker
-	limits            relaypolicy.FriendRequestQueueLimits
-	admissionCapacity *relaypolicy.Capacity // qualified limits for admission, nil when enrollment is unavailable
-	maxTTL            time.Duration         // trusted operator policy
-	authorize         authorizeRelayDirectRoute
-	friendRequests    *relayFriendRequestPolicy
-	signalPreKeys     *relaySignalPreKeyPolicy
-	attachments       *relayAttachmentMailbox
-	directConsent     *relayDirectConsentHTTPPolicy
-	rosterPublisher   *relayRosterPublisher
-	ownRosterRead     bool
-	ownDeviceRevision int64  // set only on the per-operation own-device mailbox view
-	ownDeviceSender   string // exact sender for own-device receive/discovery
+	gate                   *relayAuthorityGate
+	qualifiedCapacity      *relayCapacitySnapshot
+	broker                 relayDeviceBroker
+	limits                 relaypolicy.FriendRequestQueueLimits
+	admissionCapacity      *relaypolicy.Capacity // qualified limits for admission, nil when enrollment is unavailable
+	maxTTL                 time.Duration         // trusted operator policy
+	authorize              authorizeRelayDirectRoute
+	friendRequests         *relayFriendRequestPolicy
+	signalPreKeys          *relaySignalPreKeyPolicy
+	attachments            *relayAttachmentMailbox
+	directConsent          *relayDirectConsentHTTPPolicy
+	closureControlCapacity int // explicit operator quota; zero disables the stock lane
+	rosterPublisher        *relayRosterPublisher
+	ownRosterRead          bool
+	ownDeviceRevision      int64  // set only on the per-operation own-device mailbox view
+	ownDeviceSender        string // exact sender for own-device receive/discovery
 }
 
 type relayDeviceSubmission struct {

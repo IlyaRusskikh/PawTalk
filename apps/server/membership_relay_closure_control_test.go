@@ -28,6 +28,9 @@ func TestClosureControlRouteRequiresExactRevokedConsentEpoch(t *testing.T) {
 		t.Fatal(err)
 	}
 	mailbox := relayDeviceMailbox{gate: publisher.gate, directConsent: &relayDirectConsentHTTPPolicy{limits: publisher.limits}}
+	if err := mailbox.closureControlHTTP(ctx, nil, relayMailboxHTTPRequest{op: "pendingClosureControl"}, "", [32]byte{1}, nil); !errors.Is(err, errRelayDirectRouteDenied) {
+		t.Fatalf("stock control lane activated before Client qualification: %v", err)
+	}
 	address := directRoutePairAddresses(first.Device, second.Device)[0]
 	assertDenied := func(label string, address relaypolicy.DeviceEnvelopeAddress, wanted string) {
 		t.Helper()

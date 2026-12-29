@@ -13,6 +13,7 @@ import (
 
 type relayDirectRouteTestFixture struct {
 	*relaySessionTestFixture
+	senderSigner, recipientSigner testMemberSigner
 	permission relayDirectRoutePermission
 	address    relaypolicy.DeviceEnvelopeAddress
 	sibling    string
@@ -36,7 +37,7 @@ func newRelayDirectRouteTestFixture(t *testing.T, scopes ...relaypolicy.FriendCo
 		Revision: 1, ExpiresAtMS: fixture.now.Add(2 * time.Minute).UnixMilli(),
 	}
 	return &relayDirectRouteTestFixture{
-		relaySessionTestFixture: fixture, permission: permission,
+		relaySessionTestFixture: fixture, permission: permission, senderSigner: sender, recipientSigner: recipient,
 		sibling: publicKeyID(sibling.device.Public().(ed25519.PublicKey)),
 		address: relaypolicy.DeviceEnvelopeAddress{
 			DeviceEnvelopeKey: relaypolicy.DeviceEnvelopeKey{

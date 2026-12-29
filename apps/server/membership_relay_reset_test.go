@@ -486,6 +486,17 @@ func TestRelayResetClearsDeviceMailboxAndAcceptsLegacySchema(t *testing.T) {
 					}
 				}
 			}
+			if _, err := fixture.store.db.ExecContext(ctx, relayClosureControlSchema); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fixture.store.db.ExecContext(ctx, `INSERT INTO main.relay_closure_control
+				(relay_id,generation_id,sender_id,sender_device_id,recipient_id,recipient_device_id,consent_digest,ticket,
+				 sender_grant_id,recipient_grant_id,expires_at_ms,ciphertext,ciphertext_digest) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				fixture.previous.scope.RelayID, fixture.previous.scope.GenerationID, strings.Repeat("1", 64), strings.Repeat("2", 64),
+				strings.Repeat("3", 64), strings.Repeat("4", 64), strings.Repeat("5", 64), strings.Repeat("6", 64),
+				"grant-1", "grant-2", fixture.now.Add(time.Minute).UnixMilli(), []byte{1, 2}, strings.Repeat("7", 64)); err != nil {
+				t.Fatal(err)
+			}
 			if err := fixture.successor.resetGeneration(ctx, fixture.previous.scope, fixture.approved); err != nil {
 				t.Fatal(err)
 			}
@@ -494,6 +505,9 @@ func TestRelayResetClearsDeviceMailboxAndAcceptsLegacySchema(t *testing.T) {
 			var rows int
 			if err := fixture.store.db.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM relay_device_mailbox) + (SELECT count(*) FROM relay_device_mailbox_ack) + (SELECT count(*) FROM relay_device_mailbox_released)").Scan(&rows); err != nil || rows != 0 {
 				t.Fatalf("reset retained old mailbox state: %d, %v", rows, err)
+			}
+			if err := fixture.store.db.QueryRowContext(ctx, `SELECT count(*) FROM main.relay_closure_control`).Scan(&rows); err != nil || rows != 0 {
+				t.Fatalf("reset retained closure control ticket: %d, %v", rows, err)
 			}
 			tx := fixture.tx(t)
 			defer tx.Rollback()

@@ -175,6 +175,13 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"profileId", "deviceId", "grantId", "knownRevision", "knownHead", "signature"}
 	case "submit":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
+	case "submitClosureControl":
+		expected = []string{"recipientId", "recipientDeviceId", "consentDigest", "ticket", "expiresAtMs", "ciphertext"}
+	case "pendingClosureControl":
+	case "fetchClosureControl":
+		expected = []string{"senderId", "senderDeviceId", "consentDigest", "ticket"}
+	case "ackClosureControl":
+		expected = []string{"senderId", "senderDeviceId", "consentDigest", "ticket", "digest"}
 	case "submitOwnDeviceSync":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext", "routeRevision"}
 	case "claimOwnDeviceSyncPreKey":
@@ -547,7 +554,7 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 			return
 		}
 		handler.mailbox.gate.recordOperationError(err, request.op == "begin" || request.op == "finish")
-		if (errors.Is(err, errRelayIngressPaused) || errors.Is(err, errRelayRequestRate) ||
+		if (errors.Is(err, errRelayIngressPaused) || errors.Is(err, errRelayClosureControlFull) || errors.Is(err, errRelayRequestRate) ||
 			errors.Is(err, errRelayResourcePressure) || errors.Is(err, errRelaySessionCapacity)) &&
 			!written && ctx.Err() == nil {
 			if err := writeRelayMailboxHTTP(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"}); err != nil {

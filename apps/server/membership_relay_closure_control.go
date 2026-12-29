@@ -33,8 +33,9 @@ const (
 	relayClosureControlMaxBytes   = 4096
 	relayClosureControlMaxTTL     = 10 * time.Minute
 	relayClosureControlMaxPending = 32
-	relayClosureControlMaxTickets = 4096
 )
+
+var errRelayClosureControlFull = errors.New("closure control ticket capacity exhausted")
 
 type relayClosureControlTicket struct {
 	SenderID       string `json:"senderId"`
@@ -124,7 +125,7 @@ func closureControlRoute(ctx context.Context, tx *sql.Tx, mailbox relayDeviceMai
 
 func (mailbox relayDeviceMailbox) closureControlHTTP(ctx context.Context, controller *http.ResponseController,
 	request relayMailboxHTTPRequest, credential string, binding [32]byte, reply func(any) error) error {
-	if mailbox.gate == nil || mailbox.directConsent == nil || binding == [32]byte{} {
+	if mailbox.closureControlCapacity <= 0 || mailbox.closureControlCapacity > 65536 || mailbox.gate == nil || mailbox.directConsent == nil || binding == [32]byte{} {
 		return errRelayDirectRouteDenied
 	}
 	switch request.op {
@@ -175,14 +176,14 @@ func (mailbox relayDeviceMailbox) closureControlHTTP(ctx context.Context, contro
 					return err
 				}
 				if count >= relayClosureControlMaxPending {
-					return errRelayDirectRouteDenied
+					return errRelayClosureControlFull
 				}
 				if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM main.relay_closure_control WHERE relay_id=? AND generation_id=?`,
 					mailbox.gate.authority.scope.RelayID, mailbox.gate.authority.scope.GenerationID).Scan(&count); err != nil {
 					return err
 				}
-				if count >= relayClosureControlMaxTickets {
-					return errRelayDirectRouteDenied
+				if count >= mailbox.closureControlCapacity {
+					return errRelayClosureControlFull
 				}
 				_, err = tx.ExecContext(ctx, `INSERT INTO main.relay_closure_control
 					(relay_id,generation_id,sender_id,sender_device_id,recipient_id,recipient_device_id,consent_digest,ticket,sender_grant_id,recipient_grant_id,expires_at_ms,ciphertext,ciphertext_digest)
@@ -279,6 +280,8 @@ func (mailbox relayDeviceMailbox) closureControlHTTP(ctx context.Context, contro
 			if !validHexID(request.digest, 64) || request.digest != digest {
 				return errRelayDirectRouteDenied
 			}
+			// This only settles Relay storage. It never asserts that the peer
+			// decrypted or applied the signed lifecycle closure.
 			_, err = tx.ExecContext(ctx, `UPDATE main.relay_closure_control SET acknowledged=1 WHERE relay_id=? AND generation_id=? AND ticket=? AND recipient_id=? AND recipient_device_id=?`,
 				scope.RelayID, scope.GenerationID, request.ticket, address.RecipientID, address.RecipientDeviceID)
 			if err != nil {
