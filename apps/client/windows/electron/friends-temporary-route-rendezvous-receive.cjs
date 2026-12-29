@@ -11,6 +11,7 @@ const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const invalid = () => new Error('Invalid temporary route rendezvous envelope');
 
 async function readTemporaryRouteRendezvousReceipt(tx, address) {
+  if (typeof tx.getState !== 'function') return null;
   const raw = await tx.getState(namespace, address.envelopeId);
   if (raw === null) return null;
   try {

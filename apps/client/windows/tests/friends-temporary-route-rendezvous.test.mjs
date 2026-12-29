@@ -76,6 +76,10 @@ test('private-room rendezvous binds a signed accepted episode and exact room wit
   assert.equal(receipt.digest, id(14));
   assert.deepEqual(await storage.transaction(tx => receiver.retry(tx, address, receipt, id(14), now + 4000)),
     { kind: 'friends-temporary-route-rendezvous', duplicate: true });
+  assert.equal(await readTemporaryRouteRendezvousReceipt({}, address), null,
+    'legacy ordinary-text test transactions have no protected state namespace');
+  await assert.rejects(readTemporaryRouteRendezvousReceipt({ getState: async () => Buffer.from('{') }, address),
+    'a malformed protected receipt still fails closed when the namespace exists');
   await assert.rejects(storage.transaction(tx => receiver.retry(tx, address, receipt, id(15), now + 4000)));
   await storage.close();
   storage = storageFor(recipient.profileId, records);

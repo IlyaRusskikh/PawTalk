@@ -397,7 +397,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
         retry: (tx, address, receipt, digest) => peer.routeProposal.retry(tx, address, receipt, digest, reference.expiresAtMs),
       };
       const temporaryRendezvous = !exact && peer.temporaryRendezvous && {
-        isEstablishedPacket: peer.isEstablishedPacket,
+        isEstablishedPacket: peer.temporaryRendezvous.isEstablishedPacket,
         stage: (tx, address, plaintext, digest) => peer.temporaryRendezvous.stage(tx, address, plaintext, digest, reference.expiresAtMs),
         retry: (tx, address, receipt, digest) => peer.temporaryRendezvous.retry(tx, address, receipt, digest, reference.expiresAtMs),
       };
