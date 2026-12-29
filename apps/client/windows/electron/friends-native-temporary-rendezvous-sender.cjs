@@ -18,6 +18,7 @@ const unavailable = Object.freeze({ status: 'unavailable' });
 const keyFor = ({ profileId, deviceId, peerId, peerDeviceId }) =>
   [profileId, deviceId, peerId, peerDeviceId].join('.');
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+class RendezvousAuthorityLost extends Error {}
 
 async function readPacket(tx, input) {
   const raw = await tx.getState(namespace, keyFor(input));
@@ -164,15 +165,20 @@ function createNativeTemporaryRendezvousSender({ api, identity, devices, acquire
             if (!started) throw new Error('Temporary rendezvous authority expired');
           } });
           if (!result || !live()) return { status: 'queued' };
-          await scope.storage.transaction(async tx => {
+          const committed = await choice.withCurrentTransaction(scope, async ({ tx, selected, current }) => {
             const saved = await readPacket(tx, scope);
-            if (saved?.proof.address.envelopeId !== address.envelopeId || saved.ciphertext !== packet.ciphertext) return;
+            if (!same(selected, chosen) || !current() || !live() ||
+                await lease.verifyPair(tx) !== true || saved?.proof.address.envelopeId !== address.envelopeId ||
+                saved.ciphertext !== packet.ciphertext || saved.accepted || !live()) return false;
             await recordOutgoingAcceptance(tx, address,
               readAuthenticatedDirectMailboxStorage(lease.mailbox, scope.profileId, scope.deviceId));
             await writePacket(tx, scope, { ...saved, accepted: true });
+            if (!current() || !live()) throw new RendezvousAuthorityLost();
+            return true;
           });
-          return { status: 'submitted' };
+          return committed === true ? { status: 'submitted' } : unavailable;
         } catch (error) {
+          if (error instanceof RendezvousAuthorityLost || error?.message === 'Invalid protected temporary post-accept choice') return unavailable;
           if (error?.code === 'DM_RELAY_MAILBOX_CLOSED' || error?.code === 'DM_RELAY_MAILBOX_TIMEOUT') return { status: 'queued' };
           if (error?.code === 'DM_RELAY_MAILBOX_DENIED') return unavailable;
           throw error;

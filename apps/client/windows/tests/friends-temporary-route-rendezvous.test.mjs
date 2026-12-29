@@ -11,6 +11,8 @@ import { prepareTemporaryRouteRendezvous, readSignedTemporaryRouteRendezvous,
   stageTemporaryRouteRendezvousFromTransaction, readCurrentTemporaryRouteRendezvousFromTransaction }
   from '../electron/friends-temporary-route-rendezvous.cjs';
 import { prepareRelayRouteProposal } from '../electron/dm-relay-route-proposal.cjs';
+import { createNativeTemporaryRendezvousSender } from '../electron/friends-native-temporary-rendezvous-sender.cjs';
+import { nativeInteractiveScope } from '../electron/friends-native-interactive-scope.cjs';
 import { createTemporaryRouteRendezvousReceiver, readTemporaryRouteRendezvousReceipt }
   from '../electron/friends-temporary-route-rendezvous-receive.cjs';
 
@@ -104,4 +106,51 @@ test('private-room rendezvous binds a signed accepted episode and exact room wit
       origin: 'https://127.0.0.1', tlsFingerprint: id(13) },
     rendezvous: claim.rendezvous, revision: 1, issuedAtMs: now, expiresAtMs: now + 6000, root: sender.key }), null,
   'the public proposal format still rejects a private origin');
+});
+
+test('a Relay ACK after protected B choice revocation cannot be reported as a committed rendezvous', async t => {
+  const sender = root(), recipient = root();
+  const records = new Map();
+  const storage = storageFor(sender.profileId, records);
+  t.after(() => storage.close());
+  const route = { origin: 'https://carrier.example', tlsFingerprint: id(20), relayId: id(21), generationId: id(22) };
+  const context = { localProfileId: sender.profileId, localDeviceId: id(23),
+    peerProfileId: recipient.profileId, peerDeviceId: id(24), route };
+  const routeBinding = { digest: id(25), sendRevision: 1, receiveRevision: 1 };
+  const carrier = nativeInteractiveScope({ context, routeBinding }, true).recipientAuthorization;
+  const selected = { revision: 1, episodeId: id(26), serverId: room.serverId,
+    authorityId: room.authorityId, relayId: room.relayId, generationId: room.generationId };
+  const address = { senderProfileId: sender.profileId, senderDeviceId: context.localDeviceId,
+    recipientProfileId: recipient.profileId, recipientDeviceId: context.peerDeviceId, envelopeId: id(27) };
+  const prepared = prepareTemporaryRouteRendezvous({ address, episodeId: selected.episodeId, carrier, room,
+    rendezvous: { id: id(28), expiresAtMs: now + 5000 }, revision: 1,
+    issuedAtMs: now, expiresAtMs: now + 6000, root: sender.key });
+  const proof = { ...prepared.proof, signature: sign(null, prepared.frame, sender.privateKey).toString('base64url') };
+  const key = [sender.profileId, context.localDeviceId, recipient.profileId, context.peerDeviceId].join('.');
+  const packet = { version: 1, proof, carrierDigest: routeBinding.digest, choiceRevision: 1,
+    envelopeExpiresAtMs: now + 4000, accepted: false, ciphertext: Buffer.from([2, 1, 2]).toString('base64') };
+  await storage.transaction(tx => tx.putState('friends-temp-route-outbox', key, Buffer.from(JSON.stringify(packet))));
+  let submitted = 0;
+  const lease = { context, routeBinding, pin: 'qualified', requireCurrent: () => true,
+    verifyPair: async () => true, withCurrent: work => work(),
+    mailbox: { async submit(_packet, options) {
+      await options.withSend(() => { submitted++; });
+      return 1;
+    } } };
+  const senderService = createNativeTemporaryRendezvousSender({ api: {},
+    identity: { issueTemporaryRouteRendezvous() {} }, devices: { get: async () => ({
+      profileId: sender.profileId, deviceId: context.localDeviceId }) },
+    acquireCarrier: async () => lease,
+    choice: { readCurrent: async () => selected,
+      withCurrentHandoff: async (_scope, start) => { start(); return true; },
+      withCurrentTransaction: async () => null }, clock: () => now + 1 });
+  const result = await senderService.submit({ storage, profileId: sender.profileId,
+    peerId: recipient.profileId, peerDeviceId: context.peerDeviceId,
+    signal: new AbortController().signal, requireCurrent: () => true });
+  assert.deepEqual(result, { status: 'unavailable' });
+  assert.equal(submitted, 1, 'the ACK may arrive before the local revoke');
+  const saved = await storage.transaction(tx => tx.getState('friends-temp-route-outbox', key));
+  assert.equal(JSON.parse(saved.toString('utf8')).accepted, false,
+    'a missing protected post-ACK commit cannot be called submitted');
+  saved.fill(0);
 });
