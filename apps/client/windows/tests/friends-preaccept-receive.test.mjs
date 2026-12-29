@@ -107,36 +107,45 @@ async function fixture() {
 
 async function handoffFixture() {
   const sender = generateKeyPairSync('ed25519');
+  const senderDevice = generateKeyPairSync('ed25519');
   const local = generateKeyPairSync('ed25519');
   const holder = generateKeyPairSync('ed25519');
   const successor = generateKeyPairSync('ed25519');
   const senderRoot = sender.publicKey.export({ format: 'jwk' }).x;
+  const senderDeviceKey = senderDevice.publicKey.export({ format: 'jwk' }).x;
   const localRoot = local.publicKey.export({ format: 'jwk' }).x;
   const localDeviceKey = holder.publicKey.export({ format: 'jwk' }).x;
   const successorKey = successor.publicKey.export({ format: 'jwk' }).x;
   const profile = root => createHash('sha256').update(signatureFrame('pawtalk-friends-profile-id-v1', root)).digest('hex');
   const deviceId = key => createHash('sha256').update(Buffer.from(key, 'base64url')).digest('hex');
   const scope = { localProfileId: profile(localRoot), localDeviceId: deviceId(localDeviceKey),
-    peerProfileId: profile(senderRoot), peerDeviceId: id('a'), relayId: id('b'),
+    peerProfileId: profile(senderRoot), peerDeviceId: deviceId(senderDeviceKey), relayId: id('b'),
     generationId: id('c'), requestId: id('d') };
-  const prepared = requestV2.preparePrivateFriendRequestV2({ requestId: scope.requestId,
+  const requestFields = { requestId: scope.requestId,
     senderProfileId: scope.peerProfileId, senderRoot, recipientProfileId: scope.localProfileId,
+    senderDeviceId: scope.peerDeviceId, senderDeviceKey, senderRosterHead: id('7'),
     recipientDeviceId: scope.localDeviceId, recipientDeviceKey: localDeviceKey,
-    issuedAtMs: at - 100, expiresAtMs: at + 60_000 });
+    issuedAtMs: at - 100, expiresAtMs: at + 60_000 };
+  const deviceSignature = sign(null, requestV2.preparePrivateFriendRequestDeviceV2(requestFields),
+    senderDevice.privateKey).toString('base64url');
+  const prepared = requestV2.preparePrivateFriendRequestV2({ ...requestFields, deviceSignature });
   const requestProof = { ...prepared.proof,
     signature: sign(null, prepared.frame, sender.privateKey).toString('base64url') };
   const verifyRecipientDevice = () => ({ authoritative: true, deviceId: scope.localDeviceId,
     deviceKey: localDeviceKey });
+  const verifySenderDevice = () => ({ authoritative: true, deviceId: scope.peerDeviceId,
+    deviceKey: senderDeviceKey, rosterHead: requestFields.senderRosterHead });
   const checked = await requestV2.verifyPrivateFriendRequestV2({ proof: requestProof,
     expectedSenderProfileId: scope.peerProfileId, expectedRecipientProfileId: scope.localProfileId,
-    pinnedSenderRoot: senderRoot, nowMs: at, verifyRecipientDevice });
+    pinnedSenderRoot: senderRoot, nowMs: at, verifyRecipientDevice, verifySenderDevice });
   assert.equal(checked.status, 'verified');
   const request = checked.request;
   const storage = openStore(scope.localProfileId);
   const pair = { localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId,
     blocked: false, closedThroughMs: 0, revision: 1, changedAtMs: at - 100,
     friendSinceMs: null, requests: [{ version: 2, decisionFloor: 'decision-epoch-v2',
-      recipientDeviceId: scope.localDeviceId, requestId: scope.requestId,
+      recipientDeviceId: scope.localDeviceId, senderDeviceId: scope.peerDeviceId,
+      senderRosterHead: requestFields.senderRosterHead, requestId: scope.requestId,
       requestDigest: request.requestDigest, senderProfileId: scope.peerProfileId,
       recipientProfileId: scope.localProfileId, issuedAtMs: at - 100,
       expiresAtMs: at + 60_000, status: 'pending' }] };
@@ -198,7 +207,7 @@ async function handoffFixture() {
   };
   return { storage, scope, request, decisionScope, confirmation, ack, makeEvent,
     checkpoint, checkpointFault,
-    localRoot, senderRoot, localDeviceKey, holder, verifyRecipientDevice };
+    localRoot, senderRoot, localDeviceKey, holder, verifyRecipientDevice, verifySenderDevice };
 }
 
 test('v2 handoff ACK and addressed encrypted receipt share one protected receive commit', async () => {
@@ -211,7 +220,7 @@ test('v2 handoff ACK and addressed encrypted receipt share one protected receive
       expiresAtMs: f.request.expiresAtMs, ciphertext: Buffer.from([2, 7]),
       localRoot: f.localRoot, senderRoot: f.senderRoot,
       localDeviceKey: f.localDeviceKey, verifyRecipientDevice: f.verifyRecipientDevice,
-      verifySenderDevice: () => ({ authoritative: true }), checkpoint: f.checkpoint,
+      verifySenderDevice: f.verifySenderDevice, checkpoint: f.checkpoint,
       requireCurrent: () => true, now: () => at + 5, newId: () => id('9'),
       signReceipt: frame => sign(null, frame, f.holder.privateKey).toString('base64url'),
       openAndSeal: async ({ tx, plaintext }) => {
@@ -261,7 +270,7 @@ test('crash before protected ACK commit preserves independent ambiguity and roll
       expiresAtMs: f.request.expiresAtMs, ciphertext: Buffer.from([2, 7]),
       localRoot: f.localRoot, senderRoot: f.senderRoot,
       localDeviceKey: f.localDeviceKey, verifyRecipientDevice: f.verifyRecipientDevice,
-      verifySenderDevice: () => ({ authoritative: true }), checkpoint: f.checkpoint,
+      verifySenderDevice: f.verifySenderDevice, checkpoint: f.checkpoint,
       requireCurrent: () => true, now: () => at + 5, newId: () => id('9'),
       signReceipt: frame => sign(null, frame, f.holder.privateKey).toString('base64url') };
     const badEvent = f.makeEvent({ ...f.ack, signature: 'invalid' }, eventId);
@@ -289,7 +298,7 @@ test('lost independent FINALIZE recovers only the exact committed ACK and receip
       expiresAtMs: f.request.expiresAtMs, ciphertext: Buffer.from([2, 7]),
       localRoot: f.localRoot, senderRoot: f.senderRoot,
       localDeviceKey: f.localDeviceKey, verifyRecipientDevice: f.verifyRecipientDevice,
-      verifySenderDevice: () => ({ authoritative: true }), checkpoint: f.checkpoint,
+      verifySenderDevice: f.verifySenderDevice, checkpoint: f.checkpoint,
       requireCurrent: () => true, now: () => at + 5, newId: () => id('9'),
       signReceipt: frame => sign(null, frame, f.holder.privateKey).toString('base64url'),
       openAndSeal: async ({ plaintext }) => {
