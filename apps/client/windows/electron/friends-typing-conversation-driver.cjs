@@ -75,14 +75,19 @@ function createFriendsTypingConversationDriver({ api, direct, ordinaryIdle, qual
     }
     sendState = sendState?.progress.mutualDigest ? sendState : null;
     const receiveReady = receiveState?.progress.mutualDigest ? receiveState : null;
-    if (!sendState && !receiveReady) return null;
+    // The foreground lane owns one typing socket. A local typing request
+    // temporarily selects its send direction; otherwise it only waits for
+    // the peer. Never keep both qualified HTTPS sockets open together.
+    const activeSend = requested === true ? sendState : null;
+    const activeReceive = requested === true ? null : receiveReady;
+    if (!activeSend && !activeReceive) return null;
     return compose({ expectedSendBase: sendBase, expectedReceiveBase: receiveBase,
       requireCurrent: () => !signal.aborted && audience.requireCurrent() === true &&
         lease.requireCurrent() === true && ordinaryIdle() === true,
-      openSend: () => sendState ? openQualified({ ...common, scope: sendState.scope,
-        qualificationDigest: sendState.progress.mutualDigest, now }) : null,
-      openReceive: () => receiveReady ? openQualified({ ...common, scope: receiveReady.scope,
-        qualificationDigest: receiveReady.progress.mutualDigest, now }) : null });
+      openSend: () => activeSend ? openQualified({ ...common, scope: activeSend.scope,
+        qualificationDigest: activeSend.progress.mutualDigest, now }) : null,
+      openReceive: () => activeReceive ? openQualified({ ...common, scope: activeReceive.scope,
+        qualificationDigest: activeReceive.progress.mutualDigest, now }) : null });
   } });
 }
 

@@ -32,7 +32,8 @@ test('disabled foreground lane cannot open or create background traffic', async 
 
 test('one foreground subscription binds exact token, closes old pair, and refuses stale events', async () => {
   let closed = 0;
-  const f = fixture({ opener: () => ({ close() { closed++; }, requireCurrent: () => true,
+  const f = fixture({ opener: () => ({ canSend: true, canReceive: true,
+    close() { closed++; }, requireCurrent: () => true,
     publish: async () => {}, receiveOnce: () => new Promise(() => {}) }) });
   const first = f.lane.open({ peerId, token });
   await tick();
@@ -126,5 +127,26 @@ test('inbound control wakes a receive-only pair into a qualified two-way pair', 
   assert.equal(closed, 1);
   assert.equal(f.calls.length, 2);
   assert.equal(await f.lane.publish(id), true);
+  f.lane.dispose();
+});
+
+test('foreground typing switches one socket from receive to send and back', async () => {
+  let closed = 0;
+  const f = fixture({ opener: ({ requested }) => ({ canSend: requested, canReceive: !requested,
+    close() { closed++; }, requireCurrent: () => true,
+    publish: async () => {}, receiveOnce: () => new Promise(() => {}) }) });
+  const id = f.lane.open({ peerId, token });
+  await tick();
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].requested, false);
+  assert.equal(f.lane.request(id, true), true);
+  await tick();
+  assert.equal(closed, 1);
+  assert.equal(f.calls.at(-1).requested, true);
+  assert.equal(await f.lane.publish(id), true);
+  assert.equal(f.lane.request(id, false), true);
+  await tick();
+  assert.equal(closed, 2);
+  assert.equal(f.calls.at(-1).requested, false);
   f.lane.dispose();
 });

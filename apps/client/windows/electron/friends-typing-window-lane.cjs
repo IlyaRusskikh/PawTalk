@@ -32,6 +32,7 @@ function createFriendsTypingWindowLane({ history, openCurrent, publishEvent, ena
     active = undefined;
     entry.controller.abort();
     clearTimeout(entry.timer);
+    clearTimeout(entry.modeTimer);
     entry.pair?.close();
     publishEvent({ sessionId: entry.id, type: 'closed' });
   }
@@ -99,8 +100,11 @@ function createFriendsTypingWindowLane({ history, openCurrent, publishEvent, ena
     if (!entry || (notification && notification.peerId !== entry.peerId)) return;
     if (entry.audience && !current(entry)) return close(entry);
     if (entry.pair) {
-      if (entry.pair.canSend !== false && entry.pair.canReceive !== false) return;
-      if (!notification && !requested(entry)) return;
+      const pairCurrent = entry.pair.requireCurrent?.() === true;
+      if (pairCurrent && entry.pair.canSend === true && entry.pair.canReceive === true) return;
+      const needsDirection = requested(entry) ? entry.pair.canSend !== true :
+        entry.pair.canReceive !== true;
+      if (!notification && !needsDirection && pairCurrent) return;
       entry.pair.close();
       entry.pair = undefined;
     }
@@ -124,7 +128,10 @@ function createFriendsTypingWindowLane({ history, openCurrent, publishEvent, ena
       if (!entry || sessionId !== entry.id || entry.controller.signal.aborted ||
           (entry.audience && !current(entry))) return false;
       entry.requestedUntil = nonempty ? now() + requestLifetimeMs : 0;
-      if (nonempty && entry.pair?.canSend !== true) wake();
+      clearTimeout(entry.modeTimer);
+      if (nonempty) entry.modeTimer = setTimeout(() => wake(), requestLifetimeMs);
+      if (entry.pair && (nonempty ? entry.pair.canSend !== true : entry.pair.canReceive !== true)) wake();
+      else if (nonempty && !entry.pair) wake();
       return true;
     },
     async publish(sessionId) {

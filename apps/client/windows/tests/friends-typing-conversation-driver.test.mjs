@@ -116,7 +116,7 @@ test('typing driver exposes only a qualified direction and refuses ambiguous dev
     senderDeviceId: localDevice, recipientProfileId: peerProfile, recipientDeviceId: peerDevice };
   f.setSend(scope(sendBase, id('3')));
   const pair = await f.driver.openCurrent({ audience: f.audience,
-    signal: new AbortController().signal, requested: false });
+    signal: new AbortController().signal, requested: true });
   assert.equal(pair.canSend, true);
   assert.equal(pair.canReceive, false);
   assert.deepEqual(f.actions.map(([action]) => action), ['qualified']);
@@ -125,4 +125,26 @@ test('typing driver exposes only a qualified direction and refuses ambiguous dev
   assert.equal(await f.driver.openCurrent({ audience: f.audience,
     signal: new AbortController().signal, requested: true }), null);
   assert.equal(f.actions.length, 1);
+});
+
+test('one foreground mode never opens both qualified HTTPS directions', async () => {
+  const f = fixture();
+  const sendBase = { conversationId: episode, ...route, senderProfileId: localProfile,
+    senderDeviceId: localDevice, recipientProfileId: peerProfile, recipientDeviceId: peerDevice };
+  const receiveBase = { conversationId: episode, ...route, senderProfileId: peerProfile,
+    senderDeviceId: peerDevice, recipientProfileId: localProfile, recipientDeviceId: localDevice };
+  f.setSend(scope(sendBase, id('3')));
+  f.setReceive(scope(receiveBase, id('5')));
+  const signal = new AbortController().signal;
+  const sending = await f.driver.openCurrent({ audience: f.audience, signal, requested: true });
+  assert.equal(sending.canSend, true);
+  assert.equal(sending.canReceive, false);
+  assert.deepEqual(f.actions.map(([, value]) => value.senderProfileId), [localProfile]);
+  sending.close();
+  f.actions.length = 0;
+  const waiting = await f.driver.openCurrent({ audience: f.audience, signal, requested: false });
+  assert.equal(waiting.canSend, false);
+  assert.equal(waiting.canReceive, true);
+  assert.deepEqual(f.actions.map(([, value]) => value.senderProfileId), [peerProfile]);
+  waiting.close();
 });

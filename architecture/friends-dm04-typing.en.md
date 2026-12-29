@@ -101,11 +101,12 @@ Signal decrypt. The closed `dm-typing-live-https.cjs` adapter now uses a
 separate pinned TLS socket, authenticated by the existing begin/finish flow,
 and the native fixture sends one pulse between two SQLCipher profiles. It
 rejects a wrong pin and Relay scope before a typing request. This fixture is
-not the Go handler or an installed Client. Its sender socket is additional to
-the wait socket, so the final connection budget and ordinary-work priority
-remain an activation gate. The shared mailbox handler is untouched; mount and
-capability advertisement need a coordinated commit after DM-10's mux change
-and installed acceptance.
+not an installed Client. The stock foreground driver now opens one typing
+direction at a time: send while composing, receive otherwise, closing the old
+socket before switching. This removes two simultaneous typing sockets from
+one window. The combined budget with ordinary connections, completion of old
+socket closure, and ordinary-work priority still require installed Client
+measurement before activation.
 
 ## Isolated Client path after the shared-ratchet audit
 
