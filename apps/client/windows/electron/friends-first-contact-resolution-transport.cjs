@@ -38,7 +38,7 @@ function sameLocator(current, expected) {
 // roster authorizations during withCurrent. There is no IPC entry point.
 function createFirstContactResolutionTransport({ storage, mailbox, local, localRoot, api, policy, maximumRequests,
   authorizePending, requireCurrent, withCurrent, directConsentRoute, requireSelectedConsentRoute, temporaryRoom: requestedRoom,
-  transportRoute, now = Date.now, openPacket }) {
+  transportRoute, recordLifecycleOrigin, now = Date.now, openPacket }) {
   if (!isId(local?.profileId) || !isId(local.deviceId) || typeof requireCurrent !== 'function' ||
       typeof withCurrent !== 'function' || typeof now !== 'function') throw new Error('Invalid first-contact response transport');
   const identity = Object.freeze({ profileId: local.profileId, deviceId: local.deviceId, registrationId: local.registrationId });
@@ -186,6 +186,7 @@ function createFirstContactResolutionTransport({ storage, mailbox, local, localR
         start();
       }) });
       const result = await fenced(currentAuthority => commitFirstContactResolutionPacket({ ...exactScope, localRoot,
+        recordLifecycleOrigin,
         expiresAtMs: packet.expiresAtMs, ciphertext: packet.ciphertext, policy, maximumRequests, authorizePending,
         directConsentRoute, requireSelectedConsentRoute, requireCurrent: currentAuthority,
         openPacket: openPacket ?? createFirstContactResolutionOpener({ api, local: identity }),

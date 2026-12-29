@@ -7,6 +7,8 @@ const { acquireNativeFriendsRequestRoute } = require('./friends-native-request-r
 const { createFriendsRequestActions } = require('./friends-request-actions.cjs');
 const { listIncomingFriendResolutions } = require('./friends-resolution-inbox-worker.cjs');
 const { readFriendsSignalIdentity } = require('./friends-signal-local-setup.cjs');
+const { createLocalLifecycleOriginProvider } = require('./friends-lifecycle-origin-provider.cjs');
+const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 
 const emptyPage = () => ({ items: [], nextCursor: null });
 
@@ -113,7 +115,8 @@ function createNativeFriendsRequestActions({ identity, devices, rosters, members
         return work(current);
       }) : (_locator, work) => withPeer(() => work());
       transferred = true;
-      return { mailbox, expiresAtMs, requireCurrent: live, withCurrent, release, ...(temporaryRoom && { route, signal: relaySignal }) };
+      return { mailbox, expiresAtMs, requireCurrent: live, withCurrent, release,
+        localRosterHead: lease.rosterHead, ...(temporaryRoom && { route, signal: relaySignal }) };
     } finally {
       if (!transferred) release();
     }
@@ -124,6 +127,14 @@ function createNativeFriendsRequestActions({ identity, devices, rosters, members
     // authenticated return mailbox lease while staging the first selection.
     return createFriendsRequestActions({ api, policy, maximumRequests, requireSelectedConsentRoute,
       allowInitialReturnSelection: requireSelectedConsentRoute, now: clock,
+      async lifecycleOrigin(storage, localDeviceId, localRoot, expectedRosterHead, nowMs) {
+        const proof = await rosters.readStoredProof({ localProfileId: input.profileId, pinnedRoot: localRoot, nowMs });
+        const current = readSignedRosterDevice({ pinnedRoot: localRoot, proof, deviceId: localDeviceId, nowMs });
+        if (current?.rosterHead !== expectedRosterHead) return null;
+        const capture = createLocalLifecycleOriginProvider({ storage, rosters, deviceIdentity: devices,
+          readIdentity: () => identity.get(), localDeviceId });
+        return (tx, input) => capture(tx, { ...input, rosterProof: proof, expectedRosterHead });
+      },
       getLocalIdentity: () => readLocal(input),
       issueResolution: request => identity.issuePrivateFriendResolution(request),
       acquireRoute: (locator, signal, operation, live) => acquire(input, locator, signal, operation, live),

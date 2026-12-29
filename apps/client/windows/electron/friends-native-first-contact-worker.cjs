@@ -7,6 +7,7 @@ const { createFirstContactRequestWorker } = require('./friends-first-contact-req
 const { acquireTemporaryRoomRoute } = require('./friends-local-relay-route.cjs');
 const { acquireNativeFriendsRequestRoute } = require('./friends-native-request-route.cjs');
 const { readFriendsTarget } = require('./friends-native-target-lookup.cjs');
+const { createLocalLifecycleOriginProvider } = require('./friends-lifecycle-origin-provider.cjs');
 
 async function createNativeFriendsFirstContactWorker({ identity, devices, rosters, membership, api, storage, profileId, signal,
   requireCurrent, policy, maximumRequests, verifyPending, clock = Date.now, openTLS }) {
@@ -22,6 +23,8 @@ async function createNativeFriendsFirstContactWorker({ identity, devices, roster
   const local = { ...scope, registrationId };
 
   return createFirstContactRequestWorker({ api, local, storage, rosters, policy, maximumRequests, verifyPending, now: clock,
+    recordLifecycleOrigin: createLocalLifecycleOriginProvider({ storage, rosters, deviceIdentity: devices,
+      readIdentity: () => identity.get(), localDeviceId: device.deviceId }),
     openMailbox: options => openRelayMailbox({ openTLS, ...options }),
     acquireRoute: ({ route, peerProfileId, signal: requestSignal }) => acquireNativeFriendsRequestRoute({
       identity, devices, rosters, storage, route, profileId, localDeviceId: device.deviceId, peerProfileId,

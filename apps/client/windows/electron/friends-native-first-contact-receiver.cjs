@@ -7,6 +7,7 @@ const { acquireNativeFriendsRequestRoute } = require('./friends-native-request-r
 const { acquireTemporaryRoomRoute } = require('./friends-local-relay-route.cjs');
 const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
 const { publishNativeFriendsPreKey } = require('./friends-native-prekey-publication.cjs');
+const { createLocalLifecycleOriginProvider } = require('./friends-lifecycle-origin-provider.cjs');
 
 const requestReceiveScope = 2;
 const pagesBeforeRotation = 4;
@@ -30,6 +31,8 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
   const registrationId = await storage.transaction(tx => readDMLocalSignalRegistration(tx, address));
   if (!live()) return null;
   const local = { ...address, registrationId };
+  const recordLifecycleOrigin = createLocalLifecycleOriginProvider({ storage, rosters, deviceIdentity: devices,
+    readIdentity: () => identity.get(), localDeviceId: device.deviceId });
   const admissions = new FriendsRelayAdmissions({ storage, profileId, clock });
   const selectedRoom = membership && temporaryRoute && Object.freeze({ serverId: temporaryRoute.serverId,
     expected: Object.freeze({ ...temporaryRoute.expected }) });
@@ -144,6 +147,7 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
         }
       }
       const result = await processPage({ mailbox, local, localRoot: root.profileKey, storage, rosters, api,
+        recordLifecycleOrigin, localRosterHead: lease.rosterHead,
         cursor, signal: relaySignal, leaseExpiresAtMs: expiresAtMs, requireCurrent: lease.requireCurrent, withLocal,
         ...(temporaryRoom && { temporaryRoom }),
         policy, maximumRequests, authorizePending, now: clock, onCommitted() { committed++; } });

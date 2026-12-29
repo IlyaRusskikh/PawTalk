@@ -1,0 +1,287 @@
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import test from 'node:test';
+import { friendsRosterWriterFrame, friendsRosterRecordFrame } from '../../../../shared/friends-device-roster.mjs';
+import freshness from '../electron/friends-lifecycle-freshness.cjs';
+import pairs from '../electron/friends-pair-store.cjs';
+import episodes from '../electron/friends-accepted-episode.cjs';
+import roots from '../electron/friends-root-public.cjs';
+import journal from '../electron/friends-lifecycle-journal.cjs';
+import originProvider from '../electron/friends-lifecycle-origin-provider.cjs';
+
+const { createLifecycleFreshness, captureLifecycleAuthorsFromTransaction,
+  advanceLifecycleAuthorsFromTransaction, readLifecycleAuthorsFromTransaction,
+  stageLocalLifecycleOriginFromTransaction, readLifecycleOriginFromTransaction,
+  importLifecycleOriginFromTransaction,
+  recordSignedLifecycleClosureFromTransaction, createLifecycleResponseFromTransaction,
+  invalidateLifecycleFreshness, proofFrame } = freshness;
+const { FriendsPairStore } = pairs;
+const { acceptedFriendsEpisode } = episodes;
+const { friendsProfileIdForRoot } = roots;
+const id = character => character.repeat(64);
+const digest = (frame, signature) => createHash('sha256').update(frame).update(Buffer.from(signature, 'base64url')).digest('hex');
+
+function identity() {
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const deviceKey = publicKey.export({ format: 'jwk' }).x;
+  return { privateKey, deviceKey, deviceId: createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex') };
+}
+
+function signedRoster(root, devices) {
+  const writer = devices[0];
+  const approval = { writerDevice: writer.deviceId, writerKey: writer.deviceKey, afterRevision: 0,
+    afterDigest: null, formerAuthority: null, validUntilMs: 200_000 };
+  const approvalFrame = friendsRosterWriterFrame(root.deviceKey, approval);
+  approval.signature = sign(null, approvalFrame, root.privateKey).toString('base64url');
+  const record = { revision: 1, predecessor: null, expiresAtMs: 100_000,
+    devices: devices.map(({ deviceId, deviceKey }) => ({ deviceId, deviceKey }))
+      .sort((left, right) => left.deviceId < right.deviceId ? -1 : 1) };
+  const recordFrame = friendsRosterRecordFrame(root.deviceKey, digest(approvalFrame, approval.signature), record);
+  record.signature = sign(null, recordFrame, writer.privateKey).toString('base64url');
+  return { proof: { version: 2, root: root.deviceKey, approval, record },
+    head: digest(recordFrame, record.signature) };
+}
+
+function nextRoster(previous, writer, devices) {
+  const approval = previous.proof.approval;
+  const record = { revision: previous.proof.record.revision + 1, predecessor: previous.head,
+    expiresAtMs: previous.proof.record.expiresAtMs,
+    devices: devices.map(({ deviceId, deviceKey }) => ({ deviceId, deviceKey }))
+      .sort((left, right) => left.deviceId < right.deviceId ? -1 : 1) };
+  const authorityId = digest(friendsRosterWriterFrame(previous.proof.root, approval), approval.signature);
+  const frame = friendsRosterRecordFrame(previous.proof.root, authorityId, record);
+  record.signature = sign(null, frame, writer.privateKey).toString('base64url');
+  return { proof: { version: 2, root: previous.proof.root, approval, record },
+    head: digest(frame, record.signature) };
+}
+
+function origin(scope, roster, signer) {
+  const record = { version: 1, ...scope, rosterHead: roster.head,
+    rosterRevision: roster.proof.record.revision, authorDeviceId: signer.deviceId,
+    authorsDigest: createHash('sha256').update(JSON.stringify(roster.proof.record.devices)).digest('hex') };
+  return { ...record, signature: sign(null, freshness.originFrame(record), signer.privateKey).toString('base64url') };
+}
+
+function storage() {
+  const rows = new Map();
+  const tx = {
+    getState: async (space, key) => rows.has(`${space}.${key}`) ? Buffer.from(rows.get(`${space}.${key}`)) : null,
+    putState: async (space, key, value) => { rows.set(`${space}.${key}`, Buffer.from(value)); },
+    insertState: async (space, key, value) => {
+      assert(!rows.has(`${space}.${key}`)); rows.set(`${space}.${key}`, Buffer.from(value));
+    },
+    removeState: async (space, key) => { rows.delete(`${space}.${key}`); },
+  };
+  return { transaction: work => work(tx), tx, rows };
+}
+
+test('all captured lifecycle authors must answer the exact live challenge; closure wins and restart loses positive state', async () => {
+  const root = identity();
+  const authors = [identity(), identity()];
+  const peerId = friendsProfileIdForRoot(root.deviceKey);
+  const profileId = id('a');
+  const roster = signedRoster(root, authors);
+  const db = storage();
+  const pair = { localProfileId: profileId, peerProfileId: peerId, revision: 1, blocked: false,
+    closedThroughMs: 0, friendSinceMs: 100, changedAtMs: 100,
+    requests: [{ requestId: id('1'), requestDigest: id('2'), senderProfileId: profileId,
+      recipientProfileId: peerId, issuedAtMs: 50, expiresAtMs: 1000, status: 'accepted' }] };
+  const store = new FriendsPairStore({ storage: db, localProfileId: profileId });
+  assert.equal(await store.compareAndSetPair(profileId, peerId, null,
+    { peerRoot: root.deviceKey, peerTrust: 'tofu', pair }), true);
+  const episodeId = acceptedFriendsEpisode(pair, profileId, peerId);
+  assert.ok(episodeId);
+  const scope = { profileId, peerId, episodeId };
+  assert.equal(await db.transaction(tx => captureLifecycleAuthorsFromTransaction(tx,
+    { ...scope, rosterProof: roster.proof, origin: { ...origin(scope, roster, authors[0]),
+      authorsDigest: id('0') }, expectedRosterHead: roster.head, nowMs: 200,
+      requireCurrent: () => true })), false, 'a substituted origin author set cannot seed the ledger');
+  assert.equal(await db.transaction(tx => captureLifecycleAuthorsFromTransaction(tx,
+    { ...scope, rosterProof: roster.proof, origin: origin(scope, roster, authors[0]),
+      expectedRosterHead: roster.head, nowMs: 200,
+      requireCurrent: () => true })), true);
+  let wall = 200;
+  let tick = 0;
+  const selected = { ...scope, category: 'shared-unpin', operationId: id('3'),
+    senderDeviceId: id('4'), recipientDeviceId: id('5'), role: 'recipient',
+    route: { relayId: id('6'), generationId: id('7') } };
+  const create = () => createLifecycleFreshness({ storage: db, clock: () => wall,
+    monotonic: () => tick, maxAgeMs: 1000 });
+  const service = create();
+  const challenge = service.start({ ...selected, requireCurrent: () => true });
+  assert.ok(challenge);
+  const bound = await db.transaction(tx => service.bindRoster(tx, challenge, scope));
+  assert.equal(bound.rosterHead, roster.head);
+  const authorize = () => db.transaction(tx => service.authorizeEpisode(tx, { ...selected, nowMs: wall }));
+  assert.equal(await authorize(), null);
+  const answer = (author, state = 'open', sequence = 0) => {
+    const response = { version: 1, ...scope, deviceId: author.deviceId, rosterHead: roster.head,
+      challengeId: challenge.id, contextDigest: challenge.contextDigest, sequence, state,
+      stateDigest: id(state === 'open' ? '8' : '9') };
+    return { ...response, signature: sign(null, proofFrame(response), author.privateKey).toString('base64url') };
+  };
+  assert.equal(await db.transaction(tx => service.recordResponse(tx,
+    { response: answer(authors[0]), nowMs: wall, requireCurrent: () => true })), true);
+  assert.equal(await authorize(), null, 'one of two author replies is insufficient');
+  assert.equal(await db.transaction(tx => service.recordResponse(tx,
+    { response: answer(authors[1]), nowMs: wall, requireCurrent: () => true })), true);
+  const fence = await authorize();
+  assert.equal(typeof fence, 'function');
+  assert.equal(fence(), true);
+  assert.equal(await db.transaction(tx => create().authorizeEpisode(tx, { ...selected, nowMs: wall })), null,
+    'a new process has no positive challenge');
+  tick = 1100; wall = 1300;
+  assert.equal(fence(), false);
+  tick = 0; wall = 200;
+  assert.equal(await db.transaction(tx => service.recordResponse(tx,
+    { response: answer(authors[0], 'block', 0), nowMs: wall, requireCurrent: () => true })), true,
+  'an authentic closure takes precedence even after a positive response');
+  assert.equal(await authorize(), null);
+});
+
+test('authenticated closure is retained before predecessor reconciliation and blocks later positive proof', async () => {
+  const root = identity();
+  const author = identity();
+  const profileId = id('a');
+  const peerId = friendsProfileIdForRoot(root.deviceKey);
+  const roster = signedRoster(root, [author]);
+  const db = storage();
+  const scope = { profileId, peerId, episodeId: id('b') };
+  assert.equal(await db.transaction(tx => captureLifecycleAuthorsFromTransaction(tx,
+    { ...scope, rosterProof: roster.proof, origin: origin(scope, roster, author),
+      expectedRosterHead: roster.head, nowMs: 200,
+      requireCurrent: () => true })), true);
+  const closure = { profileId: peerId, peerId: profileId, episodeId: scope.episodeId,
+    deviceId: author.deviceId, deviceKey: author.deviceKey, rosterHead: roster.head,
+    action: 'block', pairRevision: 7, sequence: 4, predecessor: id('c'), changedAtMs: 300 };
+  const entry = { ...closure, signature: sign(null, journal.closureFrame(closure), author.privateKey).toString('base64url') };
+  assert.equal(await db.transaction(tx => recordSignedLifecycleClosureFromTransaction(tx, { scope, entry })), true);
+  assert.equal(await db.transaction(tx => recordSignedLifecycleClosureFromTransaction(tx, { scope, entry })), true);
+  const service = createLifecycleFreshness({ storage: db, clock: () => 400, monotonic: () => 1 });
+  const selected = { ...scope, category: 'shared-unpin', operationId: id('d'), senderDeviceId: id('e'),
+    recipientDeviceId: id('f'), role: 'recipient', route: { relayId: id('1'), generationId: id('2') } };
+  const challenge = service.start({ ...selected, requireCurrent: () => true });
+  await db.transaction(tx => service.bindRoster(tx, challenge, scope));
+  assert.equal(await db.transaction(tx => service.authorizeEpisode(tx, { ...selected, nowMs: 400 })), null);
+});
+
+test('issuer reads its protected pair and closure journal immediately before signing', async () => {
+  const root = identity();
+  const author = identity();
+  const peerId = friendsProfileIdForRoot(root.deviceKey);
+  const requesterRoot = identity();
+  const profileId = friendsProfileIdForRoot(requesterRoot.deviceKey);
+  const db = storage();
+  const pair = { localProfileId: peerId, peerProfileId: profileId, revision: 1, blocked: false,
+    closedThroughMs: 0, friendSinceMs: 100, changedAtMs: 100,
+    requests: [{ requestId: id('1'), requestDigest: id('2'), senderProfileId: profileId,
+      recipientProfileId: peerId, issuedAtMs: 50, expiresAtMs: 1000, status: 'accepted' }] };
+  const store = new FriendsPairStore({ storage: db, localProfileId: peerId });
+  assert.equal(await store.compareAndSetPair(peerId, profileId, null,
+    { peerRoot: requesterRoot.deviceKey, peerTrust: 'tofu', pair }), true);
+  const scope = { profileId, peerId, episodeId: acceptedFriendsEpisode(pair, peerId, profileId) };
+  const authorRoster = signedRoster(root, [author]);
+  const stagedOrigin = await db.transaction(tx => stageLocalLifecycleOriginFromTransaction(tx,
+    { storage: db, localProfileId: peerId, peerProfileId: profileId, episodeId: scope.episodeId,
+      rosterProof: authorRoster.proof, nowMs: 200, requireCurrent: () => true,
+      sign: async input => input.preview === true ? { ...author, rosterHead: authorRoster.head } :
+        { ...author, rosterHead: authorRoster.head,
+          signature: sign(null, freshness.originFrame(input), author.privateKey).toString('base64url') } }));
+  assert.ok(stagedOrigin?.origin);
+  assert.deepEqual(await db.transaction(tx => readLifecycleOriginFromTransaction(tx, scope)), stagedOrigin,
+    'the complete signed origin packet is durable in the accepted episode transaction');
+  let held = false;
+  const provider = originProvider.createLocalLifecycleOriginProvider({ storage: db,
+    rosters: { readStoredProof: async () => { if (held) throw new Error('checkpoint reentry'); return authorRoster.proof; } },
+    deviceIdentity: { async signLifecycleOrigin(input, options) {
+      assert.equal(options.rosterProof, authorRoster.proof);
+      return input.preview === true ? { ...author, rosterHead: authorRoster.head } :
+        { ...author, rosterHead: authorRoster.head,
+          signature: sign(null, freshness.originFrame(input), author.privateKey).toString('base64url') };
+    } },
+    readIdentity: async () => ({ profileId: peerId, profileKey: root.deviceKey }),
+    localDeviceId: author.deviceId });
+  held = true;
+  try {
+    assert.equal(await Promise.race([
+      db.transaction(tx => provider(tx, { localProfileId: peerId, peerProfileId: profileId,
+        pair, nowMs: 200, requireCurrent: () => true,
+        rosterProof: authorRoster.proof, expectedRosterHead: authorRoster.head })),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('checkpoint reentry timeout')), 250)),
+    ]), true);
+  } finally { held = false; }
+  const receiver = storage();
+  const receiverPairs = new FriendsPairStore({ storage: receiver, localProfileId: profileId });
+  assert.equal(await receiverPairs.compareAndSetPair(profileId, peerId, null,
+    { peerRoot: root.deviceKey, peerTrust: 'tofu', pair: { ...pair,
+      localProfileId: profileId, peerProfileId: peerId } }), true);
+  const importPacket = packet => receiver.transaction(tx => importLifecycleOriginFromTransaction(tx,
+    { storage: receiver, scope, packet, nowMs: 150_000, requireCurrent: () => true }));
+  assert.equal(await importPacket({ ...stagedOrigin, origin: { ...stagedOrigin.origin,
+    authorsDigest: id('0') } }), null);
+  assert.equal(await importPacket(stagedOrigin), 'applied', 'historical signed genesis imports after roster expiry');
+  assert.equal(await importPacket(stagedOrigin), 'duplicate');
+  const rosterHead = id('c');
+  const challenge = { id: id('d'), contextDigest: id('e'), rosterHead };
+  const signer = async input => input.preview === true ? { ...author, rosterHead } :
+    { ...author, rosterHead, signature: sign(null, proofFrame(input), author.privateKey).toString('base64url') };
+  const create = () => db.transaction(tx => createLifecycleResponseFromTransaction(tx,
+    { storage: db, scope, challenge, nowMs: 200, sign: signer, requireCurrent: () => true }));
+  const open = await create();
+  assert.equal(open.state, 'open');
+  assert.equal(open.sequence, 0);
+  assert.equal(await db.transaction(tx => journal.appendLocalSignedLifecycleClosureFromTransaction(tx,
+    { profileId: peerId, peerId: profileId, episodeId: scope.episodeId, action: 'block',
+      pairRevision: 2, changedAtMs: 201,
+      sign: async input => input.preview === true ? { ...author, rosterHead } :
+        { ...author, rosterHead, signature: sign(null, journal.closureFrame(input), author.privateKey).toString('base64url') } })), true);
+  const closed = await create();
+  assert.equal(closed.state, 'block');
+  assert.equal(closed.sequence, 1);
+  assert.notEqual(closed.stateDigest, open.stateDigest);
+});
+
+test('live challenge slots are bounded and closure invalidates an already returned handoff fence', () => {
+  let wall = 100;
+  let tick = 0;
+  const service = createLifecycleFreshness({ storage: storage(), clock: () => wall,
+    monotonic: () => tick, maxAgeMs: 1000 });
+  const request = { profileId: id('a'), peerId: id('b'), episodeId: id('c'),
+    category: 'shared-unpin', senderDeviceId: id('d'), recipientDeviceId: id('e'),
+    role: 'sender', route: { relayId: id('f'), generationId: id('1') }, requireCurrent: () => true };
+  const challenges = Array.from({ length: 32 }, (_, index) => service.start({ ...request,
+    operationId: index.toString(16).padStart(64, '0') }));
+  assert.ok(challenges.every(Boolean));
+  assert.equal(service.start({ ...request, operationId: id('2') }), null);
+  const fence = challenges[0].current;
+  assert.equal(fence(), true);
+  invalidateLifecycleFreshness();
+  assert.equal(fence(), false);
+  tick = 1500; wall = 1600;
+  assert.ok(service.start({ ...request, operationId: id('2') }), 'expired slots are pruned');
+});
+
+test('author ledger spans more than sixteen roster revisions and removal without retirement stays required', async () => {
+  const root = identity();
+  const writer = identity();
+  const offline = identity();
+  const db = storage();
+  const scope = { profileId: id('a'), peerId: friendsProfileIdForRoot(root.deviceKey), episodeId: id('b') };
+  let roster = signedRoster(root, [writer, offline]);
+  assert.equal(await db.transaction(tx => captureLifecycleAuthorsFromTransaction(tx,
+    { ...scope, rosterProof: roster.proof, origin: origin(scope, roster, writer),
+      expectedRosterHead: roster.head, nowMs: 200,
+      requireCurrent: () => true })), true);
+  for (let revision = 2; revision <= 18; revision++) {
+    const next = nextRoster(roster, writer, revision === 18 ? [writer] : [writer, offline]);
+    assert.equal(await db.transaction(tx => advanceLifecycleAuthorsFromTransaction(tx,
+      { ...scope, previousProof: roster.proof, nextProof: next.proof,
+        nowMs: 300, requireCurrent: () => true })), true);
+    roster = next;
+  }
+  const ledger = await db.transaction(tx => readLifecycleAuthorsFromTransaction(tx, scope));
+  assert.equal(ledger.rosterRevision, 18);
+  assert.equal(ledger.authors.length, 2);
+  assert.equal(ledger.authors.find(author => author.deviceId === offline.deviceId).retired, false,
+    'a missing terminal retirement keeps the removed offline author mandatory');
+});

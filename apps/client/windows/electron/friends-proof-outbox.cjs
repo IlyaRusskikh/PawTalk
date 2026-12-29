@@ -97,7 +97,8 @@ function packetDeadline(record, snapshot, scope, nowMs) {
 // supplied transaction for any crypto state writes. Transport runs separately.
 async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPairRevision, authorityExpiresAtMs,
   sealPacket, requireCurrent, routeBinding, directConsentRoute, requireSelectedConsentRoute = false,
-  allowInitialReturnSelection = false, localDeviceId, readPendingDeadline, temporaryRoom, now = Date.now }) {
+  allowInitialReturnSelection = false, localDeviceId, readPendingDeadline, temporaryRoom, now = Date.now,
+  recordLifecycleOrigin }) {
   const proof = exactProof(input.type, input.proof);
   const scope = Object.freeze({ localProfileId: input.localProfileId, peerProfileId: input.peerProfileId,
     type: input.type, requestId: proof.requestId });
@@ -180,6 +181,11 @@ async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPa
     if (status === 'friends' && scope.type === 'resolution' && proof.kind === 'accept' &&
         await saveFriendsRelationshipAcceptanceFromTransaction(tx, { ...scope, pair: transition.next.pair,
           proof, nowMs: now() }) === false) throw new Error('Friends acceptance proof could not be retained');
+    if (status === 'friends' && typeof recordLifecycleOrigin === 'function') {
+      try { await recordLifecycleOrigin(tx, { localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId,
+        pair: transition.next.pair, nowMs: now(), requireCurrent: () => live(commitDeadline) }); }
+      catch { /* Missing optional origin leaves freshness pending, not friendship blocked. */ }
+    }
     if (status === 'friends' && canStageConsent && (temporaryRoom || requireSelectedConsentRoute || selectedConsentRoute)) {
       const nowMs = now();
       const locator = await readFirstContactReturnFromTransaction(tx, { ...scope, direction: 'incoming', localDeviceId,
@@ -205,7 +211,7 @@ async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPa
 // Both request transitions have already committed. This response only stages
 // a signed consent context and its encrypted bytes at that existing revision.
 async function stageCrossedFriendResolution({ storage, locator, localRoot, expectedPairRevision, episodeId, proof: input,
-  requireCurrent, authorityExpiresAtMs, sealPacket, now }) {
+  requireCurrent, authorityExpiresAtMs, sealPacket, now, recordLifecycleOrigin }) {
   const { requestId, localProfileId, peerProfileId } = locator;
   const scope = { type: 'resolution', requestId, localProfileId, peerProfileId };
   const key = outboxKey(scope);
@@ -246,6 +252,11 @@ async function stageCrossedFriendResolution({ storage, locator, localRoot, expec
       requireSelectedConsentRoute: true, episodeId, nowMs: now(), expiresAtMs })) return { status: 'route-unavailable' };
     if (await saveFriendsRelationshipAcceptanceFromTransaction(tx, { localProfileId, peerProfileId, pair: snapshot.pair,
       proof, nowMs: now() }) === false) throw new Error('Crossed Friends acceptance proof could not be retained');
+    if (typeof recordLifecycleOrigin === 'function') {
+      try { await recordLifecycleOrigin(tx, { localProfileId, peerProfileId, pair: snapshot.pair,
+        nowMs: now(), requireCurrent: live }); }
+      catch { /* Missing optional origin leaves freshness pending. */ }
+    }
     fence();
     const ciphertext = await sealPacket({ tx, ...scope, envelopeId: requestId, proof, expiresAtMs, episodeId });
     if (!Buffer.isBuffer(ciphertext) || ciphertext.length === 0 || ciphertext.length > maxCiphertextBytes) {

@@ -92,6 +92,7 @@ async function commitFirstContactPacket({
   requestId, expiresAtMs, ciphertext, openPacket, requireCurrent, now = Date.now, policy, maximumRequests, authorizePending,
   returnRoute, temporaryRoom: requestedRoom, peerSignalPublicKey, establishedPacket = false,
   deferOnOpaqueStage = false,
+  recordLifecycleOrigin,
 }) {
   const temporaryRoom = readTemporaryIncomingRoom(requestedRoom);
   const temporaryScope = temporaryRoom ? firstContactReturnBinding(temporaryRoom) : undefined;
@@ -214,6 +215,11 @@ async function commitFirstContactPacket({
       if (!await pairs.compareAndSetPairFromTransaction(tx, localProfileId, senderProfileId,
         transition.previous, transition.next)) {
         throw new RejectedFirstContactPacket({ status: 'storage-conflict' });
+      }
+      if (status === 'friends' && typeof recordLifecycleOrigin === 'function') {
+        try { await recordLifecycleOrigin(tx, { localProfileId, peerProfileId: senderProfileId,
+          pair: transition.next.pair, nowMs: requireLive(), requireCurrent: () => Boolean(requireLive()) }); }
+        catch { /* Missing optional origin leaves freshness pending. */ }
       }
       if (!await saveFriendsRelationshipRequestFromTransaction(tx, { localProfileId, peerProfileId: senderProfileId,
         pair: transition.next.pair, proof: packet.proof, nowMs: requireLive() })) {

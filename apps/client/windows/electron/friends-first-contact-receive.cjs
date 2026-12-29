@@ -29,7 +29,8 @@ function sameRosterDevice(current, expected) {
 // durable local commit or confirmation of an exact replay.
 async function processFirstContactInboxPage({ mailbox, local, localRoot, storage, rosters, api,
   cursor = null, signal, leaseExpiresAtMs, requireCurrent, readRosterHistory, policy, maximumRequests,
-  authorizePending, withLocal, temporaryRoom: requestedRoom, onCommitted, now = Date.now, bindSignal = createDMSignalBinding }) {
+  authorizePending, withLocal, temporaryRoom: requestedRoom, onCommitted, recordLifecycleOrigin, localRosterHead,
+  now = Date.now, bindSignal = createDMSignalBinding }) {
   const receiver = Object.freeze({ profileId: local?.profileId, deviceId: local?.deviceId, registrationId: local?.registrationId });
   if (!id(receiver.profileId) || !id(receiver.deviceId) || friendsProfileIdForRoot(localRoot) !== receiver.profileId ||
       !time(leaseExpiresAtMs) || typeof requireCurrent !== 'function' || (withLocal !== undefined && typeof withLocal !== 'function') ||
@@ -82,6 +83,13 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
   }
 
   requireLive();
+  const localProof = recordLifecycleOrigin && localRosterHead && await rosters.readStoredProof({
+    localProfileId: receiver.profileId, pinnedRoot: localRoot, nowMs: readTime() }).catch(() => null);
+  const localDevice = localProof && readSignedRosterDevice({ pinnedRoot: localRoot, proof: localProof,
+    deviceId: receiver.deviceId, nowMs: readTime() });
+  const captureOrigin = localDevice?.rosterHead === localRosterHead
+    ? (tx, input) => recordLifecycleOrigin(tx, { ...input, rosterProof: localProof,
+      expectedRosterHead: localRosterHead }) : undefined;
   const returnRoute = readAuthenticatedFriendRequestRoute(mailbox, receiver);
   const temporaryRoom = readTemporaryIncomingRoom(requestedRoom);
   if (requestedRoom !== undefined && (!temporaryRoom || !withLocal || !returnRoute ||
@@ -182,6 +190,7 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
 
     const result = await underPeer(requireAuthority => commitFirstContactPacket({
       storage, localProfileId: receiver.profileId, localDeviceId: receiver.deviceId,
+      recordLifecycleOrigin: captureOrigin,
       localRoot, senderProfileId: senderId, senderDeviceId, senderRoot, requestId, expiresAtMs, ciphertext,
       now: readTime, requireCurrent: requireAuthority, policy, maximumRequests, authorizePending,
       ...(routeBinding && { ...routeBinding, peerSignalPublicKey: Buffer.from(peer.publicKey.serialize()).toString('base64url') }),

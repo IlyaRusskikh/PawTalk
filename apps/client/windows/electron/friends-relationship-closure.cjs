@@ -1,5 +1,7 @@
 'use strict';
 
+const { invalidateLifecycleFreshness } = require('./friends-lifecycle-freshness.cjs');
+
 const { applyFriendshipEvent } = require('../../../../shared/dm-friendship.mjs');
 const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
@@ -198,6 +200,7 @@ async function applyFriendsClosureFromTransaction(tx, { storage, localProfileId,
   if (currentEpisode && onClosing) await onClosing(tx, { peerProfileId, episodeId, snapshot });
   if (!await pairs.compareAndSetPairFromTransaction(tx, localProfileId, peerProfileId, snapshot,
     { ...snapshot, pair: transition.nextState })) throw new InvalidFriendsClosure();
+  invalidateLifecycleFreshness();
   await writeRecord(tx, closureNamespace, key, { episodeId, revision: transition.nextState.revision });
   return { status: 'applied' };
 }

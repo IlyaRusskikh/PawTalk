@@ -15,6 +15,7 @@ const { listFriendsConsentRevocations, queueFriendsConsentRevocationsFromTransac
 const { clearFriendsRelationshipProofFromTransaction } = require('./friends-relationship-proof.cjs');
 const { recordLocalFriendsClosureFromTransaction } = require('./friends-relationship-closure.cjs');
 const { appendLocalSignedLifecycleClosureFromTransaction } = require('./friends-lifecycle-journal.cjs');
+const { invalidateLifecycleFreshness } = require('./friends-lifecycle-freshness.cjs');
 const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
 const { listTemporaryConsentsFromTransaction } = require('./friends-temporary-consent.cjs');
 const { listHistoricalTemporarySiblingRoutesFromTransaction } = require('./friends-temporary-sibling-route-store.cjs');
@@ -2208,6 +2209,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const written = await pairs.compareAndSetPairFromTransaction(tx, profileId, peerId, snapshot,
         { ...snapshot, pair: transition.nextState });
       if (written) {
+        invalidateLifecycleFreshness();
         await recordLocalFriendsClosureFromTransaction(tx, { localProfileId: profileId, peerProfileId: peerId,
           previous: snapshot.pair, next: transition.nextState, action, temporaryRooms, nowMs: readAt });
         if (action !== 'unblock' && typeof signLifecycleClosure === 'function') {

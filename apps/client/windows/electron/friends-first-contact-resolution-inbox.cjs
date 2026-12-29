@@ -163,6 +163,7 @@ async function commitFirstContactResolutionPacket({
   expiresAtMs, route, temporaryRoom: requestedRoom, ciphertext, openPacket, requireCurrent, now = Date.now,
   policy, maximumRequests, authorizePending, directConsentRoute,
   requireSelectedConsentRoute = false,
+  recordLifecycleOrigin,
 }) {
   const temporaryRoom = readTemporaryIncomingRoom(requestedRoom);
   const scope = readScope({ localProfileId, localDeviceId, peerProfileId, peerDeviceId, requestId, envelopeId,
@@ -243,6 +244,11 @@ async function commitFirstContactResolutionPacket({
         if (staged !== true) throw new RejectedResolutionPacket({ status: 'resolution-unavailable' });
         if (await saveFriendsRelationshipAcceptanceFromTransaction(tx, { localProfileId, peerProfileId, pair: snapshot.pair,
           proof, nowMs: requireLive() }) === false) throw new RejectedResolutionPacket({ status: 'resolution-unavailable' });
+        if (typeof recordLifecycleOrigin === 'function') {
+          try { await recordLifecycleOrigin(tx, { localProfileId, peerProfileId, pair: snapshot.pair,
+            nowMs: requireLive(), requireCurrent: () => Boolean(requireLive()) }); }
+          catch { /* Missing optional origin leaves freshness pending. */ }
+        }
         await tx.insertState(namespace, key, encodeReceipt({ ...scope, digest, episodeId, selectionRevision: crossing.selectionRevision }));
         requireLive();
         return { status: 'committed', decision: 'crossed-consent' };
@@ -265,6 +271,11 @@ async function commitFirstContactResolutionPacket({
           pair: transition.next.pair, proof, nowMs: requireLive() });
         if (saved === false) throw new RejectedResolutionPacket({ status: 'resolution-unavailable' });
         retainedAcceptance = saved === true;
+        if (typeof recordLifecycleOrigin === 'function') {
+          try { await recordLifecycleOrigin(tx, { localProfileId, peerProfileId, pair: transition.next.pair,
+            nowMs: requireLive(), requireCurrent: () => Boolean(requireLive()) }); }
+          catch { /* Missing optional origin leaves freshness pending. */ }
+        }
       }
       if (status === 'friends' && (temporaryRoom || requireSelectedConsentRoute || selectedConsentRoute)) {
         const consent = { locator, proof, pair: transition.next.pair, nowMs: requireLive(), expiresAtMs };

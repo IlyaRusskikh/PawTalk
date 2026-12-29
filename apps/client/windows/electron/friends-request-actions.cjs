@@ -19,7 +19,7 @@ function scopedRequest(input) {
 // Main supplies a verified local device and a current reverse route lease. The
 // protected return record only selects that route. It cannot authorize use.
 function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, acquireRoute, policy, maximumRequests,
-  requireSelectedConsentRoute = false, allowInitialReturnSelection = false, now = Date.now }) {
+  requireSelectedConsentRoute = false, allowInitialReturnSelection = false, now = Date.now, lifecycleOrigin }) {
   if (!api || ![getLocalIdentity, issueResolution, acquireRoute, now].every(callback => typeof callback === 'function')) {
     throw new TypeError('Invalid Friends request action provider');
   }
@@ -79,7 +79,13 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
       const authorizePending = request => request.requestId === requestId &&
         request.requestDigest === locator.requestDigest && request.senderProfileId === requesterId &&
         request.recipientProfileId === recipientId && request.expiresAtMs > now();
+      let recordLifecycleOrigin;
+      if (lifecycleOrigin && route.localRosterHead) {
+        try { recordLifecycleOrigin = await lifecycleOrigin(store, local.deviceId, localRoot, route.localRosterHead, now()); }
+        catch { /* Optional freshness origin remains pending. */ }
+      }
       return await action({ storage: store, api, local, localRoot, policy, maximumRequests, authorizePending,
+        ...(recordLifecycleOrigin && { recordLifecycleOrigin }),
         now, locator, requireCurrent: current, withCurrent, mailbox: route.mailbox, authorityExpiresAtMs: route.expiresAtMs,
         ...(temporaryRoom ? { temporaryRoom, transportRoute } : { directConsentRoute: route.directConsentRoute }),
         requireSelectedConsentRoute: !temporaryRoom && requireSelectedConsentRoute,

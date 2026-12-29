@@ -29,7 +29,7 @@ function outboxScope(locator) {
 async function stageFirstContactResolution({ storage, api, local, localRoot, peerProfileId, requestId, kind,
   expectedPairRevision, issueResolution, authorizePending, authorityExpiresAtMs, requireCurrent, policy,
   maximumRequests, directConsentRoute, requireSelectedConsentRoute, allowInitialReturnSelection, crossed = false,
-  temporaryRoom, now = Date.now, bindSignal = createDMSignalBinding }) {
+  temporaryRoom, recordLifecycleOrigin, now = Date.now, bindSignal = createDMSignalBinding }) {
   if (![local?.profileId, local?.deviceId, peerProfileId, requestId].every(isId) || local.profileId === peerProfileId ||
       friendsProfileIdForRoot(localRoot) !== local.profileId ||
       !['accept', 'decline'].includes(kind) ||
@@ -108,10 +108,11 @@ async function stageFirstContactResolution({ storage, api, local, localRoot, pee
   }
   if (automatic) return stageCrossedFriendResolution({ storage, locator, localRoot, proof, requireCurrent: live,
     expectedPairRevision: snapshot.pair.revision, episodeId: automatic.episodeId, authorityExpiresAtMs: deadline,
-    sealPacket, now: readTime });
+    sealPacket, now: readTime, recordLifecycleOrigin });
   return stageOutgoingFriendProof({ storage, ...packet, expectedPairRevision, authorityExpiresAtMs: deadline, now: readTime,
     directConsentRoute, requireSelectedConsentRoute, allowInitialReturnSelection, localDeviceId: receiver.deviceId, temporaryRoom: locator.temporaryRoom,
-    input: { ...packet.scope, localRoot, proof, policy, maximumRequests, authorizePending }, requireCurrent: live, sealPacket });
+    input: { ...packet.scope, localRoot, proof, policy, maximumRequests, authorizePending }, requireCurrent: live,
+    sealPacket, recordLifecycleOrigin });
 }
 
 // A restarted sender can recover exactly the sealed reply without signing or

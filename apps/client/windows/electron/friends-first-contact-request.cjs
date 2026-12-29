@@ -9,6 +9,7 @@ const { openRelayMailbox } = require('./dm-relay-mailbox.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { stageOutgoingFriendProof, readOutgoingFriendPacket, readOutgoingFriendPacketFromTransaction } = require('./friends-proof-outbox.cjs');
 const { createFirstContactSignalSealer } = require('./friends-first-contact-signal.cjs');
+const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 const { saveFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { saveFriendsRelationshipRequestFromTransaction } = require('./friends-relationship-proof.cjs');
 const { readCrossedRequestDeadline } = require('./friends-crossed-request-authority.cjs');
@@ -69,7 +70,7 @@ function staleAuthority() {
 // expiresAtMs, requireCurrent, signChallenge, release}. verifyPending may
 // only inspect local authorization while the roster lock is held.
 function createFirstContactRequestWorker({ api, local, storage, rosters, acquireRoute, acquireTemporaryRoute, readRosterProof,
-  readSenderCard, readSenderSignalProof, policy, maximumRequests, verifyPending, openMailbox = openRelayMailbox,
+  readSenderCard, readSenderSignalProof, policy, maximumRequests, verifyPending, recordLifecycleOrigin, openMailbox = openRelayMailbox,
   createSealer = createFirstContactSignalSealer, now = Date.now }) {
   const sender = Object.freeze({ profileId: local.profileId, deviceId: local.deviceId, registrationId: local.registrationId });
   const pairs = new FriendsPairStore({ storage, localProfileId: sender.profileId });
@@ -132,6 +133,13 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
           (lease.withCurrent !== undefined && typeof lease.withCurrent !== 'function') ||
           typeof lease.release !== 'function') return { status: 'route-unavailable' };
       const localRosterHead = lease.rosterHead;
+      const localProof = recordLifecycleOrigin ? await rosters.readStoredProof({ localProfileId: sender.profileId,
+        pinnedRoot: intent.proof.senderRoot, nowMs: readTime() }).catch(() => null) : null;
+      const localDevice = readSignedRosterDevice({ pinnedRoot: intent.proof.senderRoot,
+        proof: localProof, deviceId: sender.deviceId, nowMs: readTime() });
+      const captureOrigin = localDevice?.rosterHead === localRosterHead && recordLifecycleOrigin
+        ? (tx, input) => recordLifecycleOrigin(tx, { ...input, rosterProof: localProof,
+          expectedRosterHead: localRosterHead }) : undefined;
       const routeDeadline = Math.min(expiresAtMs, lease.expiresAtMs);
       const live = deadline => readTime() < deadline && lease.requireCurrent() === true;
       function withLocal(deadline, work) {
@@ -243,6 +251,7 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
           return guarded.result;
         } };
         const prepared = await stageOutgoingFriendProof({ ...packetArgs, storage: protectedStorage,
+          recordLifecycleOrigin: captureOrigin,
           expectedPairRevision, authorityExpiresAtMs: commitDeadline,
           readPendingDeadline: temporary || verifyPending ? undefined : (tx, pending) => readCrossedRequestDeadline(tx, {
             localProfileId: sender.profileId, localDeviceId: sender.deviceId, peerProfileId, peerDeviceId, peerRoot: pinnedRoot,

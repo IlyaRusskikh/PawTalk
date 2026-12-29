@@ -18,6 +18,7 @@ const { preparePermanentOwnDeviceConfirmation } = require('./friends-permanent-o
 const { readTemporarySiblingReactivationOffer, temporarySiblingReactivationVoteFrame } = require('./friends-temporary-sibling-reactivation.cjs');
 const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
 const { closureFrame } = require('./friends-lifecycle-journal.cjs');
+const { originFrame, proofFrame } = require('./friends-lifecycle-freshness.cjs');
 const { issueRosterWriterTransfer, acceptRosterWriterTransfer, rosterWriterAuthorityId, rosterWriterFenced } =
   require('./friends-roster-writer-transfer.cjs');
 
@@ -120,6 +121,54 @@ class FriendsDeviceIdentity {
       const frame = closureFrame(input);
       if (!frame || requireCurrent() !== true) return null;
       return Object.freeze({ ...authority, signature: sign(null, frame, key).toString('base64url') });
+    });
+  }
+
+  async signLifecycleFreshness(input, { rosters, rosterProof, requireCurrent, clock = Date.now } = {}) {
+    const profileId = input?.preview === true ? input.profileId : input?.peerId;
+    if (typeof rosters?.readStoredProof !== 'function' || typeof requireCurrent !== 'function' ||
+        typeof clock !== 'function' || requireCurrent() !== true) return null;
+    return this.#use(profileId, async (_slot, key) => {
+      if (!key || requireCurrent() !== true) return null;
+      const root = await this.#friendsIdentity.get();
+      const at = clock();
+      if (root?.profileId !== profileId || !Number.isSafeInteger(at) || at <= 0) return null;
+      const proof = rosterProof ?? await rosters.readStoredProof({ localProfileId: profileId, pinnedRoot: root.profileKey, nowMs: at });
+      const device = publicIdentity(profileId, key);
+      const retained = readSignedRosterDevice({ pinnedRoot: root.profileKey, proof, deviceId: device.deviceId, nowMs: at });
+      if (!retained || retained.deviceKey !== device.deviceKey || retained.rosterHead !== input.rosterHead ||
+          requireCurrent() !== true) return null;
+      if (proof.approval.writerDevice === device.deviceId &&
+          await rosterWriterFenced(this.#credentials, profileId, root.profileKey, proof.approval)) return null;
+      const authority = Object.freeze({ ...device, rosterHead: retained.rosterHead });
+      if (input.preview === true) return authority;
+      if (input.deviceId !== authority.deviceId || input.peerId !== profileId ||
+          !proofFrame(input) || requireCurrent() !== true) return null;
+      return Object.freeze({ ...authority, signature: sign(null, proofFrame(input), key).toString('base64url') });
+    });
+  }
+
+  async signLifecycleOrigin(input, { rosters, rosterProof, requireCurrent, clock = Date.now } = {}) {
+    const profileId = input?.preview === true ? input.profileId : input?.peerId;
+    if (typeof rosters?.readStoredProof !== 'function' || typeof requireCurrent !== 'function' ||
+        typeof clock !== 'function' || requireCurrent() !== true) return null;
+    return this.#use(profileId, async (_slot, key) => {
+      if (!key || requireCurrent() !== true) return null;
+      const root = await this.#friendsIdentity.get();
+      const at = clock();
+      if (root?.profileId !== profileId || !Number.isSafeInteger(at) || at <= 0) return null;
+      const proof = rosterProof ?? await rosters.readStoredProof({ localProfileId: profileId, pinnedRoot: root.profileKey, nowMs: at });
+      const device = publicIdentity(profileId, key);
+      const retained = readSignedRosterDevice({ pinnedRoot: root.profileKey, proof, deviceId: device.deviceId, nowMs: at });
+      if (!retained || retained.deviceKey !== device.deviceKey || retained.rosterHead !== input.rosterHead ||
+          requireCurrent() !== true) return null;
+      if (proof.approval.writerDevice === device.deviceId &&
+          await rosterWriterFenced(this.#credentials, profileId, root.profileKey, proof.approval)) return null;
+      const authority = Object.freeze({ ...device, rosterHead: retained.rosterHead });
+      if (input.preview === true) return authority;
+      if (input.authorDeviceId !== authority.deviceId || input.peerId !== profileId ||
+          requireCurrent() !== true) return null;
+      return Object.freeze({ ...authority, signature: sign(null, originFrame(input), key).toString('base64url') });
     });
   }
 
