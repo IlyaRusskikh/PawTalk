@@ -20,7 +20,8 @@ the Server compares marker and head, so a skipped direct writer is detected
 even if the next write restores the previous row bytes. The full digest is
 recomputed after a transaction only when the marker advanced. If the marker
 advanced but the digest did not change, only the SQLite head marker is updated;
-no new Host transition is needed. Missing triggers, an old head format, or a
+no new Host transition is needed. Missing or altered trigger SQL definitions,
+an old head format, or a
 marker mismatch close V38. Activation and recovery still compare the full
 digest with the independent Host head. Matching local marker values alone do
 not prove backup freshness.
@@ -54,5 +55,7 @@ and unit tests do not replace those checks.
 On a local Windows Go/SQLite fixture with 10,000 grants and 1,000 rosters,
 10 full projections took 436.3 ms (43.6 ms each). With the marker, 100 guarded
 transactions without authority changes took 31.8 ms (0.32 ms each). These are
-warm-cache measurements without Host IPC, network load, or power loss; they
+warm-cache measurements. With exact SQL-definition checks for every trigger,
+100 such transactions took 37.2 ms (0.37 ms each). The measurements exclude
+Host IPC, network load, and power loss; they
 are not a production performance guarantee.

@@ -57,6 +57,24 @@ func TestCommunityDisclosureMarkerSeparatesAuthorityFromOrdinaryWrites(t *testin
 	if serial() != 3 {
 		t.Fatal("Relay authority delete did not advance marker")
 	}
+	for _, key := range communityDisclosurePolicyKeys {
+		if _, err := tx.ExecContext(ctx, `SAVEPOINT authority_key_probe`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE protected_policy
+			SET snapshot=CAST(json_set(snapshot,?,json_array('marker-probe')) AS BLOB) WHERE id=1`, "$."+key); err != nil {
+			t.Fatalf("%s: %v", key, err)
+		}
+		if serial() != 4 {
+			t.Fatalf("policy field %s did not advance marker", key)
+		}
+		if _, err := tx.ExecContext(ctx, `ROLLBACK TO authority_key_probe`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `RELEASE authority_key_probe`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var triggerCount int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'community_disclosure_%'`).Scan(&triggerCount); err != nil {
 		t.Fatal(err)
@@ -72,5 +90,15 @@ func TestCommunityDisclosureMarkerSeparatesAuthorityFromOrdinaryWrites(t *testin
 	}
 	if err := ensureCommunityDisclosureHeadSchema(ctx, tx); err == nil || communityDisclosureTriggersPresent(ctx, tx) {
 		t.Fatal("missing trigger was silently repaired behind the Host anchor")
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TRIGGER community_disclosure_relay_admission_grants_update
+		AFTER UPDATE ON main.relay_admission_grants BEGIN SELECT 1; END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name GLOB 'community_disclosure_*'`).Scan(&triggerCount); err != nil {
+		t.Fatal(err)
+	}
+	if triggerCount != (len(communityDisclosureAuthorityTables)+1)*3 || communityDisclosureTriggersPresent(ctx, tx) {
+		t.Fatal("altered authority trigger accepted with unchanged count")
 	}
 }
