@@ -6,7 +6,7 @@ const { readOwnDeviceSyncAuthority } = require('./friends-own-device-sync-author
 const { readOwnTransferApproval, listCurrentOwnTransferJobsFromTransaction,
   ownTransferOfferFromJob, acceptOwnTransferOfferFromTransaction,
   readAcceptedOwnTransferOfferFromTransaction } = require('./friends-own-transfer-jobs.cjs');
-const { listOwnInteractiveAuthorJobsFromTransaction } =
+const { listOwnInteractiveAuthorJobsFromTransaction, completeOwnInteractiveAuthorJobFromTransaction } =
   require('./friends-own-interactive-author-jobs.cjs');
 const { createOwnInteractiveAuthorImporter } = require('./friends-own-interactive-author-import.cjs');
 const { readTemporaryOwnDeviceSelectionFromTransaction } = require('./friends-temporary-own-device-choice.cjs');
@@ -179,8 +179,13 @@ async function dispatchInteractive({ api, storage, sender, recipient, choice, op
             await receipt.receive({ reference, transport: receiptTransport, signal });
           }
         }
-        const confirmed = await storage.transaction(tx => readCompletion(tx, approval, sending.peerId,
-          sending.episodeId, prior.transferId, selected.body.event.id));
+        const confirmed = await storage.transaction(async tx => {
+          const digest = await readCompletion(tx, approval, sending.peerId,
+            sending.episodeId, prior.transferId, selected.body.event.id);
+          if (digest !== snapshotDigest || !await authorizeJob(tx, selected)) return null;
+          await completeOwnInteractiveAuthorJobFromTransaction(tx, selected);
+          return digest;
+        });
         if (confirmed === snapshotDigest) {
           completed.add(selected.operationId);
           const next = pending.find(item => item.operationId !== selected.operationId);

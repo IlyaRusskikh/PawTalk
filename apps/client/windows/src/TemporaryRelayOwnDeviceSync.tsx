@@ -49,7 +49,8 @@ const renewalMessages = {
 function roomUI(mounted: boolean) {
   return { mounted, opened: false, renewalsOpened: false, pending: false, refresh: false, epoch: 0,
     renewalOutcome: undefined as keyof typeof renewalMessages | undefined,
-    transferOutcome: undefined as 'queued' | 'capacity-exceeded' | 'unavailable' | 'locked' | 'cancelled' | undefined };
+    transferProgress: undefined as { pendingEvents: number; hasMore: boolean } | undefined,
+    transferOutcome: undefined as 'queued' | 'capacity-exceeded' | 'delivery-unconfirmed' | 'renew-required' | 'update-required' | 'scanning' | 'complete' | 'unavailable' | 'locked' | 'cancelled' | undefined };
 }
 
 function foreground() {
@@ -82,7 +83,8 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
   const [previewRows, setPreviewRows] = useState<Extract<Awaited<ReturnType<NonNullable<Desktop['readFriendsHistory']>>>, { status: 'ready' }>['items']>();
   const [previewCursor, setPreviewCursor] = useState<string | null>(null);
   const [previewUnavailable, setPreviewUnavailable] = useState(false);
-  const [transferNotice, setTransferNotice] = useState<'queued' | 'capacity-exceeded' | 'unavailable' | 'locked' | 'cancelled'>();
+  const [transferNotice, setTransferNotice] = useState<'queued' | 'capacity-exceeded' | 'delivery-unconfirmed' | 'renew-required' | 'update-required' | 'scanning' | 'complete' | 'unavailable' | 'locked' | 'cancelled'>();
+  const [transferProgress, setTransferProgress] = useState<{ pendingEvents: number; hasMore: boolean }>();
   const [busy, setBusy] = useState(false);
   const active = useRef(roomUI(false));
 
@@ -111,7 +113,9 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
     if (!current()) return;
     if (ui.transferOutcome) {
       setTransferNotice(ui.transferOutcome);
+      setTransferProgress(ui.transferProgress);
       ui.transferOutcome = undefined;
+      ui.transferProgress = undefined;
     }
     if (!ui.renewalsOpened && !ui.renewalOutcome) return;
     const reply = await readRenewals(current);
@@ -299,8 +303,10 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
         .catch(() => ({ status: 'unavailable' as const }));
       if (!ui.mounted || active.current !== ui) return;
       ui.transferOutcome = result.status;
+      ui.transferProgress = undefined;
       ui.refresh = true;
-      if (current()) { setTransferNotice(result.status); ui.transferOutcome = undefined; }
+      if (current()) { setTransferNotice(result.status); setTransferProgress(ui.transferProgress);
+        ui.transferOutcome = undefined; ui.transferProgress = undefined; }
     });
   }
 
@@ -313,9 +319,11 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
         .catch(() => ({ status: 'unavailable' as const }));
       if (!ui.mounted || active.current !== ui) return;
       ui.transferOutcome = result.status;
+      ui.transferProgress = undefined;
       ui.refresh = true;
       if (current()) {
         setTransferNotice(result.status);
+        setTransferProgress(undefined);
         ui.transferOutcome = undefined;
       }
     });
@@ -331,8 +339,12 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
         transferCategory as 'poll' | 'checklist').catch(() => ({ status: 'unavailable' as const }));
       if (!ui.mounted || active.current !== ui) return;
       ui.transferOutcome = result.status;
+      ui.transferProgress = 'pendingEvents' in result && typeof result.pendingEvents === 'number' &&
+        (result.pendingEvents > 0 || result.hasMore === true)
+        ? { pendingEvents: result.pendingEvents, hasMore: result.hasMore === true } : undefined;
       ui.refresh = true;
-      if (current()) { setTransferNotice(result.status); ui.transferOutcome = undefined; }
+      if (current()) { setTransferNotice(result.status); setTransferProgress(ui.transferProgress);
+        ui.transferOutcome = undefined; ui.transferProgress = undefined; }
     });
   }
 
@@ -384,10 +396,23 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
     {listing?.status === 'locked' && !message && <p role="status">{t(actionMessages.locked)}</p>}
     {announce && <p role="status">{t(actionMessages[message.status])}</p>}
     {transferNotice && <p role="status">{t(transferNotice === 'queued'
-      ? 'Перенос этого диалога поставлен в очередь.' : transferNotice === 'cancelled'
+      ? transferProgress ? 'Партия исходных событий поставлена в очередь. После подтверждения можно продолжить перенос.'
+        : 'Перенос этого диалога поставлен в очередь.' : transferNotice === 'cancelled'
         ? 'Действие отменено.' : transferNotice === 'capacity-exceeded'
-          ? 'В этом диалоге слишком много исходных событий для одного переноса. Очередь не изменена.'
-          : 'Не удалось поставить перенос в очередь. Обновите список.')}</p>}
+          ? 'Очередь передачи заполнена. Исходные события сохранены; повторите после освобождения места.'
+          : transferNotice === 'delivery-unconfirmed'
+            ? 'Доставка предыдущей партии не подтверждена. Новое согласие не повторяет её автоматически.'
+            : transferNotice === 'renew-required'
+              ? 'Партия завершена. Обновите согласие обоих устройств для продолжения переноса.'
+              : transferNotice === 'update-required'
+                ? 'Старые исходные события требуют отдельного восстановления после обновления. Перенос остановлен без пропуска данных.'
+              : transferNotice === 'scanning'
+                ? 'Просмотр сохранённых событий продолжается. Нажмите перенос ещё раз.'
+                : transferNotice === 'complete'
+                  ? 'Все найденные исходные события поставлены в очередь или уже подтверждены.'
+          : 'Не удалось поставить перенос в очередь. Обновите список.')}{transferNotice === 'queued' && transferProgress &&
+            t(' Событий в партии: {0}.', transferProgress.pendingEvents)}{transferNotice === 'renew-required' && transferProgress?.hasMore &&
+            t(' Остались события для следующей партии.')}</p>}
     {!!peers.length && <ul className="form-fields">{peers.map(peer => {
       const label = peer.name && peers.filter(other => other.name === peer.name).length === 1
         ? peer.name : `${peer.name || t('Устройство')} (${peer.deviceId.slice(-8)})`;

@@ -11,7 +11,9 @@ const { enqueueOwnTransferJobFromTransaction, listCurrentOwnTransferJobsFromTran
 const { ownTransferOfferFromJob, acceptOwnTransferOfferFromTransaction,
   readAcceptedOwnTransferOfferFromTransaction } = require('../electron/friends-own-transfer-jobs.cjs');
 const { ownTransferOperationId } = require('../electron/friends-own-transfer-dispatch.cjs');
-const { enqueueOwnInteractiveAuthorJobFromTransaction, listOwnInteractiveAuthorJobsFromTransaction } =
+const { enqueueOwnInteractiveAuthorJobFromTransaction, listOwnInteractiveAuthorJobsFromTransaction,
+  readCompletedOriginalFromTransaction, completeOwnInteractiveAuthorJobFromTransaction,
+  readOwnInteractiveBackfillFromTransaction, saveOwnInteractiveBackfillFromTransaction } =
   require('../electron/friends-own-interactive-author-jobs.cjs');
 
 const id = digit => digit.repeat(64);
@@ -178,6 +180,32 @@ test('new original author event queues only with exact category job and current 
       nowMs: 2000, requireConsent: async () => true })), null);
   assert.deepEqual(await storage.transaction(tx => listOwnInteractiveAuthorJobsFromTransaction(tx,
     { profileId, deviceId: scoped.deviceId, nowMs: 9000 })), []);
+  await storage.transaction(tx => saveOwnInteractiveBackfillFromTransaction(tx, scoped, peerId, episodeId,
+    { cursor: 0, scannedThrough: 2, pending: [{ index: 2, operationId: saved.operationId }],
+      consentDigest: scoped.consentDigest, hasMore: true }));
+  await storage.transaction(tx => completeOwnInteractiveAuthorJobFromTransaction(tx, saved));
+  assert.deepEqual(await storage.transaction(tx => listOwnInteractiveAuthorJobsFromTransaction(tx,
+    { profileId, deviceId: scoped.deviceId, nowMs: 2001 })), []);
+  assert.equal(await storage.transaction(tx => readCompletedOriginalFromTransaction(tx,
+    { profileId, deviceId: scoped.deviceId, peerDeviceId: scoped.peerDeviceId,
+      peerId, episodeId, eventId: body.event.id })), saved.bodyDigest);
+  assert.deepEqual(await storage.transaction(tx => readOwnInteractiveBackfillFromTransaction(tx,
+    scoped, peerId, episodeId)), { version: 1, cursor: 2, scannedThrough: 2,
+    pending: [], consentDigest: scoped.consentDigest, hasMore: true });
+  assert.equal((await storage.transaction(tx => readOwnInteractiveBackfillFromTransaction(tx,
+    { ...scoped, consentDigest: id('f') }, peerId, episodeId))).cursor, 2,
+  'a new exact consent resumes only after the verified checkpoint');
+  assert.equal(await storage.transaction(tx => readCompletedOriginalFromTransaction(tx,
+    { profileId, deviceId: scoped.deviceId, peerDeviceId: id('f'), peerId, episodeId,
+      eventId: body.event.id })), null, 'a second sibling never inherits the first sibling receipt');
+  await storage.transaction(tx => completeOwnInteractiveAuthorJobFromTransaction(tx, saved));
+  const key = `friends-own-int-backfill-v1.${profileId}.${scoped.deviceId}.${scoped.peerDeviceId}.${peerId}.poll.${episodeId}`;
+  const malformed = JSON.parse(storage.rows.get(key).toString('utf8'));
+  malformed.pending = [{ index: 2, operationId: saved.operationId },
+    { index: 2, operationId: saved.operationId }];
+  storage.rows.set(key, Buffer.from(JSON.stringify(malformed)));
+  await assert.rejects(storage.transaction(tx => readOwnInteractiveBackfillFromTransaction(tx,
+    scoped, peerId, episodeId)), { code: 'DM_OWN_INTERACTIVE_JOB_INVALID' });
 });
 
 test('queuing one consent preserves other live category and device-pair jobs', async () => {

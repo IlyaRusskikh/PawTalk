@@ -15,6 +15,9 @@ const envelopes = 'dm-interactive-out-envelope';
 const targets = 'dm-interactive-out-target';
 const authored = 'dm-interactive-out-authored';
 const originals = 'dm-interactive-out-original';
+const originalIndex = 'dm-int-original-index-v1';
+const originalCoverage = 'dm-int-original-coverage-v1';
+const originalEra = 'dm-int-index-era-v1';
 const writers = 'dm-interactive-out-writer';
 const queue = 'dm-interactive-out-queue';
 const creations = 'dm-interactive-out-creation';
@@ -23,8 +26,8 @@ const isId = value => typeof value === 'string' && /^[0-9a-f]{64}(?![\s\S])/.tes
 const isQueueEntry = value => typeof value === 'string' && /^[0-9a-f]{192}(?![\s\S])/.test(value);
 const positive = number => Number.isSafeInteger(number) && number > 0;
 const invalid = () => Object.assign(new Error('Invalid protected Friends interactive outbox'), { code: 'DM_INTERACTIVE_OUTBOX_INVALID' });
-const backfillCapacity = () => Object.assign(new Error('Interactive original backfill exceeds the reviewed limit'),
-  { code: 'DM_OWN_INTERACTIVE_BACKFILL_CAPACITY' });
+const unindexed = () => Object.assign(new Error('Older interactive originals have no complete index'),
+  { code: 'DM_OWN_INTERACTIVE_BACKFILL_LEGACY' });
 const digest = value => createHash('sha256').update(value).digest('hex');
 const queueEntry = address => address.recipientProfileId + address.recipientDeviceId + address.envelopeId;
 const exact = (value, fields) => value !== null && typeof value === 'object' && !Array.isArray(value) &&
@@ -237,6 +240,23 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
       // protected author record. A later own-device category may read this
       // source, but this record alone grants no transfer authority.
       await writeRecord(tx, originals, eventKey, { scope, body, pairRevision, friendSinceMs, ...author }, true);
+      const coverageKey = `${profileId}.${deviceId}.${scope.peerId}`;
+      if (await readRecord(tx, originalCoverage, coverageKey) === null) {
+        const era = await readRecord(tx, originalEra, profileId);
+        const timeline = typeof tx.readConversationTimelineHead === 'function'
+          ? await tx.readConversationTimelineHead({ profileId, peerId: scope.peerId }) : null;
+        await writeRecord(tx, originalCoverage, coverageKey,
+          { status: era?.status === 'new-store' || timeline?.head === 0 ? 'complete' : 'unindexed' }, true);
+      }
+      const indexHeadKey = `${profileId}.${deviceId}.head`;
+      const indexed = await readRecord(tx, originalIndex, indexHeadKey);
+      const previousIndex = indexed?.head ?? 0;
+      if (!Number.isSafeInteger(previousIndex) || previousIndex < 0 || previousIndex >= Number.MAX_SAFE_INTEGER - 1) throw invalid();
+      const nextIndex = previousIndex + 1;
+      await writeRecord(tx, originalIndex, `${profileId}.${deviceId}.${String(nextIndex).padStart(16, '0')}`,
+        { peerId: scope.peerId, objectId: scope.objectId, eventId: body.event.id,
+          category: body.event.type.startsWith('poll.') ? 'poll' : 'checklist' }, true);
+      await writeRecord(tx, originalIndex, indexHeadKey, { head: nextIndex });
       if (queueOwnOriginal) await queueOwnOriginal(tx, { scope, body, episodeId, pairRevision, friendSinceMs,
         originAuthorization: authorization.originAuthorization, definitionDigest, eventDigest });
       await writeRecord(tx, writers, writerKey, { sequence: body.writerSequence, eventId: body.event.id });
@@ -276,47 +296,47 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
       definitionDigest: source.definitionDigest, eventDigest: source.eventDigest };
   }
 
-  async function listLocalAuthoredSourcesFromTransaction(tx, { peerId, category, limit = 32 } = {}) {
+  async function listLocalAuthoredSourcesFromTransaction(tx, { peerId, category, limit = 8, after = 0 } = {}) {
     if (!isId(peerId) || peerId === profileId || !['poll', 'checklist'].includes(category) ||
-        !Number.isSafeInteger(limit) || limit < 1 || limit > 32 ||
-        typeof tx.readConversationTimeline !== 'function' ||
-        typeof tx.readConversationTimelineHead !== 'function') throw invalid();
+        !Number.isSafeInteger(limit) || limit < 1 || limit > 8 ||
+        !Number.isSafeInteger(after) || after < 0 ||
+        typeof tx.readOutgoingHistory !== 'function') throw invalid();
     const sources = [];
-    // Use the ordinary local timeline index. Chronological/imported history
-    // scans the whole archive for each page and cannot prove a bounded backfill.
-    const { head } = await tx.readConversationTimelineHead({ profileId, peerId });
-    if (!Number.isSafeInteger(head) || head < 0 || head >= Number.MAX_SAFE_INTEGER) throw invalid();
-    if (head === 0) return sources;
-    let cursor = { phase: 'timeline', before: String(head + 1).padStart(16, '0') };
-    let rows = 0;
-    for (let pageNumber = 0; pageNumber < 400; pageNumber++) {
-      const current = clock()();
-      const page = await tx.readConversationTimeline({ profileId, peerId, cursor, limit: 25,
-        nowMs: current, localOnly: true });
-      if (page === null) return sources;
-      if (!Array.isArray(page.items) || page.items.length > 25) throw invalid();
-      rows += page.items.length;
-      if (rows > 10_000) throw backfillCapacity();
-      for (const row of page.items) {
-        if (row.direction !== 'outgoing') continue;
-        const history = await readFriendsLocalInteractiveEventsFromTimeline(tx,
-          { profileId, peerId, row, limits: journalLimits, requireCurrent });
-        if (history?.category !== category) continue;
-        for (const event of history.events) {
-          const source = await readLocalAuthoredSource(tx,
-            { peerId, objectId: history.scope.objectId, eventId: event.id });
-          if (!source) continue;
-          if (sources.length >= limit) throw backfillCapacity();
-          sources.push(source);
-        }
-      }
-      if (page.nextCursor === null) return sources;
-      // The remaining legacy/recent phase contains incoming history only.
-      if (page.nextCursor.phase === 'legacy' || page.nextCursor.phase === 'recent') return sources;
-      if (JSON.stringify(page.nextCursor) === JSON.stringify(cursor)) throw invalid();
-      cursor = page.nextCursor;
+    const coverage = await readRecord(tx, originalCoverage, `${profileId}.${deviceId}.${peerId}`);
+    if (coverage !== null && (coverage.status !== 'complete' ||
+        !exact(coverage, ['version', 'status']))) throw unindexed();
+    if (coverage === null && typeof tx.readConversationTimelineHead === 'function') {
+      const era = await readRecord(tx, originalEra, profileId);
+      const timeline = await tx.readConversationTimelineHead({ profileId, peerId });
+      if (era?.status !== 'new-store' && timeline.head !== 0) throw unindexed();
     }
-    throw backfillCapacity();
+    const indexed = await readRecord(tx, originalIndex, `${profileId}.${deviceId}.head`);
+    const head = indexed?.head ?? 0;
+    if (!Number.isSafeInteger(head) || head < 0 || after > head) throw invalid();
+    let cursor = after;
+    // A page is bounded even if all records belong to another dialogue or
+    // category. Newly authored sources append after the saved cursor.
+    while (cursor < head && cursor - after < 128 && sources.length < limit) {
+      clock()();
+      cursor++;
+      const entry = await readRecord(tx, originalIndex,
+        `${profileId}.${deviceId}.${String(cursor).padStart(16, '0')}`);
+      if (!entry || ![entry.peerId, entry.objectId, entry.eventId].every(isId) ||
+          !['poll', 'checklist'].includes(entry.category)) throw invalid();
+      if (entry.peerId !== peerId || entry.category !== category) continue;
+      const source = await readLocalAuthoredSource(tx,
+        { peerId, objectId: entry.objectId, eventId: entry.eventId });
+      if (!source || source.body.event.type.startsWith(`${category}.`) !== true) throw invalid();
+      const root = await tx.readOutgoingHistory({ profileId, peerId,
+        messageId: source.scope.rootMessageId, nowMs: clock()() });
+      if (root === null) continue; // A local deletion must not be resurrected by the index.
+      const visible = await readFriendsLocalInteractiveEventsFromTimeline(tx,
+        { profileId, peerId, row: { ...root, direction: 'outgoing' }, limits: journalLimits, requireCurrent });
+      if (!visible || visible.scope.objectId !== source.scope.objectId ||
+          !visible.events.some(event => event.id === entry.eventId)) throw invalid();
+      sources.push({ index: cursor, source });
+    }
+    return { sources, cursor, hasMore: cursor < head };
   }
 
   async function stageInTransaction({ tx, address, bodyInput, expiresAtMs, revision, target, check, action = false }) {
@@ -561,4 +581,15 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
     list, hasPendingFromTransaction });
 }
 
-module.exports = { createDMInteractiveOutbox };
+async function initializeOriginalIndexEra(storage, profileId) {
+  if (!isId(profileId) || typeof storage?.transaction !== 'function') throw invalid();
+  await storage.transaction(async tx => {
+    await tx.readInboxActivityHead({ profileId });
+    const existing = await readRecord(tx, originalEra, profileId);
+    if (existing?.status === 'new-store') return;
+    if (existing !== null) throw invalid();
+    await writeRecord(tx, originalEra, profileId, { status: 'new-store' }, true);
+  });
+}
+
+module.exports = { createDMInteractiveOutbox, initializeOriginalIndexEra };

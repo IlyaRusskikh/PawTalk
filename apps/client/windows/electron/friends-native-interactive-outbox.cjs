@@ -114,11 +114,11 @@ function createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, with
   }
 
   function listLocalAuthoredSourcesFromTransaction(tx, { storage, profileId, deviceId,
-    peerId, category, requireCurrent }) {
+    peerId, category, after, requireCurrent }) {
     if (typeof requireCurrent !== 'function' || requireCurrent() !== true ||
         typeof storage?.transaction !== 'function' || ![profileId, deviceId, peerId].every(isId)) return null;
     return outbox(storage, profileId, deviceId, requireCurrent, () => null)
-      .listLocalAuthoredSourcesFromTransaction(tx, { peerId, category });
+      .listLocalAuthoredSourcesFromTransaction(tx, { peerId, category, after });
   }
 
   function withTargetSet({ storage, profileId, peerId, pairRevision, friendSinceMs, signal, requireCurrent }, work) {

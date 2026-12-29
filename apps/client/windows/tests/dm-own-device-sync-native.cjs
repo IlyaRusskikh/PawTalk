@@ -14,7 +14,8 @@ const { CredentialStore } = require('../electron/credentials.cjs');
 const { openOwnDeviceRelayMailbox } = require('../electron/dm-own-device-relay-mailbox.cjs');
 const { createDMOwnDeviceSync } = require('../electron/dm-own-device-sync.cjs');
 const { captureFriendsHistoryTextReview } = require('../electron/friends-history-transfer.cjs');
-const { listOwnInteractiveAuthorJobsFromTransaction, queueCurrentOwnInteractiveAuthorEventFromTransaction } =
+const { listOwnInteractiveAuthorJobsFromTransaction, queueCurrentOwnInteractiveAuthorEventFromTransaction,
+  readOwnInteractiveBackfillFromTransaction } =
   require('../electron/friends-own-interactive-author-jobs.cjs');
 const { createDMInteractiveOutbox } = require('../electron/dm-interactive-outgoing.cjs');
 const { dispatchFriendsOwnTransfer, readOwnInteractiveCompletionFromTransaction } =
@@ -705,13 +706,15 @@ async function exerciseLiveOriginalAuthor({ api, writer, replica, root, profile,
     creation: { kind: 'poll', title: 'Pinned original poll', options: ['A', 'B'], showInterim: false },
     operationId: randomBytes(16).toString('hex'), expiresAtMs: clock() + 20_000,
     expectedPairRevision: 1, requireCurrent }), { status: 'staged', historyChanged: true });
-  const [source] = await writer.storage.transaction(tx => authored.listLocalAuthoredSourcesFromTransaction(tx,
-    { peerId, category: 'poll' }));
+  const { sources: [{ source } = {}] } = await writer.storage.transaction(tx =>
+    authored.listLocalAuthoredSourcesFromTransaction(tx, { peerId, category: 'poll' }));
   assert.ok(source, 'the at-origin source remains in the native protected store');
   const { scope, body } = source;
   const event = body.event;
-  assert.deepEqual(await queueInteractive(writer, peerId, 'sender', 'poll'), { status: 'queued' });
-  assert.deepEqual(await queueInteractive(replica, peerId, 'recipient', 'poll'), { status: 'queued' });
+  assert.deepEqual(await queueInteractive(writer, peerId, 'sender', 'poll'),
+    { status: 'queued', pendingEvents: 1, hasMore: false });
+  assert.deepEqual(await queueInteractive(replica, peerId, 'recipient', 'poll'),
+    { status: 'queued', pendingEvents: 0, hasMore: false });
   const job = (await writer.storage.transaction(tx => listOwnInteractiveAuthorJobsFromTransaction(tx,
     { profileId: profile.profileId, deviceId: writer.local.deviceId, nowMs: clock() })))[0];
   assert.equal(job?.body.event.id, event.id);
@@ -757,6 +760,12 @@ async function exerciseLiveOriginalAuthor({ api, writer, replica, root, profile,
       assert.equal(await writer.storage.transaction(tx => readOwnInteractiveCompletionFromTransaction(tx,
         approvals.get(writer), peerId, episodeId, accepted.transferId, event.id)),
       sha(Buffer.from(JSON.stringify(job))), 'reverse completion must commit to the protected original job');
+      const checkpoint = await writer.storage.transaction(tx => readOwnInteractiveBackfillFromTransaction(tx,
+        approvals.get(writer), peerId, episodeId));
+      assert.equal(checkpoint.pending.length, 0, 'verified reverse completion retires the exact batch');
+      assert.ok(checkpoint.cursor > 0, 'confirmed progress survives restart and a renewed consent');
+      assert.deepEqual(await queueInteractive(writer, peerId, 'sender', 'poll'),
+        { status: 'renew-required', pendingEvents: 0, hasMore: false });
       assert.deepEqual(await replica.storage.transaction(tx => tx.readIncomingUnread({ profileId: profile.profileId, peerId })),
         { head: 0, readThrough: 0 });
       console.log('PASS native original poll author job imports through pinned Relay (synthetic freshness)');

@@ -16,7 +16,7 @@ import transferJobs from '../electron/friends-own-transfer-jobs.cjs';
 import authorJobs from '../electron/friends-own-interactive-author-jobs.cjs';
 import nativeOutbox from '../electron/friends-native-interactive-outbox.cjs';
 
-const { createDMInteractiveOutbox } = outgoing;
+const { createDMInteractiveOutbox, initializeOriginalIndexEra } = outgoing;
 const { DMTransactionalState } = storage;
 const { FriendsPairStore } = pairStore;
 const { decodeDMInteractiveEnvelope, interactiveDeviceRef } = envelope;
@@ -283,12 +283,14 @@ test('protected original author job persists once through peer fanout', t => ver
 test('SQLCipher retains one exact original author job across reopen', { skip: !nativePath },
   t => verifyProtectedOriginalJob(t, createRequire(import.meta.url)(path.resolve(nativePath))));
 
-async function verifyRequiredQueueCapacity(t, native) {
+async function verifyRequiredQueueCapacity(t, native, deferred = false) {
   const approval = { profileId, deviceId, peerDeviceId: id(34), category: 'poll',
     consentDigest: id(35), rosterHead: id(36), relayId: id(37), generationId: id(38), expiresAtMs: 500 };
   let f;
-  f = await fixture(t, { native, queueOwnOriginal: (tx, original) =>
-    authorJobs.enqueueOwnInteractiveAuthorJobFromTransaction(tx, { storage: f.storage, approval,
+  f = await fixture(t, { native, queueOwnOriginal: (tx, original) => deferred
+    ? authorJobs.queueCurrentOwnInteractiveAuthorEventFromTransaction(tx,
+      { storage: f.storage, profileId, deviceId, original, nowMs: 100 })
+    : authorJobs.enqueueOwnInteractiveAuthorJobFromTransaction(tx, { storage: f.storage, approval,
       ...original, nowMs: 100, requireConsent: async () => true }) });
   const selected = await f.raw(tx => transferJobs.enqueueOwnTransferJobFromTransaction(tx,
     { storage: f.storage, approval, role: 'sender', peerId, nowMs: 80, expiresAtMs: 300 }));
@@ -304,7 +306,15 @@ async function verifyRequiredQueueCapacity(t, native) {
         nowMs: 100, requireConsent: async () => true }));
     assert.ok(saved);
   }
-  await assert.rejects(f.stage(), { code: 'DM_OWN_INTERACTIVE_JOB_INVALID' });
+  if (deferred) {
+    assert.deepEqual(await f.stage(), { status: 'staged' });
+    assert.ok(await f.raw(tx => tx.getState('dm-interactive-out-original',
+      `${profileId}.${peerId}.${scope.objectId}.${root.id}`)));
+    assert.ok(await f.raw(tx => tx.getState('dm-int-original-index-v1',
+      `${profileId}.${deviceId}.0000000000000001`)));
+    return;
+  }
+  await assert.rejects(f.stage(), { code: 'DM_OWN_INTERACTIVE_JOB_CAPACITY' });
   assert.equal(await f.raw(tx => tx.getOutgoing(address)), null);
   assert.equal(await f.raw(tx => tx.getState('dm-interactive-out-original',
     `${profileId}.${peerId}.${scope.objectId}.${root.id}`)), null);
@@ -315,6 +325,7 @@ async function verifyRequiredQueueCapacity(t, native) {
 test('full required sibling queue rolls back original peer event and ciphertext', t => verifyRequiredQueueCapacity(t));
 test('SQLCipher full sibling queue rolls back original peer event and ciphertext', { skip: !nativePath },
   t => verifyRequiredQueueCapacity(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+test('full sibling queue defers an original while ordinary authoring continues', t => verifyRequiredQueueCapacity(t, undefined, true));
 
 test('native SQLCipher retains the original authoring source across reopen', { skip: !nativePath },
   t => verifyAuthoredSource(t, createRequire(import.meta.url)(path.resolve(nativePath))));
@@ -324,7 +335,9 @@ test('SQLCipher discovers saved originals after later category consent', { skip:
   const defined = { ...body(), definition: { title: 'Original poll',
     labels: [{ optionId: 'x', label: 'X' }, { optionId: 'y', label: 'Y' }], showInterim: false } };
   assert.deepEqual(await f.stage(defined), { status: 'staged', historyChanged: true });
-  const list = category => f.raw(tx => f.outbox.listLocalAuthoredSourcesFromTransaction(tx, { peerId, category }));
+  const page = (category, after = 0, limit = 8) => f.raw(tx =>
+    f.outbox.listLocalAuthoredSourcesFromTransaction(tx, { peerId, category, after, limit }));
+  const list = async category => (await page(category)).sources.map(item => item.source);
   const [source] = await list('poll');
   assert.equal(source.body.event.id, root.id);
   assert.equal((await list('poll')).length, 1);
@@ -333,8 +346,10 @@ test('SQLCipher discovers saved originals after later category consent', { skip:
   assert.deepEqual(await f.stage(body(secondEvent, 2, root.id),
     { ...address, envelopeId: id(102) }), { status: 'staged', historyChanged: true });
   assert.deepEqual((await list('poll')).map(item => item.body.event.id), [root.id, secondEvent.id]);
-  await assert.rejects(f.raw(tx => f.outbox.listLocalAuthoredSourcesFromTransaction(tx,
-    { peerId, category: 'poll', limit: 1 })), { code: 'DM_OWN_INTERACTIVE_BACKFILL_CAPACITY' });
+  const firstPage = await page('poll', 0, 1);
+  assert.equal(firstPage.sources.length, 1);
+  assert.equal(firstPage.hasMore, true);
+  assert.equal((await page('poll', firstPage.cursor, 1)).sources[0].source.body.event.id, secondEvent.id);
   assert.deepEqual(await f.outbox.stageCreate({ targetDeviceIds: [address.recipientDeviceId], peerId,
     creation: { kind: 'checklist', title: 'Original checklist', items: ['One'] },
     operationId: 'a'.repeat(32), expiresAtMs: 200, expectedPairRevision: 1,
@@ -344,8 +359,86 @@ test('SQLCipher discovers saved originals after later category consent', { skip:
   assert.equal((await list('poll'))[0].eventDigest, source.eventDigest);
   assert.equal((await list('poll')).length, 2);
   assert.equal((await list('checklist')).length, 1);
+  await f.raw(tx => tx.removeState('dm-int-original-coverage-v1', `${profileId}.${deviceId}.${peerId}`));
+  await assert.rejects(list('poll'), { code: 'DM_OWN_INTERACTIVE_BACKFILL_LEGACY' });
+  await initializeOriginalIndexEra(f.storage, profileId);
+  assert.equal((await list('poll')).length, 2, 'a new-store era can precede ordinary history');
+  await f.raw(tx => tx.putState('dm-int-original-coverage-v1', `${profileId}.${deviceId}.${peerId}`,
+    Buffer.from(JSON.stringify({ version: 1, status: 'complete' }))));
+  await f.raw(tx => tx.removeOutgoingHistory({ profileId, peerId, messageId: scope.rootMessageId }));
+  assert.deepEqual(await list('poll'), [], 'a deleted root cannot be restored by an indexed source');
   await f.block();
-  assert.deepEqual(await list('poll'), []);
+  await assert.rejects(list('checklist'), /Invalid protected Friends interactive outbox/);
+});
+
+test('original index resumes beyond ten thousand unrelated entries without dropping an author event',
+  { skip: !nativePath }, async t => {
+  const f = await fixture(t, { native: createRequire(import.meta.url)(path.resolve(nativePath)), allowDefinitionV2: true });
+  const defined = { ...body(), definition: { title: 'Long poll',
+    labels: [{ optionId: 'x', label: 'X' }, { optionId: 'y', label: 'Y' }], showInterim: false } };
+  assert.equal((await f.stage(defined)).status, 'staged');
+  const space = 'dm-int-original-index-v1';
+  const prefix = `${profileId}.${deviceId}.`;
+  await f.raw(async tx => {
+    const unrelated = Buffer.from(JSON.stringify({ version: 1, peerId, objectId: scope.objectId,
+      eventId: root.id, category: 'checklist' }));
+    for (let index = 2; index <= 10_002; index++) {
+      await tx.insertState(space, prefix + String(index).padStart(16, '0'), unrelated);
+    }
+    await tx.putState(space, prefix + 'head', Buffer.from(JSON.stringify({ version: 1, head: 10_002 })));
+  });
+  const second = vote(id(221), 'x', [root.id]);
+  assert.equal((await f.stage(body(second, 2, root.id), { ...address, envelopeId: id(222) })).status, 'staged');
+  let cursor = 0;
+  const found = [];
+  for (let round = 0; round < 100; round++) {
+    const page = await f.raw(tx => f.outbox.listLocalAuthoredSourcesFromTransaction(tx,
+      { peerId, category: 'poll', after: cursor }));
+    assert.ok(page.cursor > cursor);
+    found.push(...page.sources.map(item => item.source.body.event.id));
+    cursor = page.cursor;
+    if (!page.hasMore) break;
+  }
+  assert.equal(cursor, 10_003);
+  assert.deepEqual(found, [root.id, second.id]);
+});
+
+test('missing indexed original refuses a partial page', { skip: !nativePath }, async t => {
+  const f = await fixture(t, { native: createRequire(import.meta.url)(path.resolve(nativePath)), allowDefinitionV2: true });
+  assert.equal((await f.stage({ ...body(), definition: { title: 'Indexed poll',
+    labels: [{ optionId: 'x', label: 'X' }, { optionId: 'y', label: 'Y' }], showInterim: false } })).status, 'staged');
+  await f.raw(tx => tx.putState('dm-int-original-index-v1', `${profileId}.${deviceId}.head`,
+    Buffer.from(JSON.stringify({ version: 1, head: 2 }))));
+  await assert.rejects(f.raw(tx => f.outbox.listLocalAuthoredSourcesFromTransaction(tx,
+    { peerId, category: 'poll' })), /Invalid protected Friends interactive outbox/);
+  await assert.rejects(f.raw(tx => f.outbox.listLocalAuthoredSourcesFromTransaction(tx,
+    { peerId, category: 'poll', after: 3 })), /Invalid protected Friends interactive outbox/,
+  'a cursor ahead of the protected index cannot silently skip a page');
+});
+
+test('nine protected originals resume across the eight-source batch boundary and restart',
+  { skip: !nativePath }, async t => {
+  const f = await fixture(t, { native: createRequire(import.meta.url)(path.resolve(nativePath)),
+    allowDefinitionV2: true, caps: { ...limits, maxPendingEnvelopes: 16 } });
+  assert.equal((await f.stage({ ...body(), definition: { title: 'Batch poll',
+    labels: [{ optionId: 'x', label: 'X' }, { optionId: 'y', label: 'Y' }], showInterim: false } })).status, 'staged');
+  let previous = root.id;
+  for (let sequence = 2; sequence <= 9; sequence++) {
+    const next = id(300 + sequence);
+    assert.equal((await f.stage(body(vote(next, 'x', [previous]), sequence, previous),
+      { ...address, envelopeId: id(400 + sequence) })).status, 'staged');
+    previous = next;
+  }
+  const first = await f.raw(tx => f.outbox.listLocalAuthoredSourcesFromTransaction(tx,
+    { peerId, category: 'poll' }));
+  assert.equal(first.sources.length, 8);
+  assert.equal(first.hasMore, true);
+  await f.reopen();
+  const second = await f.raw(tx => f.outbox.listLocalAuthoredSourcesFromTransaction(tx,
+    { peerId, category: 'poll', after: first.cursor }));
+  assert.equal(second.sources.length, 1);
+  assert.equal(second.hasMore, false);
+  assert.equal(new Set([...first.sources, ...second.sources].map(item => item.source.body.event.id)).size, 9);
 });
 
 test('damaged or missing original authoring source cannot be reconstructed from a projection', async t => {

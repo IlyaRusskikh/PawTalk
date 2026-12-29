@@ -111,6 +111,7 @@ const { beginFriendsBesideCommunity } = require('./friends-startup-stage.cjs');
 const { isExpectedFriendsDocument } = require('./friends-document-url.cjs');
 const { runBoundedQuitCleanup } = require('./quit-cleanup.cjs');
 const { openDMTransactionalState } = require('./dm-transactional-state.cjs');
+const { initializeOriginalIndexEra } = require('./dm-interactive-outgoing.cjs');
 const { Updater } = require('./updater.cjs');
 const { UpdatePreferences } = require('./update-settings.cjs');
 const { UpdateRooms } = require('./update-rooms.cjs');
@@ -446,7 +447,12 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     const selectedKeys = new DMStorageKeyProvider({ root: messengerRoot,
       safeStorage: friendsProtection(`storage:${profileId}${directoryId ? `:${directoryId}` : ''}`),
       directoryId, newProtection: true });
-    return openDMTransactionalState({ keyProvider: selectedKeys, native: require(nativePath), profileId, initialize });
+    const store = await openDMTransactionalState({ keyProvider: selectedKeys, native: require(nativePath), profileId, initialize });
+    if (initialize && store) {
+      try { await initializeOriginalIndexEra(store, profileId); }
+      catch (error) { await store.close(); throw error; }
+    }
+    return store;
   };
   function mayRead() {
     return isBound() && win.isVisible() && !win.isMinimized() && win.isFocused() && access.status() === 'available';
