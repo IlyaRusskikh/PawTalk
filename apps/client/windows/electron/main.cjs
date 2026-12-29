@@ -318,6 +318,9 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   const openAlternateConsentReceiver = () =>
     createFriendsAlternateConsentReceiver({ api: nativeSignal.api, identity, devices: relayDevice, rosters: rosterReader, consent,
       enableReauthPredecessorCapture });
+  const nativeRequestActions = nativeSignal && (messaging.requestActions ?? createNativeFriendsRequestActions({ ...nativeContext,
+    ...(enableTemporaryFirstContact && { membership: membershipClient }),
+  }));
   const protectedMessaging = nativeSignal ? {
     ...direct,
     ...messaging,
@@ -344,12 +347,12 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
       openAlternateConsentReceiver,
       openAlternateConsentWorker: openAlternateConsentReceiver,
     }),
-    requestActions: messaging.requestActions ?? createNativeFriendsRequestActions({ ...nativeContext,
-      ...(enableTemporaryFirstContact && { membership: membershipClient }),
-    }),
+    requestActions: nativeRequestActions,
     firstContactRequests: {
       openWorker: scope => createNativeFriendsFirstContactWorker({ ...nativeContext, ...scope, membership: membershipClient }),
       openReceiver: scope => createNativeFriendsFirstContactReceiver({ ...nativeContext, ...scope, membership: membershipClient,
+        ...(typeof nativeRequestActions?.receivePreacceptEvent === 'function' && {
+          receivePreacceptEvent: input => nativeRequestActions.receivePreacceptEvent(input) }),
         ...(enableTemporaryFirstContact && { listTemporaryRoutes: input =>
           readTemporaryFriendsReception({ storage: scope.storage, ...input }).catch(() => []) }),
         ...(stockQADiagnostics && { diagnose: (stage, code) => console.error('FRIENDS_STOCK_QA_REQUEST_INBOX', stage, code) }),

@@ -16,7 +16,7 @@ const pagesBeforeRotation = 4;
 async function createNativeFriendsFirstContactReceiver({ identity, devices, rosters, membership, api, storage, profileId, signal, temporaryRoute,
   listTemporaryRoutes, requireCurrent, policy, maximumRequests, authorizePending, ordinaryPreKeys, clock = Date.now, openTLS,
   openMailbox = openRelayMailbox, processPage = processFirstContactInboxPage, publishPreKey = publishNativeFriendsPreKey,
-  acquireRoute = acquireNativeFriendsRequestRoute,
+  acquireRoute = acquireNativeFriendsRequestRoute, receivePreacceptEvent,
   diagnose }) {
   const report = (stage, code) => {
     const safeCode = typeof code === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(code) ? code : 'unknown';
@@ -132,6 +132,7 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
       }
       if (!active) return { committed, more: hasMore() };
       const { mailbox, lease, cursor, route, signal: relaySignal, withLocal, temporaryRoom, preKeyRoom, expiresAtMs } = active;
+      let knownOpaque = [];
       if (mailbox.supportsPreacceptEvents) {
         const selected = active;
         const withSend = start => withLocal(requireAuthority => {
@@ -141,10 +142,13 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
         });
         const opaque = await processEarlyOpaquePage({ mailbox, storage,
           localProfileId: local.profileId, localDeviceId: local.deviceId,
+          relayId: route.relayId, generationId: route.generationId,
+          receiveKnown: typeof receivePreacceptEvent === 'function',
           cursor: selected.opaqueCursor, signal: relaySignal, withSend,
           requireCurrent: lease.requireCurrent, now: clock });
         if (active !== selected || !live()) return { committed: 0, more: false };
         selected.opaqueCursor = opaque.nextCursor;
+        knownOpaque = opaque.known;
       }
       if (ordinaryPreKeys && clock() >= active.nextPreKeyAtMs) {
         const session = active;
@@ -171,7 +175,7 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
         policy, maximumRequests, authorizePending, now: clock, onCommitted() { committed++; } });
       report('page', result.committed ? 'committed' : result.rejected ? 'rejected' :
         result.deferred ? 'deferred' : result.duplicate ? 'duplicate' : result.ackDeferred ? 'ack-deferred' : 'empty');
-      if (live() && active && result.nextCursor !== null && !result.ackDeferred) {
+      if (live() && active && result.nextCursor !== null && !result.ackDeferred && !knownOpaque.length) {
         active.pages++;
         // A Relay may always return another page. Give other known
         // admissions a turn, then reconnect without the retired cursor.
@@ -182,6 +186,17 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
         if (active.pages >= pagesBeforeRotation && hasRoutes()) disconnect();
         else active.cursor = result.nextCursor;
       } else disconnect();
+      // The exact stock action acquires its own current route. Release this
+      // connection first so one receiver never exceeds the Relay budget.
+      if (knownOpaque.length && typeof receivePreacceptEvent === 'function' && live()) {
+        disconnect();
+        for (const pending of knownOpaque) {
+          if (!live()) break;
+          await receivePreacceptEvent({ store: storage, profileId: local.profileId,
+            peerId: pending.senderId, requestId: pending.requestId, pending,
+            signal, requireCurrent: live });
+        }
+      }
     } catch (error) {
       report('poll-error', error?.code ?? error?.name ?? 'unknown');
       disconnect();

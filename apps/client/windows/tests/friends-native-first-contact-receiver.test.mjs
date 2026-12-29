@@ -10,6 +10,8 @@ import localAdmissionsModule from '../electron/friends-local-relay-admissions.cj
 import capabilityModule from '../electron/friends-relay-capabilities.cjs';
 import localRouteModule from '../electron/friends-local-relay-route.cjs';
 import receiverModule from '../electron/friends-native-first-contact-receiver.cjs';
+import returnState from '../electron/friends-first-contact-return.cjs';
+import roots from '../electron/friends-root-public.cjs';
 
 const { provisionDMSignalIdentity } = binding;
 const { FriendsRelayAdmissions } = admissionsModule;
@@ -17,6 +19,8 @@ const { createLocalRelayEnrollmentAdmissions } = localAdmissionsModule;
 const { probeTemporaryRoomEnrollment, friendsRelayCapabilityFeatures } = capabilityModule;
 const { acquireTemporaryRoomRoute } = localRouteModule;
 const { createNativeFriendsFirstContactReceiver } = receiverModule;
+const { saveFirstContactReturnFromTransaction } = returnState;
+const { friendsProfileIdForRoot } = roots;
 const id = char => char.repeat(64);
 
 function testStorage() {
@@ -130,6 +134,58 @@ test('pinned stock receiver stages a generic early opaque event without transpor
     const staged = await storage.transaction(tx => tx.getState('friends-first-contact-v2-stage',
       [profileId, deviceId, senderId].join('.')));
     assert.equal(JSON.parse(staged.toString()).requestId, id('e'));
+  } finally { receiver.close(); }
+});
+
+test('known preaccept item releases its first-contact connection before exact stock receipt action', async () => {
+  const profileId = id('a'), deviceId = id('b');
+  const peerRoot = Buffer.alloc(32, 7).toString('base64url');
+  const senderId = friendsProfileIdForRoot(peerRoot), senderDeviceId = id('c'), requestId = id('d');
+  const route = { origin: 'https://relay.pawtalk.net', relayId: id('1'), generationId: id('2'),
+    tlsFingerprint: id('3') };
+  const storage = testStorage();
+  await storage.transaction(async tx => {
+    await provisionDMSignalIdentity(tx, { profileId, deviceId, registrationId: 42 },
+      { serialize: () => Buffer.of(1) });
+    await saveFirstContactReturnFromTransaction(tx, { direction: 'incoming', localProfileId: profileId,
+      localDeviceId: deviceId, peerProfileId: senderId, peerDeviceId: senderDeviceId,
+      requestId, requestDigest: id('e'), expiresAtMs: 1_050_000, peerRoot,
+      peerSignalPublicKey: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 8)]).toString('base64url'), route });
+  });
+  const admissions = new FriendsRelayAdmissions({ storage, profileId, clock: () => 1_000_000 });
+  assert.equal((await admissions.save({ result: { origin: route.origin, relayId: route.relayId,
+    generationId: route.generationId, fingerprint: route.tlsFingerprint,
+    grantId: id('4'), profileId, deviceId, expiresAtMs: 1_050_000 }, expectedRevision: 0,
+    requireCurrent: () => true })).status, 'saved');
+  const events = [];
+  const controller = new AbortController();
+  const receiver = await createNativeFriendsFirstContactReceiver({ storage, profileId,
+    signal: controller.signal, clock: () => 1_000_000, requireCurrent: () => true,
+    identity: { get: async () => ({ profileId, profileKey: 'fixture-root' }) },
+    devices: { get: async () => ({ profileId, deviceId }) },
+    rosters: { readStoredProof: async () => null },
+    async acquireRoute() { return { rosterHead: id('5'), expiresAtMs: 1_050_000,
+      requireCurrent: () => true, withCurrent: work => work(() => true),
+      signChallenge: () => Buffer.of(1), release() {} }; },
+    async openMailbox() { return { supportsPreacceptEvents: true,
+      close() { events.push('closed'); },
+      async pendingOpaqueFriendEvents() { return { items: [{ senderId, senderDeviceId,
+        requestId, eventId: id('f'), expiresAtMs: 1_040_000 }], nextCursor: null }; },
+      async fetchOpaqueFriendEvent() { assert.fail('known request must use protected exact action'); },
+    }; },
+    async processPage() { return { nextCursor: null, ackDeferred: 0 }; },
+    async receivePreacceptEvent(input) {
+      assert.equal(input.pending.requestId, requestId);
+      assert.equal(input.pending.eventId, id('f'));
+      events.push('exact-action');
+      return { status: 'unavailable' };
+    },
+  });
+  try {
+    assert.deepEqual(await receiver.poll(), { committed: 0, more: false });
+    assert.deepEqual(events, ['closed', 'exact-action']);
+    assert.equal(await storage.transaction(tx => tx.getState('friends-first-contact-v2-stage',
+      [profileId, deviceId, senderId].join('.'))), null);
   } finally { receiver.close(); }
 });
 
