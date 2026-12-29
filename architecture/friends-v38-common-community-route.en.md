@@ -17,6 +17,13 @@ Relay request or response. The Client must verify the original signed evidence
 and current episode closure before displaying a shared Community. A Relay reply
 alone does not establish friendship.
 
+The Client `friends-common-community-host-proof.cjs` module verifies the exact
+short-lived Host artifact signature against an independently pinned key and
+binds it to the request, Relay generation and expiry. Its format matches the
+fixed Go Server and Linux Manager vector. It is not connected to the Community
+card yet and does not verify consents, friendship or the current local episode.
+Stock key pinning and installed Client verification remain open.
+
 The stock Relay has no Community-policy freshness Host witness installed, so
 the route fails closed. The Linux Manager module stores a floor outside the
 Server backup and models `prepare/finalize/close`, but it is not yet attached
