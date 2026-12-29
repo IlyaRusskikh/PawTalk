@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRequire } from 'node:module';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import protectedState from '../electron/dm-transactional-state.cjs';
 
 const require = createRequire(import.meta.url);
 const { createFriendsTypingStockPendingProbe } = require('../electron/friends-typing-stock-pending-probe.cjs');
+const { createFriendsTypingPriorityScheduler } = require('../electron/friends-typing-priority-scheduler.cjs');
+const { DMTransactionalState } = protectedState;
 const categories = ['text', 'interactive', 'file', 'receipt'];
 const profileId = 'a'.repeat(64);
 const deviceId = 'b'.repeat(64);
@@ -36,3 +42,34 @@ test('missing exact interactive scope and invalid clock refuse the stock snapsho
     interactiveOutbox: { hasPendingFromTransaction() { return false; } }, now: () => 0 });
   assert.throws(() => probe(categories), /time/);
 });
+
+const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
+test('native protected reopen preserves ordinary receipt priority after a pre-commit race',
+  { skip: !nativePath }, async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-typing-priority-'));
+    const native = createRequire(import.meta.url)(path.resolve(nativePath));
+    const database = path.join(root, 'priority.db');
+    const key = Buffer.alloc(32, 7);
+    let state = new DMTransactionalState(native.open(database, key, 'initialize'), profileId);
+    t.after(async () => { await state.close(); key.fill(0); await fs.rm(root, { recursive: true, force: true }); });
+    const interactiveOutbox = { hasPendingFromTransaction: async () => false };
+    const makeProbe = () => createFriendsTypingStockPendingProbe({ storage: state, profileId, deviceId,
+      interactiveOutbox, now: () => 100 });
+    const gate = createFriendsTypingPriorityScheduler({ pendingProbe: makeProbe(), now: () => 100,
+      quietMs: 0 });
+    const hooks = Object.fromEntries(categories.map(category => [category, gate.cover(category)]));
+    assert.equal(await gate.qualify(), true);
+    const done = hooks.receipt.begin();
+    assert.equal(gate.idle(), false);
+    const address = [profileId, deviceId, 'c'.repeat(64), 'd'.repeat(64), 'e'.repeat(64)].join('.');
+    try {
+      await state.transaction(tx => tx.putState('dm-read-outbox-index', profileId + '.' + deviceId,
+        Buffer.from(JSON.stringify([[address, 200]]))));
+    } finally { done(); }
+    assert.equal(await gate.qualify(), false);
+    await state.close();
+    state = new DMTransactionalState(native.open(database, key, 'open'), profileId);
+    assert.deepEqual(await makeProbe()(categories), { text: false, interactive: false, file: false, receipt: true });
+    assert.equal(await gate.qualify(), false);
+    gate.close();
+  });

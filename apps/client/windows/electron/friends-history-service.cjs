@@ -5,7 +5,8 @@ const { setImmediate: nextTurn } = require('node:timers/promises');
 const { createRelayInboxWorker } = require('./dm-relay-inbox-worker.cjs');
 const { createRelayOutboxWorker } = require('./dm-relay-outbox-worker.cjs');
 const { createRelayInteractiveOutboxWorker } = require('./dm-relay-interactive-outbox-worker.cjs');
-const { withOrdinaryPriority } = require('./friends-typing-priority-scheduler.cjs');
+const { withOrdinaryPriority, createFriendsTypingPriorityScheduler } = require('./friends-typing-priority-scheduler.cjs');
+const { createFriendsTypingStockPendingProbe } = require('./friends-typing-stock-pending-probe.cjs');
 const { registerFriendsStoreScope } = require('./friends-protected-store-identity.cjs');
 const { processFriendsFileOutboxPage } = require('./dm-relay-file-intent-worker.cjs');
 const { processPendingAcceptedConsents } = require('./friends-accepted-consent-worker.cjs');
@@ -722,8 +723,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   onNotificationCandidate, onFirstContactAttempt, onTextOutboxAttempt, onFileOutboxAttempt, onFileInboxAttempt, onResolutionAttempt,
   readRelayDiagnostics, readRelaySelectionMissing, readRelaySelectionDevice, readOwnProfileDetails,
   messaging, attachmentFiles, fetchLinkPreview, signLifecycleClosure, enablePeerClosureControl = false,
-  typingPriority }) {
-  const priority = category => typingPriority?.[category];
+  typingPriority, enableTypingPriorityCandidate = false }) {
+  if (enableTypingPriorityCandidate && typingPriority !== undefined) {
+    throw new Error('Typing priority candidate cannot use external producer hooks');
+  }
+  const priority = category => typingPriority?.[category] ?? current?.typingPriority?.hooks?.[category];
   const interactiveHistoryLimits = messaging?.interactiveHistoryLimits === undefined ? undefined
     : Object.freeze(validateFriendsInteractiveJournalLimits(messaging.interactiveHistoryLimits));
   const temporaryConsentPacing = messaging?.temporaryConsent && createTemporaryConsentPacing();
@@ -765,6 +769,35 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   let failed = false;
   const runOutsideWriter = AsyncLocalStorage.snapshot();
 
+  function initializeTypingPriority(lease, epoch) {
+    if (!enableTypingPriorityCandidate) return;
+    const scopes = () => {
+      if (current !== lease || !allowed(epoch) || !lease.acceptedConsent ||
+          acceptedConsentProvider()?.sendReadReceipts !== true) return null;
+      const deviceId = lease.outbox?.deviceId;
+      if (!profilePattern.test(deviceId ?? '') || !lease.outbox?.worker ||
+          lease.fileOutbox?.deviceId !== deviceId || !lease.fileOutbox?.worker ||
+          lease.interactiveOutbox?.deviceId !== deviceId || !lease.interactiveOutbox?.worker ||
+          typeof lease.interactiveOutbox?.outbox?.hasPendingFromTransaction !== 'function') return null;
+      return { deviceId, interactiveOutbox: lease.interactiveOutbox.outbox };
+    };
+    const scheduler = createFriendsTypingPriorityScheduler({ now, async pendingProbe(categories) {
+      const scope = scopes();
+      if (!scope) throw new Error('Typing ordinary worker scope unavailable');
+      const probe = createFriendsTypingStockPendingProbe({ storage: lease.store, profileId: lease.profileId,
+        deviceId: scope.deviceId, interactiveOutbox: scope.interactiveOutbox, now });
+      const pending = await probe(categories);
+      const after = scopes();
+      if (!after || after.deviceId !== scope.deviceId || after.interactiveOutbox !== scope.interactiveOutbox) {
+        throw new Error('Typing ordinary worker scope changed');
+      }
+      return pending;
+    } });
+    const hooks = Object.freeze(Object.fromEntries(['text', 'interactive', 'file', 'receipt']
+      .map(category => [category, scheduler.cover(category)])));
+    lease.typingPriority = { scheduler, hooks, scopes };
+  }
+
   function closeStore(store) {
     if (store) {
       closure = closure.then(() => runOutsideWriter(() => store.close())).catch(() => { failed = true; });
@@ -774,6 +807,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
 
   function retireCurrentStore() {
     const lease = current;
+    lease?.typingPriority?.scheduler.close();
     current = undefined;
     for (const lifecycle of [lease?.outbox, lease?.fileOutbox, lease?.interactiveOutbox]) {
       if (!lifecycle) continue;
@@ -3963,6 +3997,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         }
         if (!store) return { status: 'unavailable' };
         current = { profileId, store };
+        initializeTypingPriority(current, epoch);
         const confirmed = await readIdentity();
         if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus(epoch);
         if (operation !== 'signal-setup-store' && !candidateStore) wakeMediaCleanup(current, epoch);
@@ -4998,6 +5033,22 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   return Object.freeze({
+    ...(enableTypingPriorityCandidate && {
+      typingOrdinaryIdle() {
+        const lease = current;
+        return !!lease?.typingPriority?.scopes() && lease.typingPriority.scheduler.idle();
+      },
+      async qualifyTypingOrdinaryIdle() {
+        const lease = current;
+        if (!lease?.typingPriority?.scopes()) return false;
+        try {
+          const identity = await readIdentity();
+          if (current !== lease || identity?.profileId !== lease.profileId || !lease.typingPriority.scopes()) return false;
+          return await lease.typingPriority.scheduler.qualify() && current === lease &&
+            !!lease.typingPriority.scopes();
+        } catch { return false; }
+      },
+    }),
     read: input => read(input, 'read'),
     search: input => read(input, 'search'),
     remove: input => read(input, 'remove'),

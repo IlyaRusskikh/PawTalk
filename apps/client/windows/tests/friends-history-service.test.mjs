@@ -834,7 +834,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
   };
   const openStore = t.mock.fn(async () => store);
   function start(messaging, attachmentFiles, onTimelineChanged, readRelayDiagnostics, readRelaySelectionMissing, fetchLinkPreview,
-    readRelaySelectionDevice, typingPriority) {
+    readRelaySelectionDevice, typingPriority, enableTypingPriorityCandidate = false) {
     const service = createFriendsHistoryService({
       async readIdentity() { return { profileId: owner }; },
       openStore,
@@ -844,6 +844,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
       onTimelineChanged,
       messaging,
       typingPriority,
+      enableTypingPriorityCandidate,
       attachmentFiles,
       readRelayDiagnostics,
       readRelaySelectionMissing,
@@ -3803,6 +3804,20 @@ test('ordinary text staging invalidates typing before the protected writer commi
   } finally { release.resolve(); }
   assert.equal((await sent).status, 'queued');
   assert.deepEqual(events, ['begin', 'writer', 'done']);
+});
+
+test('typing candidate refuses incomplete stock worker scopes and closes with the profile lease', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 40);
+  const service = setup.start({ stage: async () => ({ status: 'unavailable' }) },
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined, true);
+  assert.equal((await service.conversation({ peerId: contact.id })).status, 'ready');
+  assert.equal(service.typingOrdinaryIdle(), false);
+  assert.equal(await service.qualifyTypingOrdinaryIdle(), false);
+  await service.invalidate();
+  assert.equal(service.typingOrdinaryIdle(), false);
+  assert.equal(await service.qualifyTypingOrdinaryIdle(), false);
 });
 
 test('local relationship actions close authorization while preserving archived incoming history', async t => {
