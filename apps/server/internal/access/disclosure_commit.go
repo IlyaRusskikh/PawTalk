@@ -13,7 +13,9 @@ import (
 // proceed. BeforeCommit runs after the policy mutation but before SQLite
 // commit, in the same writer transaction.
 type DisclosureCommitGuard interface {
-	BeforeCommit(context.Context, *sql.Tx) (func(context.Context) error, error)
+	// The returned completion runs exactly once after the SQLite commit attempt.
+	// committed=false includes ambiguous commit failures and must close disclosure.
+	BeforeCommit(context.Context, *sql.Tx) (func(context.Context, bool) error, error)
 	UnobservedCommit(error)
 }
 
@@ -51,10 +53,16 @@ func (s *Store) commit(ctx context.Context, tx *sql.Tx) error {
 		finish = nil
 	}
 	if _, err := tx.ExecContext(ctx, `RELEASE community_disclosure_commit`); err != nil {
+		if finish != nil {
+			_ = finish(context.WithoutCancel(ctx), false)
+		}
 		guard.UnobservedCommit(err)
 		return err
 	}
 	if err := tx.Commit(); err != nil {
+		if finish != nil {
+			_ = finish(context.WithoutCancel(ctx), false)
+		}
 		guard.UnobservedCommit(err)
 		return err
 	}
@@ -64,7 +72,7 @@ func (s *Store) commit(ctx context.Context, tx *sql.Tx) error {
 		// disclosure closed until verified recovery.
 		finalizeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if err := finish(finalizeCtx); err != nil {
+		if err := finish(finalizeCtx, true); err != nil {
 			guard.UnobservedCommit(err)
 		}
 	}
