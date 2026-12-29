@@ -398,9 +398,12 @@ async function exerciseTemporaryRelationship({ api, writer, replica, root, profi
     const previous = await sourcePairs.readPairFromTransaction(tx, profileId, peerId);
     const now = clock();
     const action = pinnedClosure && crossed ? 'remove' : 'block';
-    const { nextState: closed } = applyFriendshipEvent({ localProfileId: profileId, peerProfileId: peerId,
-      previous: pair, nowMs: now, maximumRequests: 2,
-      event: { kind: action, actorProfileId: profileId, expectedRevision: pair.revision } });
+    const closed = pinnedClosure
+      ? applyFriendshipEvent({ localProfileId: profileId, peerProfileId: peerId,
+        previous: pair, nowMs: now, maximumRequests: 2,
+        event: { kind: action, actorProfileId: profileId, expectedRevision: pair.revision } }).nextState
+      : { ...pair, revision: 2, changedAtMs: now, closedThroughMs: now, blocked: true,
+        friendSinceMs: null, requests: pair.requests.map(row => ({ ...row, status: 'closed' })) };
     assert.ok(closed);
     assert.equal(await sourcePairs.compareAndSetPairFromTransaction(tx, profileId, peerId, previous,
       { ...previous, pair: closed }), true);
