@@ -1817,8 +1817,14 @@ async function exercise(fixture, api, native, { afterAccepted } = {}) {
       historyInteractive: fixture.historyInteractive, historyProfile: fixture.historyProfile, clockAdvanceMs: fixture.clockAdvanceMs,
             returnSelectionMode, candidateRelay: fixture.candidateRelay,
       ...(qualifyPaw && { recipientUI: recipientUIRunner({fixture, route, sender, recipient, signal}) }) });
-    if (afterAccepted) await afterAccepted({ fixture, api, native, sender, recipient, route,
-      requestId, signal, openTLS, exchange, clock });
+    if (afterAccepted) {
+      for (const party of [sender, recipient]) {
+        await party.storage.close();
+        party.storage = party.open('open');
+      }
+      await afterAccepted({ fixture, api, native, sender, recipient, route,
+        requestId, signal, openTLS, exchange, clock });
+    }
     return { requestId, receiptDigest: receipt.digest, ...exchange };
   } finally {
     mailbox?.close();
