@@ -229,9 +229,12 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   // Qualification only. Enable after the combined native freshness and
   // application-completion route has passed its production gate.
   const enableOwnInteractiveAuthor = false;
+  // Native qualification only. Stock and packaged Clients never run this lane.
+  const enablePeerClosureControl = !app.isPackaged && nativeSignal?.enablePeerClosureControl === true;
   const direct = nativeSignal?.directTextTTL && createNativeFriendsDirectMessaging({
     api: nativeSignal.api, devices: relayDevice, consent, textTTL: nativeSignal.directTextTTL,
     lifecycleControl,
+    enablePeerClosureControl,
     requireCompleteTextRoster: nativeSignal.requireCompleteTextRoster,
     enablePendingText: nativeSignal.requireCompleteTextRoster === true,
     enableSiblingBootstrap: nativeSignal.requireCompleteTextRoster === true,
@@ -507,6 +510,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   stage.onAbort(() => badges.clear());
   const history = createFriendsHistoryService({
     readIdentity: () => identity.getMessagingIdentity(),
+    enablePeerClosureControl,
     signLifecycleClosure: (entry, requireCurrent) => relayDevice.signLifecycleClosure(entry,
       { rosters: rosterReader, requireCurrent }),
     openStore: profileId => openStore(profileId, false),
@@ -1515,6 +1519,11 @@ module.exports = Object.freeze({
     const profileExchange = nativeSignal?.profileExchange;
     const routeDisclosure = nativeSignal?.routeDisclosure;
     const standbyText = nativeSignal?.standbyText;
+    if (nativeSignal?.enablePeerClosureControl !== undefined &&
+        (nativeSignal.enablePeerClosureControl !== true || requireCompleteTextRoster !== true ||
+          directTextTTL === undefined || inbox !== undefined)) {
+      throw new Error('Development Friends peer closure control cannot be configured');
+    }
     if (nativeSignal?.autoStandbyTextQualification !== undefined &&
         (nativeSignal.autoStandbyTextQualification !== true || requireCompleteTextRoster !== true ||
           !standbyText || !routeDisclosure?.candidateConsent || inbox !== undefined)) {
@@ -1673,6 +1682,7 @@ module.exports = Object.freeze({
           profileExchange: nativeProfileExchange,
           standbyText: standbyText && Object.freeze({ supportsPeer: standbyText.supportsPeer.bind(standbyText) }),
           ...(nativeSignal.autoStandbyTextQualification === true && { autoStandbyTextQualification: true }),
+          ...(nativeSignal.enablePeerClosureControl === true && { enablePeerClosureControl: true }),
           routeDisclosure: routeDisclosure && Object.freeze({ ttlMs: routeDisclosure.ttlMs,
             supportsPeer: routeDisclosure.supportsPeer.bind(routeDisclosure), mayDisclose: routeDisclosure.mayDisclose.bind(routeDisclosure),
             ...(routeDisclosure.candidateConsent && { candidateConsent: Object.freeze({ ttlMs: routeDisclosure.candidateConsent.ttlMs,

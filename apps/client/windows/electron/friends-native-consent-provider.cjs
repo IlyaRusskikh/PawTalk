@@ -458,6 +458,37 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     } finally { lease.release(); }
   }
 
+  // Independent post-closure control transport. The caller must re-read its
+  // exact protected ticket or accepted consent route in verifyStored; no pair
+  // or ordinary direct-message permission is inferred from this local gate.
+  async function openClosureControlMailbox({ storage, profileId, deviceId, route, signal, requireCurrent, verifyStored }) {
+    if (!trackRevocations || typeof verifyStored !== 'function' || typeof requireCurrent !== 'function' ||
+        !storage?.transaction || !isId(profileId) || !isId(deviceId) || signal?.aborted || requireCurrent() !== true) return null;
+    const lease = await acquireNativeFriendsRequestRoute({ identity: friendsIdentity, devices, rosters, storage,
+      route, profileId, localDeviceId: deviceId, receive: true, requireCurrent, signal, clock: now });
+    if (!lease) return null;
+    const live = () => !signal?.aborted && requireCurrent() === true && lease.requireCurrent() === true;
+    const withStored = start => lease.withCurrent(current => storage.transaction(async tx => {
+      if (current() && live() && await verifyStored(tx) && current() && live()) start();
+    }));
+    let mailbox;
+    let handedOff = false;
+    try {
+      mailbox = await openRelayMailbox({ origin: route.origin, signal: lease.policySignal ?
+        AbortSignal.any([signal, lease.policySignal].filter(Boolean)) : signal,
+      ...(openTLS && { openTLS }), expected: { fingerprint: route.tlsFingerprint, relayId: route.relayId,
+        generationId: route.generationId, profileId, deviceId, rosterHead: lease.rosterHead, scopes: directScopes },
+      signChallenge: lease.signChallenge, withHandshakeSend: withStored });
+      if (!live() || mailbox.supportsClosureControl !== true ||
+          !sameRoute(readAuthenticatedDirectMailboxRoute(mailbox, profileId, deviceId, 'send'), route) ||
+          !sameRoute(readAuthenticatedDirectMailboxRoute(mailbox, profileId, deviceId, 'receive'), route)) return null;
+      handedOff = true;
+      return Object.freeze({ mailbox, rosterHead: lease.rosterHead, requireCurrent: live, withStored,
+        withCurrent: work => lease.withCurrent(current => current() && live() ? work(current) : null),
+        release() { try { mailbox.close(); } finally { lease.release(); } } });
+    } finally { if (!handedOff) { mailbox?.close(); lease.release(); } }
+  }
+
   async function acquireStandbyIdentity({ profileId, deviceId, peerId, peerDeviceId, peerRoot, anchor, requireCurrent }) {
     const root = await friendsIdentity.get();
     const local = await devices.get(profileId);
@@ -517,7 +548,7 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
   }
 
   return Object.freeze({ authorize, authorizeRefresh, authorizeRosterDiscovery, authorizeAlternate, resolveTextRoster, withTextRoster, subscribeChanges,
-    openCandidateMailbox, acquireStandbyIdentity,
+    openCandidateMailbox, openClosureControlMailbox, acquireStandbyIdentity,
     refreshRevision: profileId => refreshRevisions.get(profileId), ...(trackRevocations && { revoke, trackRevocations: true }) });
 }
 

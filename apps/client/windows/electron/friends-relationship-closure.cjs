@@ -95,6 +95,11 @@ const readUnseenRecord = (tx, profileId) => readRecord(tx, unseenNamespace, prof
 const pairKey = (profileId, peerId) => `${profileId}.${peerId}`;
 const unseenKey = (peerProfileId, episodeId) => `${peerProfileId}.${episodeId}`;
 
+async function readLocalFriendsClosedPairFromTransaction(tx, { localProfileId, peerProfileId }) {
+  if (!isId(localProfileId) || !isId(peerProfileId) || localProfileId === peerProfileId) return null;
+  return readRecord(tx, closureNamespace, pairKey(localProfileId, peerProfileId), readClosedPair, 256, null);
+}
+
 async function readOutboundForLocalWrite(tx, profileId, nowMs) {
   try { return (await readOutboundRecord(tx, profileId)).filter(row => row.expiresAtMs > nowMs); }
   catch (error) {
@@ -206,4 +211,5 @@ async function applyFriendsClosureFromTransaction(tx, { storage, localProfileId,
 }
 
 module.exports = { recordLocalFriendsClosureFromTransaction, listOutboundFriendsClosuresFromTransaction,
-  applyFriendsClosureFromTransaction, readFriendsClosureImportGuardFromTransaction };
+  applyFriendsClosureFromTransaction, readFriendsClosureImportGuardFromTransaction,
+  readLocalFriendsClosedPairFromTransaction };

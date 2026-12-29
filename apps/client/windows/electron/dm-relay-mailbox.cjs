@@ -24,6 +24,8 @@ const maxWireBytes = 4 * Math.ceil(maxCiphertextBytes / 3) + 1024;
 const maxAttachedMessageWireBytes = 4 * Math.ceil(maxCiphertextBytes / 3) + 4096;
 const maxAttachmentsPerMessage = 32;
 const maxControlBytes = 4096;
+const maxClosureControlBytes = 8192;
+const maxClosurePendingBytes = 16 * 1024;
 const maxPendingPageBytes = 8192;
 const maxPendingPageItems = 16;
 const maxSignalIdentityBytes = 1024;
@@ -667,6 +669,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsFriendTarget = false;
   let supportsFriendResolution = false;
   let supportsDirectConsent = false;
+  let supportsClosureControl = false;
   let supportsTemporaryOwnDeviceConsent = false;
   let supportsDirectConsentIssue = false;
   let supportsRouteCandidateConsent = false;
@@ -744,6 +747,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsFriendResolution = response.headers['pawtalk-friend-resolution'] === '1';
             const consent = response.headersDistinct['pawtalk-direct-consent'];
             supportsDirectConsent = consent?.length === 1 && consent[0] === '1';
+            supportsClosureControl = response.headersDistinct['pawtalk-closure-control']?.length === 1 &&
+              response.headersDistinct['pawtalk-closure-control'][0] === '1';
             const temporaryOwnDevice = response.headersDistinct['pawtalk-temporary-own-device-consent'];
             supportsTemporaryOwnDeviceConsent = storageClass === 'volatile' &&
               (selected.scopes & directConsentScopes) === directConsentScopes &&
@@ -1151,6 +1156,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsFriendTarget() { return supportsFriendTarget; },
     get supportsFriendResolution() { return supportsFriendResolution; },
     get supportsDirectConsent() { return supportsDirectConsent; },
+    get supportsClosureControl() { return supportsClosureControl; },
     get supportsTemporaryOwnDeviceConsent() { return !lifetime.signal.aborted && supportsTemporaryOwnDeviceConsent; },
     get supportsDirectConsentIssue() { return supportsDirectConsentIssue; },
     get supportsRouteCandidateConsent() { return supportsRouteCandidateConsent; },
@@ -1184,6 +1190,60 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         envelope.routeRevision = routeRevision;
       }
       return serial(() => ({ op: 'submit', ...envelope }), sequenceFrom, undefined, ...sendGuard(guard));
+    },
+    async submitClosureControl(input, guard) {
+      if (!supportsClosureControl || !(selected.scopes & directScopes.send)) throw mailboxError('DENIED');
+      if (!isShape(input, ['recipientId', 'recipientDeviceId', 'consentDigest', 'ticket', 'expiresAtMs', 'ciphertext']) ||
+          ![input.recipientId, input.recipientDeviceId, input.consentDigest, input.ticket].every(value => hex(value)) ||
+          !timestamp(input.expiresAtMs) || !Buffer.isBuffer(input.ciphertext) ||
+          input.ciphertext.length < 2 || input.ciphertext.length > 4096) throw mailboxError('INVALID');
+      const [beforeSend, operationSignal, withSend] = sendGuard(guard);
+      if (!withSend) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'submitClosureControl', recipientId: input.recipientId,
+        recipientDeviceId: input.recipientDeviceId, consentDigest: input.consentDigest, ticket: input.ticket,
+        expiresAtMs: input.expiresAtMs, ciphertext: input.ciphertext.toString('base64') }), reply => {
+        if (!isShape(reply, ['senderId', 'senderDeviceId', 'ticket', 'consentDigest', 'expiresAtMs']) ||
+            reply.senderId !== selected.profileId || reply.senderDeviceId !== selected.deviceId ||
+            reply.ticket !== input.ticket || reply.consentDigest !== input.consentDigest ||
+            reply.expiresAtMs !== input.expiresAtMs) throw mailboxError('PROTOCOL');
+        return Object.freeze({ ticket: reply.ticket, expiresAtMs: reply.expiresAtMs });
+      }, maxControlBytes, beforeSend, operationSignal, withSend);
+    },
+    async pendingClosureControl(guard) {
+      if (!supportsClosureControl || !(selected.scopes & directScopes.receive)) throw mailboxError('DENIED');
+      return serial(() => ({ op: 'pendingClosureControl' }), reply => {
+        if (!isShape(reply, ['items']) || !Array.isArray(reply.items) || reply.items.length > 32) throw mailboxError('PROTOCOL');
+        const seen = new Set();
+        return Object.freeze(reply.items.map(item => {
+          if (!isShape(item, ['senderId', 'senderDeviceId', 'ticket', 'consentDigest', 'expiresAtMs']) ||
+              ![item.senderId, item.senderDeviceId, item.ticket, item.consentDigest].every(value => hex(value)) ||
+              !timestamp(item.expiresAtMs) || seen.has(item.ticket)) throw mailboxError('PROTOCOL');
+          seen.add(item.ticket);
+          return Object.freeze({ ...item });
+        }));
+      }, maxClosurePendingBytes, ...sendGuard(guard));
+    },
+    async fetchClosureControl(input, guard) {
+      if (!supportsClosureControl || !(selected.scopes & directScopes.receive)) throw mailboxError('DENIED');
+      if (!isShape(input, ['senderId', 'senderDeviceId', 'consentDigest', 'ticket']) ||
+          !Object.values(input).every(value => hex(value))) throw mailboxError('INVALID');
+      const [beforeSend, operationSignal, withSend] = sendGuard(guard);
+      if (!withSend) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'fetchClosureControl', ...input }), reply => {
+        const packet = envelopeFrom(reply);
+        if (packet.ciphertext.length > 4096) throw mailboxError('PROTOCOL');
+        return packet;
+      }, maxClosureControlBytes, beforeSend, operationSignal, withSend);
+    },
+    async ackClosureControl(input, digest, guard) {
+      if (!supportsClosureControl || !(selected.scopes & directScopes.receive)) throw mailboxError('DENIED');
+      if (!isShape(input, ['senderId', 'senderDeviceId', 'consentDigest', 'ticket']) ||
+          !Object.values(input).every(value => hex(value)) || !hex(digest)) throw mailboxError('INVALID');
+      const [beforeSend, operationSignal, withSend] = sendGuard(guard);
+      if (!withSend) throw mailboxError('INVALID');
+      // Relay settlement does not attest E2EE decryption or application.
+      await serial(() => ({ op: 'ackClosureControl', ...input, digest }), acknowledgementFrom,
+        maxControlBytes, beforeSend, operationSignal, withSend);
     },
     async reserveAttachment(input, guard) {
       return reserveAttachment('reserveAttachment', input, guard, attachmentReservationFrom);

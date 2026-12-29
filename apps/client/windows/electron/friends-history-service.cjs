@@ -15,6 +15,7 @@ const { listFriendsConsentRevocations, queueFriendsConsentRevocationsFromTransac
 const { clearFriendsRelationshipProofFromTransaction } = require('./friends-relationship-proof.cjs');
 const { recordLocalFriendsClosureFromTransaction } = require('./friends-relationship-closure.cjs');
 const { appendLocalSignedLifecycleClosureFromTransaction } = require('./friends-lifecycle-journal.cjs');
+const { stageFromLocalClosureTransaction } = require('./friends-lifecycle-peer-closure-outbox.cjs');
 const { invalidateLifecycleFreshness } = require('./friends-lifecycle-freshness.cjs');
 const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
 const { listTemporaryConsentsFromTransaction } = require('./friends-temporary-consent.cjs');
@@ -718,7 +719,7 @@ function projectConversations(page) {
 function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged, onTimelineChanged,
   onNotificationCandidate, onFirstContactAttempt, onTextOutboxAttempt, onFileOutboxAttempt, onFileInboxAttempt, onResolutionAttempt,
   readRelayDiagnostics, readRelaySelectionMissing, readRelaySelectionDevice, readOwnProfileDetails,
-  messaging, attachmentFiles, fetchLinkPreview, signLifecycleClosure }) {
+  messaging, attachmentFiles, fetchLinkPreview, signLifecycleClosure, enablePeerClosureControl = false }) {
   const interactiveHistoryLimits = messaging?.interactiveHistoryLimits === undefined ? undefined
     : Object.freeze(validateFriendsInteractiveJournalLimits(messaging.interactiveHistoryLimits));
   const temporaryConsentPacing = messaging?.temporaryConsent && createTemporaryConsentPacing();
@@ -2222,10 +2223,19 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         await recordLocalFriendsClosureFromTransaction(tx, { localProfileId: profileId, peerProfileId: peerId,
           previous: snapshot.pair, next: transition.nextState, action, temporaryRooms, nowMs: readAt });
         if (action !== 'unblock' && typeof signLifecycleClosure === 'function') {
-          await appendLocalSignedLifecycleClosureFromTransaction(tx, { profileId, peerId,
-            episodeId: acceptedFriendsEpisode(snapshot.pair, profileId, peerId), action,
+          const episodeId = acceptedFriendsEpisode(snapshot.pair, profileId, peerId);
+          const signed = await appendLocalSignedLifecycleClosureFromTransaction(tx, { profileId, peerId,
+            episodeId, action,
             pairRevision: transition.nextState.revision, changedAtMs: readAt,
             sign: entry => signLifecycleClosure(entry, () => allowed(epoch)) });
+          if (signed && enablePeerClosureControl === true && acceptedConsentProvider()?.trackRevocations === true) {
+            try {
+              await stageFromLocalClosureTransaction(tx, { profileId, peerId, episodeId, action,
+                pairRevision: transition.nextState.revision, previousPair: snapshot.pair, nowMs: readAt });
+            } catch {
+              // Optional transport cannot prevent an offline local block/remove.
+            }
+          }
         }
       }
       if (written && action !== 'unblock') {
@@ -2537,6 +2547,20 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   function startRequestReceivers(lease, epoch) {
+    if (enablePeerClosureControl === true && typeof messaging?.peerClosure?.send === 'function' &&
+        typeof messaging.peerClosure.receive === 'function' && typeof messaging?.outbox?.getDeviceId === 'function') {
+      startRequestReceiver(lease, epoch, 'peerClosureControl', ({ store, profileId, signal, requireCurrent }) => ({
+        close() {},
+        async poll() {
+          const deviceId = await messaging.outbox.getDeviceId({ profileId, signal });
+          if (!requireCurrent() || !profilePattern.test(deviceId ?? '')) return { committed: 0 };
+          const sent = await messaging.peerClosure.send({ storage: store, profileId, signal, requireCurrent });
+          const received = requireCurrent() ? await messaging.peerClosure.receive({
+            storage: store, profileId, deviceId, signal, requireCurrent }) : null;
+          return { committed: (sent?.submitted ?? 0) + (received?.imported ?? 0) };
+        },
+      }));
+    }
     const firstContact = messaging?.firstContactRequests;
     if (typeof firstContact?.openReceiver === 'function') {
       startRequestReceiver(lease, epoch, 'firstContactReceiver', ({ store, ...scope }) =>
@@ -3934,6 +3958,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         current.acceptedConsent?.wake();
         current.temporaryConsent?.wake();
         current.consentRevocations?.wake();
+        current.peerClosureControl?.wake();
         return { status: 'ready' };
       }
       if (operation === 'attachment-store') return { status: 'attachment-store', lease: current };
@@ -3989,6 +4014,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (page.status === 'updated') {
           invalidateRelationship(request.peerId);
           if (request.action !== 'unblock') {
+            current.peerClosureControl?.wake();
             current.consentRevocations?.wake();
             current.temporaryConsent?.wake();
           }

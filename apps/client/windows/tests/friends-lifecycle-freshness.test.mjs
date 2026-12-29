@@ -12,6 +12,11 @@ import originReceive from '../electron/friends-lifecycle-origin-receive.cjs';
 import challengeReceive from '../electron/friends-lifecycle-challenge-receive.cjs';
 import evidenceReceive from '../electron/friends-lifecycle-evidence-receive.cjs';
 import controlPolicy from '../electron/friends-lifecycle-control-policy.cjs';
+import localClosureProof from '../electron/friends-lifecycle-local-closure-proof.cjs';
+import relationshipClosure from '../electron/friends-relationship-closure.cjs';
+import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
+import peerClosureOutbox from '../electron/friends-lifecycle-peer-closure-outbox.cjs';
+import revocations from '../electron/friends-consent-revocations.cjs';
 
 const { createLifecycleFreshness, captureLifecycleAuthorsFromTransaction,
   advanceLifecycleAuthorsFromTransaction, readLifecycleAuthorsFromTransaction,
@@ -90,6 +95,7 @@ function origin(scope, roster, signer) {
 function storage() {
   const rows = new Map();
   const tx = {
+    readInboxActivityHead: async () => null,
     getState: async (space, key) => rows.has(`${space}.${key}`) ? Buffer.from(rows.get(`${space}.${key}`)) : null,
     putState: async (space, key, value) => { rows.set(`${space}.${key}`, Buffer.from(value)); },
     insertState: async (space, key, value) => {
@@ -99,6 +105,169 @@ function storage() {
   };
   return { transaction: work => work(tx), tx, rows };
 }
+
+function rollbackStorage(source) {
+  const rows = new Map([...source.rows].map(([key, value]) => [key, Buffer.from(value)]));
+  return { rows, async transaction(work) {
+    const staged = new Map([...rows].map(([key, value]) => [key, Buffer.from(value)]));
+    const tx = {
+      readInboxActivityHead: async () => null,
+      getState: async (space, key) => staged.has(`${space}.${key}`) ? Buffer.from(staged.get(`${space}.${key}`)) : null,
+      putState: async (space, key, value) => { staged.set(`${space}.${key}`, Buffer.from(value)); },
+      insertState: async (space, key, value) => {
+        assert(!staged.has(`${space}.${key}`)); staged.set(`${space}.${key}`, Buffer.from(value));
+      },
+      removeState: async (space, key) => { staged.delete(`${space}.${key}`); },
+    };
+    const result = await work(tx);
+    rows.clear();
+    for (const [key, value] of staged) rows.set(key, value);
+    return result;
+  } };
+}
+
+test('post-block sender requires exact local signed journal, closed pair and current roster', async () => {
+  const root = identity(), author = identity(), peerRoot = identity();
+  const profileId = friendsProfileIdForRoot(root.deviceKey), peerId = friendsProfileIdForRoot(peerRoot.deviceKey);
+  const roster = signedRoster(root, [author]);
+  const db = storage();
+  const initial = { localProfileId: profileId, peerProfileId: peerId, revision: 1, blocked: false,
+    closedThroughMs: 0, friendSinceMs: 100, changedAtMs: 100,
+    requests: [{ requestId: id('1'), requestDigest: id('2'), senderProfileId: profileId,
+      recipientProfileId: peerId, issuedAtMs: 50, expiresAtMs: 1000, status: 'accepted' }] };
+  const episodeId = acceptedFriendsEpisode(initial, profileId, peerId);
+  const transition = applyFriendshipEvent({ localProfileId: profileId, peerProfileId: peerId,
+    previous: initial, nowMs: 200, maximumRequests: 1,
+    event: { kind: 'block', actorProfileId: profileId, expectedRevision: initial.revision } });
+  const closed = transition.nextState;
+  assert.ok(closed);
+  const store = new FriendsPairStore({ storage: db, localProfileId: profileId });
+  assert.equal(await store.compareAndSetPair(profileId, peerId, null,
+    { peerRoot: peerRoot.deviceKey, peerTrust: 'tofu', pair: initial }), true);
+  const before = await store.readPair(profileId, peerId);
+  assert.equal(await store.compareAndSetPair(profileId, peerId, before,
+    { ...before, pair: closed }), true);
+  await db.transaction(tx => relationshipClosure.recordLocalFriendsClosureFromTransaction(tx,
+    { localProfileId: profileId, peerProfileId: peerId, previous: initial, next: closed, action: 'block', nowMs: 200 }));
+  const signClosure = async input => input.preview === true
+    ? { deviceId: author.deviceId, deviceKey: author.deviceKey, rosterHead: roster.head }
+    : { deviceId: author.deviceId, deviceKey: author.deviceKey, rosterHead: roster.head,
+      signature: sign(null, journal.closureFrame(input), author.privateKey).toString('base64url') };
+  assert.equal(await db.transaction(tx => journal.appendLocalSignedLifecycleClosureFromTransaction(tx,
+    { profileId, peerId, episodeId, action: 'block', pairRevision: closed.revision, changedAtMs: 200, sign: signClosure })), true);
+  const [entry] = await db.transaction(tx => journal.readSignedLifecycleClosuresFromTransaction(tx,
+    { profileId, deviceId: author.deviceId, peerId }));
+  const input = { storage: db, profileId, peerId, deviceId: author.deviceId, episodeId,
+    evidence: { kind: 'closure', entry }, currentRosterProof: roster.proof, nowMs: 201, requireCurrent: () => true };
+  const verify = scope => db.transaction(tx => localClosureProof.verifyLocalLifecycleClosureFromTransaction(tx, scope));
+  assert.equal((await verify(input))?.digest, journal.entryDigest(entry));
+  assert.equal(await verify({ ...input, episodeId: id('9') }), null);
+  assert.equal(await verify({ ...input, currentRosterProof: nextRoster(roster, author, [author]).proof }), null);
+  assert.equal(await verify({ ...input, requireCurrent: () => false }), null);
+  const reopened = storage();
+  assert.equal(await reopened.transaction(tx => localClosureProof.verifyLocalLifecycleClosureFromTransaction(tx,
+    { ...input, storage: reopened })), null, 'missing protected journal after reopen cannot authorize');
+});
+
+test('post-block peer ticket stages atomically and reuses exact encrypted bytes after reopen', async () => {
+  const root = identity(), author = identity(), peerRoot = identity();
+  const profileId = friendsProfileIdForRoot(root.deviceKey), peerId = friendsProfileIdForRoot(peerRoot.deviceKey);
+  const peerDeviceId = id('f');
+  const roster = signedRoster(root, [author]);
+  const route = { relayId: id('3'), generationId: id('4'), origin: 'https://relay.pawtalk.net', tlsFingerprint: id('5') };
+  const db = storage();
+  const initial = { localProfileId: profileId, peerProfileId: peerId, revision: 1, blocked: false,
+    closedThroughMs: 0, friendSinceMs: 100, changedAtMs: 100,
+    requests: [{ requestId: id('1'), requestDigest: id('2'), senderProfileId: profileId,
+      recipientProfileId: peerId, issuedAtMs: 50, expiresAtMs: 1000, status: 'accepted' }] };
+  const episodeId = acceptedFriendsEpisode(initial, profileId, peerId);
+  const pairs = new FriendsPairStore({ storage: db, localProfileId: profileId });
+  assert.equal(await pairs.compareAndSetPair(profileId, peerId, null,
+    { peerRoot: peerRoot.deviceKey, peerTrust: 'tofu', pair: initial }), true);
+  const job = { peerProfileId: peerId, localDeviceId: author.deviceId, peerDeviceId, requestId: id('1'),
+    requestDigest: id('2'), acceptanceDigest: id('8'), returnBinding: id('9'), pairRevision: 1,
+    friendSinceMs: 100, expiresAtMs: 1000, direction: 'outgoing', route, selectionRevision: 1 };
+  assert.equal(peerClosureOutbox.consentBindsAcceptedEpisode(initial,
+    { localProfileId: profileId, peerProfileId: peerId, ...job }, profileId, peerId, episodeId), true);
+  assert.equal(peerClosureOutbox.consentBindsAcceptedEpisode(initial,
+    { localProfileId: profileId, peerProfileId: peerId, ...job, pairRevision: 2 }, profileId, peerId, episodeId), false);
+  assert.equal(peerClosureOutbox.consentBindsAcceptedEpisode(initial,
+    { localProfileId: profileId, peerProfileId: peerId, ...job, requestDigest: id('0') }, profileId, peerId, episodeId), false);
+  assert.equal(peerClosureOutbox.consentBindsAcceptedEpisode(initial,
+    { localProfileId: profileId, peerProfileId: peerId, ...job }, profileId, peerId, id('0')), false);
+  const consentDigest = id('a');
+  const binding = revocations.acceptedConsentBinding(profileId, job);
+  await db.transaction(async tx => {
+    assert.equal(await revocations.trackFriendsConsentFromTransaction(tx, { localProfileId: profileId, job,
+      digest: consentDigest, routeExpiresAtMs: 1000, nowMs: 150,
+      direct: { context: { localProfileId: profileId, ...job }, binding,
+        authority: { grantId: 'test-grant', grantRevision: 1, localRosterHead: roster.head, peerRosterHead: id('b') },
+        pin: Buffer.concat([Buffer.of(5), Buffer.alloc(32)]).toString('base64url') } }), true);
+    assert.equal(await revocations.noteFriendsDirectRouteFromTransaction(tx, { localProfileId: profileId,
+      digest: consentDigest, binding, sendRevision: 1, receiveRevision: 1, expiresAtMs: 1000, observedAtMs: 151 }), true);
+  });
+  const next = applyFriendshipEvent({ localProfileId: profileId, peerProfileId: peerId, previous: initial,
+    nowMs: 200, maximumRequests: 1, event: { kind: 'block', actorProfileId: profileId, expectedRevision: 1 } }).nextState;
+  const signClosure = async input => input.preview === true
+    ? { deviceId: author.deviceId, deviceKey: author.deviceKey, rosterHead: roster.head }
+    : { deviceId: author.deviceId, deviceKey: author.deviceKey, rosterHead: roster.head,
+      signature: sign(null, journal.closureFrame(input), author.privateKey).toString('base64url') };
+  await db.transaction(async tx => {
+    const snapshot = await pairs.readPairFromTransaction(tx, profileId, peerId);
+    assert.equal(await pairs.compareAndSetPairFromTransaction(tx, profileId, peerId, snapshot,
+      { ...snapshot, pair: next }), true);
+    await relationshipClosure.recordLocalFriendsClosureFromTransaction(tx,
+      { localProfileId: profileId, peerProfileId: peerId, previous: initial, next, action: 'block', nowMs: 200 });
+    assert.equal(await journal.appendLocalSignedLifecycleClosureFromTransaction(tx,
+      { profileId, peerId, episodeId, action: 'block', pairRevision: next.revision, changedAtMs: 200,
+        sign: signClosure }), true);
+    assert.equal(await peerClosureOutbox.stageFromLocalClosureTransaction(tx,
+      { profileId, peerId, episodeId, action: 'block', pairRevision: next.revision,
+        previousPair: initial, nowMs: 200 }), true);
+    await revocations.queueFriendsConsentRevocationsFromTransaction(tx,
+      { localProfileId: profileId, peerProfileId: peerId, nowMs: 200 });
+  });
+  let [pending] = await db.transaction(tx => peerClosureOutbox.listPendingPeerClosuresFromTransaction(tx,
+    { profileId, nowMs: 201 }));
+  assert.equal(pending.consentDigest, consentDigest);
+  assert.equal(pending.ciphertext, null);
+  const preparation = { storage: db, profileId, peerId, deviceId: author.deviceId, peerDeviceId,
+    consentDigest, currentRosterProof: roster.proof, nowMs: 201, requireCurrent: () => true };
+  const interrupted = rollbackStorage(db);
+  let current = true;
+  await assert.rejects(interrupted.transaction(async tx => {
+    await peerClosureOutbox.preparePeerClosureFromTransaction(tx,
+      { ...preparation, storage: interrupted, requireCurrent: () => current,
+        encrypt: async held => {
+          await held.putState('signal-session-test', profileId, Buffer.from('advanced'));
+          current = false;
+          return Buffer.from([1, 2, 3]);
+        } });
+  }), /lost authority/, 'a revoked lease after Signal encryption rolls back both session and packet');
+  assert.equal(await interrupted.transaction(tx => tx.getState('signal-session-test', profileId)), null);
+  assert.equal((await interrupted.transaction(tx => peerClosureOutbox.listPendingPeerClosuresFromTransaction(tx,
+    { profileId, nowMs: 201 })))[0].ciphertext, null);
+  const first = await db.transaction(tx => peerClosureOutbox.preparePeerClosureFromTransaction(tx,
+    { ...preparation, encrypt: async () => Buffer.from([1, 2, 3]) }));
+  assert.equal(first.ciphertext, 'AQID');
+  const reopened = storage();
+  for (const [key, value] of db.rows) reopened.rows.set(key, Buffer.from(value));
+  const second = await reopened.transaction(tx => peerClosureOutbox.preparePeerClosureFromTransaction(tx,
+    { ...preparation, storage: reopened, encrypt: () => { throw new Error('ratchet replay'); } }));
+  assert.deepEqual(second, first, 'retry must reuse exact protected ciphertext and ticket');
+  assert.equal(await reopened.transaction(tx => peerClosureOutbox.preparePeerClosureFromTransaction(tx,
+    { ...preparation, storage: reopened, currentRosterProof: nextRoster(roster, author, [author]).proof })), null);
+  const packetDigest = createHash('sha256').update(Buffer.from(first.ciphertext, 'base64')).digest('hex');
+  assert.equal(await reopened.transaction(tx => peerClosureOutbox.markPeerClosureSubmittedFromTransaction(tx,
+    { profileId, ticket: first.ticket, ciphertextDigest: id('0') })), false,
+  'an unrelated transport response cannot settle this protected ticket');
+  assert.equal((await reopened.transaction(tx => peerClosureOutbox.listPendingPeerClosuresFromTransaction(tx,
+    { profileId, nowMs: 202 }))).length, 1);
+  assert.equal(await reopened.transaction(tx => peerClosureOutbox.markPeerClosureSubmittedFromTransaction(tx,
+    { profileId, ticket: first.ticket, ciphertextDigest: packetDigest })), true);
+  assert.deepEqual(await reopened.transaction(tx => peerClosureOutbox.listPendingPeerClosuresFromTransaction(tx,
+    { profileId, nowMs: 202 })), []);
+});
 
 test('all captured lifecycle authors must answer the exact live challenge; closure wins and restart loses positive state', async () => {
   const root = identity();

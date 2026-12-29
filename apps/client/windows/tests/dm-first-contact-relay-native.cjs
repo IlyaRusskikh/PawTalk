@@ -22,6 +22,8 @@ const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs
 const { createDMSignalBinding } = require('../electron/dm-signal-binding.cjs');
 const { queueFriendsFileIntent } = require('../electron/dm-outgoing-file-intent.cjs');
 const { listFriendsConsentRevocations } = require('../electron/friends-consent-revocations.cjs');
+const { listPendingPeerClosuresFromTransaction } = require('../electron/friends-lifecycle-peer-closure-outbox.cjs');
+const { readSignedLifecycleClosuresFromTransaction } = require('../electron/friends-lifecycle-journal.cjs');
 const { contactCardLifetimeMs, serializeContactCard } = require('../electron/friends-contact-exchange.cjs');
 const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.cjs');
 const { createFriendsFirstContactDispatch } = require('../electron/friends-first-contact-dispatch.cjs');
@@ -66,6 +68,7 @@ const policy = 'community-members';
 const maximumRequests = 8;
 const qualifyPaw = process.env.PAWTALK_QUALIFY_TWO_SIDED_PAW === '1';
 const qualifyLifecycleFreshness = process.env.PAWTALK_QUALIFY_LIFECYCLE_FRESHNESS === '1';
+const qualifyPeerClosure = process.env.PAWTALK_QUALIFY_PEER_CLOSURE === '1';
 const publicOrigin = 'https://relay.pawtalk.net';
 
 async function firstContactParty(fixture, name, api, native) {
@@ -183,6 +186,9 @@ async function directNativeExchange({ api, sender, recipient, route, signal, ope
 function openNativeHistory(party, messaging, attachmentFiles, readRelayDiagnostics, readOwnProfileDetails, onNotificationCandidate) {
   return createFriendsHistoryService({
     readIdentity: () => party.identity.get(),
+    ...(qualifyPeerClosure && { enablePeerClosureControl: true,
+      signLifecycleClosure: (entry, current) => party.devices.signLifecycleClosure(entry,
+        { rosters: party.rosters, requireCurrent: current, clock }) }),
     openStore: async profileId => {
       assert.equal(profileId, party.local.profileId);
       return party.storage;
@@ -513,6 +519,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
   const standbyPorts = new Map();
   const deliveryPorts = new Map();
   const lifecyclePorts = new Map();
+  const peerClosurePorts = new Map();
   const candidate = candidateRelay?.route ?? { origin: 'https://proposed-relay.pawtalk.net', relayId: '4'.repeat(64), generationId: '5'.repeat(64),
     tlsFingerprint: '6'.repeat(64) };
   const candidateTLS = candidateRelay && fixtureTLS(candidateRelay, candidate.origin, candidate.tlsFingerprint, { pinOnly: true });
@@ -593,8 +600,9 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
     const readOwnProfileDetails = historyProfile
       ? async () => ({ ...profileDetails, presence: 'invisible', shareLastActivity: false }) : undefined;
     const messaging = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, interactive, profileExchange,
-      ...(qualifyLifecycleFreshness && { lifecycleControl: createLifecycleControlPolicy({
+      ...((qualifyLifecycleFreshness || qualifyPeerClosure) && { lifecycleControl: createLifecycleControlPolicy({
         deviceIdentity: party.devices, rosters: party.rosters, readIdentity: () => party.identity.get(), clock }) }),
+      ...(qualifyPeerClosure && { enablePeerClosureControl: true }),
       ...(qualifyRouteProposal && { routeDisclosure: { identity: party.identity, ttlMs: Math.max(15_000, candidateConsentTTL),
         ...(normalStandby && {
           prepareCapability: scope => openNativeStandbyCapability({ ...scope, feature: friendsStandbyProposalCapability }),
@@ -647,6 +655,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       ...(attachment && { attachments: attachment.transport(party) }), clock });
     if (messaging.routeProposals) proposalPorts.set(party, messaging.routeProposals);
     if (messaging.lifecycleFreshness) lifecyclePorts.set(party, messaging.lifecycleFreshness);
+    if (messaging.peerClosure) peerClosurePorts.set(party, messaging.peerClosure);
     if (messaging.relayCandidates) candidatePorts.set(party, messaging.relayCandidates);
     if (messaging.standbyText) standbyPorts.set(party, messaging.standbyText);
     if (exactAutoStageReady) assert.equal(typeof messaging.standbyText?.stageExactNewText, 'function');
@@ -687,6 +696,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
         } });
       } } : messaging.inbox;
     return openNativeHistory(party, { requestActions, ...messaging, ...historyDelivery, acceptedConsent,
+      ...(qualifyPeerClosure && { peerClosure: undefined }),
       ...(exactAutoStandby && { inbox: observedInbox }),
       ...(exactAutoStandby && { autoStandbyTextQualification: true }),
       ...(normalStandby && { stageStandby(input) {
@@ -781,6 +791,68 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
     'one reachable author must not authorize an episode with two signed lifecycle authors');
     return { signedGenesis: true, exactLiveResponse: true, restartDenied: true, missingAuthorPending: true };
   }
+  async function qualifyClosedPeerControl(revoke) {
+    const peers = [[sender, recipient], [recipient, sender]];
+    const episodes = new Map();
+    for (const [party, peer] of peers) {
+      const pair = await new FriendsPairStore({ storage: party.storage, localProfileId: party.local.profileId })
+        .readPair(party.local.profileId, peer.local.profileId);
+      const episodeId = acceptedFriendsEpisode(pair?.pair, party.local.profileId, peer.local.profileId);
+      assert.match(episodeId ?? '', /^[a-f0-9]{64}$/);
+      episodes.set(party, episodeId);
+    }
+    let pumpSender = false;
+    let lastPumpAt = 0;
+    await qualifyUntil(async () => {
+      if (clock() - lastPumpAt >= 1_000) {
+        lastPumpAt = clock();
+        pumpSender = !pumpSender;
+        await (pumpSender ? senderHistory : recipientHistory).resumeOutbox();
+      }
+      const ledgers = await Promise.all(peers.map(([party, peer]) => party.storage.transaction(tx =>
+        readLifecycleAuthorsFromTransaction(tx, { profileId: party.local.profileId,
+          peerId: peer.local.profileId, episodeId: episodes.get(party) }))));
+      return ledgers.every(Boolean);
+    }, 'bilateral signed genesis did not cross established Signal before block', 60_000);
+    await revoke();
+    const pending = await recipient.storage.transaction(tx => listPendingPeerClosuresFromTransaction(tx,
+      { profileId: recipient.local.profileId, nowMs: clock() }));
+    if (pending?.length !== 1) {
+      const signed = await recipient.storage.transaction(tx => readSignedLifecycleClosuresFromTransaction(tx,
+        { profileId: recipient.local.profileId, deviceId: recipient.local.deviceId, peerId: sender.local.profileId }));
+      throw new Error(`expected staged ticket, got pending=${pending?.length} signed=${signed?.length} action=${signed?.at(-1)?.action}`);
+    }
+    assert.equal(pending?.length, 1, 'closed pair and signed journal must atomically stage one protected control ticket');
+    assert.equal(pending[0].episodeId, episodes.get(recipient));
+    const senderPort = peerClosurePorts.get(recipient);
+    const receiverPort = peerClosurePorts.get(sender);
+    assert.ok(senderPort?.send && receiverPort?.receive);
+    let lastAttemptAt = 0;
+    const applied = await qualifyUntil(async () => {
+      if (clock() - lastAttemptAt < 1_000) return false;
+      lastAttemptAt = clock();
+      await senderPort.send({ storage: recipient.storage, profileId: recipient.local.profileId, signal, requireCurrent });
+      const received = await receiverPort.receive({ storage: sender.storage, profileId: sender.local.profileId,
+        deviceId: sender.local.deviceId, signal, requireCurrent });
+      return received.imported === 1;
+    }, 'post-block signed closure did not cross the separate pinned Relay control ticket', 30_000);
+    assert.equal(applied, true);
+    const watermarkKey = [sender.local.profileId, recipient.local.profileId, episodes.get(sender),
+      recipient.local.deviceId].join('.');
+    const readWatermark = () => sender.storage.transaction(async tx => {
+      const bytes = await tx.getState('friends-lifecycle-watermarks-v1', watermarkKey);
+      try { return bytes && JSON.parse(bytes.toString('utf8')); } finally { bytes?.fill(0); }
+    });
+    assert.equal((await readWatermark())?.state, 'block');
+    await sender.storage.close();
+    sender.storage = sender.open('open');
+    assert.equal((await readWatermark())?.state, 'block', 'terminal author watermark survives protected reopen');
+    const unchanged = await new FriendsPairStore({ storage: sender.storage,
+      localProfileId: sender.local.profileId }).readPair(sender.local.profileId, recipient.local.profileId);
+    assert.equal(unchanged?.pair?.blocked, false);
+    assert.ok(unchanged?.pair?.friendSinceMs, 'peer closure does not forge a local relationship change');
+    return { signedGenesis: true, blockedAuthorApplied: true, restartRetained: true };
+  }
   let directDigest;
   let historyMessage;
   let settledResolution;
@@ -840,8 +912,13 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
         } else {
           const inspected = await recipientHistory.getRelationship({ peerId });
           assert.equal(inspected.relationship, 'friends');
-          assert.deepEqual(await recipientHistory.changeRelationship({ peerId, token: inspected.token, action: 'block' }),
-            { status: 'updated' });
+          const changed = await recipientHistory.changeRelationship({ peerId, token: inspected.token, action: 'block' });
+          if (qualifyPeerClosure && changed.status !== 'updated') {
+            const snapshot = await new FriendsPairStore({ storage: recipient.storage,
+              localProfileId: recipient.local.profileId }).readPair(recipient.local.profileId, peerId);
+            throw new Error(`peer closure block failed: ${changed.status} pair=${JSON.stringify(snapshot?.pair)} now=${clock()}`);
+          }
+          assert.deepEqual(changed, { status: 'updated' });
         }
         while (revocations === 0) await delay(50, undefined, { signal });
         assert.equal(revocationSettled, false, 'lost authenticated reply must leave the revocation pending');
@@ -874,6 +951,12 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       }
       if (historyDirect) {
         await activate();
+        if (qualifyPeerClosure) {
+          const peerClosure = await qualifyClosedPeerControl(revoke);
+          const receipt = settledResolution ?? await resolutionState();
+          assert.match(receipt?.digest ?? '', /^[a-f0-9]{64}$/);
+          return { resolutionDigest: receipt.digest, peerClosure };
+        }
         lifecycleResult = qualifyLifecycleFreshness ? await qualifyLifecycleControl() : undefined;
         if (qualifyLifecycleFreshness) {
           const receipt = settledResolution ?? await resolutionState();
@@ -1582,7 +1665,7 @@ function recipientUIRunner({fixture, route, sender, recipient, signal}) {
   };
 }
 async function exercise(fixture, api, native) {
-  const signal = AbortSignal.timeout(qualifyLifecycleFreshness || qualifyPaw && process.env.PAWTALK_TEST_CONTACT_AGGREGATE_JOINED === '1' ? 120_000 :
+  const signal = AbortSignal.timeout(qualifyLifecycleFreshness || qualifyPeerClosure || qualifyPaw && process.env.PAWTALK_TEST_CONTACT_AGGREGATE_JOINED === '1' ? 120_000 :
     qualifyPaw || fixture.historyProfile || process.env.PAWTALK_QUALIFY_TEXT_RETRY === '1' ||
       process.env.PAWTALK_QUALIFY_TEXT_MUTATION === '1' || process.env.PAWTALK_QUALIFY_SHARED_PINS === '1' ? 85_000
     : (fixture.historyFiles || fixture.historyInteractive || fixture.historyFanout || fixture.retryResolution)

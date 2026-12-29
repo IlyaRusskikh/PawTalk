@@ -34,6 +34,8 @@ const { recoverSavedSiblingReceipt } = require('./friends-sibling-receipt-recove
 const { discoverFriendsConsentRoster, recoverHistoricalFriendsConsentRefresh, refreshFriendsConsent } = require('./friends-consent-refresh-worker.cjs');
 
 const { createFriendsAlternateDeviceRequests } = require('./friends-alternate-device-requests.cjs');
+const { createLifecyclePeerClosureSender } = require('./friends-lifecycle-peer-closure-send.cjs');
+const { createLifecyclePeerClosureReceiver } = require('./friends-lifecycle-peer-closure-receive.cjs');
 const { processNativeReadReceiptRoute } = require('./friends-native-read-receipt-route.cjs');
 const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
 const { friendsFileGalleryCapability } = require('./friends-read-receipt-capability.cjs');
@@ -65,7 +67,7 @@ class SiblingIntentAuthorityLost extends Error {}
 function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, profileExchange, textMutations, sharedPins, ownSharedUnpins,
   routeDisclosure, probeRelayCandidate, standbyText, lifecycleControl,
   requireCompleteTextRoster = false, enablePendingText = false, enableSiblingBootstrap = false,
-  enableReauthPredecessorCapture = false,
+  enableReauthPredecessorCapture = false, enablePeerClosureControl = false,
   enableSiblingReceiptRecovery = false, enableReadReceipts = false, clock = Date.now,
   monotonicClock = () => performance.now() }) {
   const tick = () => Math.floor(monotonicClock());
@@ -115,6 +117,10 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   const lifecycleReplies = createLifecycleReplySender({ clock });
   const lifecycleChallenges = lifecycleControl && createLifecycleChallengeSender({ api, clock });
   const lifecycleEvidence = createLifecycleEvidenceSender({ api, clock });
+  const peerClosure = enablePeerClosureControl === true && lifecycleControl &&
+    typeof consent.openClosureControlMailbox === 'function'
+    ? createLifecyclePeerClosureSender({ api, consent, lifecycleControl, clock }) : null;
+  const peerClosureInbox = peerClosure && createLifecyclePeerClosureReceiver({ api, consent, clock });
 
   async function publishLifecycleEvidence({ storage, profileId, peerId, episodeId, evidence, signal, requireCurrent }) {
     if (!storage?.transaction || typeof requireCurrent !== 'function' ||
@@ -1262,6 +1268,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     ...(lifecycleChallenges && { lifecycleFreshness: Object.freeze({ request: requestLifecycleFreshness,
       forStorage: lifecycleControl.forStorage }) }),
     lifecycleEvidence: Object.freeze({ publish: publishLifecycleEvidence }),
+    ...(peerClosure && { peerClosure: Object.freeze({ send: peerClosure.send, receive: peerClosureInbox.receive }) }),
     ...(standby && { standbyText: standby }),
     ...(candidates && { relayCandidates: Object.freeze({ list: listRelayCandidates,
       check: async input => {

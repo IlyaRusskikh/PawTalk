@@ -111,6 +111,9 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	if os.Getenv("PAWTALK_QUALIFY_LIFECYCLE_FRESHNESS") == "1" {
 		timeout = 120 * time.Second
 	}
+	if os.Getenv("PAWTALK_QUALIFY_PEER_CLOSURE") == "1" {
+		timeout = 130 * time.Second
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	fixture := newRelayRosterTestFixture(t)
@@ -347,6 +350,9 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		mailbox.directConsent = &relayDirectConsentHTTPPolicy{maxOffers: 2, limits: relayDirectConsentLimits{
 			maxPairs: 2, challengeTTL: 15 * time.Second, maxLease: time.Minute, policy: strings.Repeat("a", 64),
 		}}
+		if os.Getenv("PAWTALK_QUALIFY_PEER_CLOSURE") == "1" {
+			mailbox.closureControlCapacity = 8
+		}
 		if candidateRelay != nil {
 			mailbox.directConsent.limits.maxLease = 42 * time.Second
 		}
@@ -494,6 +500,12 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			acceptedResponses != 1 || directRoutes != wantRoutes || revokedRoutes != wantRevoked {
 			t.Fatalf("first-contact restart left unexpected Relay journals: uses=%d reservations=%d addresses=%d prekeys=%d claims=%d settled=%d responses=%d direct routes=%d revoked=%d, %v",
 				uses, reservations, addresses, preKeys, claims, settled, acceptedResponses, directRoutes, revokedRoutes, err)
+		}
+		if os.Getenv("PAWTALK_QUALIFY_PEER_CLOSURE") == "1" {
+			var tickets, acknowledged int
+			if err := fixture.store.db.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(acknowledged),0) FROM main.relay_closure_control`).Scan(&tickets, &acknowledged); err != nil || tickets != 1 || acknowledged != 1 {
+				t.Fatalf("expected one immutable authenticated post-block control ticket: tickets=%d acknowledged=%d err=%v", tickets, acknowledged, err)
+			}
 		}
 		if qualifiedStandby {
 			var signed int

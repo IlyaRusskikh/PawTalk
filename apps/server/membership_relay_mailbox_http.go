@@ -477,6 +477,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if request.op == "finish" && handler.mailbox.directConsentHTTPEnabled() {
 			w.Header().Set("PawTalk-Direct-Consent", "1")
 		}
+		if request.op == "finish" && handler.mailbox.closureControlCapacity > 0 && handler.mailbox.closureControlCapacity <= 65536 {
+			w.Header().Set("PawTalk-Closure-Control", "1")
+		}
 		if request.op == "finish" && handler.temporaryOwnDeviceConsents != nil && handler.temporaryEnrollment && handler.storageClass == "volatile" {
 			w.Header().Set("PawTalk-Temporary-Own-Device-Consent", "1")
 		}
