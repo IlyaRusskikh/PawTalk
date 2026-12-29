@@ -16,6 +16,7 @@ import typingWriter from '../electron/dm-typing-mutual-writer.cjs';
 import typingInitiation from '../electron/dm-typing-initiation.cjs';
 import typingTransport from '../electron/dm-typing-control-transport.cjs';
 import livePulse from '../electron/dm-typing-live-pulse.cjs';
+import liveHTTPS from '../electron/dm-typing-live-https.cjs';
 import relayMailbox from '../electron/dm-relay-mailbox.cjs';
 
 const { createDMSignalBinding, provisionDMSignalIdentity, provisionDMSignalPreKeys,
@@ -113,6 +114,7 @@ function fixtureCertificate() {
 async function typingMailboxFixture(t, parties, relayId, generationId) {
   const { key, cert, fingerprint } = fixtureCertificate();
   const queue = new Map();
+  const typingWaiters = new Map();
   const observed = [];
   const sockets = new Set();
   const principal = new WeakMap();
@@ -125,6 +127,11 @@ async function typingMailboxFixture(t, parties, relayId, generationId) {
   const reply = (response, body) => {
     const bytes = Buffer.from(JSON.stringify(body));
     response.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': bytes.length });
+    response.end(bytes);
+  };
+  const deny = response => {
+    const bytes = Buffer.from('{"error":"denied"}');
+    response.writeHead(403, { 'Content-Type': 'application/json', 'Content-Length': bytes.length });
     response.end(bytes);
   };
   const server = https.createServer({ key, cert, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3' }, async (request, response) => {
@@ -145,7 +152,34 @@ async function typingMailboxFixture(t, parties, relayId, generationId) {
         assert.equal(request.headers.authorization, 'Bearer ' + token);
         const owner = principal.get(request.socket);
         assert.ok(owner);
-        if (input.op === 'submit') {
+        if (['wait', 'challenge', 'pulse'].includes(input.op)) {
+          assert.equal(request.url, '/api/dm/v1/typing');
+          const index = [input.conversationId, input.senderId, input.senderDeviceId,
+            input.receiverId, input.receiverDeviceId, input.routeRevision].join('.');
+          const receiver = input.op === 'wait';
+          if (input.routeRevision !== 1 || owner.profileId !== (receiver ? input.receiverId : input.senderId) ||
+              owner.deviceId !== (receiver ? input.receiverDeviceId : input.senderDeviceId)) {
+            deny(response);
+          } else if (receiver) {
+            if (typingWaiters.has(index)) deny(response);
+            else {
+              const entry = { challenge: input.challenge, response };
+              typingWaiters.set(index, entry);
+              response.once('close', () => {
+                if (typingWaiters.get(index) === entry) typingWaiters.delete(index);
+              });
+            }
+          } else {
+            const entry = typingWaiters.get(index);
+            if (!entry || (input.op === 'pulse' && input.challenge !== entry.challenge)) deny(response);
+            else if (input.op === 'challenge') reply(response, { challenge: entry.challenge });
+            else {
+              typingWaiters.delete(index);
+              reply(entry.response, { envelopeId: input.envelopeId, ciphertext: input.ciphertext });
+              reply(response, { accepted: true });
+            }
+          }
+        } else if (input.op === 'submit') {
           const index = [input.recipientId, input.recipientDeviceId, owner.profileId,
             owner.deviceId, input.envelopeId].join('.');
           const previous = queue.get(index);
@@ -177,18 +211,19 @@ async function typingMailboxFixture(t, parties, relayId, generationId) {
   await once(server, 'listening');
   const origin = 'https://127.0.0.1:' + server.address().port;
   const route = { origin, relayId, generationId, tlsFingerprint: fingerprint };
+  const openTLS = async (_origin, _pin, { signal }) => {
+    const socket = tls.connect({ host: '127.0.0.1', port: server.address().port,
+      rejectUnauthorized: false, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', signal });
+    await once(socket, 'secureConnect');
+    return { socket, origin };
+  };
   const mailboxes = new Map();
   for (const party of parties) {
     const expected = { fingerprint, relayId, generationId, profileId: party.identity.profileId,
       deviceId: party.identity.deviceId, rosterHead: id('7'), scopes: 12 };
     const mailbox = await relayMailbox.openRelayMailbox({ origin, expected,
       signChallenge: async () => ({ nonce, signature }),
-      openTLS: async (_origin, _pin, { signal }) => {
-        const socket = tls.connect({ host: '127.0.0.1', port: server.address().port,
-          rejectUnauthorized: false, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', signal });
-        await once(socket, 'secureConnect');
-        return { socket, origin };
-      } });
+      openTLS });
     mailboxes.set(party.identity.profileId, mailbox);
   }
   t.after(async () => {
@@ -197,7 +232,8 @@ async function typingMailboxFixture(t, parties, relayId, generationId) {
     await new Promise(resolve => server.close(resolve));
     assert.equal(serverError, undefined);
   });
-  return { route, observed, queue, mailboxes,
+  return { route, observed, queue, mailboxes, openTLS, fingerprint,
+    signChallenge: async () => ({ nonce, signature }),
     withholdAck() { withholdNextAck = true; },
     replaceQueued(reference, receiver, replacement) {
       queue.set([receiver.identity.profileId, receiver.identity.deviceId,
@@ -726,6 +762,45 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       Buffer.from(qualificationDigest, 'hex'));
     assert.deepEqual(await bob.store.transaction(tx => tx.getState('typing-mutual-v1', budgetKey)),
       Buffer.from(qualificationDigest, 'hex'));
+    const liveRoute = { ...relay.route, revision: 1 };
+    const openLive = party => liveHTTPS.openRelayTypingHTTPS({ origin: relay.route.origin,
+      expected: { fingerprint: relay.fingerprint, relayId, generationId,
+        profileId: party.identity.profileId, deviceId: party.identity.deviceId,
+        rosterHead: id('7'), scopes: 12 }, route: liveRoute,
+      signChallenge: relay.signChallenge, withSend: async start => { start(); }, openTLS: relay.openTLS });
+    const senderHTTPS = await openLive(alice);
+    const receiverHTTPS = await openLive(bob);
+    t.after(() => { senderHTTPS.close(); receiverHTTPS.close(); });
+    const beforeWrongScope = relay.observed.length;
+    await assert.rejects(senderHTTPS.challenge({ ...scope, relayId: id('f') }), /denied/);
+    assert.equal(relay.observed.length, beforeWrongScope, 'foreign Relay scope never reaches HTTPS');
+    await assert.rejects(liveHTTPS.openRelayTypingHTTPS({ origin: relay.route.origin,
+      expected: { fingerprint: id('f'), relayId, generationId, profileId: alice.identity.profileId,
+        deviceId: alice.identity.deviceId, rosterHead: id('7'), scopes: 12 },
+      route: { ...liveRoute, tlsFingerprint: id('f') }, signChallenge: relay.signChallenge,
+      withSend: async start => { start(); }, openTLS: relay.openTLS }), /closed/);
+    const waiting = receiverHTTPS.wait(scope);
+    let liveChallenge;
+    const challengeDeadline = Date.now() + 2000;
+    while (!liveChallenge) {
+      try { liveChallenge = await senderHTTPS.challenge(scope); }
+      catch (error) {
+        if (error.code !== 'DM_RELAY_MAILBOX_DENIED' || Date.now() >= challengeDeadline) throw error;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    }
+    const senderPulse = livePulse.createLiveTypingPulse({ storage: alice.store,
+      bindTyping: tx => bind(alice, bob, 'live')(tx), requireCurrent: () => active,
+      submit: input => senderHTTPS.send(scope, input) });
+    const receiverPulse = livePulse.createLiveTypingPulse({ storage: bob.store,
+      bindTyping: tx => bind(bob, alice, 'live')(tx), requireCurrent: () => active,
+      submit: async () => { throw new Error('recipient cannot send this direction'); } });
+    assert.deepEqual(await senderPulse.send(scope, liveChallenge), { attempted: true });
+    const receivedLive = await waiting;
+    assert.equal(receivedLive.challenge, liveChallenge);
+    try { assert.ok((await receiverPulse.receive(scope, receivedLive.address,
+      receivedLive.challenge, receivedLive.ciphertext)).expiresAtMs > Date.now()); }
+    finally { receivedLive.ciphertext.fill(0); }
     const pulse = await alice.store.transaction(tx => bind(alice, bob, 'live')(tx)
       .encryptTypingPulse(forward, Buffer.from('live pulse')));
     for (const party of parties) {
@@ -772,7 +847,7 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     assert.equal((await alice.store.transaction(tx => ordinary(alice, bob)(tx)
       .decryptMessage(backward, delayedOrdinaryBackward))).toString(), 'delayed ordinary backward');
     assert.deepEqual(await alice.store.transaction(tx => tx.getState('typing-loss-budget-v1', budgetKey)),
-      Buffer.from([1, 1]));
+      Buffer.from([1, 2]), 'HTTPS pulse and postrestart pulse each consume a durable loss slot');
     assert.equal(await alice.store.transaction(tx => ordinary(alice, bob)(tx).hasCurrentSession()), true);
     const laterOrdinary = await alice.store.transaction(tx => ordinary(alice, bob)(tx)
       .encryptMessage(forward, Buffer.from('ordinary still works'), { requireWhisper: true }));
