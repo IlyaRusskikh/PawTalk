@@ -65,6 +65,12 @@ func (transport relayHostUnixTransport) exchangeDenyPolicy(ctx context.Context, 
 	return transport.exchangeFrame(ctx, wire)
 }
 
+// The Community disclosure client builds and verifies its own schema 2/3
+// envelope. Reuse the pinned, bounded one-frame Host connection.
+func (transport relayHostUnixTransport) exchangeCommunityDisclosureHost(ctx context.Context, wire []byte) ([]byte, error) {
+	return transport.exchangeFrame(ctx, wire)
+}
+
 func (transport relayHostUnixTransport) exchangeFrame(ctx context.Context, body []byte) ([]byte, error) {
 	if !filepath.IsAbs(transport.path) || !transport.validPeerPolicy() || len(body) == 0 || len(body) > relayHostUnixFrameLimit {
 		return nil, errRelayHostObservationDenied
