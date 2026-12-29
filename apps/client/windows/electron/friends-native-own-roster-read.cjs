@@ -2,11 +2,13 @@
 
 const { readRelayOwnRoster } = require('./dm-relay-own-roster.cjs');
 const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
+const { archiveBeforeRosterCommit, confirmRosterArchive } = require('./friends-lifecycle-roster-commit.cjs');
 
 // An expired local proof can anchor continuity. A live terminal proof and
 // the same protected device key are required before changing the checkpoint.
 async function refreshCurrentFriendsOwnRoster({ identity, devices, rosters, admissions, profileId, localDeviceId,
   route, requireCurrent, withCurrentRoute = work => work(), withCurrentCommunity = work => work(), confirmation,
+  lifecycleArchive,
   clock = Date.now, signal, openTLS,
   read = readRelayOwnRoster }) {
   if (typeof requireCurrent !== 'function' || typeof withCurrentRoute !== 'function') {
@@ -58,12 +60,15 @@ async function refreshCurrentFriendsOwnRoster({ identity, devices, rosters, admi
         (confirmation && (terminal.rosterHead !== confirmation.rosterHead || reply.chain.length !== 0))) return null;
     if (reply.chain.length === 0) {
       if (terminal.rosterHead !== anchor.rosterHead) return null;
-      return rosters.useCurrentDevice({ ...scope, proof: reply.roster, nowMs }, current => withCurrentCommunity(() => {
+      const unchanged = await rosters.useCurrentDevice({ ...scope, proof: reply.roster, nowMs }, current => withCurrentCommunity(() => {
         const confirmedAt = clock();
         if (!Number.isSafeInteger(confirmedAt) || confirmedAt < nowMs || confirmedAt >= current.expiresAtMs ||
             current.rosterHead !== anchor.rosterHead || !requireGrant()) return null;
         return { status: 'unchanged', rosterHead: current.rosterHead };
       }));
+      if (unchanged) await confirmRosterArchive({ lifecycleArchive, profileId,
+        rosterHead: unchanged.rosterHead, requireCurrent: () => live() && requireGrant() });
+      return unchanged;
     }
 
     // A transport response must be one contiguous path from the exact anchor.
@@ -78,13 +83,17 @@ async function refreshCurrentFriendsOwnRoster({ identity, devices, rosters, admi
     if (reply.roster.record.predecessor !== previousHead) return null;
     const result = await rosters.observeChain({ ...scope, proof: reply.roster, chain: reply.chain, nowMs,
       retainedDevice: { deviceId: localDeviceId, deviceKey: local.deviceKey },
-      withCommit: persist => {
+      withCommit: persist => archiveBeforeRosterCommit({ lifecycleArchive, profileId,
+        proofs: [...reply.chain, reply.roster], nowMs,
+        requireCurrent: () => {
         const commitAt = clock();
         return requireGrant() && Number.isSafeInteger(commitAt) && commitAt >= nowMs &&
-          commitAt < terminal.expiresAtMs ? persist() : false;
-      },
+          commitAt < terminal.expiresAtMs;
+      }, persist }),
     });
     if (!requireGrant() || !['accepted', 'unchanged'].includes(result.decision)) return null;
+    await confirmRosterArchive({ lifecycleArchive, profileId, rosterHead: terminal.rosterHead,
+      requireCurrent: () => live() && requireGrant() });
     return { status: result.decision === 'accepted' ? 'updated' : 'unchanged', rosterHead: terminal.rosterHead };
   }));
   return live() ? observed : null;

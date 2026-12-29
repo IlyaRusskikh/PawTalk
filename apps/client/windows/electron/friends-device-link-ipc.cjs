@@ -9,7 +9,7 @@ const unavailable = Object.freeze({ status: 'unavailable' });
 const locked = Object.freeze({ status: 'locked' });
 
 function registerFriendsDeviceLinkIPC({ ipcMain, authorized, captureDocument, captureForeground,
-  identity, devices, rosters, confirmPair, onLinked, clock = Date.now }) {
+  identity, devices, rosters, lifecycleArchive, confirmPair, onLinked, clock = Date.now }) {
   let busy = false;
 
   ipcMain.handle('friends-device-link', async (event, action, ...input) => {
@@ -70,7 +70,7 @@ function registerFriendsDeviceLinkIPC({ ipcMain, authorized, captureDocument, ca
         const denial = await confirm('writer', pair);
         if (denial) return denial;
         const result = await devices.confirmDeviceLink({ profileId, invitation: pair.invitation, response: pair.response,
-          confirmedFingerprint: pair.pairingFingerprint, rosters, clock,
+          confirmedFingerprint: pair.pairingFingerprint, rosters, lifecycleArchive, clock,
           requireCurrent: fingerprint => fingerprint === pair.pairingFingerprint && current() });
         return card('result', result, 'approved', { expiresAtMs: pair.invitation.expiresAtMs });
       }

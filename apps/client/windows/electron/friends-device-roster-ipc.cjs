@@ -7,10 +7,10 @@ const { readFriendsDeviceName, loadFriendsDeviceName, saveFriendsDeviceName } = 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 
 function registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument, captureForeground,
-  identity, devices, rosters, confirmRevocation, publishRoster, refreshRoster, writerTransfer, deviceNames, clock = Date.now }) {
+  identity, devices, rosters, lifecycleArchive, confirmRevocation, publishRoster, refreshRoster, writerTransfer, deviceNames, clock = Date.now }) {
   let busy = false;
   if (writerTransfer) registerFriendsRosterWriterTransferIPC({ ipcMain, authorized, captureDocument, captureForeground,
-    identity, devices, rosters, clock, ...writerTransfer,
+    identity, devices, rosters, lifecycleArchive, clock, ...writerTransfer,
     begin() {
       if (busy) return null;
       busy = true;
@@ -239,7 +239,8 @@ function registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument, 
       if (consent !== true) return { status: 'cancelled' };
       foreground = captureForeground();
       if (!requireCurrent()) return { status: 'locked' };
-      const result = await devices.revokeRosterDevice({ profileId, targetDeviceId, expectedRosterHead, rosters, clock,
+      const result = await devices.revokeRosterDevice({ profileId, targetDeviceId, expectedRosterHead, rosters,
+        lifecycleArchive, clock,
         requireCurrent: approved => approved.profileId === profileId && approved.targetDeviceId === targetDeviceId &&
           approved.expectedRosterHead === expectedRosterHead && requireCurrent() });
       if (!requireCurrent()) return { status: 'locked' };

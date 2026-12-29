@@ -4,6 +4,7 @@ const { createHash, createPublicKey, sign, verify } = require('node:crypto');
 const { friendsRosterWriterFrame, friendsRosterRecordFrame } = require('../../../../shared/friends-device-roster.mjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { readSignedRosterDevice, rosterPublicationWire } = require('./dm-roster-reader.cjs');
+const { archiveBeforeRosterCommit, confirmRosterArchive } = require('./friends-lifecycle-roster-commit.cjs');
 
 const isDigest = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const validTime = value => Number.isSafeInteger(value) && value > 0;
@@ -112,6 +113,7 @@ async function issueRosterWriterTransfer({ credentials, profileId, proof, local,
 }
 
 async function acceptRosterWriterTransfer({ credentials, profileId, handoff, confirmedFingerprint, local, key, rosters,
+  lifecycleArchive,
   requireCurrent, clock }) {
   if (typeof requireCurrent !== 'function' || typeof clock !== 'function' || !isDigest(confirmedFingerprint)) return null;
   const startedAt = clock();
@@ -145,9 +147,13 @@ async function acceptRosterWriterTransfer({ credentials, profileId, handoff, con
     if (!matchesSuccessor(successor) || !live()) return null;
     const advanced = await rosters.observeChain({ ...scope, proof: successor, chain: [headProof], nowMs: clock(),
       retainedDevice: { deviceId: local.deviceId, deviceKey: local.deviceKey },
-      withCommit: persist => live() ? persist() : false });
+      withCommit: persist => archiveBeforeRosterCommit({ lifecycleArchive, profileId,
+        proofs: [headProof, successor], nowMs: clock(), requireCurrent: live, persist }) });
     if (advanced.decision !== 'accepted' || !live()) return null;
   }
+  await confirmRosterArchive({ lifecycleArchive, profileId,
+    rosterHead: readSignedRosterDevice({ ...scope, proof: successor, nowMs: clock() })?.rosterHead,
+    requireCurrent: live });
   return rosters.useCurrentDevice({ ...scope, proof: successor, nowMs: clock() }, current =>
     live() && current.deviceKey === local.deviceKey ? Object.freeze({ rosterHead: current.rosterHead }) : null);
 }

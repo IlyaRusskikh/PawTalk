@@ -229,6 +229,10 @@ class DMRosterCheckpointStore {
   async #commit(scope, change) {
     await this.#credentials.save(scope.slot, change.next);
     this.#scopes.uncommitted.delete(scope.slot);
+    // Any local or peer roster advance invalidates live positive lifecycle
+    // challenges. The durable ledger still requires each signed step before
+    // it can confirm the new checkpoint head.
+    require('./friends-lifecycle-freshness.cjs').invalidateLifecycleFreshness();
     this.#notifyChanges(scope.localProfileId);
   }
 

@@ -19,6 +19,7 @@ const { readTemporarySiblingReactivationOffer, temporarySiblingReactivationVoteF
 const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
 const { closureFrame } = require('./friends-lifecycle-journal.cjs');
 const { originFrame, proofFrame } = require('./friends-lifecycle-freshness.cjs');
+const { archiveBeforeRosterCommit, confirmRosterArchive } = require('./friends-lifecycle-roster-commit.cjs');
 const { issueRosterWriterTransfer, acceptRosterWriterTransfer, rosterWriterAuthorityId, rosterWriterFenced } =
   require('./friends-roster-writer-transfer.cjs');
 
@@ -270,7 +271,8 @@ class FriendsDeviceIdentity {
 
   // requireCurrent must represent this exact fingerprint's trusted local
   // confirmation, including during the atomic checkpoint write.
-  async confirmDeviceLink({ profileId, invitation, response, confirmedFingerprint, rosters, requireCurrent, clock = Date.now }) {
+  async confirmDeviceLink({ profileId, invitation, response, confirmedFingerprint, rosters,
+    lifecycleArchive, requireCurrent, clock = Date.now }) {
     if (typeof requireCurrent !== 'function' || typeof clock !== 'function') return null;
     const at = clock();
     const pair = readFriendsDeviceLinkPair({ invite: invitation, response, nowMs: at });
@@ -303,10 +305,14 @@ class FriendsDeviceIdentity {
         });
         if (!prepared || !live()) return null;
         const saved = await rosters.observeChain({ ...scope, proof: prepared.result.proof, chain: [pair.headProof],
-          nowMs: clock(), withCommit: persist => live() ? persist() : false });
+          nowMs: clock(), withCommit: persist => archiveBeforeRosterCommit({ lifecycleArchive,
+            profileId, proofs: [pair.headProof, prepared.result.proof], nowMs: clock(),
+            requireCurrent: live, persist }) });
         if (saved.decision !== 'accepted' || saved.head.digest !== prepared.verified.rosterHead) return null;
       }
       if (!live()) return null;
+      await confirmRosterArchive({ lifecycleArchive, profileId, rosterHead: prepared.verified.rosterHead,
+        requireCurrent: live });
       return rosters.useCurrentDevice({ ...scope, proof: prepared.result.proof, deviceId: device.deviceId,
         nowMs: clock() }, current => {
         if (!live() || current.rosterHead !== prepared.verified.rosterHead || current.deviceKey !== device.deviceKey) return null;
@@ -317,7 +323,8 @@ class FriendsDeviceIdentity {
 
   // The trusted confirmation binds the exact target and current head. The
   // current writer stays present; changing its authority is a separate action.
-  async revokeRosterDevice({ profileId, targetDeviceId, expectedRosterHead, rosters, requireCurrent, clock = Date.now }) {
+  async revokeRosterDevice({ profileId, targetDeviceId, expectedRosterHead, rosters,
+    lifecycleArchive, requireCurrent, clock = Date.now }) {
     if (![profileId, targetDeviceId, expectedRosterHead].every(value =>
       typeof value === 'string' && value.length === 64 && /^[a-f0-9]+$/.test(value)) ||
       typeof requireCurrent !== 'function' || typeof clock !== 'function') return null;
@@ -354,7 +361,9 @@ class FriendsDeviceIdentity {
         });
         if (!successor || !live(writer.expiresAtMs)) return null;
         const saved = await rosters.observeChain({ ...scope, proof: successor, chain: [proof], nowMs: clock(),
-          withCommit: persist => live(writer.expiresAtMs) ? persist() : false });
+          withCommit: persist => archiveBeforeRosterCommit({ lifecycleArchive,
+            profileId, proofs: [proof, successor], nowMs: clock(),
+            requireCurrent: () => live(writer.expiresAtMs), persist }) });
         if (saved.decision !== 'accepted') return null;
         rosterHead = saved.head.digest;
       } else {
@@ -368,6 +377,8 @@ class FriendsDeviceIdentity {
             parent.record.expiresAtMs !== proof.record.expiresAtMs ||
             JSON.stringify(devices) !== JSON.stringify(proof.record.devices)) return null;
       }
+      await confirmRosterArchive({ lifecycleArchive, profileId, rosterHead,
+        requireCurrent: () => live(writer.expiresAtMs) });
       return rosters.useCurrentDevice({ ...deviceScope, proof: successor, nowMs: clock() }, current => {
         if (!live(current.expiresAtMs) || current.rosterHead !== rosterHead) return null;
         return Object.freeze({ rosterHead });
@@ -386,9 +397,11 @@ class FriendsDeviceIdentity {
     });
   }
 
-  async acceptRosterWriterTransfer({ profileId, handoff, confirmedFingerprint, rosters, requireCurrent, clock = Date.now }) {
+  async acceptRosterWriterTransfer({ profileId, handoff, confirmedFingerprint, rosters,
+    lifecycleArchive, requireCurrent, clock = Date.now }) {
     return this.#use(profileId, (_slot, key) => key ? acceptRosterWriterTransfer({ credentials: this.#credentials,
-      profileId, handoff, confirmedFingerprint, local: publicIdentity(profileId, key), key, rosters, requireCurrent, clock }) : null);
+      profileId, handoff, confirmedFingerprint, local: publicIdentity(profileId, key), key, rosters,
+      lifecycleArchive, requireCurrent, clock }) : null);
   }
 
   async signRosterPublication({ socket, expected, grantId, roster, rosters, clock = Date.now, signal }) {

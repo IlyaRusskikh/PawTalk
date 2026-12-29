@@ -21,7 +21,7 @@ function decodeWriterTransfer(code, nowMs) {
 }
 
 function registerFriendsRosterWriterTransferIPC({ ipcMain, authorized, captureDocument, captureForeground, begin,
-  credentials, identity, devices, rosters, confirm, onAccepted, clock }) {
+  credentials, identity, devices, rosters, lifecycleArchive, confirm, onAccepted, clock }) {
   async function underForeground(event, work) {
     let document;
     let foreground;
@@ -111,7 +111,7 @@ function registerFriendsRosterWriterTransferIPC({ ipcMain, authorized, captureDo
       const denied = await confirmCurrent({ role: 'recipient', profileKey: root.profileKey, ...selection });
       if (denied) return denied;
       const result = await devices.acceptRosterWriterTransfer({ profileId, handoff, confirmedFingerprint: selection.transferFingerprint,
-        rosters, clock, requireCurrent: approved => approved.profileId === profileId && approved.targetDeviceId === local.deviceId &&
+        rosters, lifecycleArchive, clock, requireCurrent: approved => approved.profileId === profileId && approved.targetDeviceId === local.deviceId &&
           approved.expectedRosterHead === selection.expectedRosterHead && approved.transferFingerprint === selection.transferFingerprint && current() });
       if (!isId(result?.rosterHead) || !current()) return unavailable;
       onAccepted?.();
