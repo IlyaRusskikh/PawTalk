@@ -628,6 +628,7 @@ class RecoveryFloorTests(unittest.TestCase):
                    'nonce': '7' * 32, 'runtimeId': '8' * 32}
         with (patch.object(relay_host_worker, 'Controller', return_value=manager),
               patch.object(controller, 'WINDOWS', True),
+              patch.object(controller, 'admin', return_value=True),
               patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {self.archive: 3}}),
               patch.object(relay_host_worker, '_qualify_windows_relay_files',
                            side_effect=AssertionError('Legacy plan reached executable qualification')) as qualify):
@@ -641,9 +642,10 @@ class RecoveryFloorTests(unittest.TestCase):
                     source.seek(0)
                     # The current closed-launch path checks the protected deny
                     # policy key before rejecting the legacy plan. Both
-                    # failures must precede executable qualification.
+                    # failures must precede executable qualification. The
+                    # synthetic Windows ACL can deny that key on a non-SYSTEM runner.
                     with self.assertRaisesRegex(ValueError,
-                            'Relay deny policy startup key is missing|requires the negotiated deny policy bridge'):
+                            'Relay deny policy (startup key is missing|key unavailable)|requires the negotiated deny policy bridge'):
                         relay_host_worker._inspect_plan(source, output)
                     self.assertEqual(output.getvalue(), b'')
             qualify.assert_not_called()
