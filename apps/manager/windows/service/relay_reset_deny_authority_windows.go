@@ -37,7 +37,9 @@ func (scope windowsRelayProtectedResetScope) valid() bool {
 }
 
 func (scope windowsRelayProtectedResetScope) operation(kind relayfloor.Kind) (string, error) {
-	fields := []string{scope.Project, scope.RelayID, scope.PreviousGeneration, scope.Generation, scope.RuntimeID,
+	// RuntimeID is a per-worker nonce and may change after a crash. The durable
+	// Host operation is pinned to the consent and reset head instead.
+	fields := []string{scope.Project, scope.RelayID, scope.PreviousGeneration, scope.Generation,
 		scope.PolicyDigest, scope.Proposal, string(kind)}
 	fields = append(fields, scope.PreviousHead.fields()...)
 	fields = append(fields, scope.Head.fields()...)

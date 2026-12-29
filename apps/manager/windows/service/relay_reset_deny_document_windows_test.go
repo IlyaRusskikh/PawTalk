@@ -155,6 +155,12 @@ func TestWindowsProtectedResetRequiresExactQuarantinedNativeFloor(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	retry := scope
+	retry.RuntimeID = strings.Repeat("8", 32)
+	retryOperation, err := retry.operation(relayfloor.StageReset)
+	if err != nil || retryOperation != op {
+		t.Fatal("worker restart changed the durable Host operation identity")
+	}
 	command := scope.command(relayfloor.StageReset)
 	intent := windowsRelayFloorLineageRecord{Phase: "INTENT", Operation: op,
 		Command: &command, BeforeRaw: before}
