@@ -36,7 +36,7 @@ requirement	dag_area	status	verification_reference	revision
 В35	A4	partial	E-195	466b713
 В36	A4	partial	E-45	-
 В37	A3, A4	partial	acceptance: scoped addresses and metadata-only queue records	b059482a
-В38	A4	partial	Owner requires first-release acceptance; Linux Host guarded startup/issuer and manual protected Client pin are integrated; Windows Host journal, guard and signed observe added. Approved EAR-13 requires durable addressed consent ledger, monotonic revocation and fresh offline-peer proof; current two-live-signature route does not qualify. Client card, operator genesis, restore and native acceptance remain open	6fcc32cf, 815ca516, 9d8a67b1, 9b157f28, 7a6ca1a9, 5d05e77d, 187c9e86, 43b80f6f, f18f5f36, e7a9ece7
+В38	A4	partial	Owner requires first-release acceptance after full verification. Linux Host guarded startup/issuer, Windows Host journal/guard/signed observe/operator arm/guarded genesis/trusted bundle, and protected Client Host pin/local consent intent/closed card verifier are integrated. Approved EAR-13 still requires a durable addressed consent ledger, monotonic revocation and fresh offline-peer proof; current two-live-signature route does not qualify. Public card, restore and native acceptance remain open	6fcc32cf, 815ca516, 9d8a67b1, 9b157f28, 7a6ca1a9, 5d05e77d, 187c9e86, 43b80f6f, f18f5f36, e7a9ece7, c671048c, 4907412c, b22abb76
 В39	A3	partial	E-28, E-38, E-46	-
 В40	A3, A7	partial	E-28, E-38, E-46	-
 В41	A3	partial	E-28, E-38, E-46	-
