@@ -12,8 +12,12 @@ import relationship from '../electron/friends-relationship-proof.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 import deviceIdentity from '../electron/friends-device-identity.cjs';
 import stockReceive from '../electron/friends-preaccept-stock-receive.cjs';
+import requestV2 from '../electron/friends-request-v2.cjs';
+import decision from '../electron/friends-preaccept-decision-authority-prototype.cjs';
+import decisionAck from '../electron/friends-preaccept-decision-ack.cjs';
 
-const { commitPreacceptEventAndReceipt, readPreacceptDeadlineFromTransaction, plaintextBytes } = receiver;
+const { commitPreacceptEventAndReceipt, commitPreacceptHandoffAckAndReceipt,
+  readPreacceptDeadlineFromTransaction, plaintextBytes } = receiver;
 const { verifyPreacceptReceipt } = receipts;
 const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = requests;
 const { prepareDeadlineRevision } = deadlines;
@@ -99,6 +103,149 @@ async function fixture() {
   return { db, store, scope, original: original.request, localRoot, senderRoot, localDeviceKey, device,
     shorten, withdraw, makeEvent };
 }
+
+async function handoffFixture() {
+  const sender = generateKeyPairSync('ed25519');
+  const local = generateKeyPairSync('ed25519');
+  const holder = generateKeyPairSync('ed25519');
+  const successor = generateKeyPairSync('ed25519');
+  const senderRoot = sender.publicKey.export({ format: 'jwk' }).x;
+  const localRoot = local.publicKey.export({ format: 'jwk' }).x;
+  const localDeviceKey = holder.publicKey.export({ format: 'jwk' }).x;
+  const successorKey = successor.publicKey.export({ format: 'jwk' }).x;
+  const profile = root => createHash('sha256').update(signatureFrame('pawtalk-friends-profile-id-v1', root)).digest('hex');
+  const deviceId = key => createHash('sha256').update(Buffer.from(key, 'base64url')).digest('hex');
+  const scope = { localProfileId: profile(localRoot), localDeviceId: deviceId(localDeviceKey),
+    peerProfileId: profile(senderRoot), peerDeviceId: id('a'), relayId: id('b'),
+    generationId: id('c'), requestId: id('d') };
+  const prepared = requestV2.preparePrivateFriendRequestV2({ requestId: scope.requestId,
+    senderProfileId: scope.peerProfileId, senderRoot, recipientProfileId: scope.localProfileId,
+    recipientDeviceId: scope.localDeviceId, recipientDeviceKey: localDeviceKey,
+    issuedAtMs: at - 100, expiresAtMs: at + 60_000 });
+  const requestProof = { ...prepared.proof,
+    signature: sign(null, prepared.frame, sender.privateKey).toString('base64url') };
+  const verifyRecipientDevice = () => ({ authoritative: true, deviceId: scope.localDeviceId,
+    deviceKey: localDeviceKey });
+  const checked = await requestV2.verifyPrivateFriendRequestV2({ proof: requestProof,
+    expectedSenderProfileId: scope.peerProfileId, expectedRecipientProfileId: scope.localProfileId,
+    pinnedSenderRoot: senderRoot, nowMs: at, verifyRecipientDevice });
+  assert.equal(checked.status, 'verified');
+  const request = checked.request;
+  const storage = openStore(scope.localProfileId);
+  const pair = { localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId,
+    blocked: false, closedThroughMs: 0, revision: 1, changedAtMs: at - 100,
+    friendSinceMs: null, requests: [{ version: 2, decisionFloor: 'decision-epoch-v2',
+      recipientDeviceId: scope.localDeviceId, requestId: scope.requestId,
+      requestDigest: request.requestDigest, senderProfileId: scope.peerProfileId,
+      recipientProfileId: scope.localProfileId, issuedAtMs: at - 100,
+      expiresAtMs: at + 60_000, status: 'pending' }] };
+  const pairStore = new FriendsPairStore({ storage, localProfileId: scope.localProfileId });
+  assert.equal(await pairStore.compareAndSetPair(scope.localProfileId, scope.peerProfileId,
+    null, { peerRoot: senderRoot, peerTrust: 'tofu', pair }), true);
+  assert.equal(await storage.transaction(tx => saveFriendsRelationshipRequestFromTransaction(tx, {
+    localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId,
+    pair, proof: requestProof, nowMs: at })), true);
+  const decisionScope = { localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId,
+    requestId: scope.requestId, requestDigest: request.requestDigest };
+  const signed = (kind, value, signer) => ({ ...value, signature: sign(null,
+    decision.prepareShadowDecisionFrame(kind, value), signer.privateKey).toString('base64url') });
+  const genesis = signed('genesis', { version: 1, scope: decisionScope,
+    holderDeviceId: scope.localDeviceId, holderDeviceKey: localDeviceKey,
+    rosterHead: id('e'), issuedAtMs: at - 100, expiresAtMs: at + 60_000 }, holder);
+  assert.equal((await decision.recordShadowDecisionGenesis({ storage, scope: decisionScope,
+    requireCurrent: () => true, now: () => at, input: genesis })).status, 'recorded');
+  const initial = await decision.readShadowDecisionEpoch({ storage, scope: decisionScope });
+  const intent = signed('transfer', { version: 1, scope: decisionScope,
+    fromEpoch: 1, toEpoch: 2, fromDeviceId: scope.localDeviceId,
+    toDeviceId: deviceId(successorKey), toDeviceKey: successorKey,
+    rosterHead: id('f'), predecessor: initial.head, issuedAtMs: at + 1,
+    expiresAtMs: at + 50_000 }, holder);
+  assert.equal((await decision.stageShadowDecisionTransfer({ storage, scope: decisionScope,
+    requireCurrent: () => true, now: () => at + 2, input: intent })).status, 'recorded');
+  const ackPrepared = decisionAck.preparePreacceptDecisionAck({ request, intent,
+    issuedAtMs: at + 3 });
+  const ack = { ...ackPrepared.proof,
+    signature: sign(null, ackPrepared.frame, sender.privateKey).toString('base64url') };
+  const confirmation = signed('confirm', { version: 1, scope: decisionScope,
+    transferDigest: createHash('sha256').update(JSON.stringify(intent)).digest('hex'),
+    requesterAckDigest: createHash('sha256').update(JSON.stringify(ack)).digest('hex'),
+    deviceId: deviceId(successorKey), issuedAtMs: at + 4 }, successor);
+  const makeEvent = (proof, eventId) => {
+    const raw = Buffer.from(JSON.stringify({ version: 1, type: 'preaccept-event',
+      relayId: scope.relayId, generationId: scope.generationId,
+      senderId: scope.peerProfileId, senderDeviceId: scope.peerDeviceId,
+      recipientId: scope.localProfileId, recipientDeviceId: scope.localDeviceId,
+      requestId: scope.requestId, envelopeId: eventId, proof }));
+    assert.ok(raw.length < plaintextBytes);
+    const padded = Buffer.alloc(plaintextBytes, 0x20);
+    raw.copy(padded);
+    return padded;
+  };
+  return { storage, scope, request, decisionScope, confirmation, ack, makeEvent,
+    localRoot, senderRoot, localDeviceKey, holder, verifyRecipientDevice };
+}
+
+test('v2 handoff ACK and addressed encrypted receipt share one protected receive commit', async () => {
+  const f = await handoffFixture();
+  try {
+    const eventId = id('8');
+    const event = f.makeEvent(f.ack, eventId);
+    let opens = 0;
+    const input = { storage: f.storage, scope: f.scope, eventId,
+      expiresAtMs: f.request.expiresAtMs, ciphertext: Buffer.from([2, 7]),
+      localRoot: f.localRoot, senderRoot: f.senderRoot,
+      localDeviceKey: f.localDeviceKey, verifyRecipientDevice: f.verifyRecipientDevice,
+      requireCurrent: () => true, now: () => at + 5, newId: () => id('9'),
+      signReceipt: frame => sign(null, frame, f.holder.privateKey).toString('base64url'),
+      openAndSeal: async ({ tx, plaintext }) => {
+        opens++;
+        await tx.putState('fixture-signal', 'session', Buffer.from([opens]));
+        const reply = await plaintext(Buffer.from(event));
+        assert.equal(reply.length, plaintextBytes);
+        return Buffer.concat([Buffer.of(2), Buffer.alloc(2100, 7)]);
+      } };
+    assert.equal((await commitPreacceptHandoffAckAndReceipt({ ...input,
+      verifyRecipientDevice: () => ({ authoritative: false }) })).status, 'deferred');
+    assert.equal(opens, 0);
+    const badEvent = f.makeEvent({ ...f.ack, signature: 'invalid' }, eventId);
+    await assert.rejects(commitPreacceptHandoffAckAndReceipt({ ...input,
+      openAndSeal: async ({ tx, plaintext }) => {
+        await tx.putState('fixture-signal', 'session', Buffer.from([99]));
+        await plaintext(Buffer.from(badEvent));
+        return Buffer.from([2, 7]);
+      } }), /V2 handoff ACK rejected/);
+    await f.storage.transaction(async tx => assert.equal(await tx.getState('fixture-signal', 'session'), null));
+    await assert.rejects(commitPreacceptHandoffAckAndReceipt({ ...input,
+      signReceipt: () => { throw new Error('receipt signer crash'); } }), /receipt signer crash/);
+    await f.storage.transaction(async tx => assert.equal(await tx.getState('fixture-signal', 'session'), null));
+    assert.equal((await decision.confirmShadowDecisionTransfer({ storage: f.storage,
+      scope: f.decisionScope, request: f.request, input: f.confirmation,
+      requireCurrent: () => true, now: () => at + 5 })).status, 'invalid');
+    const first = await commitPreacceptHandoffAckAndReceipt(input);
+    assert.equal(first.status, 'committed');
+    assert.equal(first.outcome, 'acknowledged');
+    assert.equal(first.packet.requestId, eventId);
+    assert.equal(opens, 2);
+    const expected = { requesterProfileId: f.scope.peerProfileId,
+      requesterDeviceId: f.scope.peerDeviceId, recipientProfileId: f.scope.localProfileId,
+      recipientDeviceId: f.scope.localDeviceId, relayId: f.scope.relayId,
+      generationId: f.scope.generationId, requestId: f.scope.requestId,
+      eventId, receiptId: id('9'), requestDigest: f.request.requestDigest,
+      eventDigest: createHash('sha256').update(input.ciphertext).digest('hex'),
+      expiresAtMs: input.expiresAtMs };
+    assert.equal(verifyPreacceptReceipt({ proof: first.proof, expected,
+      deviceKey: f.localDeviceKey, nowMs: at + 5,
+      eventKind: 'handoff-ack' }).outcome, 'acknowledged');
+    const retry = await commitPreacceptHandoffAckAndReceipt({ ...input,
+      openAndSeal: () => assert.fail('retry entered Signal') });
+    assert.equal(retry.status, 'already-committed');
+    assert.deepEqual(retry.packet, first.packet);
+    assert.equal(opens, 2);
+    assert.equal((await decision.confirmShadowDecisionTransfer({ storage: f.storage,
+      scope: f.decisionScope, request: f.request, input: f.confirmation,
+      requireCurrent: () => true, now: () => at + 5 })).status, 'recorded');
+  } finally { await f.storage.close(); }
+});
 
 test('protected receiver persists shorten and signed reverse receipt, exact retry does not reenter Signal', async () => {
   const f = await fixture();

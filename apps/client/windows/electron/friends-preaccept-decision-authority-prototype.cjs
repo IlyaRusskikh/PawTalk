@@ -156,6 +156,25 @@ async function save(tx, scope, record, insert) {
     await tx[insert ? 'insertState' : 'putState'](namespace, keyFor(scope), bytes);
   } finally { bytes.fill(0); }
 }
+async function applyRequesterAckInTransaction(tx, scope, request, input, current, at) {
+  if (!current || !tick(at)) return { status: 'unavailable' };
+  const { record, state } = current;
+  if (state.phase !== 'transferring' || !request ||
+      !inspectShadowDecisionChainForRequest({ request, record }) ||
+      !verifyPreacceptDecisionAckSignature({ request, intent: state.intent, proof: input }) ||
+      input.issuedAtMs > at || at >= state.intent.expiresAtMs) return { status: 'invalid' };
+  if (state.requesterAck) return digest(state.requesterAck) === digest(input) ?
+    { status: 'already-recorded', phase: 'transferring' } : { status: 'conflict' };
+  const next = { ...record, pending: { intent: state.intent, requesterAck: input } };
+  inspectRecord(next, scope);
+  await save(tx, scope, next, false);
+  return { status: 'recorded', phase: 'transferring', authoritative: false };
+}
+async function applyShadowRequesterDecisionAckFromTransaction(tx, { scope, request, proof, nowMs }) {
+  if (typeof tx?.getState !== 'function' || typeof tx?.putState !== 'function' ||
+      !validScope(scope) || !tick(nowMs)) return { status: 'unavailable' };
+  return applyRequesterAckInTransaction(tx, scope, request, proof, await load(tx, scope), nowMs);
+}
 async function transition({ storage, scope, request, requireCurrent, now = Date.now, input, kind }) {
   if (typeof storage?.transaction !== 'function' || typeof requireCurrent !== 'function' ||
       !validScope(scope) || !tick(now()) || !requireCurrent()) return { status: 'unavailable' };
@@ -192,16 +211,7 @@ async function transition({ storage, scope, request, requireCurrent, now = Date.
       return { status: 'recorded', phase: 'transferring', authoritative: false };
     }
     if (kind === 'ack') {
-      if (state.phase !== 'transferring' || !request ||
-          !inspectShadowDecisionChainForRequest({ request, record }) ||
-          !verifyPreacceptDecisionAckSignature({ request, intent: state.intent, proof: input }) ||
-          input.issuedAtMs > at || at >= state.intent.expiresAtMs) return { status: 'invalid' };
-      if (state.requesterAck) return digest(state.requesterAck) === digest(input) ?
-        { status: 'already-recorded', phase: 'transferring' } : { status: 'conflict' };
-      const next = { ...record, pending: { intent: state.intent, requesterAck: input } };
-      inspectRecord(next, scope);
-      await save(tx, scope, next, false);
-      return { status: 'recorded', phase: 'transferring', authoritative: false };
+      return applyRequesterAckInTransaction(tx, scope, request, input, current, at);
     }
     if (kind === 'confirm') {
       const last = record.transfers.at(-1);
@@ -296,5 +306,6 @@ module.exports = { prepareShadowDecisionFrame: frame, readShadowDecisionEpoch,
   recordShadowDecisionGenesis: input => transition({ ...input, kind: 'genesis' }),
   stageShadowDecisionTransfer: input => transition({ ...input, kind: 'transfer' }),
   applyShadowRequesterDecisionAck: input => transition({ ...input, kind: 'ack' }),
+  applyShadowRequesterDecisionAckFromTransaction,
   confirmShadowDecisionTransfer: input => transition({ ...input, kind: 'confirm' }),
   closeShadowDecisionEpoch: input => transition({ ...input, kind: 'close' }) };

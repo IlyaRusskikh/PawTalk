@@ -13,7 +13,8 @@ import { signatureFrame } from '../../../../shared/framing.mjs';
 const { DMTransactionalState } = state;
 const { prepareShadowDecisionFrame, readShadowDecisionEpoch,
   recordShadowDecisionGenesis, stageShadowDecisionTransfer,
-  applyShadowRequesterDecisionAck, confirmShadowDecisionTransfer,
+  applyShadowRequesterDecisionAck, applyShadowRequesterDecisionAckFromTransaction,
+  confirmShadowDecisionTransfer,
   closeShadowDecisionEpoch, verifyShadowDecisionAccept } = prototype;
 const id = character => character.repeat(64);
 const at = 1_800_000_000_000;
@@ -106,6 +107,12 @@ test('shadow decision epochs persist handoff intent, fence the former holder and
     input: { ...requesterAck, toDeviceId: first.deviceId } })).status, 'invalid');
   assert.equal((await applyShadowRequesterDecisionAck({ ...common,
     request: { ...request, requestId: id('1') }, input: requesterAck })).status, 'invalid');
+  await assert.rejects(storage.transaction(async tx => {
+    assert.equal((await applyShadowRequesterDecisionAckFromTransaction(tx, {
+      scope, request, proof: requesterAck, nowMs: at + 3 })).status, 'recorded');
+    throw new Error('Signal receive rollback');
+  }), /Signal receive rollback/);
+  assert.equal((await confirmShadowDecisionTransfer({ ...common, request, input: confirmation })).status, 'invalid');
   assert.equal((await applyShadowRequesterDecisionAck({ ...common, request, input: requesterAck })).status, 'recorded');
   assert.equal((await applyShadowRequesterDecisionAck({ ...common, request, input: requesterAck })).status, 'already-recorded');
   await storage.close();

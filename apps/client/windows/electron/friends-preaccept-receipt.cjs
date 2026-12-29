@@ -8,7 +8,7 @@ const domain = 'pawtalk-friends-preaccept-event-receipt-v1';
 const fields = ['version', 'requesterProfileId', 'requesterDeviceId', 'recipientProfileId',
   'recipientDeviceId', 'relayId', 'generationId', 'requestId', 'eventId', 'receiptId',
   'requestDigest', 'eventDigest', 'outcome', 'issuedAtMs', 'expiresAtMs'];
-const outcomes = new Set(['closed', 'accepted', 'shortened', 'ignored']);
+const outcomes = new Set(['closed', 'accepted', 'shortened', 'acknowledged', 'ignored']);
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const tick = value => Number.isSafeInteger(value) && value > 0;
 const exact = (value, names) => value && typeof value === 'object' && !Array.isArray(value) &&
@@ -40,7 +40,7 @@ function preparePreacceptReceipt(value) {
 function verifyPreacceptReceipt({ proof, expected, deviceKey, nowMs, eventKind }) {
   if (!exact(proof, [...fields, 'signature']) || !exact(expected, fields.filter(field =>
     !['version', 'outcome', 'issuedAtMs'].includes(field))) ||
-      !tick(nowMs) || !['shorten', 'withdraw'].includes(eventKind)) return null;
+      !tick(nowMs) || !['shorten', 'withdraw', 'handoff-ack'].includes(eventKind)) return null;
   const value = Object.fromEntries(fields.map(field => [field, proof[field]]));
   const prepared = preparePreacceptReceipt(value);
   const signature = typeof proof.signature === 'string' ? Buffer.from(proof.signature, 'base64url') : null;
@@ -51,6 +51,8 @@ function verifyPreacceptReceipt({ proof, expected, deviceKey, nowMs, eventKind }
       proof.issuedAtMs > nowMs || nowMs >= proof.expiresAtMs ||
       (eventKind === 'withdraw' && proof.outcome === 'shortened') ||
       (eventKind === 'shorten' && proof.outcome === 'closed') ||
+      (eventKind === 'handoff-ack' && proof.outcome !== 'acknowledged') ||
+      (eventKind !== 'handoff-ack' && proof.outcome === 'acknowledged') ||
       !verifyFriendsRootSignature(deviceKey, prepared.frame, signature)) return null;
   return Object.freeze(value);
 }

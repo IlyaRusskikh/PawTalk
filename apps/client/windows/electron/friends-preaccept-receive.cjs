@@ -7,6 +7,8 @@ const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { readFriendsRelationshipRequestFromTransaction } = require('./friends-relationship-proof.cjs');
 const { rememberReceivedFriendWithdrawalFromTransaction } = require('./friends-request-withdraw-pending.cjs');
 const { verifyPrivateFriendRequest, verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
+const { verifyVersionedRequest } = require('./friends-request-versioned.cjs');
+const { applyShadowRequesterDecisionAckFromTransaction } = require('./friends-preaccept-decision-authority-prototype.cjs');
 const { verifyDeadlineRevision, applyDeadlineEvent } = require('./friends-preaccept-deadline-prototype.cjs');
 const { preparePreacceptReceipt, verifyPreacceptReceipt } = require('./friends-preaccept-receipt.cjs');
 
@@ -62,7 +64,7 @@ function readReceived(raw, scope, eventId) {
   if (!record) return null;
   const packet = record.packet;
   if (record.version !== 1 || !hex(record.eventDigest) || record.eventId !== eventId ||
-      !['shorten', 'withdraw'].includes(record.kind) || !hex(record.packetDigest) ||
+      !['shorten', 'withdraw', 'handoff-ack'].includes(record.kind) || !hex(record.packetDigest) ||
       !exact(packet, packetFields) || packet.recipientId !== scope.peerProfileId ||
       packet.recipientDeviceId !== scope.peerDeviceId || packet.requestId !== eventId ||
       !hex(packet.envelopeId) || !tick(packet.expiresAtMs) ||
@@ -315,6 +317,125 @@ async function commitPreacceptEventAndReceipt({ storage, scope, eventId, expires
   } finally { bytes.fill(0); }
 }
 
+// Guarded v2 handoff lane. The caller supplies a verified current roster
+// callback and the same pinned route lease used by ordinary preaccept receive.
+// It is deliberately not mounted by the stock background receiver.
+async function commitPreacceptHandoffAckAndReceipt({ storage, scope, eventId, expiresAtMs,
+  ciphertext, localRoot, senderRoot, localDeviceKey, verifyRecipientDevice,
+  openAndSeal, signReceipt, requireCurrent, now = Date.now,
+  newId = () => randomBytes(32).toString('hex') }) {
+  const key = receiveKey(scope, eventId);
+  if (typeof storage?.transaction !== 'function' || typeof openAndSeal !== 'function' ||
+      typeof signReceipt !== 'function' || typeof requireCurrent !== 'function' ||
+      typeof verifyRecipientDevice !== 'function' || !tick(expiresAtMs) ||
+      !Buffer.isBuffer(ciphertext) || ciphertext.length < 2 ||
+      ciphertext.length > maxCiphertextBytes ||
+      friendsProfileIdForRoot(localRoot) !== scope.localProfileId ||
+      friendsProfileIdForRoot(senderRoot) !== scope.peerProfileId ||
+      deviceIdForKey(localDeviceKey) !== scope.localDeviceId) {
+    throw new Error('Invalid v2 preaccept handoff input');
+  }
+  const bytes = Buffer.from(ciphertext);
+  const eventDigest = digest(bytes);
+  try {
+    return await storage.transaction(async tx => {
+      const observedAtMs = now();
+      if (!tick(observedAtMs) || observedAtMs >= expiresAtMs || !requireCurrent()) {
+        return { status: 'unavailable' };
+      }
+      const requestProof = await readFriendsRelationshipRequestFromTransaction(tx, {
+        localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId,
+        requestId: scope.requestId });
+      const snapshot = await new FriendsPairStore({ storage, localProfileId: scope.localProfileId })
+        .readPairFromTransaction(tx, scope.localProfileId, scope.peerProfileId);
+      if (requestProof?.version !== 2 || !snapshot || snapshot.peerRoot !== senderRoot ||
+          snapshot.pair.blocked) return { status: 'deferred' };
+      const original = await verifyVersionedRequest({ proof: requestProof,
+        expectedSenderProfileId: scope.peerProfileId,
+        expectedRecipientProfileId: scope.localProfileId,
+        pinnedSenderRoot: senderRoot, nowMs: observedAtMs, verifyRecipientDevice });
+      const request = original.request;
+      const row = snapshot.pair.requests.find(item => item.requestId === scope.requestId &&
+        item.requestDigest === request?.requestDigest && item.decisionFloor === 'decision-epoch-v2' &&
+        item.senderProfileId === scope.peerProfileId && item.recipientProfileId === scope.localProfileId);
+      if (original.status !== 'verified' || !row || row.status !== 'pending' ||
+          request.expiresAtMs !== expiresAtMs) return { status: 'deferred' };
+      const index = readIndex(await tx.getState(receivedIndexNamespace, receivedIndexKey(scope)));
+      const existing = readReceived(await tx.getState(receivedNamespace, key), scope, eventId);
+      if (existing) {
+        if (!index.includes(eventId) || existing.kind !== 'handoff-ack' ||
+            existing.eventDigest !== eventDigest || existing.packet.expiresAtMs !== expiresAtMs) {
+          return { status: 'conflict' };
+        }
+        const expected = { requesterProfileId: scope.peerProfileId,
+          requesterDeviceId: scope.peerDeviceId, recipientProfileId: scope.localProfileId,
+          recipientDeviceId: scope.localDeviceId, relayId: scope.relayId,
+          generationId: scope.generationId, requestId: scope.requestId,
+          eventId, receiptId: existing.packet.envelopeId,
+          requestDigest: request.requestDigest, eventDigest, expiresAtMs };
+        if (!verifyPreacceptReceipt({ proof: existing.proof, expected, deviceKey: localDeviceKey,
+          nowMs: observedAtMs, eventKind: 'handoff-ack' })) {
+          throw new Error('Invalid protected v2 handoff receipt');
+        }
+        return { status: 'already-committed', packet: existing.packet, proof: existing.proof };
+      }
+      if (index.includes(eventId)) throw new Error('Incomplete protected preaccept receive index');
+      if (index.length >= 8) return { status: 'capacity' };
+      const receiptId = newId();
+      if (!hex(receiptId) || receiptId === eventId) throw new Error('Invalid v2 handoff receipt ID');
+      let proof;
+      const sealed = await openAndSeal({ tx, scope, eventId, receiptId, ciphertext: bytes,
+        plaintext: async opened => {
+          const event = decodePaddedEvent(opened, scope, eventId);
+          const currentMs = now();
+          if (!event || event.proof?.kind !== 'handoff-ack' || !tick(currentMs) ||
+              currentMs < observedAtMs || currentMs >= expiresAtMs || !requireCurrent()) {
+            throw new Error('Invalid v2 handoff event');
+          }
+          const applied = await applyShadowRequesterDecisionAckFromTransaction(tx, {
+            scope: { localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId,
+              requestId: scope.requestId, requestDigest: request.requestDigest },
+            request, proof: event.proof, nowMs: currentMs });
+          if (!['recorded', 'already-recorded'].includes(applied.status)) {
+            throw new Error('V2 handoff ACK rejected: ' + applied.status);
+          }
+          const value = { version: 1, requesterProfileId: scope.peerProfileId,
+            requesterDeviceId: scope.peerDeviceId, recipientProfileId: scope.localProfileId,
+            recipientDeviceId: scope.localDeviceId, relayId: scope.relayId,
+            generationId: scope.generationId, requestId: scope.requestId,
+            eventId, receiptId, requestDigest: request.requestDigest,
+            eventDigest, outcome: 'acknowledged', issuedAtMs: currentMs, expiresAtMs };
+          const prepared = preparePreacceptReceipt(value);
+          if (!prepared) throw new Error('Invalid v2 handoff receipt');
+          proof = { ...value, signature: await signReceipt(prepared.frame) };
+          const expected = Object.fromEntries(Object.entries(value).filter(([field]) =>
+            !['version', 'outcome', 'issuedAtMs'].includes(field)));
+          if (!verifyPreacceptReceipt({ proof, expected, deviceKey: localDeviceKey,
+            nowMs: currentMs, eventKind: 'handoff-ack' })) throw new Error('Unverified v2 handoff receipt');
+          return paddedReceipt(proof);
+        } });
+      if (!Buffer.isBuffer(sealed) || sealed.length < 2 || sealed.length > maxCiphertextBytes || !proof) {
+        throw new Error('Invalid v2 handoff receipt ciphertext');
+      }
+      const packet = { recipientId: scope.peerProfileId, recipientDeviceId: scope.peerDeviceId,
+        requestId: eventId, envelopeId: receiptId, expiresAtMs,
+        ciphertext: sealed.toString('base64url') };
+      const record = Buffer.from(JSON.stringify({ version: 1, eventDigest, eventId,
+        kind: 'handoff-ack', packetDigest: digest(sealed), packet, proof }));
+      try { await tx.insertState(receivedNamespace, key, record); }
+      finally { record.fill(0); }
+      await tx.putState(receivedIndexNamespace, receivedIndexKey(scope),
+        Buffer.from(JSON.stringify({ version: 1, events: [...index, eventId] })));
+      if (!requireCurrent() || now() >= expiresAtMs) throw new Error('V2 handoff authority expired');
+      return { status: 'committed', outcome: 'acknowledged',
+        packet: { ...packet, ciphertext: Buffer.from(sealed) }, proof };
+    }, () => {
+      if (!requireCurrent() || now() >= expiresAtMs) throw new Error('V2 handoff authority expired before commit');
+    });
+  } finally { bytes.fill(0); }
+}
+
 module.exports = { createPreacceptSignalReceiver, commitPreacceptEventAndReceipt,
+  commitPreacceptHandoffAckAndReceipt,
   readPreacceptDeadlineFromTransaction, readCommittedPreacceptReceiptFromTransaction,
   plaintextBytes, maxCiphertextBytes };
