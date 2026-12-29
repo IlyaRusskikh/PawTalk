@@ -265,6 +265,20 @@ MESSAGES = {
                                 'Viewing and refreshing this screen do not start recovery or confirm delivery.'),
  'tui_relay_guide_expected':('После изменения условий обновите обзор и проверьте отдельно запись хоста, службу и режим Relay.',
                                'After conditions change, refresh the overview and verify the host record, service and Relay mode separately.'),
+ 'tui_relay_system_unknown':('Текущие сведения не подтверждают работу Relay. Просмотр экрана не меняет состояние.',
+                              'Current information does not confirm Relay operation. Viewing this screen does not change it.'),
+ 'tui_relay_system_quarantined':('Relay остаётся закрытым по записи хоста или подтверждённому состоянию Server. Community проверяется отдельно.',
+                                  'Relay remains closed by the host record or confirmed Server state. Community is checked separately.'),
+ 'tui_relay_system_wiping':('Незавершённая очистка удерживает Relay закрытым. Просмотр экрана не продолжает очистку.',
+                            'An incomplete wipe keeps Relay closed. Viewing this screen does not resume the wipe.'),
+ 'tui_relay_system_disabled':('Relay отключён после очистки. Просмотр экрана не создаёт новое поколение.',
+                              'Relay is disabled after the wipe. Viewing this screen does not create a new generation.'),
+ 'tui_relay_system_confirmed':('Последнее наблюдение Server подтверждает режим {mode}; доставку конкретных сообщений оно не подтверждает.',
+                               'The latest Server observation confirms {mode} mode; it does not confirm delivery of individual messages.'),
+ 'tui_relay_expected_quarantined':('До новой проверки полномочий Relay не откроется. После действий оператора обновите обзор и проверьте запись восстановления.',
+                                   'Relay stays closed until authority is verified again. After operator action, refresh the overview and check the recovery record.'),
+ 'tui_relay_expected_running':('Проверьте приём и доставку по фактическим квитанциям устройств; режим Server сам по себе их не доказывает.',
+                               'Check intake and delivery using actual device receipts; Server mode alone does not prove them.'),
  'tui_relay_diagnostics':('Техническая диагностика','Technical diagnostics'),
  'tui_relay_not_installed':('Сервер не установлен','Server is not installed'),
  'tui_relay_not_configured':('Запись DM Relay не настроена','DM Relay record is not configured'),
@@ -1082,6 +1096,38 @@ def _tui_relay_guide(state, service, actions, observation, lang):
     return text(f'tui_relay_guide_{reason}', lang)
 
 
+def _tui_relay_guide_system(state, service, observation, lang):
+    # Only a fresh Server observation can establish a runtime mode. The Host
+    # quarantine/wipe record remains authoritative when runtime data is stale.
+    if state == 'quarantined':
+        return text('tui_relay_system_quarantined', lang)
+    if state == 'wiping':
+        return text('tui_relay_system_wiping', lang)
+    if state == 'disabled':
+        return text('tui_relay_system_disabled', lang)
+    if state == 'checkpoint' and (service == 'active' or WINDOWS and service == 'unsupported') and _tui_relay_observation_fresh(observation):
+        runtime = observation.get('state', {})
+        if runtime.get('health') == 'quarantined':
+            return text('tui_relay_system_quarantined', lang)
+        mode = runtime.get('appliedMode')
+        if runtime.get('health') == 'healthy' and mode in ('running', 'paused-ingress') and mode == runtime.get('desiredMode'):
+            return text('tui_relay_system_confirmed', lang).format(mode=text('tui_relay_mode_' + mode, lang))
+    return text('tui_relay_system_unknown', lang)
+
+
+def _tui_relay_guide_expected(state, service, observation, lang):
+    if state == 'quarantined' or (state == 'checkpoint' and (service == 'active' or WINDOWS and service == 'unsupported')
+                                  and _tui_relay_observation_fresh(observation)
+                                  and observation.get('state', {}).get('health') == 'quarantined'):
+        return text('tui_relay_expected_quarantined', lang)
+    if state == 'checkpoint' and (service == 'active' or WINDOWS and service == 'unsupported') and _tui_relay_observation_fresh(observation):
+        runtime = observation.get('state', {})
+        if (runtime.get('health') == 'healthy' and runtime.get('appliedMode') == 'running'
+                and runtime.get('desiredMode') == 'running'):
+            return text('tui_relay_expected_running', lang)
+    return text('tui_relay_guide_expected', lang)
+
+
 def _tui_relay_participation(state, service, observation, lang):
     # A missing or stale observation cannot establish that the Relay is safe or
     # that an operator has no work. Keep this advisory separate from authority.
@@ -1849,11 +1895,14 @@ def tui_relay_overview(execute, ui, warning_preferences=None):
             help_items = [diagnostics, journal]
             if state == 'checkpoint' and (WINDOWS or service == 'active'):
                 help_items.append(text('tui_relay_inventory', lang))
+            if WINDOWS or service != 'unsupported':
+                help_items.append(progress)
             help_selected = 0
             while True:
                 guide_status = (_tui_relay_guide(state, service, actions, observation, lang),
                                 _tui_relay_participation(state, service, observation, lang),
-                                text('tui_relay_guide_view_only', lang), text('tui_relay_guide_expected', lang))
+                                _tui_relay_guide_system(state, service, observation, lang),
+                                _tui_relay_guide_expected(state, service, observation, lang))
                 delay = _tui_relay_expiry_delay(observation)
                 if choose_timed is not None:
                     action = choose_timed(guide_label, help_items, status=guide_status, selected=help_selected,
@@ -1873,16 +1922,22 @@ def tui_relay_overview(execute, ui, warning_preferences=None):
                     help_items = [diagnostics, journal]
                     if state == 'checkpoint' and (WINDOWS or service == 'active'):
                         help_items.append(text('tui_relay_inventory', lang))
+                    if WINDOWS or service != 'unsupported':
+                        help_items.append(progress)
                     current_choices = [*help_items, back]
                     help_selected = current_choices.index(previous) if previous in current_choices else 0
                     continue
                 if action is None:
                     break
                 help_selected = action
-                if action == 2:
+                selected_item = help_items[action] if 0 <= action < len(help_items) else None
+                if selected_item == progress:
+                    tui_relay_progress_screen(execute, ui)
+                    continue
+                if selected_item == text('tui_relay_inventory', lang):
                     _tui_relay_grant_inventory(execute, ui)
                     continue
-                if action == 1:
+                if selected_item == journal:
                     ui.show(journal, _tui_relay_operations(execute, lang))
                     continue
                 ui.show(diagnostics, _tui_relay_diagnostic_details(state, host, supervisor, observation, lang))
