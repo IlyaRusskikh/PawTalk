@@ -46,6 +46,7 @@ func windowsRelayCommunityRecoveryOperation(root string) (string, error) {
 
 type windowsRelayRecoveredCommunityLaunch struct {
 	operation string
+	postreset bool
 	fence     windows.Handle
 }
 

@@ -60,6 +60,8 @@ func TestWindowsManagerPointerRejectsRetainedRelayEvidenceBeforeProbing(t *testi
 		"relay-recovery-provisioned.json",
 		"relay-final-checkpoint.sqlite",
 		"relay-reset-operation.json",
+		"relay-reset-protected-scope.json",
+		"relay-reset-community-handoff-v1.json",
 		"relay-restore-receipt.json",
 		"relay-capacity.key",
 		windowsRelayCapacityOperatorIntentFile,

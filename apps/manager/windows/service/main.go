@@ -129,6 +129,8 @@ func windowsRetainedRelayRecoveryEvidence(root string) (bool, error) {
 		"relay-recovery-provisioned.json",
 		"relay-final-checkpoint.sqlite",
 		"relay-reset-operation.json",
+		"relay-reset-protected-scope.json",
+		"relay-reset-community-handoff-v1.json",
 		"relay-restore-receipt.json",
 		"relay-capacity.key",
 		windowsRelayCapacityOperatorIntentFile,
@@ -208,7 +210,8 @@ func launchWithObservedJob(ctx context.Context, root string, args []string, job 
 
 func launchWithServerFence(ctx context.Context, root string, args []string, job windows.Handle, stdio bool, onStart func(windows.Handle),
 	fence windows.Handle) error {
-	recovery := controllerCommand(args) == "run-recovered-community"
+	recovery := controllerCommand(args) == "run-recovered-community" ||
+		controllerCommand(args) == "run-protected-reset-community"
 	if recovery != (fence != 0) || recovery && (stdio || job == 0 || len(args) != 2 || !windowsRelayLaunchHex(args[1], 64)) {
 		return errWindowsRelayCommunityRecovery
 	}
@@ -303,8 +306,20 @@ func (s *service) Execute(args []string, requests <-chan svc.ChangeRequest, stat
 			status <- svc.Status{State: svc.StartPending, WaitHint: 30000}
 			return false, 1
 		}
+		postreset, resetErr := windowsRelayRequestedProtectedCommunity(s.root, args)
+		if resetErr != nil || postreset != "" && recovery.operation != "" {
+			status <- svc.Status{State: svc.StartPending, WaitHint: 30000}
+			return false, 1
+		}
+		if postreset != "" {
+			recovery.operation, recovery.postreset = postreset, true
+		}
 		if recovery.operation != "" {
-			command = []string{"run-recovered-community", recovery.operation}
+			if recovery.postreset {
+				command = []string{"run-protected-reset-community", recovery.operation}
+			} else {
+				command = []string{"run-recovered-community", recovery.operation}
+			}
 		}
 	}
 	return s.executeWithJobSnapshots(args, requests, status, func(ctx context.Context, root string, job windows.Handle) error {
@@ -346,7 +361,11 @@ func (s *service) executeWithJobSnapshots(args []string, requests <-chan svc.Cha
 			defer registration.close()
 		}
 		if recovery != nil && recovery.operation != "" {
-			fence, closeScope, err := openWindowsRelayRecoveredCommunityFence(s.root, recovery.operation)
+			open := openWindowsRelayRecoveredCommunityFence
+			if recovery.postreset {
+				open = openWindowsRelayProtectedCommunityFence
+			}
+			fence, closeScope, err := open(s.root, recovery.operation)
 			if err != nil {
 				return false, 1
 			}

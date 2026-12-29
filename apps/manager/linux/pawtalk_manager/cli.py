@@ -3092,6 +3092,9 @@ def arguments(argv):
     recovered = sub.add_parser('run-recovered-community')
     recovered.add_argument('operation')
     recovered.add_argument('fence_handle')
+    protected_reset = sub.add_parser('run-protected-reset-community')
+    protected_reset.add_argument('operation')
+    protected_reset.add_argument('fence_handle')
     stop = sub.add_parser('stop')
     stop.add_argument('--yes',action='store_true')
     settings = sub.add_parser('settings')
@@ -3594,12 +3597,14 @@ def main(argv=None):
             from .native import prepare_windows_community_start
             prepare_windows_community_start(args.root)
             return 0
-        if args.command in ('run-server', 'run-recovered-community'):
+        if args.command in ('run-server', 'run-recovered-community', 'run-protected-reset-community'):
             if not WINDOWS:
                 raise ValueError('Windows service operation')
-            from .native import serve, serve_recovered_community
+            from .native import serve, serve_recovered_community, serve_protected_reset_community
             if args.command == 'run-recovered-community':
                 return serve_recovered_community(args.root, args.operation, args.fence_handle)
+            if args.command == 'run-protected-reset-community':
+                return serve_protected_reset_community(args.root, args.operation, args.fence_handle)
             return serve(args.root)
         if not admin():
             raise ValueError(text('tui_admin_windows',lang) if WINDOWS and args.command == 'tui' else 'Run with sudo/root')

@@ -916,6 +916,86 @@ def serve_recovered_community(root, expected_operation, decimal_fence):
     return _serve_native(runtime, _qualified_recovered_community(runtime, expected_operation, decimal_fence))
 
 
+@contextmanager
+def _qualified_protected_reset_community(runtime, expected_operation, decimal_fence):
+    """Admit only the exact committed reset to the existing Community-only runner."""
+    from .release import community_start_mode, require_windows_community_only_bridge
+    from .controller import _relay_observation_matches
+
+    control = runtime.control
+    if not _relay_observation_matches(expected_operation, r'[a-f0-9]{64}'):
+        raise ValueError('Invalid protected Relay reset operation')
+    raw = _read_relay_file(control/'relay-reset-community-handoff-v1.json', 2048,
+                           'protected Community reset handoff')
+    if raw is None:
+        raise ValueError('Missing protected Community reset handoff')
+    marker = _read_relay_record(control/'relay-reset-community-handoff-v1.json', 2048,
+                                'protected Community reset handoff')
+    names = {'schema', 'project', 'relayId', 'previousGeneration', 'generation', 'operationId',
+             'proposal', 'installedSHA256', 'serverSHA256', 'volume', 'room', 'head',
+             'policyDigest', 'retirementDigest', 'floorSHA256'}
+    hex64 = lambda value: isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value)
+    if (set(marker) != names or type(marker['schema']) is not int or marker['schema'] != 1
+            or not isinstance(marker['project'], str) or not re.fullmatch(r'pawtalk-[a-f0-9]{12}', marker['project'])
+            or any(not hex64(marker[key]) for key in ('relayId', 'previousGeneration', 'generation',
+                                                      'operationId', 'proposal', 'installedSHA256', 'serverSHA256',
+                                                      'policyDigest', 'retirementDigest', 'floorSHA256'))
+            or marker['generation'] == marker['previousGeneration']
+            or marker['operationId'] != expected_operation
+            or not isinstance(marker['volume'], str)
+            or not re.fullmatch(re.escape(marker['project']) + r'(?:-restore-[a-f0-9]{12})?', marker['volume'])
+            or not isinstance(marker['room'], dict) or set(marker['room']) != {'volume', 'file'}
+            or type(marker['room']['volume']) is not int or type(marker['room']['file']) is not int
+            or marker['room']['file'] <= 0 or not isinstance(marker['head'], dict)
+            or set(marker['head']) != {'revision', 'operation', 'digest'}
+            or type(marker['head']['revision']) is not int or marker['head']['revision'] != 1
+            or marker['head']['operation'] != expected_operation or not hex64(marker['head']['digest'])):
+        raise ValueError('Invalid protected Community reset handoff')
+    installed_raw = _read_relay_file(control/'installed.json', 4 * 1024 * 1024, 'installed Server state')
+    installed = read_relay_installation(control)
+    selected = _read_relay_record(control/'runtime.json', 4 * 1024 * 1024 + 65536, 'Windows Community runtime')
+    if (installed_raw is None or hashlib.sha256(installed_raw).hexdigest() != marker['installedSHA256']
+            or installed is None or installed.get('project') != marker['project']
+            or installed.get('volume') != marker['volume']
+            or not isinstance(selected, dict) or set(selected) != {'state', 'config'}
+            or selected['state'] != installed or not isinstance(selected['config'], dict)
+            or any(not isinstance(value, str) for value in selected['config'].values())):
+        raise ValueError('Protected Community reset selection changed')
+    floor_raw = _read_relay_file(control/'relay-recovery-floor.json', 4096, 'native Host floor')
+    floor = read_relay_recovery_floor(control)
+    authority = (floor or {}).get('authority', {})
+    if (floor_raw is None or hashlib.sha256(floor_raw).hexdigest() != marker['floorSHA256']
+            or floor['project'] != marker['project'] or floor['minimumProtocol'] < 3
+            or authority.get('relayId') != marker['relayId']
+            or authority.get('generation') != marker['generation']
+            or authority.get('committed') != marker['head']
+            or authority.get('pending') is not None or authority.get('reset') is not None
+            or authority.get('quarantined') is not True):
+        raise ValueError('Protected Community reset Host state changed')
+    if community_start_mode(control, installed, windows=True) != 'community-only':
+        raise ValueError('Protected reset must run Community without Relay')
+    require_windows_community_only_bridge(control, installed)
+    runtime.verify_image(installed)
+    room = runtime.data(installed)
+    with (_inherited_recovery_fence(control, decimal_fence) as fence,
+          _pin_candidate_directory(room) as identity):
+        if (identity['volumeSerial'] != f"{marker['room']['volume']:08x}"
+                or identity['fileIndex'] != f"{marker['room']['file']:016x}"):
+            raise ValueError('Protected Community reset room changed')
+        runtime.relay_launch_files(installed)
+        environment = {key: value for key, value in runtime.env(installed, validate(selected['config'])).items()
+                       if not key.upper().startswith(('PAWTALK_RELAY_', 'PAWTALK_TEST_RELAY_'))}
+        startup = subprocess.STARTUPINFO()
+        startup.lpAttributeList = {'handle_list': [fence]}
+        yield installed, environment, {'startupinfo': startup, 'close_fds': True}
+
+
+def serve_protected_reset_community(root, expected_operation, decimal_fence):
+    runtime = NativeRuntime(root)
+    return _serve_native(runtime, _qualified_protected_reset_community(runtime, expected_operation, decimal_fence),
+                         community_only=True)
+
+
 def _serve_native(runtime, launch, *, community_only=False):
     with ExitStack() as outputs:
         with launch as (state, environment, process_options):

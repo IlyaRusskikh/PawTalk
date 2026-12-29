@@ -217,7 +217,8 @@ def has_relay_recovery_evidence(directory):
     for name in (FLOOR_FILE, RELAY_HOST_CUTOVER_FILE, RELAY_HOST_LINEAGE_FILE,
                  RELAY_PROVISIONED_FILE, COMMUNITY_ONLY_BRIDGE_FILE,
                  'relay-final-checkpoint.sqlite',
-                 'relay-reset-operation.json', 'relay-restore-receipt.json'):
+                 'relay-reset-operation.json', 'relay-reset-protected-scope.json',
+                 'relay-reset-community-handoff-v1.json', 'relay-restore-receipt.json'):
         try:
             (directory / name).lstat()
         except FileNotFoundError:

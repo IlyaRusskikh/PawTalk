@@ -163,6 +163,18 @@ func (owner *windowsRelayResidentOwner) drivePreparedProtectedReset(ctx context.
 			}
 			return nil
 		}
+		finishHandoff := func() error {
+			if verifyRetirement() != nil || verifyConsent(scope) != nil {
+				return errWindowsRelayProtectedReset
+			}
+			retirement.close()
+			if publishWindowsRelayProtectedCommunityHandoffHeld(operationCtx, lease, owner.root, fence,
+				ownerSID.User.Sid, runtimeID, scope, retirementDigest) != nil {
+				return errWindowsRelayProtectedReset
+			}
+			result = windowsRelayProtectedResetCommitted
+			return nil
+		}
 		if phase == windowsRelayProtectedResetCommitPending {
 			// A clean committed F proves an earlier authenticated seeded receipt.
 			// It is sufficient to finish only the exact pending protected policy;
@@ -191,14 +203,15 @@ func (owner *windowsRelayResidentOwner) drivePreparedProtectedReset(ctx context.
 				ownerSID.User.Sid, scope, relayfloor.CommitReset, verifyStopped, verifyConsent, verifyCommitted) != nil {
 				return errWindowsRelayProtectedReset
 			}
-			result = windowsRelayProtectedResetCommitted
-			return verifyCommitted()
+			if verifyCommitted() != nil {
+				return errWindowsRelayProtectedReset
+			}
+			return finishHandoff()
 		}
 		if phase == windowsRelayProtectedResetCommitted {
 			// No second Server writer is needed. A separate exact installed-state
 			// and Community handoff must still finish before reporting success.
-			result = phase
-			return verifyRetirement()
+			return finishHandoff()
 		}
 		bootstrap, secret, err := newWindowsRelayProtectedResetBootstrap(scope, retirementScope.RestoreOperation, retirementDigest)
 		if err != nil {
@@ -223,17 +236,7 @@ func (owner *windowsRelayResidentOwner) drivePreparedProtectedReset(ctx context.
 		if err != nil {
 			return errWindowsRelayProtectedReset
 		}
-		if verifyRetirement() != nil {
-			return errWindowsRelayProtectedReset
-		}
-		retirement.close()
-		_, _, _, phase, err = qualifyWindowsRelayProtectedResetResumeHeld(operationCtx, lease, owner.root,
-			fence, ownerSID.User.Sid, runtimeID)
-		if err != nil || phase != windowsRelayProtectedResetCommitted {
-			return errWindowsRelayProtectedReset
-		}
-		result = phase
-		return nil
+		return finishHandoff()
 	})
 	if err != nil || !authorized() || operationCtx.Err() != nil {
 		return 0, errors.Join(errWindowsRelayProtectedReset, err)
