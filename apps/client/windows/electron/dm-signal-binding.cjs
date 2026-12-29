@@ -1,6 +1,7 @@
 'use strict';
 
 const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
+const { reserveIsolatedTypingPulse, requireIsolatedTypingQualification } = require('./dm-typing-isolated-budget.cjs');
 
 class DMSignalPacketRejected extends Error {
   constructor(message = 'Invalid Signal packet', retryable = false) {
@@ -228,17 +229,33 @@ async function provisionDMSignalPreKeys(tx, local, { ec, signed, kyber }) {
 
 // The caller supplies an authenticated remote Signal key for this exact
 // Friends device; a Relay or a received prekey message cannot establish trust.
-function createDMSignalBinding({ api, local, peer, continueExistingSession = false }) {
+function createDMSignalBinding({ api, local, peer, continueExistingSession = false, isolatedTyping = null }) {
   const localName = deviceName(local);
   const remoteName = deviceName(peer);
   const localRegistration = registrationId(local);
   if (!(peer.publicKey instanceof api.PublicKey) || localName === remoteName || typeof continueExistingSession !== 'boolean') {
     throw new Error('Verified remote Signal identity is required');
   }
+  if (isolatedTyping !== null && (typeof isolatedTyping !== 'object' || Array.isArray(isolatedTyping) ||
+      Reflect.ownKeys(isolatedTyping).length !== 5 ||
+      !['sessionId', 'phase', 'relayId', 'generationId', 'qualificationDigest'].every(key => Object.hasOwn(isolatedTyping, key)) ||
+      continueExistingSession)) {
+    throw new Error('Invalid isolated typing session scope');
+  }
+  const typing = isolatedTyping === null ? null : Object.freeze({ sessionId: isolatedTyping.sessionId,
+    phase: isolatedTyping.phase, relayId: isolatedTyping.relayId,
+    generationId: isolatedTyping.generationId, qualificationDigest: isolatedTyping.qualificationDigest });
+  if (typing && (!['sessionId', 'relayId', 'generationId', 'qualificationDigest'].every(key =>
+      typeof typing[key] === 'string' && hexId.test(typing[key])) || !['setup', 'live'].includes(typing.phase))) {
+    throw new Error('Invalid isolated typing session scope');
+  }
+  const typingLive = typing?.phase === 'live';
   const remoteKey = peer.publicKey;
   const localAddress = api.ProtocolAddress.new(localName, nativeDevice);
   const remoteAddress = api.ProtocolAddress.new(remoteName, nativeDevice);
   const peerRecord = localName + ':' + remoteName;
+  const sessionNamespace = typing === null ? 'session' : 'typing-session-v1';
+  const sessionRecord = typing === null ? peerRecord : peerRecord + ':' + typing.sessionId;
 
   function requireRemote(address) {
     if (address.name() !== remoteName || address.deviceId() !== nativeDevice) {
@@ -254,6 +271,11 @@ function createDMSignalBinding({ api, local, peer, continueExistingSession = fal
     }
   }
 
+  const typingScope = address => ({ sessionId: typing.sessionId,
+    senderProfileId: address.senderProfileId, senderDeviceId: address.senderDeviceId,
+    recipientProfileId: address.recipientProfileId, recipientDeviceId: address.recipientDeviceId,
+    relayId: typing.relayId, generationId: typing.generationId });
+
   return tx => {
     const keyFor = id => localName + ':' + preKeyId(id);
 
@@ -267,11 +289,11 @@ function createDMSignalBinding({ api, local, peer, continueExistingSession = fal
     class Sessions extends api.SessionStore {
       async saveSession(address, record) {
         requireRemote(address);
-        await saveRecord(tx, 'session', peerRecord, record);
+        await saveRecord(tx, sessionNamespace, sessionRecord, record);
       }
       async getSession(address) {
         requireRemote(address);
-        const session = await readRecord(tx, 'session', peerRecord, api.SessionRecord);
+        const session = await readRecord(tx, sessionNamespace, sessionRecord, api.SessionRecord);
         if (session !== null) {
           const pinned = await readRecord(tx, 'identity-peer', peerRecord, api.PublicKey, true);
           if (!pinned.equals(remoteKey)) throw new Error('Signal identity changed');
@@ -311,6 +333,9 @@ function createDMSignalBinding({ api, local, peer, continueExistingSession = fal
       }
       async recordReceivedIdentity(address, key) {
         if (!await this.isTrustedIdentity(address, key)) throw new Error('Archived Signal identity changed');
+        // libsignal calls this callback only while trying archived state.
+        // A transient typing pulse may never resurrect an old ratchet.
+        if (typingLive) throw new DMSignalPacketRejected('Archived typing session is unavailable');
       }
     }
     class PreKeys extends api.PreKeyStore {
@@ -419,6 +444,10 @@ function createDMSignalBinding({ api, local, peer, continueExistingSession = fal
         return (await sessions.getSession(remoteAddress))?.hasCurrentState() === true;
       },
       async prepareSession(bundle) {
+        if (typingLive) throw new Error('Live typing cannot establish a Signal session');
+        if (typing && await sessions.getSession(remoteAddress) !== null) {
+          throw new Error('Isolated typing session ID cannot be reused');
+        }
         if (continueExistingSession) throw new Error('Signal continuation cannot prepare a new session');
         if (!(bundle instanceof api.PreKeyBundle) || bundle.deviceId() !== nativeDevice || !bundle.identityKey().equals(remoteKey) ||
           bundle.preKeyId() === null || bundle.preKeyPublic() === null || !bundle.kyberPreKeyPublic()) {
@@ -428,6 +457,7 @@ function createDMSignalBinding({ api, local, peer, continueExistingSession = fal
         await api.processPreKeyBundle(bundle, remoteAddress, localAddress, sessions, identity);
       },
       async encryptMessage(address, plaintext, { requireWhisper = false } = {}) {
+        if (typingLive) throw new Error('Live typing requires an authenticated loss-budget reservation');
         // This scope is issued only for a crossed pair on its active bilateral
         // route. signalEncrypt can continue its session but cannot prepare one.
         const wire = await encrypt(address, plaintext, true);
@@ -437,6 +467,16 @@ function createDMSignalBinding({ api, local, peer, continueExistingSession = fal
         return wire;
       },
       async decryptMessage(address, wire, { requireFreshSession = false, requireExistingSession = false } = {}) {
+        if (typingLive) requireDirection(address, false);
+        if (typing && wire?.[0] === api.CiphertextMessageType.PreKey &&
+            await sessions.getSession(remoteAddress) !== null) {
+          throw new DMSignalPacketRejected('Isolated typing session ID cannot be reused');
+        }
+        if (typingLive && (wire?.[0] !== api.CiphertextMessageType.Whisper ||
+            (await sessions.getSession(remoteAddress))?.hasCurrentState() !== true)) {
+          throw new DMSignalPacketRejected('Live typing requires an active Whisper session');
+        }
+        if (typingLive) await requireIsolatedTypingQualification(tx, typingScope(address), typing.qualificationDigest);
         if (requireFreshSession && (wire?.[0] !== api.CiphertextMessageType.PreKey ||
             (await sessions.getSession(remoteAddress))?.hasCurrentState())) {
           throw new DMSignalPacketRejected('Own-device bootstrap requires a fresh Signal session');
@@ -445,10 +485,25 @@ function createDMSignalBinding({ api, local, peer, continueExistingSession = fal
             (await sessions.getSession(remoteAddress))?.hasCurrentState() !== true) {
           throw new DMSignalPacketRejected('Signal continuation requires an existing session', true);
         }
-        return decrypt(address, wire, false, requireExistingSession || continueExistingSession);
+        return decrypt(address, wire, false, typingLive || requireExistingSession || continueExistingSession);
       },
-      encryptReceipt: (address, plaintext) => encrypt(address, plaintext, false),
-      decryptReceipt: (address, wire) => decrypt(address, wire, true, continueExistingSession),
+      ...(typingLive && { encryptTypingPulse: async (address, plaintext) => {
+        requireDirection(address, true);
+        if ((await sessions.getSession(remoteAddress))?.hasCurrentState() !== true) {
+          throw new Error('Live typing requires an active Signal session');
+        }
+        return reserveIsolatedTypingPulse(tx, typingScope(address), typing.qualificationDigest, async () => {
+          const wire = await encrypt(address, plaintext, true);
+          if (wire[0] !== api.CiphertextMessageType.Whisper) {
+            throw new Error('Live typing cannot send a PreKey packet');
+          }
+          return wire;
+        });
+      } }),
+      ...(!typing && {
+        encryptReceipt: (address, plaintext) => encrypt(address, plaintext, false),
+        decryptReceipt: (address, wire) => decrypt(address, wire, true, continueExistingSession),
+      }),
     });
   };
 }

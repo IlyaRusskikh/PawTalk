@@ -34,3 +34,35 @@ The shared Go Relay HTTP handler `apps/server/membership_relay_mailbox_http.go`
 is untouched by this isolated commit. Its request schema, dispatch, rate
 admission and session/route checks are the precise DM-06 integration overlap;
 make that change as a separate coordinated commit.
+
+## Isolated Client path after the shared-ratchet audit
+
+The Client now has a closed `typing-session-v1` namespace scoped to a random
+session ID. It does not modify the ordinary `session` records. An ID cannot be
+reused after archiving. Live mode rejects PreKey, missing or archived current
+sessions, and direct sends through ordinary `encryptMessage`. The separate send
+primitive reserves at most 64 losses in the same SQLCipher transaction as the
+libsignal state change. Ambiguous handoff consumes a slot; there is no automatic
+release or counter reset.
+
+The primitive requires a persisted `typing-mutual-v1` qualification for the
+exact pair, Relay, generation and session ID. **Production code cannot create
+that qualification yet.** The test creates it synthetically only to exercise
+isolation and atomicity. This is not a completed control-message protocol and
+does not enable live pulses.
+
+The next contract is to agree on a fresh ID and exact devices/Relay over the
+ordinary authenticated E2EE channel; publish distinct one-time EC/PQ keys for
+setup; obtain a peer-authenticated confirmation that setup was decrypted; and
+persist bilateral qualification in a protected transaction. Revoking the
+friendship, device or Relay invalidates it. Sending, retry and receive recheck
+current authority. A replacement session needs a new ID and budget; archived
+state is never accepted. Ordinary messages, receipts and files take priority.
+Only then may the short receiver challenge and bounded RAM-only HTTPS lane be
+connected under the EAR-11 limits.
+
+Local real-libsignal checks used two independent transactional stores and
+covered isolated setup, live PreKey and archived-session rejection, and no
+ordinary Signal state changes. The budget's atomicity has a transactional
+test. Native SQLCipher, two installed clients, HTTPS, Host/Relay authority and
+hostile Relay acceptance remain open. Production typing stays off.
