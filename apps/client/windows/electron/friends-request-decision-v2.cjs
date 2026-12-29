@@ -1,8 +1,9 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
+const { createHash, createPublicKey, verify } = require('node:crypto');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { friendsProfileIdForRoot, verifyFriendsRootSignature } = require('./friends-root-public.cjs');
+const { inspectShadowDecisionChainForRequest } = require('./friends-preaccept-decision-authority-prototype.cjs');
 
 // New acceptance proof is opt-in and cannot be accepted without an independently
 // verified decision chain. The callback is a trusted internal verifier, never IPC
@@ -10,7 +11,8 @@ const { friendsProfileIdForRoot, verifyFriendsRootSignature } = require('./frien
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const time = value => Number.isSafeInteger(value) && value > 0;
 const fields = ['version', 'kind', 'requestId', 'requestDigest', 'actorProfileId',
-  'actorRoot', 'decisionEpoch', 'decisionDeviceId', 'decisionHead', 'issuedAtMs', 'signature'];
+  'actorRoot', 'decisionEpoch', 'decisionDeviceId', 'decisionHead', 'issuedAtMs',
+  'deviceSignature', 'signature'];
 const exact = (value, names) => value && typeof value === 'object' && !Array.isArray(value) &&
   Reflect.ownKeys(value).length === names.length && names.every(name => Object.hasOwn(value, name));
 function canonical(value, length) {
@@ -18,11 +20,15 @@ function canonical(value, length) {
   const bytes = Buffer.from(value, 'base64url');
   return bytes.length === length && bytes.toString('base64url') === value ? bytes : null;
 }
-function valid(request, proof) {
+function validBase(request, proof) {
   return request && request.version === 2 && request.decisionFloor === 'decision-epoch-v2' &&
-    exact(proof, fields) && proof.version === 2 && proof.kind === 'accept' &&
+    proof?.version === 2 && proof.kind === 'accept' &&
     id(request.requestId) && id(request.requestDigest) && id(request.senderProfileId) &&
     id(request.recipientProfileId) && request.senderProfileId !== request.recipientProfileId &&
+    friendsProfileIdForRoot(request.senderRoot) === request.senderProfileId &&
+    id(request.recipientDeviceId) && Boolean(canonical(request.recipientDeviceKey, 32)) &&
+    createHash('sha256').update(canonical(request.recipientDeviceKey, 32)).digest('hex') ===
+      request.recipientDeviceId &&
     time(request.issuedAtMs) && time(request.expiresAtMs) &&
     request.expiresAtMs > request.issuedAtMs &&
     request.expiresAtMs - request.issuedAtMs <= 30 * 24 * 60 * 60 * 1000 &&
@@ -34,18 +40,36 @@ function valid(request, proof) {
     proof.issuedAtMs >= request.issuedAtMs && proof.issuedAtMs < request.expiresAtMs &&
     Boolean(canonical(proof.actorRoot, 32));
 }
-function frame(request, proof) {
-  return signatureFrame('pawtalk-friends-private-resolution-v2',
+function valid(request, proof) {
+  return exact(proof, fields) && validBase(request, proof) &&
+    Boolean(canonical(proof.deviceSignature, 64));
+}
+function deviceFrame(request, proof) {
+  return signatureFrame('pawtalk-friends-private-resolution-device-v2',
     proof.kind, proof.requestId, proof.requestDigest, request.senderProfileId,
     request.recipientProfileId, proof.actorProfileId, proof.actorRoot,
     String(proof.decisionEpoch), proof.decisionDeviceId, proof.decisionHead,
     String(proof.issuedAtMs));
 }
-function preparePrivateFriendAcceptanceV2({ request, actorProfileId, actorRoot,
+function frame(request, proof) {
+  return signatureFrame('pawtalk-friends-private-resolution-v2',
+    proof.kind, proof.requestId, proof.requestDigest, request.senderProfileId,
+    request.recipientProfileId, proof.actorProfileId, proof.actorRoot,
+    String(proof.decisionEpoch), proof.decisionDeviceId, proof.decisionHead,
+    String(proof.issuedAtMs), proof.deviceSignature);
+}
+function preparePrivateFriendAcceptanceDeviceV2({ request, actorProfileId, actorRoot,
   decisionEpoch, decisionDeviceId, decisionHead, issuedAtMs }) {
   const proof = { version: 2, kind: 'accept', requestId: request?.requestId,
     requestDigest: request?.requestDigest, actorProfileId, actorRoot, decisionEpoch,
-    decisionDeviceId, decisionHead, issuedAtMs, signature: '' };
+    decisionDeviceId, decisionHead, issuedAtMs };
+  return validBase(request, proof) ? deviceFrame(request, proof) : null;
+}
+function preparePrivateFriendAcceptanceV2({ request, actorProfileId, actorRoot,
+  decisionEpoch, decisionDeviceId, decisionHead, issuedAtMs, deviceSignature }) {
+  const proof = { version: 2, kind: 'accept', requestId: request?.requestId,
+    requestDigest: request?.requestDigest, actorProfileId, actorRoot, decisionEpoch,
+    decisionDeviceId, decisionHead, issuedAtMs, deviceSignature, signature: '' };
   if (!valid(request, proof)) return null;
   const { signature, ...unsigned } = proof;
   return { proof: Object.freeze(unsigned), frame: frame(request, proof) };
@@ -62,12 +86,26 @@ async function verifyPrivateFriendAcceptanceV2({ request, proof, pinnedActorRoot
   }
   const resolutionDigest = createHash('sha256').update(bytes).update(canonical(proof.signature, 64)).digest('hex');
   const authority = await verifyDecisionAuthority({ request, proof, resolutionDigest });
+  const chain = inspectShadowDecisionChainForRequest({ request, record: authority?.record });
   if (authority?.authoritative !== true || authority?.bound !== true ||
-      authority.epoch !== proof.decisionEpoch || authority.deviceId !== proof.decisionDeviceId) {
+      authority.current !== true || authority.epoch !== proof.decisionEpoch ||
+      authority.head !== proof.decisionHead || authority.deviceId !== proof.decisionDeviceId ||
+      chain?.phase !== 'active' || chain.epoch !== proof.decisionEpoch ||
+      chain.head !== proof.decisionHead || chain.holderDeviceId !== proof.decisionDeviceId ||
+      chain.holderDeviceKey !== authority.deviceKey ||
+      !canonical(authority.deviceKey, 32) ||
+      createHash('sha256').update(canonical(authority.deviceKey, 32)).digest('hex') !== proof.decisionDeviceId) {
     return { status: 'decision-authority-unverified' };
   }
+  try {
+    const key = createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519', x: authority.deviceKey } });
+    if (!verify(null, deviceFrame(request, proof), key, canonical(proof.deviceSignature, 64))) {
+      return { status: 'invalid-device-signature' };
+    }
+  } catch { return { status: 'invalid-device-signature' }; }
   return { status: 'verified', event: Object.freeze({ kind: 'accept',
     requestId: proof.requestId, requestDigest: proof.requestDigest,
     actorProfileId: proof.actorProfileId }) };
 }
-module.exports = { preparePrivateFriendAcceptanceV2, verifyPrivateFriendAcceptanceV2 };
+module.exports = { preparePrivateFriendAcceptanceDeviceV2,
+  preparePrivateFriendAcceptanceV2, verifyPrivateFriendAcceptanceV2 };

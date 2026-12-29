@@ -270,7 +270,8 @@ function inspectShadowDecisionChainForRequest({ request, record }) {
         (state.requesterAck && !verifyPreacceptDecisionAckSignature({ request,
           intent: state.intent, proof: state.requesterAck }))) return null;
     return Object.freeze({ phase: state.phase, epoch: state.epoch,
-      holderDeviceId: state.holder.deviceId, head: state.head, authoritative: false });
+      holderDeviceId: state.holder.deviceId, holderDeviceKey: state.holder.deviceKey,
+      head: state.head, authoritative: false });
   } catch { return null; }
 }
 async function verifyShadowDecisionAccept({ storage, scope, request, input, resolutionDigest, now = Date.now }) {
