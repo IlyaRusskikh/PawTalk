@@ -91,8 +91,9 @@ func testTemporaryOwnDeviceConsentHTTPS(t *testing.T, electron string) {
 		timeout = 100 * time.Second
 	}
 	if os.Getenv("PAWTALK_QUALIFY_EAR08_OWN_CLOSURE") == "1" ||
-		os.Getenv("PAWTALK_QUALIFY_OWN_INTERACTIVE_COMPLETION") == "1" {
-		timeout = 130 * time.Second
+		os.Getenv("PAWTALK_QUALIFY_OWN_INTERACTIVE_COMPLETION") == "1" ||
+		os.Getenv("PAWTALK_QUALIFY_OWN_INTERACTIVE_AUTHOR") == "1" {
+		timeout = 170 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()

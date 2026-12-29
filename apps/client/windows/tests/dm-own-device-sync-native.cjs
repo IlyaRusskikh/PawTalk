@@ -14,7 +14,14 @@ const { CredentialStore } = require('../electron/credentials.cjs');
 const { openOwnDeviceRelayMailbox } = require('../electron/dm-own-device-relay-mailbox.cjs');
 const { createDMOwnDeviceSync } = require('../electron/dm-own-device-sync.cjs');
 const { captureFriendsHistoryTextReview } = require('../electron/friends-history-transfer.cjs');
-const { listCurrentOwnTransferJobsFromTransaction, readAcceptedOwnTransferOfferFromTransaction } =
+const { enqueueOwnInteractiveAuthorJobFromTransaction } = require('../electron/friends-own-interactive-author-jobs.cjs');
+const { dispatchFriendsOwnTransfer, readOwnInteractiveCompletionFromTransaction } =
+  require('../electron/friends-own-transfer-dispatch.cjs');
+const { digestDMInteractiveDefinition } = require('../electron/friends-interactive-history.cjs');
+const { interactiveDeviceRef } = require('../electron/dm-interactive-envelope.cjs');
+const { lifecycleContextDigest } = require('../electron/friends-lifecycle-freshness.cjs');
+const { enqueueOwnTransferJobFromTransaction, listCurrentOwnTransferJobsFromTransaction,
+  readAcceptedOwnTransferOfferFromTransaction } =
   require('../electron/friends-own-transfer-jobs.cjs');
 const { listStagedOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
 const { listPendingFriendsTextFromTransaction } = require('../electron/friends-pending-text.cjs');
@@ -642,6 +649,111 @@ async function exerciseTemporaryClosure({ api, writer, replica, profile, clock, 
   console.log('PASS native temporary closure binds the exact episode, survives failed Relay ACK and never unblocks on replay');
 }
 
+// Test-only original author source and freshness replies. Transport, protected
+// jobs, Signal state, Relay and importer are the ordinary production path.
+async function exerciseLiveOriginalAuthor({ api, writer, replica, root, profile, clock, signal,
+  choiceScope, forward, reverse, requireCurrent }) {
+  const peer = identity();
+  const peerId = friendsProfileIdForRoot(peer.deviceKey);
+  const issuedAtMs = clock() - 3_000;
+  const acceptedAtMs = issuedAtMs + 1_000;
+  const request = preparePrivateFriendRequest({ requestId: id(), senderProfileId: profile.profileId,
+    senderRoot: root.deviceKey, recipientProfileId: peerId, issuedAtMs, expiresAtMs: issuedAtMs + 60_000 });
+  const signed = { ...request.proof, signature: signFrame(root.privateKey, request.frame) };
+  const { request: checked } = await verifyPrivateFriendRequest({ proof: signed,
+    expectedSenderProfileId: profile.profileId, expectedRecipientProfileId: peerId,
+    pinnedSenderRoot: root.deviceKey, nowMs: issuedAtMs });
+  assert.ok(checked);
+  const pair = { localProfileId: profile.profileId, peerProfileId: peerId, blocked: false,
+    closedThroughMs: 0, revision: 1, changedAtMs: acceptedAtMs, friendSinceMs: acceptedAtMs,
+    requests: [{ ...checked, status: 'accepted' }] };
+  const episodeId = acceptedFriendsEpisode(pair, profile.profileId, peerId);
+  assert.match(episodeId, /^[a-f0-9]{64}$/);
+  const choices = new Map();
+  const approvals = new Map();
+  for (const [party, other] of [[writer, replica], [replica, writer]]) {
+    const pairs = new FriendsPairStore({ storage: party.storage, localProfileId: profile.profileId });
+    assert.equal(await pairs.compareAndSetPair(profile.profileId, peerId, null,
+      { peerRoot: peer.deviceKey, peerTrust: 'tofu', pair }), true);
+    const selected = await readTemporaryOwnDeviceSelection(choiceScope(party));
+    assert.equal(selected.choice.status, 'active');
+    assert.equal(selected.choice.approval.category, 'poll');
+    const choice = selected.choice.approval;
+    choices.set(party, choice);
+    approvals.set(party, { profileId: profile.profileId, deviceId: party.local.deviceId,
+      peerDeviceId: other.local.deviceId, category: 'poll', consentDigest: choice.digest,
+      rosterHead: forward.sender.capability.context.rosterHead,
+      relayId: forward.sender.capability.context.temporaryRoom.relayId,
+      generationId: forward.sender.capability.context.temporaryRoom.generationId,
+      expiresAtMs: choice.permissionExpiresAtMs });
+  }
+  const expiresAtMs = Math.min(clock() + 30_000,
+    approvals.get(writer).expiresAtMs - 1, approvals.get(replica).expiresAtMs - 1);
+  for (const [party, role] of [[writer, 'sender'], [replica, 'recipient']]) {
+    const job = await party.storage.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
+      { storage: party.storage, approval: approvals.get(party), role, peerId, expectedEpisodeId: episodeId,
+        nowMs: clock(), expiresAtMs }));
+    assert.equal(job?.role, role);
+  }
+  const originAuthorization = id();
+  const scope = { profileId: profile.profileId, peerId, objectId: id(), rootMessageId: id(),
+    rootEventId: id(), authorProfileId: profile.profileId };
+  const options = [id(), id()];
+  const closeDeviceRef = interactiveDeviceRef(writer.local.deviceId, originAuthorization);
+  const event = { id: scope.rootEventId, parents: [], actorProfileId: profile.profileId,
+    type: 'poll.create', options, closeDeviceRef };
+  const body = { objectId: scope.objectId, rootMessageId: scope.rootMessageId,
+    rootEventId: scope.rootEventId, authorProfileId: profile.profileId, writerSequence: 1,
+    previousWriterEventId: null, event, definition: { title: 'Pinned original poll',
+      labels: [{ optionId: options[0], label: 'A' }, { optionId: options[1], label: 'B' }], showInterim: false } };
+  const job = await writer.storage.transaction(tx => enqueueOwnInteractiveAuthorJobFromTransaction(tx,
+    { storage: writer.storage, approval: approvals.get(writer), scope, body, episodeId,
+      originAuthorization, definitionDigest: digestDMInteractiveDefinition({ kind: 'poll', options, closeDeviceRef }),
+      pairRevision: 1, friendSinceMs: acceptedAtMs, nowMs: clock(), requireConsent: async () => true }));
+  assert.equal(job?.body.event.id, event.id);
+  const syntheticFreshness = input => {
+    assert.match(lifecycleContextDigest(input), /^[a-f0-9]{64}$/);
+    assert.equal(input.episodeId, episodeId);
+    return { status: 'submitted' };
+  };
+  const fences = { requestCurrent: requireCurrent, requestSignal: signal,
+    authorizeEpisode: async (_tx, input) => {
+      syntheticFreshness(input);
+      return () => requireCurrent();
+    }, requestFreshness: async input => syntheticFreshness(input),
+    limits: { maxEventBytes: 2048, maxEvents: 64, maxJournalBytes: 8192 } };
+  const progress = new Map([[writer, {}], [replica, {}]]);
+  async function run(party, links) {
+    return dispatchFriendsOwnTransfer({ api, storage: party.storage,
+      sender: links.sender.capability, recipient: links.recipient.capability,
+      choice: choices.get(party), openTransport: async capability =>
+        capability === links.sender.capability ? links.sender.mailbox : links.recipient.mailbox,
+      requireCurrent, signal, progress: progress.get(party), packetTTL: 25_000, clock,
+      interactiveAuthor: fences });
+  }
+  for (let turn = 0; turn < 24 && requireCurrent(); turn++) {
+    await run(writer, forward);
+    await run(replica, reverse);
+    const item = await replica.storage.transaction(tx => tx.readConversationInteractiveItem({
+      profileId: profile.profileId, peerId, messageId: scope.rootMessageId,
+      direction: 'outgoing', nowMs: clock() }));
+    if (item?.text === body.definition.title) {
+      await run(writer, forward);
+      const accepted = await replica.storage.transaction(tx => readAcceptedOwnTransferOfferFromTransaction(tx,
+        { storage: replica.storage, approval: approvals.get(replica), peerId, nowMs: clock() }));
+      assert.equal(accepted?.eventId, event.id);
+      assert.equal(await writer.storage.transaction(tx => readOwnInteractiveCompletionFromTransaction(tx,
+        approvals.get(writer), peerId, episodeId, accepted.transferId, event.id)),
+      sha(Buffer.from(JSON.stringify(job))), 'reverse completion must commit to the protected original job');
+      assert.deepEqual(await replica.storage.transaction(tx => tx.readIncomingUnread({ profileId: profile.profileId, peerId })),
+        { head: 0, readThrough: 0 });
+      console.log('PASS native original poll author job imports through pinned Relay (synthetic freshness)');
+      return;
+    }
+  }
+  assert.fail('Original poll author job did not import through pinned Relay');
+}
+
 async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, root, profile, clock }) {
   const { origin, dialOrigin, tlsFingerprint, certPem, serverId, cutoverDigest, anchorDigest, relayId, generationId, grantId, expiresAtMs } = input;
   assert.equal(new URL(dialOrigin).hostname, '127.0.0.1');
@@ -1181,7 +1293,8 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     }
     console.log('PASS native signed relationship evidence is staged over the real pinned Relay, and blocked proof is withheld');
     let pollRevokeProbe;
-    if (process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_COMPLETION === '1') {
+    if (process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_COMPLETION === '1' ||
+        process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_AUTHOR === '1') {
       assert.deepEqual(await action(writer, 'approve-poll'), { status: 'waiting' });
       assert.deepEqual(await action(replica, 'approve-poll'), { status: 'approved' });
       const pollWait = clock() + 38_000;
@@ -1257,8 +1370,6 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
       assert.deepEqual(await replica.storage.transaction(tx => eventReceive.readCompletedInteractiveInTransaction(tx)),
         { ...eventScope, snapshotDigest: expectedDigest });
       eventBytes.fill(0);
-      eventSender.mailbox.close();
-      eventReceiver.mailbox.close();
       console.log('PASS native multi-page original event crosses pinned HTTPS with exact episode and replay rejection (synthetic author)');
       const ackSender = await openSync(replica, 'sender', 'poll');
       const ackReceiver = await openSync(writer, 'recipient', 'poll');
@@ -1296,6 +1407,13 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
       assert.deepEqual(await incoming.receive({ reference: ackPacket[0], transport: ackReceiver.mailbox, signal }),
         { status: 'duplicate', acknowledged: true });
       console.log('PASS native reverse interactive completion packet over pinned HTTPS (transport-only synthetic freshness)');
+      if (process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_AUTHOR === '1') {
+        await exerciseLiveOriginalAuthor({ api, writer, replica, root, profile, clock, signal, choiceScope,
+          forward: { sender: eventSender, recipient: ackReceiver },
+          reverse: { sender: ackSender, recipient: eventReceiver }, requireCurrent });
+      }
+      eventSender.mailbox.close();
+      eventReceiver.mailbox.close();
       ackSender.mailbox.close();
       ackReceiver.mailbox.close();
       pollRevokeProbe = await openSync(replica, 'recipient', 'poll');
@@ -1307,7 +1425,8 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
       [writer.local.deviceId, 'approve-text-history'], [replica.local.deviceId, 'approve-text-history'],
       [writer.local.deviceId, 'approve-thumbnail'], [replica.local.deviceId, 'approve-thumbnail'],
       [writer.local.deviceId, 'approve-friendship'], [replica.local.deviceId, 'approve-friendship'],
-      ...(process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_COMPLETION === '1'
+      ...(process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_COMPLETION === '1' ||
+        process.env.PAWTALK_QUALIFY_OWN_INTERACTIVE_AUTHOR === '1'
         ? [[writer.local.deviceId, 'approve-poll'], [replica.local.deviceId, 'approve-poll']] : []),
       [writer.local.deviceId, 'revoke']]);
     console.log('PASS explicit protected preload revoke closes both local sender and real remote recipient');
