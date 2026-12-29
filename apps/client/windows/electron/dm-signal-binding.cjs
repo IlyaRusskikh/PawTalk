@@ -205,9 +205,12 @@ async function provisionDMSignalPreKeys(tx, local, { ec, signed, kyber }) {
   const kyberKey = name + ':' + preKeyId(kyber.id());
   await requireMissing(tx, 'prekey-ec', ecKey);
   await requireMissing(tx, 'prekey-ec-spent', ecKey);
+  await requireMissing(tx, 'typing-prekey-ec-id-v1', ecKey);
   await requireMissing(tx, 'prekey-pq', kyberKey);
   await requireMissing(tx, 'prekey-pq-spent', kyberKey);
+  await requireMissing(tx, 'typing-prekey-pq-id-v1', kyberKey);
   await requireMissing(tx, 'prekey-pq-pair', kyberKey);
+  await requireMissing(tx, 'typing-prekey-signed-id-v1', signedKey);
   const storedSigned = await tx.getState('prekey-signed', signedKey);
   if (storedSigned !== null) {
     const raw = signed.serialize();
@@ -228,6 +231,42 @@ async function provisionDMSignalPreKeys(tx, local, { ec, signed, kyber }) {
   await tx.insertState('prekey-pq-pair', kyberKey, Buffer.concat([idBytes(ec.id()), idBytes(signed.id())]));
 }
 
+// Setup keys for a proposed typing session never enter the ordinary DM prekey
+// pool. The session ID is single use; a failed/retired setup cannot recycle its
+// key material into a different session or into an ordinary DM ratchet.
+async function provisionDMSignalTypingPreKeys(tx, local, sessionId, { ec, signed, kyber }) {
+  if (typeof sessionId !== 'string' || !hexId.test(sessionId)) {
+    throw new Error('Invalid isolated typing session ID');
+  }
+  const name = deviceName(local);
+  await requireState(tx, 'identity-local', name).then(bytes => bytes.fill(0));
+  const keyFor = id => sessionId + ':' + name + ':' + preKeyId(id);
+  const ecKey = keyFor(ec.id());
+  const signedKey = keyFor(signed.id());
+  const kyberKey = keyFor(kyber.id());
+  const ecReservation = name + ':' + preKeyId(ec.id());
+  const signedReservation = name + ':' + preKeyId(signed.id());
+  const pqReservation = name + ':' + preKeyId(kyber.id());
+  for (const [namespace, key] of [
+    ['prekey-ec-id', ecReservation], ['prekey-pq-id', pqReservation],
+    ['prekey-signed', signedReservation], ['typing-prekey-signed-id-v1', signedReservation],
+    ['typing-prekey-ec-id-v1', ecReservation], ['typing-prekey-pq-id-v1', pqReservation],
+  ]) await requireMissing(tx, namespace, key);
+  for (const [namespace, key] of [
+    ['typing-prekey-ec-v1', ecKey], ['typing-prekey-ec-v1-spent', ecKey],
+    ['typing-prekey-signed-v1', signedKey], ['typing-prekey-pq-v1', kyberKey],
+    ['typing-prekey-pq-v1-spent', kyberKey], ['typing-prekey-pq-pair-v1', kyberKey],
+  ]) await requireMissing(tx, namespace, key);
+  await tx.insertState('typing-prekey-ec-id-v1', ecReservation, spentMarker);
+  await tx.insertState('typing-prekey-signed-id-v1', signedReservation, spentMarker);
+  await tx.insertState('typing-prekey-pq-id-v1', pqReservation, spentMarker);
+  await saveRecord(tx, 'typing-prekey-signed-v1', signedKey, signed, true);
+  await saveRecord(tx, 'typing-prekey-ec-v1', ecKey, ec, true);
+  await saveRecord(tx, 'typing-prekey-pq-v1', kyberKey, kyber, true);
+  await tx.insertState('typing-prekey-pq-pair-v1', kyberKey,
+    Buffer.concat([idBytes(ec.id()), idBytes(signed.id())]));
+}
+
 // The caller supplies an authenticated remote Signal key for this exact
 // Friends device; a Relay or a received prekey message cannot establish trust.
 function createDMSignalBinding({ api, local, peer, continueExistingSession = false, isolatedTyping = null }) {
@@ -238,15 +277,17 @@ function createDMSignalBinding({ api, local, peer, continueExistingSession = fal
     throw new Error('Verified remote Signal identity is required');
   }
   if (isolatedTyping !== null && (typeof isolatedTyping !== 'object' || Array.isArray(isolatedTyping) ||
-      Reflect.ownKeys(isolatedTyping).length !== 5 ||
-      !['sessionId', 'phase', 'relayId', 'generationId', 'qualificationDigest'].every(key => Object.hasOwn(isolatedTyping, key)) ||
+      Reflect.ownKeys(isolatedTyping).length !== 6 ||
+      !['sessionId', 'conversationId', 'phase', 'relayId', 'generationId', 'qualificationDigest']
+        .every(key => Object.hasOwn(isolatedTyping, key)) ||
       continueExistingSession)) {
     throw new Error('Invalid isolated typing session scope');
   }
   const typing = isolatedTyping === null ? null : Object.freeze({ sessionId: isolatedTyping.sessionId,
+    conversationId: isolatedTyping.conversationId,
     phase: isolatedTyping.phase, relayId: isolatedTyping.relayId,
     generationId: isolatedTyping.generationId, qualificationDigest: isolatedTyping.qualificationDigest });
-  if (typing && (!['sessionId', 'relayId', 'generationId', 'qualificationDigest'].every(key =>
+  if (typing && (!['sessionId', 'conversationId', 'relayId', 'generationId', 'qualificationDigest'].every(key =>
       typeof typing[key] === 'string' && hexId.test(typing[key])) || !['setup', 'live'].includes(typing.phase))) {
     throw new Error('Invalid isolated typing session scope');
   }
@@ -258,7 +299,7 @@ function createDMSignalBinding({ api, local, peer, continueExistingSession = fal
   const sessionNamespace = typing === null ? 'session' : 'typing-session-v1';
   const sessionRecord = typing === null ? peerRecord : createHash('sha256')
     .update('pawtalk-typing-signal-session-v1\n')
-    .update([peerRecord, typing.sessionId, typing.relayId, typing.generationId].join('.'))
+    .update([peerRecord, typing.sessionId, typing.conversationId, typing.relayId, typing.generationId].join('.'))
     .digest('hex');
 
   function requireRemote(address) {
@@ -275,13 +316,14 @@ function createDMSignalBinding({ api, local, peer, continueExistingSession = fal
     }
   }
 
-  const typingScope = address => ({ sessionId: typing.sessionId,
+  const typingScope = address => ({ sessionId: typing.sessionId, conversationId: typing.conversationId,
     senderProfileId: address.senderProfileId, senderDeviceId: address.senderDeviceId,
     recipientProfileId: address.recipientProfileId, recipientDeviceId: address.recipientDeviceId,
     relayId: typing.relayId, generationId: typing.generationId });
 
   return tx => {
-    const keyFor = id => localName + ':' + preKeyId(id);
+    const keyFor = id => (typing === null ? '' : typing.sessionId + ':') + localName + ':' + preKeyId(id);
+    const prekey = kind => typing === null ? 'prekey-' + kind : 'typing-prekey-' + kind + '-v1';
 
     async function consume(namespace, key) {
       await requireState(tx, namespace, key).then(bytes => bytes.fill(0));
@@ -347,11 +389,11 @@ function createDMSignalBinding({ api, local, peer, continueExistingSession = fal
       async savePreKey() { throw new Error('Signal prekey provisioning requires an explicit operation'); }
       async getPreKey(id) {
         this.guard?.();
-        return readRecord(tx, 'prekey-ec', keyFor(id), api.PreKeyRecord, true);
+        return readRecord(tx, prekey('ec'), keyFor(id), api.PreKeyRecord, true);
       }
       async removePreKey(id) {
         this.guard?.();
-        await consume('prekey-ec', keyFor(id));
+        await consume(prekey('ec'), keyFor(id));
       }
     }
     class Signed extends api.SignedPreKeyStore {
@@ -359,7 +401,7 @@ function createDMSignalBinding({ api, local, peer, continueExistingSession = fal
       async saveSignedPreKey() { throw new Error('Signal signed prekey provisioning requires an explicit operation'); }
       async getSignedPreKey(id) {
         this.guard?.();
-        return readRecord(tx, 'prekey-signed', keyFor(id), api.SignedPreKeyRecord, true);
+        return readRecord(tx, prekey('signed'), keyFor(id), api.SignedPreKeyRecord, true);
       }
     }
     class Kyber extends api.KyberPreKeyStore {
@@ -371,17 +413,17 @@ function createDMSignalBinding({ api, local, peer, continueExistingSession = fal
       async saveKyberPreKey() { throw new Error('Signal post-quantum prekey provisioning requires an explicit operation'); }
       async getKyberPreKey(id) {
         this.guard?.();
-        return readRecord(tx, 'prekey-pq', keyFor(id), api.KyberPreKeyRecord, true);
+        return readRecord(tx, prekey('pq'), keyFor(id), api.KyberPreKeyRecord, true);
       }
       async markKyberPreKeyUsed(id, signedId) {
         this.guard?.();
         const key = keyFor(id);
-        const pair = await requireState(tx, 'prekey-pq-pair', key);
+        const pair = await requireState(tx, prekey('pq-pair'), key);
         if (!pair.equals(Buffer.concat([idBytes(this.expectedEc), idBytes(preKeyId(signedId))]))) {
           throw new Error('Signal post-quantum prekey binding changed');
         }
-        await consume('prekey-pq', key);
-        await tx.removeState('prekey-pq-pair', key);
+        await consume(prekey('pq'), key);
+        await tx.removeState(prekey('pq-pair'), key);
       }
     }
 
@@ -532,5 +574,6 @@ async function createVerifiedFriendsSignalDelivery({ api, local, storage, device
 }
 
 module.exports = { DMSignalPacketRejected, createDMSignalBinding, createVerifiedFriendsSignalDelivery,
-  provisionDMSignalIdentity, provisionDMSignalPreKeys, readDMLocalSignalPublicKey, readDMLocalSignalRegistration,
+  provisionDMSignalIdentity, provisionDMSignalPreKeys, provisionDMSignalTypingPreKeys,
+  readDMLocalSignalPublicKey, readDMLocalSignalRegistration,
   readDMLocalSignalIdentity };

@@ -1,18 +1,25 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { resolve } from 'node:path';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 import signal from '../electron/dm-signal-binding.cjs';
 import storageModule from '../electron/dm-transactional-state.cjs';
 import budgetModule from '../electron/dm-typing-isolated-budget.cjs';
+import control from '../electron/dm-typing-mutual-control.cjs';
 
 const { createDMSignalBinding, provisionDMSignalIdentity, provisionDMSignalPreKeys,
+  provisionDMSignalTypingPreKeys,
   DMSignalPacketRejected } = signal;
 const { DMTransactionalState } = storageModule;
 const { reserveIsolatedTypingPulse } = budgetModule;
+const { encodeSetup, decodeSetup, encodeResponse, decodeResponse, encodeConfirmation,
+  decodeConfirmation, qualificationDigest: verifiedQualificationDigest } = control;
 const id = digit => digit.repeat(64);
 const signalPath = process.env.PAWTALK_TEST_LIBSIGNAL_PACKAGE;
+const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
 
 function device(api, digit, registrationId, t) {
   let committed = new Map();
@@ -60,38 +67,79 @@ function address(sender, recipient) {
     recipientProfileId: recipient.identity.profileId, recipientDeviceId: recipient.identity.deviceId };
 }
 
+test('DM04 control transcript rejects foreign conversation, device, Relay and changed setup before qualification', () => {
+  const scope = { sessionId: id('e'), conversationId: id('9'), relayId: id('5'), generationId: id('6'),
+    senderProfileId: id('1'), senderDeviceId: id('2'), recipientProfileId: id('3'), recipientDeviceId: id('4') };
+  const setup = Buffer.of(3, 1, 2), response = Buffer.of(2, 4, 5);
+  assert.deepEqual(decodeSetup(scope, encodeSetup(scope, setup)), setup);
+  assert.deepEqual(decodeResponse(scope, setup, encodeResponse(scope, setup, response)), response);
+  assert.match(decodeConfirmation(scope, setup, response, encodeConfirmation(scope, setup, response)), /^[a-f0-9]{64}$/);
+  for (const change of [{ conversationId: id('a') }, { senderDeviceId: id('b') },
+    { relayId: id('c') }, { generationId: id('d') }]) {
+    assert.throws(() => decodeSetup({ ...scope, ...change }, encodeSetup(scope, setup)), /scope/);
+    assert.throws(() => decodeResponse({ ...scope, ...change }, setup,
+      encodeResponse(scope, setup, response)), /scope/);
+    assert.throws(() => decodeConfirmation({ ...scope, ...change }, setup, response,
+      encodeConfirmation(scope, setup, response)), /scope/);
+  }
+  assert.throws(() => decodeResponse(scope, Buffer.of(3, 9), encodeResponse(scope, setup, response)), /setup/);
+  assert.throws(() => decodeConfirmation(scope, setup, Buffer.of(2, 9),
+    encodeConfirmation(scope, setup, response)), /transcript/);
+  assert.throws(() => decodeSetup(scope, Buffer.from(encodeSetup(scope, setup).toString() + ' ')), /encoding/);
+  assert.throws(() => decodeSetup(scope, Buffer.from(JSON.stringify({ version: 1, type: 'setup', scope,
+    packet: setup.toString('base64url'), extra: true }))), /setup/);
+});
+
 test('DM04 separate native libsignal namespace cannot advance ordinary DM or receive PreKey as live typing',
   { skip: !signalPath }, async t => {
     const api = createRequire(import.meta.url)(resolve(signalPath));
     const alice = device(api, '1', 42, t);
     const bob = device(api, '3', 43, t);
     const sessionId = id('e');
+    const conversationId = id('9');
     const relayId = id('5');
     const generationId = id('6');
     const qualificationDigest = id('7');
     const bind = (local, peer, phase = 'setup', selected = sessionId) => createDMSignalBinding({ api,
       local: local.identity, peer: { ...peer.identity, publicKey: peer.publicKey },
-      isolatedTyping: { sessionId: selected, phase, relayId, generationId, qualificationDigest } });
+      isolatedTyping: { sessionId: selected, conversationId, phase, relayId, generationId,
+        qualificationDigest } });
     await alice.store.transaction(tx => provisionDMSignalIdentity(tx, alice.identity, alice.privateKey));
     await bob.store.transaction(tx => provisionDMSignalIdentity(tx, bob.identity, bob.privateKey));
     const keys = prekeys(api, bob, 101);
-    await bob.store.transaction(tx => provisionDMSignalPreKeys(tx, bob.identity, keys.records));
+    await bob.store.transaction(tx => provisionDMSignalTypingPreKeys(tx, bob.identity, sessionId, keys.records));
+    await assert.rejects(bob.store.transaction(tx => provisionDMSignalTypingPreKeys(tx,
+      bob.identity, sessionId, keys.records)), /already exists/);
+    await assert.rejects(bob.store.transaction(tx => provisionDMSignalTypingPreKeys(tx,
+      bob.identity, id('f'), keys.records)), /already exists/);
+    await assert.rejects(bob.store.transaction(tx => provisionDMSignalPreKeys(tx,
+      bob.identity, keys.records)), /already exists/);
     const setup = await alice.store.transaction(async tx => {
       const session = bind(alice, bob)(tx);
       await session.prepareSession(keys.bundle);
       return session.encryptMessage(address(alice, bob), Buffer.from('isolated setup'));
     });
     assert.equal(setup[0], api.CiphertextMessageType.PreKey);
+    await assert.rejects(bob.store.transaction(tx => createDMSignalBinding({ api, local: bob.identity,
+      peer: { ...alice.identity, publicKey: alice.publicKey } })(tx)
+      .decryptMessage(address(alice, bob), setup)), /Required Signal state is missing/);
+    await assert.rejects(bob.store.transaction(tx => bind(bob, alice, 'setup', id('f'))(tx)
+      .decryptMessage(address(alice, bob), setup)), /Required Signal state is missing/);
     await assert.rejects(bob.store.transaction(tx => bind(bob, alice, 'live')(tx)
       .decryptMessage(address(alice, bob), setup)), DMSignalPacketRejected);
     assert.equal((await bob.store.transaction(tx => bind(bob, alice)(tx)
       .decryptMessage(address(alice, bob), setup))).toString(), 'isolated setup');
+    const isolatedKeys = bob.snapshot();
+    assert.equal([...isolatedKeys.keys()].some(key => key.startsWith('state.prekey-ec.')), false);
+    assert.equal([...isolatedKeys.keys()].some(key => key.startsWith('state.prekey-pq.')), false);
+    assert.equal([...isolatedKeys.keys()].some(key => key.startsWith('state.typing-prekey-ec-v1-spent.')), true);
+    assert.equal([...isolatedKeys.keys()].some(key => key.startsWith('state.typing-prekey-pq-v1-spent.')), true);
     const reply = await bob.store.transaction(tx => bind(bob, alice)(tx)
       .encryptMessage(address(bob, alice), Buffer.from('mutual setup')));
     assert.equal((await alice.store.transaction(tx => bind(alice, bob)(tx)
       .decryptMessage(address(bob, alice), reply))).toString(), 'mutual setup');
     const qualificationKey = direction => createHash('sha256').update('pawtalk-typing-budget-scope-v1\n')
-      .update([sessionId, direction.senderProfileId, direction.senderDeviceId, direction.recipientProfileId,
+      .update([sessionId, conversationId, direction.senderProfileId, direction.senderDeviceId, direction.recipientProfileId,
         direction.recipientDeviceId, relayId, generationId].join('.')).digest('hex');
     const direction = address(alice, bob);
     await assert.rejects(alice.store.transaction(tx => bind(alice, bob, 'live')(tx)
@@ -115,7 +163,7 @@ test('DM04 separate native libsignal namespace cannot advance ordinary DM or rec
     assert.equal(afterRevocation.size, beforeRevocation.size);
     for (const [key, value] of beforeRevocation) assert.deepEqual(afterRevocation.get(key), value,
       `pre-commit revoke advanced ${key}`);
-    const mutableScope = { sessionId, phase: 'live', relayId, generationId, qualificationDigest };
+    const mutableScope = { sessionId, conversationId, phase: 'live', relayId, generationId, qualificationDigest };
     const pinnedBinding = createDMSignalBinding({ api, local: alice.identity,
       peer: { ...bob.identity, publicKey: bob.publicKey }, isolatedTyping: mutableScope });
     mutableScope.relayId = id('8');
@@ -125,10 +173,16 @@ test('DM04 separate native libsignal namespace cannot advance ordinary DM or rec
     assert.equal(other, false);
     const foreignRelay = createDMSignalBinding({ api, local: alice.identity,
       peer: { ...bob.identity, publicKey: bob.publicKey }, isolatedTyping: {
-        sessionId, phase: 'live', relayId: id('8'), generationId, qualificationDigest,
+        sessionId, conversationId, phase: 'live', relayId: id('8'), generationId, qualificationDigest,
       } });
     assert.equal(await alice.store.transaction(tx => foreignRelay(tx).hasCurrentSession()), false,
       'another Relay reused the isolated Signal ratchet');
+    const foreignConversation = createDMSignalBinding({ api, local: alice.identity,
+      peer: { ...bob.identity, publicKey: bob.publicKey }, isolatedTyping: {
+        sessionId, conversationId: id('a'), phase: 'live', relayId, generationId, qualificationDigest,
+      } });
+    assert.equal(await alice.store.transaction(tx => foreignConversation(tx).hasCurrentSession()), false,
+      'another conversation reused the isolated Signal ratchet');
     await assert.rejects(alice.store.transaction(tx => bind(alice, bob, 'live', id('f'))(tx)
       .encryptTypingPulse(direction, Buffer.from('no session'))), /active Signal session/);
     for (const party of [alice, bob]) {
@@ -142,7 +196,7 @@ test('DM04 separate native libsignal namespace cannot advance ordinary DM or rec
     const archive = async (local, peer) => local.store.transaction(async tx => {
       const pairKey = `${local.identity.profileId}.${local.identity.deviceId}:${peer.identity.profileId}.${peer.identity.deviceId}`;
       const key = createHash('sha256').update('pawtalk-typing-signal-session-v1\n')
-        .update([pairKey, sessionId, relayId, generationId].join('.')).digest('hex');
+        .update([pairKey, sessionId, conversationId, relayId, generationId].join('.')).digest('hex');
       const raw = await tx.getState('typing-session-v1', key);
       const record = api.SessionRecord.deserialize(raw);
       raw.fill(0);
@@ -179,7 +233,7 @@ test('DM04 loss slots commit with ciphertext and never reset after ambiguous net
     close() {},
   }, id('1'));
   t.after(() => store.close());
-  const scope = { sessionId: id('e'), senderProfileId: id('1'), senderDeviceId: id('2'),
+  const scope = { sessionId: id('e'), conversationId: id('9'), senderProfileId: id('1'), senderDeviceId: id('2'),
     recipientProfileId: id('3'), recipientDeviceId: id('4'), relayId: id('5'), generationId: id('6') };
   const key = createHash('sha256').update('pawtalk-typing-budget-scope-v1\n')
     .update(Object.values(scope).join('.')).digest('hex');
@@ -203,3 +257,109 @@ test('DM04 loss slots commit with ciphertext and never reset after ambiguous net
     { ...scope, generationId: id('8') }, digest, encrypt)), /not authenticated/);
   assert.deepEqual(committed.get('state.typing-loss-budget-v1.' + key), Buffer.from([1, 64]));
 });
+
+test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen without ordinary ratchet state',
+  { skip: !signalPath || !nativePath }, async t => {
+    const require = createRequire(import.meta.url);
+    const api = require(resolve(signalPath));
+    const native = require(resolve(nativePath));
+    const directory = mkdtempSync(join(tmpdir(), 'pawtalk-dm04-native-'));
+    const parties = ['1', '3'].map((digit, index) => {
+      const identity = { profileId: id(digit), deviceId: id(String(index + 2)), registrationId: 42 + index };
+      const privateKey = api.PrivateKey.generate();
+      const key = randomBytes(32);
+      const db = join(directory, digit + '.db');
+      const open = mode => new DMTransactionalState(native.open(db, key, mode), identity.profileId);
+      return { identity, privateKey, publicKey: privateKey.getPublicKey(), key, db, open, store: open('initialize') };
+    });
+    const [alice, bob] = parties;
+    t.after(async () => { for (const party of parties) {
+      await party.store?.close();
+      party.key.fill(0);
+    } rmSync(directory, { recursive: true, force: true }); });
+    const sessionId = id('e'), conversationId = id('9'), relayId = id('5'), generationId = id('6');
+    let qualificationDigest = id('7');
+    const bind = (local, peer, phase = 'setup') => createDMSignalBinding({ api,
+      local: local.identity, peer: { ...peer.identity, publicKey: peer.publicKey },
+      isolatedTyping: { sessionId, conversationId, phase, relayId, generationId, qualificationDigest } });
+    for (const party of parties) await party.store.transaction(tx =>
+      provisionDMSignalIdentity(tx, party.identity, party.privateKey));
+    const forward = address(alice, bob), backward = address(bob, alice);
+    const ordinary = (local, peer) => createDMSignalBinding({ api, local: local.identity,
+      peer: { ...peer.identity, publicKey: peer.publicKey } });
+    const ordinaryKeys = prekeys(api, bob, 301);
+    await bob.store.transaction(tx => provisionDMSignalPreKeys(tx, bob.identity, ordinaryKeys.records));
+    const ordinaryInitial = await alice.store.transaction(async tx => {
+      const session = ordinary(alice, bob)(tx);
+      await session.prepareSession(ordinaryKeys.bundle);
+      return session.encryptMessage(forward, Buffer.from('ordinary authenticated setup'));
+    });
+    assert.equal((await bob.store.transaction(tx => ordinary(bob, alice)(tx)
+      .decryptMessage(forward, ordinaryInitial))).toString(), 'ordinary authenticated setup');
+    const ordinaryReply = await bob.store.transaction(tx => ordinary(bob, alice)(tx)
+      .encryptMessage(backward, Buffer.from('ordinary authenticated response'), { requireWhisper: true }));
+    assert.equal((await alice.store.transaction(tx => ordinary(alice, bob)(tx)
+      .decryptMessage(backward, ordinaryReply))).toString(), 'ordinary authenticated response');
+    const delayedOrdinaryForward = await alice.store.transaction(tx => ordinary(alice, bob)(tx)
+      .encryptMessage(forward, Buffer.from('delayed ordinary forward'), { requireWhisper: true }));
+    const keys = prekeys(api, bob, 201);
+    await bob.store.transaction(tx => provisionDMSignalTypingPreKeys(tx, bob.identity, sessionId, keys.records));
+    const scope = { sessionId, conversationId, relayId, generationId, ...forward };
+    const setup = await alice.store.transaction(async tx => {
+      const session = bind(alice, bob)(tx);
+      await session.prepareSession(keys.bundle);
+      return session.encryptMessage(forward, Buffer.from('typing setup'));
+    });
+    const wrappedSetup = await alice.store.transaction(tx => ordinary(alice, bob)(tx)
+      .encryptMessage(forward, encodeSetup(scope, setup), { requireWhisper: true }));
+    const authenticatedSetup = decodeSetup(scope, await bob.store.transaction(tx => ordinary(bob, alice)(tx)
+      .decryptMessage(forward, wrappedSetup)));
+    assert.equal((await bob.store.transaction(tx => bind(bob, alice)(tx)
+      .decryptMessage(forward, authenticatedSetup))).toString(), 'typing setup');
+    const response = await bob.store.transaction(tx => bind(bob, alice)(tx)
+      .encryptMessage(backward, Buffer.from('typing setup response')));
+    const delayedOrdinaryBackward = await bob.store.transaction(tx => ordinary(bob, alice)(tx)
+      .encryptMessage(backward, Buffer.from('delayed ordinary backward'), { requireWhisper: true }));
+    const wrappedResponse = await bob.store.transaction(tx => ordinary(bob, alice)(tx)
+      .encryptMessage(backward, encodeResponse(scope, setup, response), { requireWhisper: true }));
+    const authenticatedResponse = decodeResponse(scope, setup,
+      await alice.store.transaction(tx => ordinary(alice, bob)(tx).decryptMessage(backward, wrappedResponse)));
+    assert.equal((await alice.store.transaction(tx => bind(alice, bob)(tx)
+      .decryptMessage(backward, authenticatedResponse))).toString(), 'typing setup response');
+    const wrappedConfirmation = await alice.store.transaction(tx => ordinary(alice, bob)(tx)
+      .encryptMessage(forward, encodeConfirmation(scope, setup, response), { requireWhisper: true }));
+    qualificationDigest = decodeConfirmation(scope, setup, response,
+      await bob.store.transaction(tx => ordinary(bob, alice)(tx).decryptMessage(forward, wrappedConfirmation)));
+    assert.equal(qualificationDigest, verifiedQualificationDigest(scope, setup, response));
+    const budgetKey = createHash('sha256').update('pawtalk-typing-budget-scope-v1\n')
+      .update([sessionId, conversationId, forward.senderProfileId, forward.senderDeviceId, forward.recipientProfileId,
+        forward.recipientDeviceId, relayId, generationId].join('.')).digest('hex');
+    await alice.store.transaction(tx => tx.putState('typing-mutual-v1', budgetKey,
+      Buffer.from(qualificationDigest, 'hex')));
+    await bob.store.transaction(tx => tx.putState('typing-mutual-v1', budgetKey,
+      Buffer.from(qualificationDigest, 'hex')));
+    const pulse = await alice.store.transaction(tx => bind(alice, bob, 'live')(tx)
+      .encryptTypingPulse(forward, Buffer.from('live pulse')));
+    for (const party of parties) {
+      await party.store.close();
+      party.store = party.open('open');
+    }
+    assert.equal((await bob.store.transaction(tx => bind(bob, alice, 'live')(tx)
+      .decryptMessage(forward, pulse))).toString(), 'live pulse');
+    assert.equal((await bob.store.transaction(tx => ordinary(bob, alice)(tx)
+      .decryptMessage(forward, delayedOrdinaryForward))).toString(), 'delayed ordinary forward');
+    assert.equal((await alice.store.transaction(tx => ordinary(alice, bob)(tx)
+      .decryptMessage(backward, delayedOrdinaryBackward))).toString(), 'delayed ordinary backward');
+    assert.deepEqual(await alice.store.transaction(tx => tx.getState('typing-loss-budget-v1', budgetKey)),
+      Buffer.from([1, 1]));
+    assert.equal(await alice.store.transaction(tx => ordinary(alice, bob)(tx).hasCurrentSession()), true);
+    const laterOrdinary = await alice.store.transaction(tx => ordinary(alice, bob)(tx)
+      .encryptMessage(forward, Buffer.from('ordinary still works'), { requireWhisper: true }));
+    assert.equal((await bob.store.transaction(tx => ordinary(bob, alice)(tx)
+      .decryptMessage(forward, laterOrdinary))).toString(), 'ordinary still works');
+    for (const name of readdirSync(directory)) {
+      const disk = readFileSync(join(directory, name));
+      assert.equal(disk.includes(Buffer.from('typing-mutual-v1')), false, 'typing state appears on disk');
+      assert.equal(disk.includes(Buffer.from('live pulse')), false, 'typing plaintext appears on disk');
+    }
+  });

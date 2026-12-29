@@ -1,5 +1,25 @@
 # DM-04 live typing: blocked transport gate
 
+## Current isolated qualification slice
+
+The separate `typing-session-v1` now binds the conversation as well as the
+exact pair, Relay, generation and single-use session ID. Its EC, signed and PQ
+setup keys live in `typing-prekey-*-v1`; persistent ID reservations prevent
+reuse by ordinary DM or another typing setup. Ordinary Signal prekeys cannot
+open typing setup, and typing keys cannot provision an ordinary session.
+
+The `dm-typing-mutual-control.cjs` codec binds setup, response and confirmation
+to the exact scope and original Signal packets. A two-device native probe sent
+these three controls inside an already established ordinary libsignal E2EE
+session, established the separate typing session, reopened both real SQLCipher
+stores, and confirmed that the 64-slot budget and ordinary DM session survived.
+It also rejected foreign scope, changed setup, duplicate key IDs and altered
+control bytes. This is a protocol probe, not the production control dispatcher:
+the test supplies the isolated prekey bundle and writes the final mutual record
+after verifying the transcript. Production still lacks authenticated key-offer
+delivery, durable exact control outbox, current-authority rechecks and the
+qualified receive/send provider. No live HTTPS route or UI activation is open.
+
 The production typing flag stays off. `FriendsTyping.tsx` already provides a
 2-second publication interval and 5-second local display lifetime, but has no
 authenticated native provider. The isolated `TypingLane` is a RAM-only,
@@ -62,7 +82,7 @@ Only then may the short receiver challenge and bounded RAM-only HTTPS lane be
 connected under the EAR-11 limits.
 
 Local real-libsignal checks used two independent transactional stores and
-covered isolated setup, live PreKey and archived-session rejection, and no
-ordinary Signal state changes. The budget's atomicity has a transactional
-test. Native SQLCipher, two installed clients, HTTPS, Host/Relay authority and
-hostile Relay acceptance remain open. Production typing stays off.
+covered isolated setup, live PreKey and archived-session rejection. A separate
+native SQLCipher probe covers reopen and physical plaintext inspection. Two
+installed clients, HTTPS, Host/Relay authority and hostile Relay acceptance
+remain open. Production typing stays off.

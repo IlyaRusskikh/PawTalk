@@ -10,9 +10,9 @@ const maxUnconfirmed = 64;
 const qualificationNamespace = 'typing-mutual-v1';
 const budgetNamespace = 'typing-loss-budget-v1';
 
-function scopeKey({ sessionId, senderProfileId, senderDeviceId, recipientProfileId,
+function scopeKey({ sessionId, conversationId, senderProfileId, senderDeviceId, recipientProfileId,
   recipientDeviceId, relayId, generationId }) {
-  const parts = [sessionId, senderProfileId, senderDeviceId, recipientProfileId,
+  const parts = [sessionId, conversationId, senderProfileId, senderDeviceId, recipientProfileId,
     recipientDeviceId, relayId, generationId];
   if (!parts.every(part => typeof part === 'string' && hex.test(part)) ||
       senderProfileId === recipientProfileId && senderDeviceId === recipientDeviceId) {
