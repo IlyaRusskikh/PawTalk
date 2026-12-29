@@ -25,38 +25,46 @@ type relayCommunityPolicyFloor struct {
 	Digest                  string
 }
 
-// The friendship reducer and its accepted request transcript are private to
-// the Clients. A Relay route or grant cannot attest that an episode is still
-// accepted. Production must supply a verifier of the original signed request
-// and acceptance evidence plus current, bilateral episode state.
-type relayFriendshipEpisodeVerifier func(context.Context, relayCommonCommunityRequest) error
+// Original friendship evidence and the accepted episode remain on Clients.
+// The Relay verifies only current bilateral transport permission; the Client
+// must not display this proof without its own current friendship check.
+type relayCommonCommunityRouteVerifier func(context.Context, *sql.Tx, relayCommonCommunityRequest) error
 
 type relayCommunityDisclosureParty struct {
-	FriendsProfileID, FriendsDeviceID, FriendsRosterHead, GrantID string
-	CommunityProfileID, CommunityDeviceID                         string
-	Signature                                                     string
+	FriendsProfileID   string `json:"friendsProfileId"`
+	FriendsDeviceID    string `json:"friendsDeviceId"`
+	FriendsRosterHead  string `json:"friendsRosterHead"`
+	GrantID            string `json:"grantId"`
+	CommunityProfileID string `json:"communityProfileId"`
+	CommunityDeviceID  string `json:"communityDeviceId"`
+	Signature          string `json:"signature"`
 }
 
 // The two signatures approve one exact audience and pair. A Relay grant is only
 // a prerequisite for this proof; it never authorizes disclosure by itself.
 type relayCommonCommunityRequest struct {
-	ServerID, CutoverDigest, RelayID, GenerationID string
-	FriendshipEpisode                              string
-	PolicyRevision                                 int64
-	PolicyDigest, Nonce                            string
-	ExpiresAtMS                                    int64
-	First, Second                                  relayCommunityDisclosureParty
+	ServerID       string                        `json:"serverId"`
+	CutoverDigest  string                        `json:"cutoverDigest"`
+	RelayID        string                        `json:"relayId"`
+	GenerationID   string                        `json:"generationId"`
+	PolicyRevision int64                         `json:"policyRevision"`
+	PolicyDigest   string                        `json:"policyDigest"`
+	Nonce          string                        `json:"nonce"`
+	ExpiresAtMS    int64                         `json:"expiresAtMs"`
+	First          relayCommunityDisclosureParty `json:"first"`
+	Second         relayCommunityDisclosureParty `json:"second"`
 }
 
 type relayCommonCommunityProof struct {
-	ServerID, CutoverDigest string
-	PolicyRevision          int64
-	PolicyDigest            string
-	RequestDigest           string
-	Nonce                   string
-	FriendshipEpisode       string
-	First, Second           relayCommunityDisclosureParty
-	ExpiresAtMS             int64
+	ServerID       string                        `json:"serverId"`
+	CutoverDigest  string                        `json:"cutoverDigest"`
+	PolicyRevision int64                         `json:"policyRevision"`
+	PolicyDigest   string                        `json:"policyDigest"`
+	RequestDigest  string                        `json:"requestDigest"`
+	Nonce          string                        `json:"nonce"`
+	First          relayCommunityDisclosureParty `json:"first"`
+	Second         relayCommunityDisclosureParty `json:"second"`
+	ExpiresAtMS    int64                         `json:"expiresAtMs"`
 }
 
 // Consumers compare the complete request before using the disclosed identity.
@@ -69,7 +77,7 @@ func (proof relayCommonCommunityProof) matchesRequest(request relayCommonCommuni
 	first.Signature, second.Signature = "", ""
 	return proof.ServerID == request.ServerID && proof.CutoverDigest == request.CutoverDigest &&
 		proof.PolicyRevision == request.PolicyRevision && proof.PolicyDigest == request.PolicyDigest &&
-		proof.Nonce == request.Nonce && proof.FriendshipEpisode == request.FriendshipEpisode && proof.RequestDigest == digest &&
+		proof.Nonce == request.Nonce && proof.RequestDigest == digest &&
 		proof.First == first && proof.Second == second && proof.ExpiresAtMS <= request.ExpiresAtMS
 }
 
@@ -78,10 +86,19 @@ func (proof relayCommonCommunityProof) matchesRequest(request relayCommonCommuni
 // fences Relay operations, while the latter detects Community rollback.
 func (gate *relayAuthorityGate) commonCommunityProof(ctx context.Context,
 	witness func(context.Context) (relayCommunityPolicyFloor, error),
-	verifyEpisode relayFriendshipEpisodeVerifier, request relayCommonCommunityRequest,
+	verifyRoute relayCommonCommunityRouteVerifier, request relayCommonCommunityRequest,
+) (relayCommonCommunityProof, error) {
+	return gate.commonCommunityProofWithAuthentication(ctx, witness, verifyRoute, request, nil, nil)
+}
+
+func (gate *relayAuthorityGate) commonCommunityProofWithAuthentication(ctx context.Context,
+	witness func(context.Context) (relayCommunityPolicyFloor, error),
+	verifyRoute relayCommonCommunityRouteVerifier, request relayCommonCommunityRequest,
+	authenticate func(context.Context, *sql.Tx) error,
+	handoff func(context.Context, relayCommonCommunityProof) error,
 ) (relayCommonCommunityProof, error) {
 	denied := relayCommonCommunityProof{}
-	if gate == nil || gate.runtime == nil || gate.clock == nil || witness == nil || verifyEpisode == nil {
+	if gate == nil || gate.runtime == nil || gate.clock == nil || witness == nil || verifyRoute == nil {
 		return denied, errRelayCommonCommunityDenied
 	}
 	held, observation, release, err := gate.holdCurrent(ctx)
@@ -89,16 +106,21 @@ func (gate *relayAuthorityGate) commonCommunityProof(ctx context.Context,
 		return denied, errRelayCommonCommunityDenied
 	}
 	defer release()
-	if verifyEpisode(held, request) != nil || held.Err() != nil {
-		return denied, errRelayCommonCommunityDenied
-	}
-	floor, err := witness(held)
-	if err != nil {
-		return denied, errRelayCommonCommunityDenied
-	}
 	var proof relayCommonCommunityProof
 	err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
+			return err
+		}
+		if authenticate != nil {
+			if err := authenticate(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if err := verifyRoute(ctx, tx, request); err != nil {
+			return err
+		}
+		floor, err := witness(ctx)
+		if err != nil {
 			return err
 		}
 		proof, err = gate.runtime.store.verifyRelayCommonCommunity(ctx, tx, gate.authority.scope, gate.clock(), floor, request)
@@ -110,12 +132,15 @@ func (gate *relayAuthorityGate) commonCommunityProof(ctx context.Context,
 	if err != nil || held.Err() != nil || gate.clock().UnixMilli() >= proof.ExpiresAtMS {
 		return denied, errRelayCommonCommunityDenied
 	}
+	if handoff != nil && handoff(held, proof) != nil {
+		return denied, errRelayCommonCommunityDenied
+	}
 	return proof, nil
 }
 
 func (request relayCommonCommunityRequest) frame() ([]byte, error) {
-	return signatureFrame("pawtalk-common-community-disclosure-v1",
-		request.ServerID, request.CutoverDigest, request.RelayID, request.GenerationID, request.FriendshipEpisode,
+	return signatureFrame("pawtalk-common-community-disclosure-v2",
+		request.ServerID, request.CutoverDigest, request.RelayID, request.GenerationID,
 		strconv.FormatInt(request.PolicyRevision, 10), request.PolicyDigest, request.Nonce,
 		strconv.FormatInt(request.ExpiresAtMS, 10),
 		request.First.FriendsProfileID, request.First.FriendsDeviceID, request.First.FriendsRosterHead, request.First.GrantID,
@@ -129,7 +154,7 @@ func (request relayCommonCommunityRequest) digest() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	bound, err := signatureFrame("pawtalk-common-community-proof-request-v1", string(frame),
+	bound, err := signatureFrame("pawtalk-common-community-proof-request-v2", string(frame),
 		request.First.Signature, request.Second.Signature)
 	if err != nil {
 		return "", err
@@ -153,7 +178,6 @@ func (store *membershipStore) verifyRelayCommonCommunity(ctx context.Context, tx
 		request.PolicyDigest != floor.Digest ||
 		!validHexID(request.ServerID, 32) || !validHexID(request.CutoverDigest, 64) ||
 		!validHexID(request.RelayID, 64) || !validHexID(request.GenerationID, 64) ||
-		!validHexID(request.FriendshipEpisode, 64) ||
 		!validHexID(request.PolicyDigest, 64) || !validHexID(floor.Digest, 64) ||
 		!validHexID(request.Nonce, 64) || request.ExpiresAtMS <= now.UnixMilli() ||
 		request.ExpiresAtMS > now.Add(time.Minute).UnixMilli() ||
@@ -281,6 +305,6 @@ func (store *membershipStore) verifyRelayCommonCommunity(ctx context.Context, tx
 	first.Signature, second.Signature = "", ""
 	return relayCommonCommunityProof{ServerID: serverID, CutoverDigest: cutover,
 		PolicyRevision: head.Draft.Revision, PolicyDigest: request.PolicyDigest,
-		RequestDigest: digest, Nonce: request.Nonce, FriendshipEpisode: request.FriendshipEpisode,
+		RequestDigest: digest, Nonce: request.Nonce,
 		First: first, Second: second, ExpiresAtMS: deadline}, nil
 }

@@ -96,6 +96,8 @@ type relayMailboxHTTPRequest struct {
 	grantID                                   string
 	rosterPublicationProof                    json.RawMessage
 	rosterPublicationAncestors                []json.RawMessage
+	commonCommunityRaw                        json.RawMessage
+	commonCommunity                           relayCommonCommunityRequest
 }
 
 func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error) {
@@ -115,9 +117,10 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"siblingDeviceId": &request.siblingDeviceID, "replaceDigest": &request.replacesDigest,
 		"rendezvousId": &request.rendezvousID, "peerProfileId": &request.peerProfileID, "peerDeviceId": &request.peerDeviceID,
 		"grantId": &request.grantID, "roster": &request.rosterPublicationProof,
-		"ancestors": &request.rosterPublicationAncestors,
-		"feature":   &request.capabilityFeature,
-		"objectId":  &request.objectID, "attachmentIds": &request.attachmentIDs,
+		"ancestors":       &request.rosterPublicationAncestors,
+		"commonCommunity": &request.commonCommunityRaw,
+		"feature":         &request.capabilityFeature,
+		"objectId":        &request.objectID, "attachmentIds": &request.attachmentIDs,
 		"ciphertextBytes": &request.ciphertextBytes, "offset": &request.offset,
 	}
 	decoder := json.NewDecoder(body)
@@ -173,6 +176,16 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		}
 	case "getOwnRoster":
 		expected = []string{"profileId", "deviceId", "grantId", "knownRevision", "knownHead", "signature"}
+	case "proveCommonCommunity":
+		if len(request.commonCommunityRaw) == 0 || len(request.commonCommunityRaw) > 4096 {
+			return request, errRelaySessionDenied
+		}
+		var err error
+		request.commonCommunity, err = decodeRelayCommonCommunityRequest(request.commonCommunityRaw)
+		if err != nil {
+			return request, errRelaySessionDenied
+		}
+		expected = []string{"commonCommunity"}
 	case "submit":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
 	case "submitClosureControl":
@@ -663,6 +676,8 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		return mailbox.closureControlHTTP(ctx, controller, request, credential, binding, reply)
 	}
 	switch request.op {
+	case "proveCommonCommunity":
+		return mailbox.proveCommonCommunityHTTP(ctx, controller, request.commonCommunity, binding, credential, reply)
 	case "prepareTemporaryOwnDeviceConsent", "confirmTemporaryOwnDeviceConsent", "revokeTemporaryOwnDeviceConsent":
 		return handler.handleTemporaryOwnDeviceConsentHTTP(ctx, request, binding, credential, reply)
 	case "publishOwnDeviceSyncPreKey", "claimOwnDeviceSyncPreKey":

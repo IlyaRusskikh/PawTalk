@@ -64,7 +64,6 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 	var request relayCommonCommunityRequest
 	request.ServerID, request.CutoverDigest = fixture.runtime.serverID, fixture.runtime.cutoverDigest
 	request.RelayID, request.GenerationID = fixture.scope.RelayID, fixture.scope.GenerationID
-	request.FriendshipEpisode = strings.Repeat("d", 64)
 	request.PolicyRevision, request.PolicyDigest = current.Draft.Revision, current.Digest
 	request.Nonce, request.ExpiresAtMS = strings.Repeat("c", 64), fixture.clock.Add(time.Minute).UnixMilli()
 	parties := [2]*relayCommunityDisclosureParty{&request.First, &request.Second}
@@ -126,9 +125,6 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 	stale.Revision++
 	deny("policy rollback", request, stale)
 	changed := request
-	changed.FriendshipEpisode = strings.Repeat("e", 64)
-	deny("different friendship episode", changed, floor)
-	changed = request
 	changed.Nonce = strings.Repeat("f", 64)
 	deny("different nonce", changed, floor)
 	for _, signer := range friends {

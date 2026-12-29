@@ -47,6 +47,7 @@ type relayDeviceMailbox struct {
 	directConsent          *relayDirectConsentHTTPPolicy
 	closureControlCapacity int // explicit operator quota; zero disables the stock lane
 	rosterPublisher        *relayRosterPublisher
+	commonCommunityWitness func(context.Context) (relayCommunityPolicyFloor, error)
 	ownRosterRead          bool
 	ownDeviceRevision      int64  // set only on the per-operation own-device mailbox view
 	ownDeviceSender        string // exact sender for own-device receive/discovery

@@ -29,8 +29,7 @@ func TestCommonCommunityDisclosureRequiresIndependentFreshnessAndTwoExactConsent
 	request := relayCommonCommunityRequest{
 		ServerID: fixture.runtime.serverID, CutoverDigest: fixture.runtime.cutoverDigest,
 		RelayID: fixture.scope.RelayID, GenerationID: fixture.scope.GenerationID,
-		FriendshipEpisode: strings.Repeat("d", 64),
-		PolicyRevision:    head.Draft.Revision, PolicyDigest: head.Digest, Nonce: strings.Repeat("a", 64),
+		PolicyRevision: head.Draft.Revision, PolicyDigest: head.Digest, Nonce: strings.Repeat("a", 64),
 		ExpiresAtMS: fixture.clock.Add(time.Minute).UnixMilli(),
 		First: relayCommunityDisclosureParty{FriendsProfileID: firstProfile, FriendsDeviceID: strings.Repeat("3", 64),
 			FriendsRosterHead: strings.Repeat("8", 64),
@@ -53,14 +52,13 @@ func TestCommonCommunityDisclosureRequiresIndependentFreshnessAndTwoExactConsent
 	first.Signature, second.Signature = "", ""
 	bound := relayCommonCommunityProof{ServerID: request.ServerID, CutoverDigest: request.CutoverDigest,
 		PolicyRevision: request.PolicyRevision, PolicyDigest: request.PolicyDigest,
-		RequestDigest: digest, Nonce: request.Nonce, FriendshipEpisode: request.FriendshipEpisode,
+		RequestDigest: digest, Nonce: request.Nonce,
 		First: first, Second: second, ExpiresAtMS: request.ExpiresAtMS}
 	if !bound.matchesRequest(request) {
 		t.Fatal("exact request did not match its proof")
 	}
 	for _, mutation := range []func(*relayCommonCommunityRequest){
 		func(value *relayCommonCommunityRequest) { value.Nonce = strings.Repeat("d", 64) },
-		func(value *relayCommonCommunityRequest) { value.FriendshipEpisode = strings.Repeat("e", 64) },
 		func(value *relayCommonCommunityRequest) { value.Second.FriendsProfileID = strings.Repeat("e", 64) },
 		func(value *relayCommonCommunityRequest) { value.Second.GrantID = "other" },
 		func(value *relayCommonCommunityRequest) { value.Second.Signature = strings.Repeat("a", 86) },
