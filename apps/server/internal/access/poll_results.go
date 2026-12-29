@@ -38,7 +38,7 @@ func (s *Store) PublishPollResult(ctx context.Context, channel string, position 
 }
 
 func (s *Store) publishPollResults(ctx context.Context, channel string, position uint64, hasImported bool, sign SignPollResult) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

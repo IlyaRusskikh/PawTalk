@@ -18,6 +18,7 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+	"pawtalk/server/internal/access"
 )
 
 //go:embed membership.sql
@@ -41,6 +42,22 @@ type membershipStore struct {
 
 	relayAuthorityEffects sync.Mutex
 	sharedRelayEffects    *sync.Mutex
+}
+
+func (s *membershipStore) commit(ctx context.Context, tx *sql.Tx) error {
+	return access.CommitDisclosureGuarded(ctx, s.db, tx)
+}
+
+func (s *membershipStore) begin(ctx context.Context) (*sql.Tx, error) {
+	return access.BeginDisclosureGuarded(ctx, s.db)
+}
+
+func commitCommunityDisclosure(ctx context.Context, db *sql.DB, tx *sql.Tx) error {
+	return access.CommitDisclosureGuarded(ctx, db, tx)
+}
+
+func beginCommunityDisclosure(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
+	return access.BeginDisclosureGuarded(ctx, db)
 }
 
 // The protected runtime can use a separate view of the same SQL writer.

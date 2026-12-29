@@ -317,7 +317,7 @@ func (s *Store) ChangeAuditRetention(ctx context.Context, resolve ResolveSession
 	if request.Days < 1 || request.Days > math.MaxInt64/millisecondsPerDay || request.Expected < 1 {
 		return InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -366,7 +366,7 @@ func purgeAudit(ctx context.Context, tx *sql.Tx, now, days int64) error {
 }
 
 func (s *Store) PruneAudit(ctx context.Context) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

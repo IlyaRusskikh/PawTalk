@@ -36,7 +36,7 @@ func ReadCommunityName(ctx context.Context, query SessionQuery) (CommunityName, 
 
 // RenameCommunity updates public server metadata under the current policy.
 func (s *Store) RenameCommunity(ctx context.Context, resolve ResolveSession, input CommunityName) (CommunityName, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return CommunityName{}, err
 	}

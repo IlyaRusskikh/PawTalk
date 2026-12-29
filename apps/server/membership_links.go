@@ -135,7 +135,7 @@ func (s *membershipStore) startLink(ctx context.Context, proof membershipProof, 
 	if err != nil {
 		return result, memberError(400, "INVALID_LINK")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return result, err
 	}
@@ -171,7 +171,7 @@ func (s *membershipStore) startLink(ctx context.Context, proof membershipProof, 
 	if err != nil {
 		return result, err
 	}
-	return result, tx.Commit()
+	return result, s.commit(ctx, tx)
 }
 
 func (s *membershipStore) proposeLink(ctx context.Context, proof membershipProof, method, uri string, raw []byte, linkID string, input memberLinkProposal) (memberLink, error) {
@@ -185,7 +185,7 @@ func (s *membershipStore) proposeLink(ctx context.Context, proof membershipProof
 	if err != nil {
 		return result, memberError(400, "INVALID_LINK")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return result, err
 	}
@@ -261,7 +261,7 @@ func (s *membershipStore) proposeLink(ctx context.Context, proof membershipProof
 	if err != nil {
 		return result, err
 	}
-	return result, tx.Commit()
+	return result, s.commit(ctx, tx)
 }
 
 func linkEnvelopeFrame(domain string, transcript, envelope []byte) ([]byte, error) {
@@ -276,7 +276,7 @@ func (s *membershipStore) approveLink(ctx context.Context, proof membershipProof
 	if err != nil {
 		return result, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return result, err
 	}
@@ -332,7 +332,7 @@ func (s *membershipStore) approveLink(ctx context.Context, proof membershipProof
 	if err != nil {
 		return result, err
 	}
-	return result, tx.Commit()
+	return result, s.commit(ctx, tx)
 }
 
 // Caller holds the Relay authority fence from before opening tx through its close.
@@ -446,7 +446,7 @@ func (s *membershipStore) acceptLink(ctx context.Context, proof membershipProof,
 	fence := s.relayEffectFence()
 	fence.Lock()
 	defer fence.Unlock()
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return result, err
 	}
@@ -463,7 +463,7 @@ func (s *membershipStore) acceptLink(ctx context.Context, proof membershipProof,
 		return result, memberError(403, "PRIMARY_DEVICE_REQUIRED")
 	}
 	if result.State == "confirmed" {
-		return result, tx.Commit()
+		return result, s.commit(ctx, tx)
 	}
 	if result.State != "approved" {
 		return result, memberError(409, "LINK_CHANGED")
@@ -490,12 +490,12 @@ func (s *membershipStore) acceptLink(ctx context.Context, proof membershipProof,
 	if err != nil {
 		return result, err
 	}
-	return result, tx.Commit()
+	return result, s.commit(ctx, tx)
 }
 
 func (s *membershipStore) linkStatus(ctx context.Context, proof membershipProof, method, uri string, raw []byte, linkID string) (memberLink, error) {
 	var result memberLink
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return result, err
 	}
@@ -521,11 +521,11 @@ func (s *membershipStore) linkStatus(ctx context.Context, proof membershipProof,
 	if err = tx.QueryRowContext(ctx, "SELECT nickname FROM profiles WHERE profile_id=?", result.TargetProfileID).Scan(&result.TargetNickname); err != nil {
 		return result, err
 	}
-	return result, tx.Commit()
+	return result, s.commit(ctx, tx)
 }
 
 func (s *membershipStore) cancelLink(ctx context.Context, proof membershipProof, method, uri string, raw []byte, linkID string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -547,5 +547,5 @@ func (s *membershipStore) cancelLink(ctx context.Context, proof membershipProof,
 	if _, err = tx.ExecContext(ctx, "UPDATE device_link_requests SET state='cancelled',key_envelope=NULL WHERE request_id=?", linkID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }

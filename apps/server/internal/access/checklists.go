@@ -211,7 +211,7 @@ func (s *Store) ChangeChecklist(ctx context.Context, resolve ResolveSession, loo
 		strings.Trim(change.Item, "0123456789abcdef") != "" {
 		return ChecklistState{}, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return ChecklistState{}, err
 	}

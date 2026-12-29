@@ -40,7 +40,7 @@ func (p *protectedRuntime) commitProtectedDeparture(ctx context.Context, actor a
 		return err
 	}
 	commitCommunity := func() error {
-		tx, err := p.store.db.BeginTx(ctx, nil)
+		tx, err := p.store.begin(ctx)
 		if err != nil {
 			return err
 		}
@@ -48,7 +48,7 @@ func (p *protectedRuntime) commitProtectedDeparture(ctx context.Context, actor a
 		if err := mutate(ctx, tx); err != nil {
 			return err
 		}
-		return tx.Commit()
+		return p.store.commit(ctx, tx)
 	}
 
 	if gate == nil || gate.authority.db != p.store.db || gate.runtime == nil || gate.runtime.authorityUncertain ||
@@ -58,7 +58,7 @@ func (p *protectedRuntime) commitProtectedDeparture(ctx context.Context, actor a
 
 	// Validate the full Community mutation before contacting the Host. If it
 	// doesn't touch Relay authority, this same transaction can commit locally.
-	tx, err := p.store.db.BeginTx(ctx, nil)
+	tx, err := p.store.begin(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -70,11 +70,11 @@ func (p *protectedRuntime) commitProtectedDeparture(ctx context.Context, actor a
 	if headErr != nil {
 		// Community must remain operable during a Relay recovery. The gate
 		// still compares its authority against the independent Host record.
-		return "", tx.Commit()
+		return "", p.store.commit(ctx, tx)
 	}
 	digest, err := gate.authority.authorityDigest(ctx, tx)
 	if err == nil && digest == head.Digest {
-		return "", tx.Commit()
+		return "", p.store.commit(ctx, tx)
 	}
 	if err := tx.Rollback(); err != nil {
 		return "", err

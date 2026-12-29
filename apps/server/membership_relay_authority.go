@@ -590,7 +590,7 @@ func (authority relayAuthorityDatabase) commitPrepared(ctx context.Context, pred
 	if !authority.valid() || !prepared.valid() || prepared.Revision != predecessor.Revision+1 {
 		return errRelayServerAuthorityMismatch
 	}
-	tx, err := authority.db.BeginTx(ctx, nil)
+	tx, err := beginCommunityDisclosure(ctx, authority.db)
 	if err != nil {
 		return err
 	}
@@ -616,7 +616,7 @@ func (authority relayAuthorityDatabase) commitPrepared(ctx context.Context, pred
 	if count != 1 {
 		return errRelayServerAuthorityMismatch
 	}
-	return tx.Commit()
+	return commitCommunityDisclosure(ctx, authority.db, tx)
 }
 
 func (authority relayAuthorityDatabase) verifyHost(ctx context.Context, tx *sql.Tx, runtime *relaySessionRuntime,

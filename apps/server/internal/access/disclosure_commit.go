@@ -13,10 +13,28 @@ import (
 // proceed. BeforeCommit runs after the policy mutation but before SQLite
 // commit, in the same writer transaction.
 type DisclosureCommitGuard interface {
+	// AtBegin compares the unmodified snapshot with the last Host-verified head.
+	AtBegin(context.Context, *sql.Tx) error
 	// The returned completion runs exactly once after the SQLite commit attempt.
 	// committed=false includes ambiguous commit failures and must close disclosure.
 	BeforeCommit(context.Context, *sql.Tx) (func(context.Context, bool) error, error)
 	UnobservedCommit(error)
+}
+
+func BeginDisclosureGuarded(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	if value, registered := disclosureCommitGuards.Load(db); registered {
+		guard := value.(DisclosureCommitGuard)
+		if err := guard.AtBegin(ctx, tx); err != nil {
+			// The independent disclosure path closes, while the ordinary
+			// Community transaction remains available.
+			guard.UnobservedCommit(err)
+		}
+	}
+	return tx, nil
 }
 
 var disclosureCommitGuards sync.Map // *sql.DB -> DisclosureCommitGuard
@@ -31,11 +49,22 @@ func RegisterDisclosureCommitGuard(db *sql.DB, guard DisclosureCommitGuard) (fun
 	return func() { disclosureCommitGuards.CompareAndDelete(db, guard) }, nil
 }
 
+func (s *Store) begin(ctx context.Context) (*sql.Tx, error) {
+	return BeginDisclosureGuarded(ctx, s.db)
+}
+
 // Every Store-owned transaction uses this path. A failed Host PREPARE rolls
 // back only the attempted disclosure ledger update to a savepoint. It never
 // converts an otherwise valid Community action into a Host dependency.
 func (s *Store) commit(ctx context.Context, tx *sql.Tx) error {
-	value, registered := disclosureCommitGuards.Load(s.db)
+	return CommitDisclosureGuarded(ctx, s.db, tx)
+}
+
+// CommitDisclosureGuarded is also used by the legacy membershipStore writers
+// that share this SQLite database. The guard is registered on the exact DB
+// handle during a verified Host runtime, never inferred from restored data.
+func CommitDisclosureGuarded(ctx context.Context, db *sql.DB, tx *sql.Tx) error {
+	value, registered := disclosureCommitGuards.Load(db)
 	if !registered {
 		return tx.Commit()
 	}

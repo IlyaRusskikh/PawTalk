@@ -201,7 +201,7 @@ func (s *State) applyMemberDeparture(actor Principal, action string, change Poli
 // same intent returns its original proof without touching a later membership.
 func (s *Store) CommitMemberDeparture(ctx context.Context, actor Principal, intent PolicyDraft,
 	resolve ResolveSession, inherited HasInheritedBan, verifyIntent VerifyPolicyDraft, sign SignServerPolicyDraft, verify VerifyPolicyDraft) (PolicyProof, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return PolicyProof{}, err
 	}

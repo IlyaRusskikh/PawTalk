@@ -12,7 +12,7 @@ import (
 	"pawtalk/server/internal/access"
 )
 
-func TestCommunityDisclosureGuardTracksInviteWithoutBlockingCommunity(t *testing.T) {
+func TestCommunityDisclosureGuardTracksProtectedAndMembershipWriters(t *testing.T) {
 	for _, deny := range []bool{false, true} {
 		name := "host prepared"
 		if deny {
@@ -50,7 +50,8 @@ func TestCommunityDisclosureGuardTracksInviteWithoutBlockingCommunity(t *testing
 			guard, err := newCommunityDisclosureLedgerGuard(scope, genesis,
 				func(_ context.Context, predecessor relayCommunityAuthorityHead, next int64, operation string) error {
 					prepares++
-					if predecessor != genesis || next != 2 || !validHexID(operation, 64) {
+					if predecessor.Sequence != int64(prepares) || next != predecessor.Sequence+1 || !validHexID(operation, 64) ||
+						(prepares == 1 && predecessor != genesis) {
 						t.Fatal("incorrect Host PREPARE")
 					}
 					if deny {
@@ -60,7 +61,8 @@ func TestCommunityDisclosureGuardTracksInviteWithoutBlockingCommunity(t *testing
 				},
 				func(_ context.Context, predecessor, successor relayCommunityAuthorityHead) error {
 					finalizes++
-					if predecessor != genesis || successor.Sequence != 2 || successor.AuthorityDigest == genesis.AuthorityDigest {
+					if successor.Sequence != predecessor.Sequence+1 || successor.AuthorityDigest == predecessor.AuthorityDigest ||
+						(finalizes == 1 && predecessor != genesis) {
 						t.Fatal("incorrect Host FINALIZE")
 					}
 					return nil
@@ -103,6 +105,50 @@ func TestCommunityDisclosureGuardTracksInviteWithoutBlockingCommunity(t *testing
 			}
 			if !deny && guard.dirty || deny && !guard.dirty {
 				t.Fatalf("dirty=%v", guard.dirty)
+			}
+			if err := current.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			if deny {
+				return
+			}
+			// The legacy membershipStore commit adapter shares the same guard.
+			legacyTx, err := store.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer legacyTx.Rollback()
+			if _, err := legacyTx.ExecContext(ctx, `INSERT INTO relay_admission_profile_bans
+				(profile_id,banned,revision,changed_at_ms) VALUES(?,1,1,?)`, fixture.member.ProfileID, fixture.clock.UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.commit(ctx, legacyTx); err != nil {
+				t.Fatal(err)
+			}
+			if prepares != 2 || finalizes != 2 || guard.expected.Sequence != 3 || guard.dirty {
+				t.Fatalf("membership transition: prepares=%d finalizes=%d expected=%+v dirty=%v",
+					prepares, finalizes, guard.expected, guard.dirty)
+			}
+			// Simulate a missed direct writer and a later normal writer that
+			// restores the same bytes. The earlier unobserved transition must
+			// never be laundered into a fresh Host head.
+			if _, err := store.db.ExecContext(ctx, `UPDATE relay_admission_profile_bans SET banned=0 WHERE profile_id=?`, fixture.member.ProfileID); err != nil {
+				t.Fatal(err)
+			}
+			followup, err := store.begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer followup.Rollback()
+			if _, err := followup.ExecContext(ctx, `UPDATE relay_admission_profile_bans SET banned=1 WHERE profile_id=?`, fixture.member.ProfileID); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.commit(ctx, followup); err != nil {
+				t.Fatalf("ordinary Community write after an unobserved transition: %v", err)
+			}
+			if prepares != 2 || finalizes != 2 || !guard.dirty {
+				t.Fatalf("unobserved transition was laundered: prepares=%d finalizes=%d dirty=%v",
+					prepares, finalizes, guard.dirty)
 			}
 		})
 	}

@@ -185,7 +185,7 @@ func (s *Store) CommitProfileLinking(ctx context.Context, resolve ResolveSession
 	if !reflect.DeepEqual(unsigned, *input.ResourceChange) {
 		return PolicyProof{}, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return PolicyProof{}, err
 	}

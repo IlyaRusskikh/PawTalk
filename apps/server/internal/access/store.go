@@ -34,7 +34,7 @@ func (s *Store) WithRelayOperatorRetirement(retire func(context.Context, *sql.Tx
 }
 
 func (s *Store) Initialize(ctx context.Context, initial State) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -277,7 +277,7 @@ func (s *Store) Snapshot(ctx context.Context) (State, int64, error) {
 }
 
 func (s *Store) change(ctx context.Context, revision int64, actor string, apply func(*State) error) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return 0, err
 	}

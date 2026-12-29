@@ -32,7 +32,7 @@ func (s *Store) CommitScopeDeviceHandover(ctx context.Context, resolve ResolveSe
 		!validRecoveryProof(serverKey, ed25519.PublicKeySize) || resolve == nil || sign == nil || verify == nil {
 		return PolicyProof{}, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return PolicyProof{}, err
 	}

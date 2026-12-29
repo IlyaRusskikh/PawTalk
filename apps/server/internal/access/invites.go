@@ -112,7 +112,7 @@ func (s *Store) CreateInvite(ctx context.Context, resolve ResolveSession, verify
 		input.ExpiresAt < 0 || input.ExpiresAt > maxInviteDate {
 		return InviteReceipt{}, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return InviteReceipt{}, err
 	}
@@ -239,7 +239,7 @@ func (s *Store) RevokeInvite(ctx context.Context, resolve ResolveSession, id str
 	if !validInviteHex(id, 32) {
 		return InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

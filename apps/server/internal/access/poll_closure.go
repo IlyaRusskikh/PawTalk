@@ -28,7 +28,7 @@ func (s *Store) ClosePoll(ctx context.Context, resolve ResolveSession, lookup Re
 	if position == 0 || position >= math.MaxInt64 {
 		return InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -65,7 +65,7 @@ func (s *Store) ClosePoll(ctx context.Context, resolve ResolveSession, lookup Re
 }
 
 func (s *Store) FreezeExpiredPolls(ctx context.Context, imported ResolvePoll) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

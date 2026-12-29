@@ -139,7 +139,7 @@ func (s *Store) claimRotation(ctx context.Context, resolve ResolveSession, chann
 	if purpose != LiveEpoch && purpose != ArchiveEpoch {
 		return task, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return task, err
 	}

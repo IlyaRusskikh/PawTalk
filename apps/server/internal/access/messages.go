@@ -223,7 +223,7 @@ func (s *Store) AppendMessage(ctx context.Context, resolve ResolveSession, verif
 		attempt.Poll != nil && (attempt.Checklist != nil || attempt.Reply != nil) {
 		return MessageReceipt{}, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return MessageReceipt{}, err
 	}

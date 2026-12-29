@@ -20,7 +20,7 @@ func (s *Store) DeleteCompletedPoll(ctx context.Context, resolve ResolveSession,
 	if position == 0 || position >= math.MaxInt64 {
 		return InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

@@ -108,7 +108,7 @@ func (s *Store) SaveOwnProfileAvatar(ctx context.Context, resolve ResolveSession
 		len(input.Packages) > 8192 || input.Packet == nil && len(input.Packages) != 0 {
 		return 0, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return 0, err
 	}

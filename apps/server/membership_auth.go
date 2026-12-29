@@ -69,7 +69,7 @@ func (s *membershipStore) challenge(ctx context.Context) (memberChallenge, error
 		return result, err
 	}
 	now := s.now().UnixMilli()
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return result, err
 	}
@@ -91,7 +91,7 @@ func (s *membershipStore) challenge(ctx context.Context) (memberChallenge, error
 	if _, err = tx.ExecContext(ctx, "INSERT INTO auth_challenges(challenge_id,nonce,expires_at) VALUES(?,?,?)", id, nonce, result.ExpiresAt); err != nil {
 		return result, err
 	}
-	return result, tx.Commit()
+	return result, s.commit(ctx, tx)
 }
 
 func validMemberLabel(name string) bool {
@@ -101,7 +101,7 @@ func validMemberLabel(name string) bool {
 // proveDevice authenticates a request, not membership. Callers may only allow new
 // identities after validating an invitation or a bounded link request.
 func (s *membershipStore) proveDevice(ctx context.Context, proof membershipProof, method, uri string, body []byte, nickname, label string, allowNew bool) (memberIdentity, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return memberIdentity{}, err
 	}
@@ -110,7 +110,7 @@ func (s *membershipStore) proveDevice(ctx context.Context, proof membershipProof
 	if err != nil {
 		return identity, err
 	}
-	return identity, tx.Commit()
+	return identity, s.commit(ctx, tx)
 }
 
 func (s *membershipStore) proveDeviceTx(ctx context.Context, tx *sql.Tx, proof membershipProof, method, uri string, body []byte, nickname, label string, allowNew bool) (memberIdentity, error) {
@@ -342,7 +342,7 @@ func (s *membershipStore) sessionIdentity(ctx context.Context, query membershipI
 
 func (s *membershipStore) session(ctx context.Context, proof membershipProof, method, uri string, body []byte) (memberSession, error) {
 	var result memberSession
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return result, err
 	}
@@ -355,7 +355,7 @@ func (s *membershipStore) session(ctx context.Context, proof membershipProof, me
 	if err != nil {
 		return result, err
 	}
-	return result, tx.Commit()
+	return result, s.commit(ctx, tx)
 }
 
 // force a consistent UTC millisecond clock for all lifecycle checks.

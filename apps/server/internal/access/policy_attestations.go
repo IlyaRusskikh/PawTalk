@@ -208,7 +208,7 @@ func (s *Store) CommitPolicyAttestation(ctx context.Context, resolve ResolveSess
 	if revision < 1 || len(signature) != 64 || verify == nil {
 		return InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

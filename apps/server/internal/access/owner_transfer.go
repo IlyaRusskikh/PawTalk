@@ -239,7 +239,7 @@ func (s *Store) CreateOwnerTransferOffer(ctx context.Context, resolve ResolveSes
 	if verifyOffer == nil || offer.Sequence < 1 || !isDigest(offer.Previous) || !validRecoveryProof(offer.Authorization, ed25519.SignatureSize) {
 		return OwnerTransferOffer{}, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return OwnerTransferOffer{}, err
 	}
@@ -336,7 +336,7 @@ func (s *Store) CancelOwnerTransferOffer(ctx context.Context, resolve ResolveSes
 	if !validRotationID(operationID) {
 		return InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -363,7 +363,7 @@ func (s *Store) CommitOwnerTransfer(ctx context.Context, resolve ResolveSession,
 	if !validRotationID(operationID) || !validRecoveryProof(serverKey, ed25519.PublicKeySize) || certify == nil || sign == nil || verify == nil {
 		return PolicyProof{}, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return PolicyProof{}, err
 	}

@@ -71,7 +71,7 @@ func (s *membershipStore) enrollCommunityRelay(ctx context.Context, intent relay
 	if !intent.valid() || authorize == nil || verifyFriends == nil {
 		return "", errRelayEnrollmentDenied
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -85,7 +85,7 @@ func (s *membershipStore) enrollCommunityRelay(ctx context.Context, intent relay
 	if err != nil {
 		return "", err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commit(ctx, tx); err != nil {
 		return "", err
 	}
 	return grantID, nil

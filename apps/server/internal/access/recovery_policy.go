@@ -160,7 +160,7 @@ func (s *Store) commitVerifiedMemberTransition(ctx context.Context, resolve Reso
 	if resolve == nil || verifyIntent == nil || sign == nil || verify == nil || !validRecoveryIntentFields(intent) {
 		return PolicyProof{}, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return PolicyProof{}, err
 	}

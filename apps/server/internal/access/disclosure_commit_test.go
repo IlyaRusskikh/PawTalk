@@ -16,6 +16,8 @@ type testDisclosureGuard struct {
 	finalError  error
 }
 
+func (g *testDisclosureGuard) AtBegin(context.Context, *sql.Tx) error { return nil }
+
 func (g *testDisclosureGuard) BeforeCommit(ctx context.Context, tx *sql.Tx) (func(context.Context, bool) error, error) {
 	g.beforeCalls++
 	if _, err := tx.ExecContext(ctx, `INSERT INTO disclosure_marker(value) VALUES ('prepared')`); err != nil {

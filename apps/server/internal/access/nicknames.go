@@ -106,7 +106,7 @@ func (s *Store) ChangeNickname(ctx context.Context, resolve ResolveSession, prof
 		utf8.RuneCountInString(name) < 1 || utf8.RuneCountInString(name) > 32 || strings.ContainsFunc(name, unicode.IsControl) {
 		return NicknameState{}, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return NicknameState{}, err
 	}

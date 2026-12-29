@@ -141,7 +141,7 @@ func (s *Store) CommitScopedRoleEdit(ctx context.Context, resolve ResolveSession
 		!validRecoveryIntentFields(intent) || resolve == nil || sign == nil || verify == nil {
 		return PolicyProof{}, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return PolicyProof{}, err
 	}

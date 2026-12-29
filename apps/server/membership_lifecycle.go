@@ -19,7 +19,7 @@ func (s *membershipStore) mutate(ctx context.Context, token, requestID, action, 
 	if !validHexID(requestID, 32) {
 		return memberError(400, "INVALID_REQUEST_ID")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -37,7 +37,7 @@ func (s *membershipStore) mutate(ctx context.Context, token, requestID, action, 
 		if previousAction != action || !bytes.Equal(previousHash, digest[:]) {
 			return memberError(409, "REQUEST_CONFLICT")
 		}
-		return tx.Commit()
+		return s.commit(ctx, tx)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err

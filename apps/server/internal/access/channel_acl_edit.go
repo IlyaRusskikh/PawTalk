@@ -146,7 +146,7 @@ func (s *Store) commitScopedChannelACLIntent(ctx context.Context, resolve Resolv
 		!validRecoveryIntentFields(intent) || resolve == nil || sign == nil || verify == nil {
 		return PolicyProof{}, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return PolicyProof{}, err
 	}

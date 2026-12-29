@@ -104,7 +104,7 @@ func (s *Store) DeliverCommunityAvatar(ctx context.Context, resolve ResolveSessi
 	if input.Revision < 2 || !isDigest(input.PolicyHead) || len(input.Packages) < 1 || len(input.Packages) > communityAvatarDeliveryLimit {
 		return InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

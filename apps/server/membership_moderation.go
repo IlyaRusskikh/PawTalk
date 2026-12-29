@@ -39,7 +39,7 @@ type memberBanInfo struct {
 
 func (s *membershipStore) listBans(ctx context.Context, token string) ([]memberBanInfo, error) {
 	result := []memberBanInfo{}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +84,7 @@ func (s *membershipStore) listBans(ctx context.Context, token string) ([]memberB
 			return nil, err
 		}
 	}
-	return result, tx.Commit()
+	return result, s.commit(ctx, tx)
 }
 
 func (s *membershipStore) kick(ctx context.Context, token, target, requestID string) error {

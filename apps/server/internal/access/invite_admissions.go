@@ -163,7 +163,7 @@ func (s *Store) RedeemInvite(ctx context.Context, input InviteRedeem, authentica
 		!validInviteHex(input.OperationID, 32) || !validRecipientKey(input.AgreementKey) || enrollment != nil && enrollment.Sign == nil {
 		return InviteAdmission{}, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return InviteAdmission{}, err
 	}

@@ -78,7 +78,7 @@ func (s *membershipStore) unlinkDevice(ctx context.Context, proof membershipProo
 	fence := s.relayEffectFence()
 	fence.Lock()
 	defer fence.Unlock()
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -99,7 +99,7 @@ func (s *membershipStore) unlinkDevice(ctx context.Context, proof membershipProo
 		if oldAction != action || !bytes.Equal(oldHash, hash[:]) {
 			return memberError(409, "REQUEST_CONFLICT")
 		}
-		return tx.Commit()
+		return s.commit(ctx, tx)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -201,7 +201,7 @@ func (s *membershipStore) unlinkDevice(ctx context.Context, proof membershipProo
 	if _, err = tx.ExecContext(ctx, "UPDATE server_state SET revision=revision+1 WHERE id=1"); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }
 
 // Keep group presentation/authority independent from a departed original owner.

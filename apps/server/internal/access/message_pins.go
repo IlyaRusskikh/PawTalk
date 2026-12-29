@@ -109,7 +109,7 @@ func (s *Store) SetMessagePin(ctx context.Context, resolve ResolveSession, chann
 	if position == 0 || position >= 1<<53 {
 		return InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

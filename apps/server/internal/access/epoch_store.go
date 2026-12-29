@@ -226,7 +226,7 @@ func (s *Store) CommitEpoch(ctx context.Context, resolve ResolveSession, verify 
 		!record.ValidTransitionDigests() || !validRotationID(record.TaskID) || !validRotationID(record.LeaseID) {
 		return InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

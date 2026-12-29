@@ -160,7 +160,7 @@ func (s *Store) ChangeTimeout(ctx context.Context, resolve ResolveSession, targe
 		return TimeoutReceipt{}, InvalidAction
 	}
 	fingerprint := timeoutReasonFingerprint(reason)
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return TimeoutReceipt{}, err
 	}

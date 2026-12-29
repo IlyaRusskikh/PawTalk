@@ -38,6 +38,20 @@ func (guard *communityDisclosureLedgerGuard) UnobservedCommit(error) {
 	guard.mu.Unlock()
 }
 
+func (guard *communityDisclosureLedgerGuard) AtBegin(ctx context.Context, tx *sql.Tx) error {
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	if guard.dirty {
+		return errCommunityDisclosureHead
+	}
+	current, err := readCommunityDisclosureHead(ctx, tx, guard.scope, true)
+	if err != nil || current != guard.expected {
+		guard.dirty = true
+		return errors.Join(errCommunityDisclosureHead, err)
+	}
+	return nil
+}
+
 func (guard *communityDisclosureLedgerGuard) BeforeCommit(ctx context.Context, tx *sql.Tx) (func(context.Context, bool) error, error) {
 	guard.mu.Lock()
 	unlockDenied := func(err error) (func(context.Context, bool) error, error) {

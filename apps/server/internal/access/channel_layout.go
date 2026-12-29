@@ -210,7 +210,7 @@ func (s *Store) CommitChannelLayout(ctx context.Context, resolve ResolveSession,
 		(change.BasisVersion != 0 && change.BasisVersion != 2 && change.BasisVersion != 3) || len(change.Signature) != 64 {
 		return receipt, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return receipt, err
 	}

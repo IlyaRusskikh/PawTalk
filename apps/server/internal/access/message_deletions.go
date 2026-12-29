@@ -37,7 +37,7 @@ func (s *Store) DeleteMessage(ctx context.Context, resolve ResolveSession, impor
 	if position == 0 || position >= math.MaxInt64 {
 		return InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

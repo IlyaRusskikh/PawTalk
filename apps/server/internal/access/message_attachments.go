@@ -82,7 +82,7 @@ func (s *Store) PutAttachmentBlock(ctx context.Context, resolve ResolveSession, 
 		block.Offset >= block.Total || len(block.Bytes) != min(AttachmentBlockSize, block.Total-block.Offset) {
 		return InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

@@ -552,7 +552,7 @@ func (s *Store) previewPolicy(ctx context.Context, resolve ResolveSession, reque
 		wire && (request.TextProjectionSeed != "" || request.TextProjectionRoot != "" || request.TextProjectionVersion != 0) {
 		return result, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return result, err
 	}
@@ -662,7 +662,7 @@ func (s *Store) commitPolicy(ctx context.Context, resolve ResolveSession, verify
 	if verify == nil || len(input.Signature) != 64 {
 		return proof, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return proof, err
 	}

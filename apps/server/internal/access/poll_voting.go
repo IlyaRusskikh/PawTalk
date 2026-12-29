@@ -226,7 +226,7 @@ func (s *Store) VotePoll(ctx context.Context, resolve ResolveSession, lookup Res
 		return err
 	}
 	digest := hexHash(body)
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

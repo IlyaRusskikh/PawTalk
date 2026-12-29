@@ -44,7 +44,7 @@ func (s *Store) PreviewModerationCleanup(ctx context.Context, resolve ResolveSes
 	if !valid || !isDigest(target) || (action != KickPolicyMember && action != BanPolicyMember) {
 		return result, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return result, err
 	}
@@ -93,7 +93,7 @@ func (s *Store) ApplyModerationCleanup(ctx context.Context, resolve ResolveSessi
 	if !validRotationID(id) || !validRotationID(operationID) {
 		return 0, InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return 0, err
 	}

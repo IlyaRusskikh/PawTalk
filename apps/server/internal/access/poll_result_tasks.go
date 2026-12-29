@@ -112,7 +112,7 @@ func (s *Store) CommitPollResultTask(ctx context.Context, resolve ResolveSession
 		!isDigest(request.SourceDigest) || !isDigest(request.PolicyDigest) || len(request.Signature) != ed25519.SignatureSize {
 		return InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

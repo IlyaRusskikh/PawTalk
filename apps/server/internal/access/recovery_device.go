@@ -139,7 +139,7 @@ func (s *Store) CommitRecoveryDevice(ctx context.Context, intent PolicyDraft, ve
 		return PolicyProof{}, err
 	}
 	input := intent.ResourceChange.RecoveryDevice
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return PolicyProof{}, err
 	}

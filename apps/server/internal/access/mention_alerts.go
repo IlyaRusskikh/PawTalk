@@ -137,7 +137,7 @@ func (s *Store) DispatchMentionInbox(ctx context.Context, resolve ResolveSession
 	if after != "" && (len(after) != 32 || strings.Trim(after, "0123456789abcdef") != "") {
 		return InvalidAction
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

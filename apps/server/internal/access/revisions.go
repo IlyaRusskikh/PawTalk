@@ -346,7 +346,7 @@ func (s *Store) CommitRevision(ctx context.Context, resolve ResolveSession, veri
 		return RevisionReceipt{}, err
 	}
 	requestDigest := hexHash(frame)
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return RevisionReceipt{}, err
 	}

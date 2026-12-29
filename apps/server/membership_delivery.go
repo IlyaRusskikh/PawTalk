@@ -163,7 +163,7 @@ func (s *membershipStore) commitDelivery(ctx context.Context, tx *sql.Tx) error 
 		}
 		events = append(events, event)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commit(ctx, tx); err != nil {
 		return err
 	}
 	for _, event := range events {

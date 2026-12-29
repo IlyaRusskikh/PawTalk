@@ -67,7 +67,7 @@ func (s *membershipStore) listInvites(ctx context.Context, token string) ([]memb
 	if err := s.expireInvitations(ctx); err != nil {
 		return result, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return result, err
 	}
@@ -94,7 +94,7 @@ func (s *membershipStore) listInvites(ctx context.Context, token string) ([]memb
 	if err = closeMemberRows(rows); err != nil {
 		return result, err
 	}
-	return result, tx.Commit()
+	return result, s.commit(ctx, tx)
 }
 
 func (s *membershipStore) revokeInvite(ctx context.Context, token, id, requestID string) error {
@@ -123,7 +123,7 @@ func (s *membershipStore) revokeInvite(ctx context.Context, token, id, requestID
 
 func (s *membershipStore) createBootstrap(ctx context.Context) (memberBootstrap, error) {
 	var result memberBootstrap
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return result, err
 	}
@@ -156,11 +156,11 @@ func (s *membershipStore) createBootstrap(ctx context.Context) (memberBootstrap,
 	if _, err = tx.ExecContext(ctx, "INSERT INTO invites(invite_id,token_hash,kind,created_at,expires_at,max_uses) VALUES(?,?,'bootstrap',?,?,1)", result.InviteID, hash[:], now, result.ExpiresAt); err != nil {
 		return result, err
 	}
-	return result, tx.Commit()
+	return result, s.commit(ctx, tx)
 }
 
 func (s *membershipStore) expireInvitations(ctx context.Context) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -175,7 +175,7 @@ func (s *membershipStore) expireInvitations(ctx context.Context) error {
 	if _, err = tx.ExecContext(ctx, "UPDATE invites SET encrypted_key_package=NULL WHERE revoked_at IS NOT NULL OR expires_at<=? OR (max_uses IS NOT NULL AND used_count>=max_uses)", now); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(ctx, tx)
 }
 
 func validateMemberPackage(raw json.RawMessage, digest string) (memberInvitePackage, error) {
@@ -295,7 +295,7 @@ func (s *membershipStore) prepareInvite(ctx context.Context, proof membershipPro
 	if err = s.expireInvitations(ctx); err != nil {
 		return result, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return result, err
 	}
@@ -343,7 +343,7 @@ func (s *membershipStore) prepareInvite(ctx context.Context, proof membershipPro
 		if result.State != "confirmed" && (revoked.Valid || expires <= s.now().UnixMilli()) {
 			return result, memberError(410, "INVITE_EXPIRED")
 		}
-		return result, tx.Commit()
+		return result, s.commit(ctx, tx)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return result, err
@@ -381,7 +381,7 @@ func (s *membershipStore) prepareInvite(ctx context.Context, proof membershipPro
 	if err != nil {
 		return result, memberError(409, "INVITE_RESERVED")
 	}
-	return result, tx.Commit()
+	return result, s.commit(ctx, tx)
 }
 
 func (s *membershipStore) confirmInvite(ctx context.Context, proof membershipProof, method, uri string, raw []byte, input memberConfirm) (memberSession, error) {
@@ -392,7 +392,7 @@ func (s *membershipStore) confirmInvite(ctx context.Context, proof membershipPro
 	if err := s.expireInvitations(ctx); err != nil {
 		return result, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return result, err
 	}
@@ -429,7 +429,7 @@ func (s *membershipStore) confirmInvite(ctx context.Context, proof membershipPro
 		if err != nil {
 			return result, err
 		}
-		return result, tx.Commit()
+		return result, s.commit(ctx, tx)
 	}
 	if state != "reserved" || deadline <= s.now().UnixMilli() {
 		return result, memberError(410, "NEW_INVITE_REQUIRED")
@@ -510,5 +510,5 @@ func (s *membershipStore) confirmInvite(ctx context.Context, proof membershipPro
 	if err != nil {
 		return result, err
 	}
-	return result, tx.Commit()
+	return result, s.commit(ctx, tx)
 }
