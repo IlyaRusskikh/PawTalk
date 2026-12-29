@@ -143,7 +143,10 @@ func (gate *relayAuthorityGate) commonCommunityProofWithAuthentication(ctx conte
 		}
 		if observe != nil {
 			attestation, err = observe(ctx, tx, proof)
-			return err
+			if err != nil {
+				return err
+			}
+			return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
 		}
 		return nil
 	}(held)

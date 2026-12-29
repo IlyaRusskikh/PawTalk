@@ -38,6 +38,12 @@ func TestCommunityDisclosureClientAttestationBindsHostAndExactRequest(t *testing
 		artifact.Signature != "PdjtAVjBTRtCp_gwDtgsDLZL77gYJPZlinXNjxH0zFr0v3rQIbJE_rDZK__SQoU0dvlLYFXGaUrNSM_jm4WAAA" {
 		t.Fatal("Host attestation cross-language vector changed")
 	}
+	artifact.ExpiresAtMS = now.Add(4 * time.Second).UnixMilli()
+	frame, err = artifact.frame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(private, frame))
 	if !artifact.binds(scope, head, proof, now) || !artifact.verifySignature(public) {
 		t.Fatal("exact Host artifact was rejected")
 	}
@@ -57,7 +63,7 @@ func TestCommunityDisclosureClientAttestationBindsHostAndExactRequest(t *testing
 		t.Fatal("different Relay generation accepted")
 	}
 	changed = artifact
-	changed.ExpiresAtMS = proof.ExpiresAtMS + 1
+	changed.ExpiresAtMS = now.Add(6 * time.Second).UnixMilli()
 	if changed.binds(scope, head, proof, now) || artifact.binds(scope, head, proof, now.Add(time.Minute)) {
 		t.Fatal("expired or extended Host artifact accepted")
 	}

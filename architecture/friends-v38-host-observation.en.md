@@ -47,6 +47,12 @@ key supplied in the same response does not authorize itself. Neither the Host
 issuer nor the Client pin is connected to the stock path, so HTTP proof is
 still closed.
 
+The Host signature is the linearization point for proof issuance. The client
+artifact lives for at most five seconds; the Server checks it again before
+HTTP handoff. If the Host closes immediately after signing, an already signed
+proof can remain valid until that deadline. Instant global revocation during
+a network partition is not claimed.
+
 The threat model explicitly trusts the **Server binary and pinned process**;
 it does not cover a malicious Server or OS administrator. The Host accepts a
 projection calculation only from that process in its authenticated runtime

@@ -95,7 +95,8 @@ func (mailbox relayDeviceMailbox) proveCommonCommunityHTTP(ctx context.Context,
 	_, err := mailbox.gate.commonCommunityProofWithAuthentication(ctx, mailbox.commonCommunityWitness,
 		verifyRoute, request, authenticate, observe,
 		func(held context.Context, proof relayCommonCommunityProof, artifact relayCommunityClientAttestation) error {
-			if !proof.matchesRequest(request) || !time.UnixMilli(proof.ExpiresAtMS).After(mailbox.gate.clock()) {
+			if !proof.matchesRequest(request) || !time.UnixMilli(proof.ExpiresAtMS).After(mailbox.gate.clock()) ||
+				!time.UnixMilli(artifact.ExpiresAtMS).After(mailbox.gate.clock()) {
 				return errRelayCommonCommunityDenied
 			}
 			return relayMailboxHandoff(held, controller, func() error {
