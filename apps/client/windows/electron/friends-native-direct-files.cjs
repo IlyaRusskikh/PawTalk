@@ -155,7 +155,7 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, withGaller
   }
 
   async function resolveTarget({ storage, profileId, peerId, deviceId, peerDeviceId, originAuthorization, pairRevision,
-    signal, requireCurrent }, roster, expected) {
+    signal, requireCurrent, diagnose }, roster, expected) {
     const lease = await acquireRoute({ profileId, peerId, peerDeviceId, signal, requireCurrent, ...(roster && { route: roster.route }) });
     if (!lease) return null;
     let handedOff = false;
@@ -188,13 +188,18 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, withGaller
         if (relayGalleryCapability) {
           if (mailbox.supportsFileGalleryCapability !== true || typeof mailbox.getFileGalleryCapability !== 'function' ||
               typeof lease.verifyPair !== 'function') return null;
-          read = await mailbox.getFileGalleryCapability({ digest: selected.consentDigest, peerProfileId: peerId,
-            peerDeviceId: selected.peerDeviceId, peerRosterHead: selected.peerRosterHead }, {
-            signal,
-            withSend: start => scope.withCurrent(() => storage.transaction(async tx => {
-              if (live() && await lease.verifyPair(tx) === true && live()) start();
-            })),
-          });
+          try {
+            read = await mailbox.getFileGalleryCapability({ digest: selected.consentDigest, peerProfileId: peerId,
+              peerDeviceId: selected.peerDeviceId, peerRosterHead: selected.peerRosterHead }, {
+              signal,
+              withSend: start => scope.withCurrent(() => storage.transaction(async tx => {
+                if (live() && await lease.verifyPair(tx) === true && live()) start();
+              })),
+            });
+          } catch (error) {
+            try { diagnose?.('gallery-capability', error?.code ?? error?.name ?? 'unknown'); } catch {}
+            throw error;
+          }
         } else {
           read = await readGalleryCapability(selected);
         }

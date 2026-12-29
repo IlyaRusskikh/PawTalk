@@ -81,6 +81,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
       }
       check();
       targets = await resolveTargets({ profileId, peerId, deviceId, messageId, originAuthorization, pairRevision, signal,
+        diagnose: report,
         ...(group && { gallery: true, cycleId }),
         ...(recoveryDeviceId && { peerDeviceId: recoveryDeviceId }) });
       check();

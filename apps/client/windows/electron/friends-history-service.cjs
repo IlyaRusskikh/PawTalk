@@ -941,18 +941,30 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
                 await requireIdentity();
                 request.signal?.throwIfAborted();
                 if (request.gallery && typeof provider.withGalleryAudience === 'function') {
-                  const status = await provider.withGalleryAudience({ storage, profileId, peerId: request.peerId,
-                    expectedPairRevision: request.pairRevision, signal: request.signal, requireCurrent: mayProceed }, roster => {
-                    const requireCurrent = () => mayProceed() && !request.signal?.aborted && roster.requireCurrent() === true;
-                    return storage.transaction(async tx => {
-                      if (roster.localDeviceId !== deviceId || !requireCurrent() || await roster.verifyPair(tx) !== true) return null;
-                      return observeDMOutgoingGalleryDelivery(tx, { ...request, profileId, outcome: 'verify-audience',
-                        deviceIds: roster.deviceIds, requireCurrent });
-                    }, () => { if (!requireCurrent()) throw new RequestActionRevoked(); });
-                  });
+                  let status;
+                  try {
+                    status = await provider.withGalleryAudience({ storage, profileId, peerId: request.peerId,
+                      expectedPairRevision: request.pairRevision, signal: request.signal, requireCurrent: mayProceed }, roster => {
+                      const requireCurrent = () => mayProceed() && !request.signal?.aborted && roster.requireCurrent() === true;
+                      return storage.transaction(async tx => {
+                        if (roster.localDeviceId !== deviceId || !requireCurrent() || await roster.verifyPair(tx) !== true) return null;
+                        return observeDMOutgoingGalleryDelivery(tx, { ...request, profileId, outcome: 'verify-audience',
+                          deviceIds: roster.deviceIds, requireCurrent });
+                      }, () => { if (!requireCurrent()) throw new RequestActionRevoked(); });
+                    });
+                  } catch (error) {
+                    try { onFileOutboxAttempt?.('audience', error?.code ?? error?.name ?? 'unknown'); } catch {}
+                    throw error;
+                  }
                   if (status === 'audience-changed') return null;
                 }
-                const targets = await provider.resolveTargets({ ...request, storage, requireCurrent: mayProceed });
+                let targets;
+                try {
+                  targets = await provider.resolveTargets({ ...request, storage, requireCurrent: mayProceed });
+                } catch (error) {
+                  try { onFileOutboxAttempt?.('targets', error?.code ?? error?.name ?? 'unknown'); } catch {}
+                  throw error;
+                }
                 request.signal?.throwIfAborted();
                 await requireIdentity();
                 return targets;
