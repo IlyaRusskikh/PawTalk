@@ -76,7 +76,8 @@ async function fixture(t, native) {
     pairRevision: 1, friendSinceMs: 1000, bodyDigest: digest(body),
     operationId: authorJobs.ownInteractiveAuthorOperationId(approval, peerId, episodeId, root.id),
     createdAtMs: 2000, expiresAtMs: 9000 };
-  const accepted = { job: { role: 'recipient', peerId, episodeId, approval: recipientApproval }, transferId: '1'.repeat(32) };
+  const accepted = { job: { role: 'recipient', peerId, episodeId, approval: recipientApproval },
+    transferId: '1'.repeat(32), eventId: root.id };
   t.after(async () => { await raw.close(); key.fill(0); if (directory) await fs.rm(directory, { recursive: true, force: true }); });
   return { job, accepted, storage, pairs, apply: (candidate = job, extras = {}) => storage.transaction(tx => importer.apply(tx,
     candidate, { approval: recipientApproval, accepted, authorDeviceId, nowMs: 3000, current: () => true, ...extras })),
@@ -91,6 +92,8 @@ async function verifyImport(t, native) {
   const f = await fixture(t, native);
   assert.equal(await f.apply(f.job, { authorDeviceId: id('0') }).then(() => 'accepted', () => 'rejected'), 'rejected');
   assert.equal(await f.apply({ ...f.job, episodeId: id('0') }).then(() => 'accepted', () => 'rejected'), 'rejected');
+  assert.equal(await f.apply(f.job, { accepted: { ...f.accepted, eventId: id('0') } })
+    .then(() => 'accepted', () => 'rejected'), 'rejected');
   assert.equal(await f.apply(), 'applied');
   assert.equal((await f.history())?.text, 'Original poll');
   assert.deepEqual(await f.storage.transaction(tx => tx.readIncomingUnread({ profileId, peerId })),

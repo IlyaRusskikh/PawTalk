@@ -66,7 +66,8 @@ function createOwnInteractiveAuthorImporter({ storage, profileId, limits, requir
     const job = readOwnInteractiveAuthorJob(rawJob, profileId, authorDeviceId);
     const recipientApproval = readOwnTransferApproval(approval);
     const { scope, body, episodeId } = job;
-    if (recipientApproval.profileId !== profileId || recipientApproval.deviceId !== accepted?.job?.approval?.deviceId ||
+    if (JSON.stringify(recipientApproval) !== JSON.stringify(readOwnTransferApproval(accepted?.job?.approval)) ||
+        accepted.eventId !== body.event.id || recipientApproval.profileId !== profileId ||
         recipientApproval.peerDeviceId !== authorDeviceId ||
         job.approval.peerDeviceId !== recipientApproval.deviceId ||
         job.approval.category !== recipientApproval.category ||
