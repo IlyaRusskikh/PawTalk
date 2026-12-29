@@ -11,6 +11,15 @@ rosters, the bilateral route, and the caller's TLS-bound credential in one
 transaction under the Host fence. It hands off the reply before releasing the
 fence. Unknown and duplicate fields are rejected; denial reveals no membership.
 
+This is a closed qualification route, not the final EAR-13 contract. It requires
+two simultaneously available devices and lacks durable monotonic addressed
+consents/revocations. The first release needs a separate Community API 3
+authority path: current revisions for both Friends roots, revocation without
+old Community credentials, and a fresh exact-pair proof while the peer is
+offline. The proof must carry provenance for each Community device public key
+and current membership, without exposing a bulk roster. Public B38 remains
+closed until that path passes end-to-end verification.
+
 The Relay proves only a shared Community and two consents. Friendship episode
 identifiers, fingerprints, and original friendship evidence never enter the
 Relay request or response. The Client must verify the original signed evidence
