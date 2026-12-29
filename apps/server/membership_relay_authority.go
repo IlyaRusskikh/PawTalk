@@ -205,6 +205,7 @@ var relayOptionalAuthorityProjection = []struct {
 // reopen a restored volume and authorize from a digest that omitted them.
 const relayOpaqueFriendCapabilityTable = "relay_friend_opaque_capabilities"
 const relayOpaqueFriendEventTable = "relay_friend_opaque_events"
+const relayOpaqueFriendReceiptTable = "relay_friend_opaque_receipts"
 
 // Host authority commits only admission-changing capability state. Events,
 // broker sequences and transport ACKs are payload/queue state, reconciled by
@@ -218,13 +219,13 @@ var relayOpaqueFriendAuthorityProjection = []relayAuthorityRows{
 
 func relayOpaqueAuthorityTables(ctx context.Context, tx *sql.Tx) (bool, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT lower(name),type,strict FROM pragma_table_list
-		WHERE schema='main' AND name COLLATE NOCASE IN (?,?)`,
-		relayOpaqueFriendCapabilityTable, relayOpaqueFriendEventTable)
+		WHERE schema='main' AND name COLLATE NOCASE IN (?,?,?)`,
+		relayOpaqueFriendCapabilityTable, relayOpaqueFriendEventTable, relayOpaqueFriendReceiptTable)
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
-	present := make(map[string]bool, 2)
+	present := make(map[string]bool, 3)
 	for rows.Next() {
 		var name, kind string
 		var strict bool
@@ -239,7 +240,8 @@ func relayOpaqueAuthorityTables(ctx context.Context, tx *sql.Tx) (bool, error) {
 	if err := rows.Err(); err != nil {
 		return false, err
 	}
-	if present[relayOpaqueFriendCapabilityTable] != present[relayOpaqueFriendEventTable] {
+	if present[relayOpaqueFriendCapabilityTable] != present[relayOpaqueFriendEventTable] ||
+		present[relayOpaqueFriendCapabilityTable] != present[relayOpaqueFriendReceiptTable] {
 		return false, errRelayServerAuthorityMismatch
 	}
 	return present[relayOpaqueFriendCapabilityTable], nil

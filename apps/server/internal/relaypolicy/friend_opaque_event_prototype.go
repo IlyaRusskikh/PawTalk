@@ -97,18 +97,35 @@ func InstallOpaqueFriendPrototypeSchema(ctx context.Context, tx *sql.Tx) error {
 		CREATE INDEX relay_friend_opaque_recipient ON relay_friend_opaque_events
 			(relay_id, generation_id, recipient_id, recipient_device_id, broker_sequence, event_id)
 			WHERE broker_sequence>0 AND acknowledged=0;
+		CREATE TABLE relay_friend_opaque_receipts (
+			relay_id TEXT NOT NULL, generation_id TEXT NOT NULL, event_id TEXT NOT NULL,
+			receipt_id TEXT NOT NULL, sender_id TEXT NOT NULL, sender_device_id TEXT NOT NULL,
+			recipient_id TEXT NOT NULL, recipient_device_id TEXT NOT NULL,
+			ciphertext_digest BLOB NOT NULL, ciphertext_bytes INTEGER NOT NULL,
+			expires_at_ms INTEGER NOT NULL, broker_sequence INTEGER NOT NULL DEFAULT 0,
+			acknowledged INTEGER NOT NULL DEFAULT 0 CHECK (acknowledged IN (0,1)),
+			PRIMARY KEY (relay_id, generation_id, event_id),
+			UNIQUE (relay_id, generation_id, receipt_id),
+			FOREIGN KEY (relay_id, generation_id, event_id)
+				REFERENCES relay_friend_opaque_events (relay_id, generation_id, event_id),
+			CHECK (length(ciphertext_digest) = 32), CHECK (ciphertext_bytes > 0),
+			CHECK (broker_sequence >= 0)
+		) STRICT, WITHOUT ROWID;
+		CREATE INDEX relay_friend_opaque_receipt_recipient ON relay_friend_opaque_receipts
+			(relay_id, generation_id, recipient_id, recipient_device_id, broker_sequence, receipt_id)
+			WHERE broker_sequence>0 AND acknowledged=0;
 	`)
 	return err
 }
 
 func requireOpaqueFriendLedgerSchema(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `SELECT name,type,strict FROM pragma_table_list
-		WHERE schema='main' AND name IN ('relay_friend_opaque_capabilities','relay_friend_opaque_events')`)
+		WHERE schema='main' AND name IN ('relay_friend_opaque_capabilities','relay_friend_opaque_events','relay_friend_opaque_receipts')`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	seen := make(map[string]bool, 2)
+	seen := make(map[string]bool, 3)
 	for rows.Next() {
 		var name, kind string
 		var strict bool
@@ -123,7 +140,8 @@ func requireOpaqueFriendLedgerSchema(ctx context.Context, tx *sql.Tx) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if !seen["relay_friend_opaque_capabilities"] || !seen["relay_friend_opaque_events"] {
+	if !seen["relay_friend_opaque_capabilities"] || !seen["relay_friend_opaque_events"] ||
+		!seen["relay_friend_opaque_receipts"] {
 		return ErrUnsupportedSchema
 	}
 	return nil
@@ -350,9 +368,12 @@ func ReserveOpaqueFriendPrototypeEvent(ctx context.Context, tx *sql.Tx, scope Fr
 		(SELECT COUNT(*) FROM relay_friend_opaque_events WHERE relay_id=? AND generation_id=?),
 		(SELECT COUNT(*) FROM relay_friend_opaque_events WHERE relay_id=? AND generation_id=? AND secret_digest=?),
 		(SELECT COALESCE(SUM(ciphertext_bytes),0) FROM relay_friend_opaque_events
+			WHERE relay_id=? AND generation_id=? AND expires_at_ms>?) +
+		(SELECT COALESCE(SUM(ciphertext_bytes),0) FROM relay_friend_opaque_receipts
 			WHERE relay_id=? AND generation_id=? AND expires_at_ms>?)`,
 		scope.RelayID, scope.GenerationID, scope.RelayID, scope.GenerationID, secret[:],
-		scope.RelayID, scope.GenerationID, nowMS).Scan(&retained, &used, &reserved)
+		scope.RelayID, scope.GenerationID, nowMS, scope.RelayID, scope.GenerationID, nowMS).
+		Scan(&retained, &used, &reserved)
 	if err != nil {
 		return OpaqueFriendRecord{}, false, err
 	}

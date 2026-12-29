@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func TestRelayPolicySchemaTwoRequiresBothStrictPreacceptTables(t *testing.T) {
+func TestRelayPolicySchemaTwoRequiresAllStrictPreacceptTables(t *testing.T) {
 	db := newGrantTestDB(t)
 	tx, err := db.BeginTx(t.Context(), nil)
 	if err != nil {
@@ -26,6 +26,15 @@ func TestRelayPolicySchemaTwoRequiresBothStrictPreacceptTables(t *testing.T) {
 	}
 	if err := EnsureSchema(t.Context(), tx); err != nil {
 		t.Fatalf("current Server rejected qualified schema 2: %v", err)
+	}
+	if _, err := tx.ExecContext(t.Context(), `DROP TABLE main.relay_friend_opaque_receipts`); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureSchema(t.Context(), tx); !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("missing receipt ledger accepted: %v", err)
+	}
+	if _, err := tx.ExecContext(t.Context(), `CREATE TABLE main.relay_friend_opaque_receipts (id TEXT) STRICT`); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := tx.ExecContext(t.Context(), `DROP TABLE main.relay_friend_opaque_events`); err != nil {
 		t.Fatal(err)

@@ -295,9 +295,9 @@ func TestRelayResetClearsOpaquePreacceptRowsAndRejectsForeignScope(t *testing.T)
 	insertCapability := func(generation string) {
 		t.Helper()
 		if _, err := tx.ExecContext(ctx, `INSERT INTO main.relay_friend_opaque_capabilities
-			(relay_id,generation_id,secret_digest,sender_id,sender_device_id,sender_grant_id,
+			(relay_id,generation_id,secret_digest,request_id,sender_id,sender_device_id,sender_grant_id,
 			recipient_id,recipient_device_id,recipient_grant_id,issued_at_ms,expires_at_ms)
-			VALUES (?,?,zeroblob(32),'sender','device-a','grant-a','recipient','device-b','grant-b',1,2)`,
+			VALUES (?,?,zeroblob(32),'request','sender','device-a','grant-a','recipient','device-b','grant-b',1,2)`,
 			scope.RelayID, generation); err != nil {
 			t.Fatal(err)
 		}
@@ -314,6 +314,13 @@ func TestRelayResetClearsOpaquePreacceptRowsAndRejectsForeignScope(t *testing.T)
 		(relay_id,generation_id,event_id,secret_digest,sender_id,sender_device_id,
 		recipient_id,recipient_device_id,ciphertext_digest,ciphertext_bytes,expires_at_ms)
 		VALUES (?,?,'event',zeroblob(32),'sender','device-a','recipient','device-b',zeroblob(32),1,2)`,
+		scope.RelayID, scope.GenerationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO main.relay_friend_opaque_receipts
+		(relay_id,generation_id,event_id,receipt_id,sender_id,sender_device_id,
+		recipient_id,recipient_device_id,ciphertext_digest,ciphertext_bytes,expires_at_ms)
+		VALUES (?,?,'event','receipt','recipient','device-b','sender','device-a',zeroblob(32),1,2)`,
 		scope.RelayID, scope.GenerationID); err != nil {
 		t.Fatal(err)
 	}

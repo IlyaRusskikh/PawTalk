@@ -81,10 +81,10 @@ func TestRelayPreacceptV4AuthorityPlansAndCommitsExactSuccessor(t *testing.T) {
 	}
 	mutation := func(ctx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO main.relay_friend_opaque_capabilities
-			(relay_id,generation_id,secret_digest,sender_id,sender_device_id,sender_grant_id,
+			(relay_id,generation_id,secret_digest,request_id,sender_id,sender_device_id,sender_grant_id,
 			 recipient_id,recipient_device_id,recipient_grant_id,issued_at_ms,expires_at_ms)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?)`, fixture.scope.RelayID, fixture.scope.GenerationID,
-			make([]byte, 32), "sender", "sender-device", "sender-grant", "recipient", "recipient-device",
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, fixture.scope.RelayID, fixture.scope.GenerationID,
+			make([]byte, 32), "request", "sender", "sender-device", "sender-grant", "recipient", "recipient-device",
 			"recipient-grant", int64(1000), int64(2000))
 		return err
 	}
