@@ -47,6 +47,7 @@ const galleryPublicationLeadMs = 30_000;
 const peerKey = (profileId, peerId) => profileId + '.' + peerId;
 const entryKey = ({ localProfileId, peerProfileId, peerDeviceId }) => peerKey(localProfileId, peerProfileId) + '.' + peerDeviceId;
 const noTextRecipients = Object.freeze({ status: 'unavailable', targets: Object.freeze([]) });
+const isId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const routeKey = ({ origin, relayId, generationId, tlsFingerprint }) =>
   createHash('sha256').update(JSON.stringify([origin, relayId, generationId, tlsFingerprint])).digest('hex');
 
@@ -1245,6 +1246,48 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     attachments: files?.incoming, interactive, profileExchange, textMutations, sharedPins, routeDisclosure, lifecycleControl });
   const deliveryWorkers = bindFriendsStandbyDelivery({ outbox: primaryOutbox, inbox: primaryInbox, standby });
 
+  // A typing audience is issued by the active conversation in History. This
+  // list is only a hint for selecting an exact pair; acquiring and using a
+  // route rechecks the accepted episode and both device grants.
+  function listTypingRoutes(audience) {
+    if (audience?.requireCurrent?.() !== true || !isId(audience.episodeId)) return [];
+    const routes = [];
+    for (const entry of entries.values()) {
+      const context = entry.snapshot.context;
+      if (context.kind !== undefined || !isCurrent(entry) ||
+          context.localProfileId !== audience.profileId || context.peerProfileId !== audience.peerId ||
+          context.friendSinceMs !== audience.friendSinceMs || context.pairRevision !== audience.pairRevision ||
+          (context.episodeId !== undefined && context.episodeId !== audience.episodeId) ||
+          !isId(context.localDeviceId) || !isId(context.peerDeviceId) ||
+          !isId(context.route?.relayId) || !isId(context.route?.generationId)) continue;
+      routes.push(Object.freeze({ localDeviceId: context.localDeviceId, peerDeviceId: context.peerDeviceId,
+        episodeId: audience.episodeId, route: context.route }));
+      if (routes.length > maxFriendsDirectRoutes) return [];
+    }
+    return Object.freeze(routes);
+  }
+
+  async function acquireTypingRoute(audience, selected, signal) {
+    if (audience?.requireCurrent?.() !== true || !signal || signal.aborted || !selected?.route ||
+        !listTypingRoutes(audience).some(item => item.peerDeviceId === selected?.peerDeviceId &&
+          item.localDeviceId === selected.localDeviceId && item.episodeId === selected.episodeId &&
+          routeKey(item.route) === routeKey(selected.route))) return null;
+    const lease = await acquireRoute({ profileId: audience.profileId, peerId: audience.peerId,
+      peerDeviceId: selected.peerDeviceId, route: selected.route, signal,
+      requireCurrent: audience.requireCurrent });
+    if (!lease || lease.context?.kind !== undefined ||
+        (lease.context.episodeId !== undefined && lease.context.episodeId !== selected.episodeId) ||
+        lease.context.friendSinceMs !== audience.friendSinceMs ||
+        lease.context.pairRevision !== audience.pairRevision ||
+        lease.context.localDeviceId !== selected.localDeviceId ||
+        typeof lease.verifyPair !== 'function' || typeof audience.verifyPair !== 'function' ||
+        !lease.requireCurrent()) return null;
+    const verified = await lease.withCurrent(() => audience.storage.transaction(async tx =>
+      await audience.verifyPair(tx) === true && await lease.verifyPair(tx) === true));
+    if (verified !== true || !lease.requireCurrent() || !audience.requireCurrent()) return null;
+    return lease;
+  }
+
   return Object.freeze({ ...(alternateDevices && { alternateDevices: Object.freeze({
     list: alternateDevices.list, request: alternateDevices.request, advance: alternateDevices.advance, listSendTarget: alternateDevices.listSendTarget,
   }) }), acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes,
@@ -1256,6 +1299,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     ...(requestSiblingConsent && { trackSiblingConsentRequests: true }),
     ...(enableSiblingReceiptRecovery && { recoverSiblingReceipts: true }) }),
     ...textPort, ...deliveryWorkers,
+    typingRoutes: Object.freeze({ list: listTypingRoutes, acquire: acquireTypingRoute }),
     ...(enableTemporaryPostAcceptCarrier && { acquireTemporaryPostAcceptCarrier: acquireRoute }),
     ...(textPort.retryExpiredText && { textRetryRoutesReady }),
     ...(files && { fileOutbox: Object.freeze({ ...files.fileOutbox,

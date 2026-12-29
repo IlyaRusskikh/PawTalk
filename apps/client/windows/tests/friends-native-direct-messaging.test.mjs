@@ -285,6 +285,7 @@ test('a dedicated inbox mailbox closes without lookup handoff if the saved offer
       await withSend(sent);
       return { active: true, ...active };
     } }, expiresAtMs: 20_000, requireCurrent: () => true,
+    verifyPair: async () => true,
     withCurrent: work => work(),
   }));
   const direct = createNativeFriendsDirectMessaging({
@@ -305,15 +306,25 @@ test('a dedicated inbox mailbox closes without lookup handoff if the saved offer
     storage, leaseSignal: lease.signal, requireCurrent: () => true,
   };
   assert.equal(await direct.acceptedConsent.onActiveSnapshot(observation), true);
+  const typingAudience = { storage, profileId: localProfileId, peerId: peerProfileId,
+    friendSinceMs: 8_000, pairRevision: 1, episodeId: id('d'),
+    requireCurrent: () => !lease.signal.aborted, verifyPair: async () => true };
+  const [typingRoute] = direct.typingRoutes.list(typingAudience);
+  assert.equal(typingRoute.episodeId, typingAudience.episodeId,
+    'ordinary accepted offers derive the conversation episode from the protected pair');
+  assert.deepEqual(direct.typingRoutes.list({ ...typingAudience, episodeId: id('0'),
+    friendSinceMs: 8_001 }), []);
+  assert.ok(await direct.typingRoutes.acquire(typingAudience, typingRoute, subscriber.signal));
   assert.equal(await direct.acceptedConsent.onActiveSnapshot(observation), false, 'the same route must not trigger another immediate worker pass');
   assert.deepEqual(unrelated.mock.calls.at(-1).arguments, [[]]);
   const [candidate] = routes.mock.calls.at(-1).arguments[0];
   assert.equal(await storage.transaction(tx => retireFriendsDirectRouteFromTransaction(tx, {
     localProfileId, digest, binding, nowMs: 10_000,
   })), true);
+  assert.equal(await direct.typingRoutes.acquire(typingAudience, typingRoute, subscriber.signal), null);
   await assert.rejects(candidate.open(subscriber.signal), /route unavailable/);
-  assert.equal(authorize.mock.callCount(), 1);
-  assert.equal(sent.mock.callCount(), 0);
+  assert.equal(authorize.mock.callCount(), 3);
+  assert.equal(sent.mock.callCount(), 1);
   assert.equal(close.mock.callCount(), 1);
   lease.abort();
   assert.deepEqual(routes.mock.calls.at(-1).arguments, [[]]);

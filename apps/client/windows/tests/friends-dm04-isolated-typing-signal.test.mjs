@@ -17,6 +17,7 @@ import typingInitiation from '../electron/dm-typing-initiation.cjs';
 import typingTransport from '../electron/dm-typing-control-transport.cjs';
 import livePulse from '../electron/dm-typing-live-pulse.cjs';
 import liveHTTPS from '../electron/dm-typing-live-https.cjs';
+import qualifiedTyping from '../electron/dm-typing-qualified-provider.cjs';
 import relayMailbox from '../electron/dm-relay-mailbox.cjs';
 import stockDelivery from '../electron/dm-message-delivery.cjs';
 import stockTyping from '../electron/dm-typing-stock-receiver.cjs';
@@ -764,6 +765,58 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       Buffer.from(qualificationDigest, 'hex'));
     assert.deepEqual(await bob.store.transaction(tx => tx.getState('typing-mutual-v1', budgetKey)),
       Buffer.from(qualificationDigest, 'hex'));
+    const audience = (local, peer) => ({ storage: local.store,
+      profileId: local.identity.profileId, peerId: peer.identity.profileId,
+      friendSinceMs: 100, pairRevision: 1, episodeId: conversationId,
+      verifyPair: async () => active, requireCurrent: () => active });
+    const lease = (local, peer) => ({ context: { localProfileId: local.identity.profileId,
+      localDeviceId: local.identity.deviceId, peerProfileId: peer.identity.profileId,
+      peerDeviceId: peer.identity.deviceId, friendSinceMs: 100, pairRevision: 1,
+      route: relay.route },
+    transferOptions: { origin: relay.route.origin, openTLS: relay.openTLS,
+      expected: { fingerprint: relay.fingerprint, relayId, generationId,
+        profileId: local.identity.profileId, deviceId: local.identity.deviceId,
+        rosterHead: id('7'), scopes: 12 }, signChallenge: relay.signChallenge },
+    mailbox: relay.mailboxes.get(local.identity.profileId),
+    pin: Buffer.from(peer.publicKey.serialize()).toString('base64url'),
+    routeBinding: { sendRevision: 1, receiveRevision: 1 },
+    expiresAtMs: Date.now() + 60_000, requireCurrent: () => active,
+    withCurrent: work => active ? work() : null,
+    verifyPair: async () => active });
+    const liveAbort = new AbortController();
+    const openQualified = (local, peer, overrides = {}) => qualifiedTyping.openQualifiedTypingPair({
+      api, storage: local.store, audience: audience(local, peer), lease: lease(local, peer),
+      local: local.identity, peer: peer.identity, pinnedIdentity: peer.publicKey,
+      scope, qualificationDigest, signal: liveAbort.signal, ...overrides });
+    const qualifiedSender = await openQualified(alice, bob);
+    const qualifiedReceiver = await openQualified(bob, alice);
+    t.after(() => { liveAbort.abort(); qualifiedSender.close(); qualifiedReceiver.close(); });
+    await assert.rejects(openQualified(alice, bob, { scope: { ...scope, conversationId: id('f') } }),
+      /Unqualified live typing route/);
+    await assert.rejects(openQualified(alice, bob, { pinnedIdentity: alice.publicKey }),
+      /Unqualified live typing route/);
+    await assert.rejects(openQualified(alice, bob, { audience: {
+      ...audience(alice, bob), verifyPair: async () => false,
+    } }), /qualification unavailable/);
+    await assert.rejects(openQualified(alice, bob, { qualificationDigest: id('f') }),
+      /qualification unavailable/);
+    const qualifiedWait = qualifiedReceiver.receiveOnce();
+    let qualifiedPublished;
+    const qualifiedDeadline = Date.now() + 2000;
+    while (!qualifiedPublished) {
+      try { qualifiedPublished = await qualifiedSender.publish(); }
+      catch (error) {
+        if (error.code !== 'DM_RELAY_MAILBOX_DENIED' || Date.now() >= qualifiedDeadline) throw error;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    }
+    assert.deepEqual(qualifiedPublished, { attempted: true });
+    assert.ok((await qualifiedWait).expiresAtMs > Date.now());
+    active = false;
+    await assert.rejects(qualifiedSender.publish(), /authority expired/);
+    active = true;
+    qualifiedSender.close();
+    qualifiedReceiver.close();
     const liveRoute = { ...relay.route, revision: 1 };
     const openLive = party => liveHTTPS.openRelayTypingHTTPS({ origin: relay.route.origin,
       expected: { fingerprint: relay.fingerprint, relayId, generationId,
@@ -849,7 +902,7 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     assert.equal((await alice.store.transaction(tx => ordinary(alice, bob)(tx)
       .decryptMessage(backward, delayedOrdinaryBackward))).toString(), 'delayed ordinary backward');
     assert.deepEqual(await alice.store.transaction(tx => tx.getState('typing-loss-budget-v1', budgetKey)),
-      Buffer.from([1, 2]), 'HTTPS pulse and postrestart pulse each consume a durable loss slot');
+      Buffer.from([1, 3]), 'qualified, direct HTTPS and postrestart pulses each consume a durable loss slot');
     assert.equal(await alice.store.transaction(tx => ordinary(alice, bob)(tx).hasCurrentSession()), true);
     const laterOrdinary = await alice.store.transaction(tx => ordinary(alice, bob)(tx)
       .encryptMessage(forward, Buffer.from('ordinary still works'), { requireWhisper: true }));

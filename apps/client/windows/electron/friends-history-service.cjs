@@ -5048,6 +5048,35 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     checkRelayCandidate: (input, scope) => relayCandidateAction(input, scope, true),
     offerRelayCandidate,
     confirmRelayCandidate,
+    // Main-process only: a renderer token selects one currently open Friends
+    // conversation. Every asynchronous typing operation retains this live
+    // predicate and must separately verify its exact device/Relay grant.
+    async withTypingAudience(request, work) {
+      const epoch = revision;
+      const slot = deliverySlot;
+      const lease = current;
+      if (typeof work !== 'function' || !slot || !lease || !allowed(epoch) ||
+          request?.token !== slot.token || request?.peerId !== slot.peerId ||
+          slot.temporaryTextOnly || slot.profileId !== lease.profileId) return null;
+      const live = () => allowed(epoch) && deliverySlot === slot && current === lease &&
+        !slot.temporaryTextOnly;
+      const identity = await readIdentity();
+      if (!live() || identity?.profileId !== slot.profileId) return null;
+      const pairs = new FriendsPairStore({ storage: lease.store, localProfileId: slot.profileId });
+      const verifyPair = async tx => {
+        if (!live()) return false;
+        const pair = await readCurrentFriend(tx, pairs, slot.profileId, slot.peerId);
+        return pair?.friendSinceMs === slot.friendSinceMs && pair.revision === slot.pairRevision &&
+          acceptedFriendsEpisode(pair, slot.profileId, slot.peerId) === episodeId && live();
+      };
+      const pair = await lease.store.transaction(tx => readCurrentFriend(tx, pairs, slot.profileId, slot.peerId));
+      const episodeId = pair && acceptedFriendsEpisode(pair, slot.profileId, slot.peerId);
+      if (!live() || !episodeId || pair.friendSinceMs !== slot.friendSinceMs ||
+          pair.revision !== slot.pairRevision) return null;
+      return work(Object.freeze({ storage: lease.store, profileId: slot.profileId,
+        peerId: slot.peerId, friendSinceMs: slot.friendSinceMs,
+        pairRevision: slot.pairRevision, episodeId, verifyPair, requireCurrent: live }));
+    },
     getPeerProfile: (input, confirm) => peerProfileAction(input, confirm),
     shareProfile: (input, confirm) => peerProfileAction(input, confirm, 'share'),
     getProfilePublication: (input, confirm) => peerProfileAction(input, confirm, 'progress'),

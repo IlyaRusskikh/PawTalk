@@ -59,9 +59,10 @@ function decode(plaintext, scope, expectedChallenge, expectedAddress, nowMs) {
   return { expiresAtMs: value.expiresAtMs };
 }
 
-function createLiveTypingPulse({ storage, bindTyping, requireCurrent, submit, now = Date.now }) {
+function createLiveTypingPulse({ storage, bindTyping, requireCurrent, authorize, submit, now = Date.now }) {
   if (typeof storage?.transaction !== 'function' || typeof bindTyping !== 'function' ||
-      typeof requireCurrent !== 'function' || typeof submit !== 'function' || typeof now !== 'function') {
+      typeof requireCurrent !== 'function' || (authorize !== undefined && typeof authorize !== 'function') ||
+      typeof submit !== 'function' || typeof now !== 'function') {
     throw new Error('Invalid live typing provider');
   }
   let sending = false;
@@ -84,6 +85,7 @@ function createLiveTypingPulse({ storage, bindTyping, requireCurrent, submit, no
         current(requireCurrent);
         ciphertext = await storage.transaction(async tx => {
           current(requireCurrent);
+          if (authorize && await authorize(tx) !== true) throw new Error('Live typing pair authority expired');
           let wire;
           try {
             wire = await bindTyping(tx).encryptTypingPulse(exactAddress, plaintext);
@@ -91,6 +93,7 @@ function createLiveTypingPulse({ storage, bindTyping, requireCurrent, submit, no
               throw new Error('Invalid live typing Signal packet');
             }
             current(requireCurrent);
+            if (authorize && await authorize(tx) !== true) throw new Error('Live typing pair authority expired');
             return wire;
           } catch (error) {
             if (Buffer.isBuffer(wire)) wire.fill(0);
@@ -117,10 +120,12 @@ function createLiveTypingPulse({ storage, bindTyping, requireCurrent, submit, no
       current(requireCurrent);
       return storage.transaction(async tx => {
         current(requireCurrent);
+        if (authorize && await authorize(tx) !== true) throw new Error('Live typing pair authority expired');
         const plaintext = await bindTyping(tx).decryptMessage(expectedAddress, ciphertext);
         try {
           const result = decode(plaintext, scope, expectedChallenge, expectedAddress, now());
           current(requireCurrent);
+          if (authorize && await authorize(tx) !== true) throw new Error('Live typing pair authority expired');
           return result;
         } finally { plaintext.fill(0); }
       }, () => current(requireCurrent));

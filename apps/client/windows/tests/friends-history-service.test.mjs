@@ -2541,6 +2541,18 @@ test('delivery status reads are bounded and scoped without rotating the conversa
   const first = await service.conversation({ peerId: peer.id });
   const args = { peerId: peer.id, token: first.deliveryToken, messageIds: [id('8'), existing] };
   assert.match(first.deliveryToken, /^[a-f0-9]{32}$/);
+  let typingAudience;
+  assert.equal(await service.withTypingAudience({ peerId: other.id, token: first.deliveryToken }, () => true), null);
+  assert.equal(await service.withTypingAudience({ peerId: peer.id, token: first.draftToken }, () => true), null);
+  assert.equal(await service.withTypingAudience({ peerId: peer.id, token: first.deliveryToken }, audience => {
+    typingAudience = audience;
+    return audience.requireCurrent();
+  }), true);
+  assert.equal(typingAudience.profileId, profileId);
+  assert.equal(typingAudience.peerId, peer.id);
+  assert.equal(typingAudience.friendSinceMs, 40);
+  assert.match(typingAudience.episodeId, /^[a-f0-9]{64}$/);
+  assert.equal(await typingAudience.storage.transaction(tx => typingAudience.verifyPair(tx)), true);
   for (const invalid of [{ ...args, messageIds: [] }, { ...args, messageIds: [existing, existing] },
     { ...args, messageIds: Array(21).fill(existing) }, { ...args, messageIds: new Array(1) },
     { ...args, profileId }, { ...args, token: first.draftToken }, { ...args, peerId: other.id }]) {
@@ -2571,6 +2583,8 @@ test('delivery status reads are bounded and scoped without rotating the conversa
   const mayReplyToConversation = service.guardReply({ delivery: true });
   assert.equal(mayReplyToConversation(), true);
   await service.conversation({ peerId: other.id });
+  assert.equal(typingAudience.requireCurrent(), false);
+  assert.equal(await typingAudience.storage.transaction(tx => typingAudience.verifyPair(tx)), false);
   assert.equal(mayReplyToDocument(), true);
   assert.equal(mayReplyToConversation(), false);
   assert.deepEqual(await service.deliveryStatuses(args), { status: 'invalid-request' });
