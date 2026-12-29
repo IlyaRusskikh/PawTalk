@@ -218,6 +218,26 @@ async function readShadowDecisionEpoch({ storage, scope }) {
   const { phase, epoch, holder, head } = current.state;
   return Object.freeze({ phase, epoch, holderDeviceId: holder.deviceId, head, authoritative: false });
 }
+// Portable cryptographic check only. Roster freshness, complete audience and
+// rollback protection require independent evidence before this can authorize.
+function inspectShadowDecisionChainForRequest({ request, record }) {
+  if (request?.version !== 2 || request.decisionFloor !== 'decision-epoch-v2' ||
+      !hex(request.requestId) || !hex(request.requestDigest) ||
+      !hex(request.senderProfileId) || !hex(request.recipientProfileId) ||
+      !hex(request.recipientDeviceId) || typeof request.recipientDeviceKey !== 'string') return null;
+  const scope = { localProfileId: request.recipientProfileId, peerProfileId: request.senderProfileId,
+    requestId: request.requestId, requestDigest: request.requestDigest };
+  try {
+    if (!exact(record, recordFields) || !exact(record.genesis, genesisFields) ||
+        record.genesis.holderDeviceId !== request.recipientDeviceId ||
+        record.genesis.holderDeviceKey !== request.recipientDeviceKey ||
+        record.genesis.issuedAtMs < request.issuedAtMs ||
+        record.genesis.expiresAtMs > request.expiresAtMs) return null;
+    const state = inspectRecord(record, scope);
+    return Object.freeze({ phase: state.phase, epoch: state.epoch,
+      holderDeviceId: state.holder.deviceId, head: state.head, authoritative: false });
+  } catch { return null; }
+}
 async function verifyShadowDecisionAccept({ storage, scope, input, resolutionDigest, now = Date.now }) {
   if (typeof storage?.transaction !== 'function' || !validScope(scope) || !hex(resolutionDigest) ||
       !exact(input, acceptFields) || !sameScope(input.scope, scope) || !tick(now())) return null;
@@ -235,7 +255,7 @@ async function verifyShadowDecisionAccept({ storage, scope, input, resolutionDig
 }
 
 module.exports = { prepareShadowDecisionFrame: frame, readShadowDecisionEpoch,
-  verifyShadowDecisionAccept,
+  verifyShadowDecisionAccept, inspectShadowDecisionChainForRequest,
   recordShadowDecisionGenesis: input => transition({ ...input, kind: 'genesis' }),
   stageShadowDecisionTransfer: input => transition({ ...input, kind: 'transfer' }),
   confirmShadowDecisionTransfer: input => transition({ ...input, kind: 'confirm' }),

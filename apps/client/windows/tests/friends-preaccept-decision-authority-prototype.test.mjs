@@ -131,3 +131,25 @@ test('shadow transfer rejects tampered signatures and fails closed at protected 
     assert.equal((await readShadowDecisionEpoch({ storage, scope })).phase, 'active');
   } finally { await storage.close(); }
 });
+
+test('portable decision chain binds v2 request and never claims complete audience', () => {
+  const first = device();
+  const request = { version: 2, decisionFloor: 'decision-epoch-v2',
+    requestId: scope.requestId, requestDigest: scope.requestDigest,
+    senderProfileId: scope.peerProfileId, recipientProfileId: scope.localProfileId,
+    recipientDeviceId: first.deviceId, recipientDeviceKey: first.deviceKey,
+    issuedAtMs: at, expiresAtMs: at + 60_000 };
+  const genesis = signed('genesis', { version: 1, scope,
+    holderDeviceId: first.deviceId, holderDeviceKey: first.deviceKey,
+    rosterHead: id('e'), issuedAtMs: at, expiresAtMs: at + 60_000 }, first);
+  const record = { version: 1, scope, genesis, transfers: [], pending: null, closure: null };
+  const checked = prototype.inspectShadowDecisionChainForRequest({ request, record });
+  assert.equal(checked?.phase, 'active');
+  assert.equal(checked?.authoritative, false);
+  assert.equal(prototype.inspectShadowDecisionChainForRequest({ request: { ...request,
+    recipientDeviceId: id('f') }, record }), null);
+  assert.equal(prototype.inspectShadowDecisionChainForRequest({ request: { ...request,
+    version: 1 }, record }), null);
+  assert.equal(prototype.inspectShadowDecisionChainForRequest({ request,
+    record: { ...record, genesis: { ...genesis, rosterHead: id('f') } } }), null);
+});

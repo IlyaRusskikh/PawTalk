@@ -19,7 +19,8 @@ function canonical(value, length) {
   return bytes.length === length && bytes.toString('base64url') === value ? bytes : null;
 }
 function valid(request, proof) {
-  return request && exact(proof, fields) && proof.version === 2 && proof.kind === 'accept' &&
+  return request && request.version === 2 && request.decisionFloor === 'decision-epoch-v2' &&
+    exact(proof, fields) && proof.version === 2 && proof.kind === 'accept' &&
     id(request.requestId) && id(request.requestDigest) && id(request.senderProfileId) &&
     id(request.recipientProfileId) && request.senderProfileId !== request.recipientProfileId &&
     time(request.issuedAtMs) && time(request.expiresAtMs) &&
