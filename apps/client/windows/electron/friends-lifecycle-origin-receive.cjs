@@ -3,7 +3,7 @@
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
 const { importLifecycleOriginFromTransaction } = require('./friends-lifecycle-freshness.cjs');
 
-const receiptSpace = 'friends-lifecycle-origin-envelope-receipts-v1';
+const receiptSpace = 'friends-lifecycle-envelope-v1';
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const denied = () => new Error('Invalid Friends lifecycle origin control envelope');
 const addressKey = address => [address.recipientProfileId, address.recipientDeviceId,

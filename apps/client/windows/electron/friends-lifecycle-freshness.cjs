@@ -16,8 +16,8 @@ const { verifiedEntry: verifiedClosure, entryDigest: closureDigest,
 const ledgerSpace = 'friends-lifecycle-authors-v1';
 const watermarkSpace = 'friends-lifecycle-watermarks-v1';
 const responseSpace = 'friends-lifecycle-responses-v1';
-const originSpace = 'friends-lifecycle-origin-outbox-v1';
-const controlReceiptSpace = 'friends-lifecycle-control-receipts-v1';
+const originSpace = 'friends-lifecycle-origin-v1';
+const controlReceiptSpace = 'friends-lifecycle-control-v1';
 const maxAuthors = 32;
 const maxProofMs = 60_000;
 const maxChallenges = 32;
