@@ -144,5 +144,5 @@ async function verifyCommonCommunityClientDisclosure({ request, proof, hostAttes
   } catch { return false; }
 }
 
-module.exports = { verifyCommonCommunityHostProof, verifyCommonCommunityReplyBinding,
+module.exports = { validScope, verifyCommonCommunityHostProof, verifyCommonCommunityReplyBinding,
   verifyCommonCommunityClientDisclosure };
