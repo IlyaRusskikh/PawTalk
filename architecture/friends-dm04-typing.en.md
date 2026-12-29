@@ -45,13 +45,13 @@ No live typing HTTPS route or UI activation is open.
 
 The stock inbox hook must attempt initiation in the same ordered receive lane
 before ordinary payload parsing, with failed control decoding rolling back its
-ordinary Signal transaction. The initiation writer now exposes a protected
-envelope lookup and a stage operation for plaintext already decrypted inside
-that transaction. The native test checks both the initial stage and duplicate
-lookup without a second Signal decrypt. Later phases still need bounded
-transaction-level lookup and staging of the exact protected initiation scope
-for that pair and route. The inbox must acknowledge an envelope only after one
-protected handler commits and must not classify the event by a Relay-visible
+ordinary Signal transaction. The initiation and mutual control writers now
+expose protected envelope lookups and stage operations for plaintext already
+decrypted inside that transaction. The native test checks all five phases,
+exact duplicate lookup and conflicting packet rejection without a second
+Signal decrypt. The stock inbox must first resolve the bounded initiation
+scope for that pair and route, then acknowledge an envelope only after one
+protected handler commits. It must not classify the event by a Relay-visible
 field. The stock hook is not implemented in the current integration tree.
 
 The production typing flag stays off. `FriendsTyping.tsx` already provides a

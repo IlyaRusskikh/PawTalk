@@ -558,6 +558,26 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     relay.replaceQueued(offerRecord.address, alice, savedOfferEnvelope);
     await assert.rejects(receiveControl('offer', alice, bob, offerRecord,
       { pinnedIdentity: alice.publicKey }), /identity|bundle|signature|Expired|public key/);
+    await assert.rejects(alice.store.transaction(async tx => {
+      const plaintext = await ordinary(alice, bob)(tx).decryptMessage(offerRecord.address,
+        offerRecord.ciphertext);
+      try { return await typingWriter.stageDecryptedOfferFromTransaction(tx,
+        writerInput(alice, bob), offerRecord.address, offerRecord.ciphertext, plaintext,
+        bob.publicKey, Date.now(), offerRecord.offer.expiresAtMs - 1); }
+      finally { plaintext.fill(0); }
+    }), /envelope expiry changed/, 'invalid offer stage rolls back ordinary Signal state');
+    const stagedOffer = await alice.store.transaction(async tx => {
+      const plaintext = await ordinary(alice, bob)(tx).decryptMessage(offerRecord.address,
+        offerRecord.ciphertext);
+      try { return await typingWriter.stageDecryptedOfferFromTransaction(tx,
+        writerInput(alice, bob), offerRecord.address, offerRecord.ciphertext, plaintext,
+        bob.publicKey, Date.now(), offerRecord.offer.expiresAtMs); }
+      finally { plaintext.fill(0); }
+    });
+    assert.equal(Object.hasOwn(stagedOffer, 'ciphertext'), false);
+    assert.equal((await alice.store.transaction(tx =>
+      typingWriter.readOfferEnvelopeFromTransaction(tx, scope, offerRecord.address))).packetDigest,
+    stagedOffer.packetDigest);
     relay.withholdAck();
     const acceptedOffer = (await receiveControl('offer', alice, bob, offerRecord)).outcome;
     assert.equal((await receiveControl('offer', alice, bob, offerRecord)).outcome.packetDigest,
@@ -591,7 +611,23 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     await assert.rejects(typingWriter.acceptSetup(writerInput(bob, alice),
       setupRecord.outgoingAddress, setupRecord.ciphertext), /authority/);
     active = true;
+    const stagedSetup = await bob.store.transaction(async tx => {
+      const plaintext = await ordinary(bob, alice)(tx).decryptMessage(setupRecord.outgoingAddress,
+        setupRecord.ciphertext);
+      try { return await typingWriter.stageDecryptedSetupFromTransaction(tx,
+        writerInput(bob, alice), setupRecord.outgoingAddress, setupRecord.ciphertext, plaintext); }
+      finally { plaintext.fill(0); }
+    });
+    assert.equal(Object.hasOwn(stagedSetup, 'ciphertext'), false);
     const responseRecord = (await receiveControl('setup', bob, alice, setupRecord)).outcome;
+    assert.equal(stagedSetup.responseDigest, responseRecord.responseDigest,
+      'the generic inbox setup stage must survive a fetched duplicate');
+    assert.equal((await bob.store.transaction(tx =>
+      typingWriter.readReceivedControlEnvelopeFromTransaction(tx, scope,
+        setupRecord.outgoingAddress, setupRecord.ciphertext))).phase, 'response');
+    await assert.rejects(bob.store.transaction(tx =>
+      typingWriter.readReceivedControlEnvelopeFromTransaction(tx, scope,
+        setupRecord.outgoingAddress, Buffer.of(2, 0))), /Conflicting/);
     assert.deepEqual((await typingWriter.acceptSetup(writerInput(bob, alice),
       setupRecord.outgoingAddress, setupRecord.ciphertext)).ciphertext,
     responseRecord.ciphertext, 'lost response reuses the saved ciphertext');
@@ -609,13 +645,38 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       { ...responseSaved, ciphertext: Buffer.of(2, 0).toString('base64') });
     await assert.rejects(receiveControl('response', alice, bob, responseRecord));
     relay.replaceQueued(responseRecord.outgoingAddress, alice, responseSaved);
+    const stagedResponse = await alice.store.transaction(async tx => {
+      const plaintext = await ordinary(alice, bob)(tx).decryptMessage(responseRecord.outgoingAddress,
+        responseRecord.ciphertext);
+      try { return await typingWriter.stageDecryptedResponseFromTransaction(tx,
+        writerInput(alice, bob), responseRecord.outgoingAddress, responseRecord.ciphertext, plaintext); }
+      finally { plaintext.fill(0); }
+    });
+    assert.equal(Object.hasOwn(stagedResponse, 'ciphertext'), false);
     const confirmRecord = (await receiveControl('response', alice, bob, responseRecord)).outcome;
+    assert.equal(stagedResponse.responseDigest, confirmRecord.responseDigest,
+      'the generic inbox response stage must survive a fetched duplicate');
+    assert.equal((await alice.store.transaction(tx =>
+      typingWriter.readReceivedControlEnvelopeFromTransaction(tx, scope,
+        responseRecord.outgoingAddress, responseRecord.ciphertext))).phase, 'confirm');
     assert.deepEqual((await typingWriter.acceptResponse(writerInput(alice, bob),
       responseRecord.outgoingAddress, responseRecord.ciphertext)).ciphertext,
     confirmRecord.ciphertext, 'lost confirmation reuses the saved ciphertext');
     assert.equal((await typingTransport.submitPreparedTypingControl({ ...transportInput(alice, bob),
       phase: 'confirm' })).relaySubmitted, true);
+    const stagedConfirmation = await bob.store.transaction(async tx => {
+      const plaintext = await ordinary(bob, alice)(tx).decryptMessage(confirmRecord.outgoingAddress,
+        confirmRecord.ciphertext);
+      try { return await typingWriter.stageDecryptedConfirmationFromTransaction(tx,
+        writerInput(bob, alice), confirmRecord.outgoingAddress, confirmRecord.ciphertext, plaintext); }
+      finally { plaintext.fill(0); }
+    });
+    assert.equal(stagedConfirmation.duplicate, false);
     const confirmed = (await receiveControl('confirm', bob, alice, confirmRecord)).outcome;
+    assert.equal(stagedConfirmation.digest, confirmed.digest);
+    assert.equal((await bob.store.transaction(tx =>
+      typingWriter.readReceivedControlEnvelopeFromTransaction(tx, scope,
+        confirmRecord.outgoingAddress, confirmRecord.ciphertext))).phase, 'confirmed');
     assert.equal((await typingWriter.acceptConfirmation(writerInput(bob, alice),
       confirmRecord.outgoingAddress, confirmRecord.ciphertext)).duplicate, true);
     qualificationDigest = confirmed.digest;

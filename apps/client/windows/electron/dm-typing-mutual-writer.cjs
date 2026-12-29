@@ -268,6 +268,70 @@ async function prepareOffer(input, local, nowMs) {
   }, () => current(requireCurrent));
 }
 
+async function readOfferEnvelopeFromTransaction(tx, scopeInput, incomingAddress) {
+  const scope = control.exactScope(scopeInput);
+  checkAddress(scope, incomingAddress, false);
+  const saved = await readOffer(tx, scope, 'offer-inbox');
+  if (!saved) return null;
+  try {
+    if (!sameAddress(saved.address, incomingAddress)) return null;
+    return { scope, offer: saved.offer, packetDigest: saved.packetDigest };
+  } finally { saved.ciphertext.fill(0); }
+}
+
+async function readReceivedControlEnvelopeFromTransaction(tx, scopeInput, incomingAddress,
+  incomingCiphertext) {
+  const scope = control.exactScope(scopeInput);
+  const incoming = packetDigest(incomingCiphertext);
+  let matched = null;
+  for (const [phase, outgoing] of [['response', true], ['confirm', false], ['confirmed', true]]) {
+    const expected = addressShape(scope, outgoing);
+    if (!Object.keys(expected).every(key => incomingAddress?.[key] === expected[key])) continue;
+    checkAddress(scope, incomingAddress, outgoing);
+    const saved = await read(tx, scope, phase);
+    if (!saved) continue;
+    try {
+      if (!sameAddress(saved.incomingAddress, incomingAddress)) continue;
+      if (saved.incomingDigest !== incoming || matched) {
+        throw new Error('Conflicting typing control retry');
+      }
+      matched = { phase, scope, incomingDigest: incoming };
+    } finally {
+      if (Buffer.isBuffer(saved.ciphertext)) saved.ciphertext.fill(0);
+      if (Buffer.isBuffer(saved.setup)) saved.setup.fill(0);
+      if (Buffer.isBuffer(saved.response)) saved.response.fill(0);
+    }
+  }
+  return matched;
+}
+
+async function stageDecryptedOfferFromTransaction(tx, input, incomingAddress, incomingCiphertext,
+  plaintext, pinnedIdentity, nowMs, envelopeExpiresAtMs) {
+  const { scope, requireCurrent, types } = ensure(input, 'offer-inbox');
+  if (!Number.isSafeInteger(nowMs) || nowMs <= 0 ||
+      !Number.isSafeInteger(input.controlExpiresAtMs) || input.controlExpiresAtMs <= nowMs ||
+      !Buffer.isBuffer(plaintext)) throw new Error('Invalid typing offer clock or route');
+  checkAddress(scope, incomingAddress, false);
+  if (incomingCiphertext?.[0] !== types.Whisper) throw new Error('Typing offer requires ordinary Whisper');
+  current(requireCurrent);
+  if (!await input.bindOrdinary(tx).hasCurrentSession()) throw new Error('Typing control session retired');
+  const prior = await readOffer(tx, scope, 'offer-inbox');
+  if (prior) {
+    prior.ciphertext.fill(0);
+    throw new Error('Typing offer was already staged');
+  }
+  const offer = control.decodeOffer(scope, plaintext);
+  if (envelopeExpiresAtMs !== undefined && offer.expiresAtMs !== envelopeExpiresAtMs) {
+    throw new Error('Typing offer envelope expiry changed');
+  }
+  if (offer.expiresAtMs > input.controlExpiresAtMs) throw new Error('Typing offer exceeds route');
+  control.buildVerifiedTypingBundle(input.api, offer, pinnedIdentity, nowMs);
+  current(requireCurrent);
+  const record = await writeOffer(tx, scope, 'offer-inbox', incomingAddress, incomingCiphertext, offer);
+  try { return { scope, offer, packetDigest: record.packetDigest }; }
+  finally { record.ciphertext.fill(0); }
+}
+
 async function acceptOffer(input, incomingAddress, incomingCiphertext, pinnedIdentity, nowMs, envelopeExpiresAtMs) {
   const { storage, scope, bindOrdinary, requireCurrent, types } = ensure(input, 'offer-inbox');
   if (!Number.isSafeInteger(nowMs) || nowMs <= 0 ||
@@ -294,16 +358,11 @@ async function acceptOffer(input, incomingAddress, incomingCiphertext, pinnedIde
     if (incomingCiphertext[0] !== types.Whisper) throw new Error('Typing offer requires ordinary Whisper');
     const plaintext = await bindOrdinary(tx).decryptMessage(incomingAddress, incomingCiphertext,
       { requireExistingSession: true });
-    let offer;
-    try { offer = control.decodeOffer(scope, plaintext); }
+    try { await stageDecryptedOfferFromTransaction(tx, input, incomingAddress, incomingCiphertext,
+      plaintext, pinnedIdentity, nowMs, envelopeExpiresAtMs); }
     finally { plaintext.fill(0); }
-    if (envelopeExpiresAtMs !== undefined && offer.expiresAtMs !== envelopeExpiresAtMs) {
-      throw new Error('Typing offer envelope expiry changed');
-    }
-    if (offer.expiresAtMs > input.controlExpiresAtMs) throw new Error('Typing offer exceeds route');
-    const bundle = control.buildVerifiedTypingBundle(input.api, offer, pinnedIdentity, nowMs);
-    current(requireCurrent);
-    return { ...await writeOffer(tx, scope, 'offer-inbox', incomingAddress, incomingCiphertext, offer), bundle };
+    const saved = await readOffer(tx, scope, 'offer-inbox');
+    return { ...saved, bundle: control.buildVerifiedTypingBundle(input.api, saved.offer, pinnedIdentity, nowMs) };
   }, () => current(requireCurrent));
 }
 
@@ -364,6 +423,54 @@ async function prepareSetup(input) {
   }, () => current(requireCurrent));
 }
 
+async function stageDecryptedSetupFromTransaction(tx, input, incomingAddress, incomingCiphertext, plain) {
+  const { scope, bindTyping, requireCurrent, types } = ensure(input, 'response');
+  checkAddress(scope, incomingAddress, true);
+  if (!Buffer.isBuffer(plain) || incomingCiphertext?.[0] !== types.Whisper) {
+    throw new Error('Typing control requires ordinary Whisper');
+  }
+  current(requireCurrent);
+  if (!await input.bindOrdinary(tx).hasCurrentSession()) throw new Error('Typing control session retired');
+  const offered = await requireLiveOffer(tx, scope, 'offer-outbox', input.nowMs, input.controlExpiresAtMs);
+  offered.ciphertext.fill(0);
+  const prior = await read(tx, scope, 'response');
+  if (prior) {
+    prior.ciphertext.fill(0);
+    prior.setup.fill(0);
+    prior.response.fill(0);
+    throw new Error('Typing setup was already staged');
+  }
+  const setup = control.decodeSetup(scope, plain);
+  let response;
+  let ciphertext;
+  try {
+    if (setup[0] !== types.PreKey) throw new Error('Typing setup requires PreKey');
+    const typing = bindTyping(tx);
+    const setupPlain = await typing.decryptMessage(incomingAddress, setup, { requireFreshSession: true });
+    try { if (!setupPlain.equals(setupPlaintext(scope))) throw new Error('Typing setup content changed'); }
+    finally { setupPlain.fill(0); }
+    const outgoing = address(scope, false);
+    const responsePlain = responsePlaintext(scope, setup);
+    try { response = await typing.encryptMessage(outgoing, responsePlain, { requireWhisper: true }); }
+    finally { responsePlain.fill(0); }
+    if (response[0] !== types.Whisper) throw new Error('Typing response requires Whisper');
+    const controlPlain = control.encodeResponse(scope, setup, response);
+    try { ciphertext = await input.bindOrdinary(tx).encryptMessage(outgoing, controlPlain, { requireWhisper: true }); }
+    finally { controlPlain.fill(0); }
+    if (ciphertext[0] !== types.Whisper) throw new Error('Typing control requires ordinary Whisper');
+    current(requireCurrent);
+    const record = await write(tx, scope, 'response', packetDigest(incomingCiphertext), incomingAddress,
+      outgoing, ciphertext, setup, response);
+    try { return { scope, incomingDigest: record.incomingDigest,
+      setupDigest: record.setupDigest, responseDigest: record.responseDigest }; }
+    finally { record.ciphertext.fill(0); record.setup.fill(0); record.response.fill(0); }
+  } finally {
+    setup.fill(0);
+    if (Buffer.isBuffer(response)) response.fill(0);
+    if (Buffer.isBuffer(ciphertext)) ciphertext.fill(0);
+  }
+}
+
 async function acceptSetup(input, incomingAddress, incomingCiphertext) {
   const { storage, scope, bindOrdinary, bindTyping, requireCurrent, types } = ensure(input, 'response');
   checkAddress(scope, incomingAddress, true);
@@ -385,28 +492,62 @@ async function acceptSetup(input, incomingAddress, incomingCiphertext) {
     if (incomingCiphertext[0] !== types.Whisper) throw new Error('Typing control requires ordinary Whisper');
     const plain = await bindOrdinary(tx).decryptMessage(incomingAddress, incomingCiphertext,
       { requireExistingSession: true });
-    let setup;
-    try { setup = control.decodeSetup(scope, plain); }
+    try { await stageDecryptedSetupFromTransaction(tx, input, incomingAddress, incomingCiphertext, plain); }
     finally { plain.fill(0); }
-    if (setup[0] !== types.PreKey) throw new Error('Typing setup requires PreKey');
-    const typing = bindTyping(tx);
-    const setupPlain = await typing.decryptMessage(incomingAddress, setup, { requireFreshSession: true });
-    try { if (!setupPlain.equals(setupPlaintext(scope))) throw new Error('Typing setup content changed'); }
-    finally { setupPlain.fill(0); }
-    const outgoing = address(scope, false);
-    const responsePlain = responsePlaintext(scope, setup);
-    let response;
-    try { response = await typing.encryptMessage(outgoing, responsePlain, { requireWhisper: true }); }
-    finally { responsePlain.fill(0); }
-    if (response[0] !== types.Whisper) throw new Error('Typing response requires Whisper');
-    const controlPlain = control.encodeResponse(scope, setup, response);
-    let ciphertext;
-    try { ciphertext = await bindOrdinary(tx).encryptMessage(outgoing, controlPlain, { requireWhisper: true }); }
-    finally { controlPlain.fill(0); }
-    if (ciphertext[0] !== types.Whisper) throw new Error('Typing control requires ordinary Whisper');
-    current(requireCurrent);
-    return write(tx, scope, 'response', incoming, incomingAddress, outgoing, ciphertext, setup, response);
+    return read(tx, scope, 'response');
   }, () => current(requireCurrent));
+}
+
+async function stageDecryptedResponseFromTransaction(tx, input, incomingAddress, incomingCiphertext, plain) {
+  const { scope, bindTyping, requireCurrent, types } = ensure(input, 'confirm');
+  checkAddress(scope, incomingAddress, false);
+  if (!Buffer.isBuffer(plain) || incomingCiphertext?.[0] !== types.Whisper) {
+    throw new Error('Typing control requires ordinary Whisper');
+  }
+  current(requireCurrent);
+  if (!await input.bindOrdinary(tx).hasCurrentSession()) throw new Error('Typing control session retired');
+  const offered = await requireLiveOffer(tx, scope, 'offer-inbox', input.nowMs, input.controlExpiresAtMs);
+  offered.ciphertext.fill(0);
+  const prior = await read(tx, scope, 'confirm');
+  if (prior) {
+    prior.ciphertext.fill(0);
+    prior.setup.fill(0);
+    prior.response.fill(0);
+    throw new Error('Typing response was already staged');
+  }
+  const setupRecord = await read(tx, scope, 'setup');
+  if (!setupRecord) throw new Error('Typing response has no exact setup');
+  let response;
+  let ciphertext;
+  try {
+    response = control.decodeResponse(scope, setupRecord.setup, plain);
+    if (response[0] !== types.Whisper) throw new Error('Typing response requires Whisper');
+    const typingPlain = await bindTyping(tx).decryptMessage(incomingAddress, response,
+      { requireExistingSession: true });
+    try {
+      if (!typingPlain.equals(responsePlaintext(scope, setupRecord.setup))) {
+        throw new Error('Typing response content changed');
+      }
+    } finally { typingPlain.fill(0); }
+    const outgoing = address(scope, true);
+    const confirmation = control.encodeConfirmation(scope, setupRecord.setup, response);
+    try { ciphertext = await input.bindOrdinary(tx).encryptMessage(outgoing, confirmation, { requireWhisper: true }); }
+    finally { confirmation.fill(0); }
+    if (ciphertext[0] !== types.Whisper) throw new Error('Typing control requires ordinary Whisper');
+    const digest = control.qualificationDigest(scope, setupRecord.setup, response);
+    await tx.insertState(mutualSpace, scopeKey(scope), Buffer.from(digest, 'hex'));
+    current(requireCurrent);
+    const record = await write(tx, scope, 'confirm', packetDigest(incomingCiphertext), incomingAddress,
+      outgoing, ciphertext, setupRecord.setup, response);
+    try { return { scope, incomingDigest: record.incomingDigest,
+      setupDigest: record.setupDigest, responseDigest: record.responseDigest }; }
+    finally { record.ciphertext.fill(0); record.setup.fill(0); record.response.fill(0); }
+  } finally {
+    setupRecord.ciphertext.fill(0);
+    setupRecord.setup.fill(0);
+    if (Buffer.isBuffer(response)) response.fill(0);
+    if (Buffer.isBuffer(ciphertext)) ciphertext.fill(0);
+  }
 }
 
 async function acceptResponse(input, incomingAddress, incomingCiphertext) {
@@ -428,34 +569,42 @@ async function acceptResponse(input, incomingAddress, incomingCiphertext) {
       }
       return prior;
     }
-    const setupRecord = await read(tx, scope, 'setup');
-    if (!setupRecord || incomingCiphertext[0] !== types.Whisper) {
-      throw new Error('Typing response has no exact setup');
-    }
+    if (incomingCiphertext[0] !== types.Whisper) throw new Error('Typing response requires ordinary Whisper');
     const plain = await bindOrdinary(tx).decryptMessage(incomingAddress, incomingCiphertext,
       { requireExistingSession: true });
-    let response;
-    try { response = control.decodeResponse(scope, setupRecord.setup, plain); }
+    try { await stageDecryptedResponseFromTransaction(tx, input, incomingAddress, incomingCiphertext, plain); }
     finally { plain.fill(0); }
-    if (response[0] !== types.Whisper) throw new Error('Typing response requires Whisper');
-    const typingPlain = await bindTyping(tx).decryptMessage(incomingAddress, response,
-      { requireExistingSession: true });
-    try {
-      if (!typingPlain.equals(responsePlaintext(scope, setupRecord.setup))) {
-        throw new Error('Typing response content changed');
-      }
-    } finally { typingPlain.fill(0); }
-    const outgoing = address(scope, true);
-    const confirmation = control.encodeConfirmation(scope, setupRecord.setup, response);
-    let ciphertext;
-    try { ciphertext = await bindOrdinary(tx).encryptMessage(outgoing, confirmation, { requireWhisper: true }); }
-    finally { confirmation.fill(0); }
-    if (ciphertext[0] !== types.Whisper) throw new Error('Typing control requires ordinary Whisper');
-    const digest = control.qualificationDigest(scope, setupRecord.setup, response);
+    return read(tx, scope, 'confirm');
+  }, () => current(requireCurrent));
+}
+
+async function stageDecryptedConfirmationFromTransaction(tx, input, incomingAddress, incomingCiphertext, plain) {
+  const { scope, bindTyping, requireCurrent, types } = ensure(input, 'confirmed');
+  checkAddress(scope, incomingAddress, true);
+  if (!Buffer.isBuffer(plain) || incomingCiphertext?.[0] !== types.Whisper) {
+    throw new Error('Typing control requires ordinary Whisper');
+  }
+  current(requireCurrent);
+  if (!await input.bindOrdinary(tx).hasCurrentSession()) throw new Error('Typing control session retired');
+  const offered = await requireLiveOffer(tx, scope, 'offer-outbox', input.nowMs, input.controlExpiresAtMs);
+  offered.ciphertext.fill(0);
+  if (await read(tx, scope, 'confirmed')) throw new Error('Typing confirmation was already staged');
+  const responseRecord = await read(tx, scope, 'response');
+  if (!responseRecord) throw new Error('Typing confirmation has no exact response');
+  try {
+    if (!await bindTyping(tx).hasCurrentSession()) throw new Error('Typing control session retired');
+    const digest = control.decodeConfirmation(scope, responseRecord.setup, responseRecord.response, plain);
+    const value = { version: 1, phase: 'confirmed', scope, incomingDigest: packetDigest(incomingCiphertext),
+      incomingAddress, setupDigest: responseRecord.setupDigest, responseDigest: digest };
+    await tx.insertState(stateSpace, stateKey(scope, 'confirmed'), Buffer.from(JSON.stringify(value)));
     await tx.insertState(mutualSpace, scopeKey(scope), Buffer.from(digest, 'hex'));
     current(requireCurrent);
-    return write(tx, scope, 'confirm', incoming, incomingAddress, outgoing, ciphertext, setupRecord.setup, response);
-  }, () => current(requireCurrent));
+    return { digest, duplicate: false };
+  } finally {
+    responseRecord.ciphertext.fill(0);
+    responseRecord.setup.fill(0);
+    responseRecord.response.fill(0);
+  }
 }
 
 async function acceptConfirmation(input, incomingAddress, incomingCiphertext) {
@@ -477,25 +626,16 @@ async function acceptConfirmation(input, incomingAddress, incomingCiphertext) {
       }
       return { digest: prior.responseDigest, duplicate: true };
     }
-    const responseRecord = await read(tx, scope, 'response');
-    if (!responseRecord || incomingCiphertext[0] !== types.Whisper) {
-      throw new Error('Typing confirmation has no exact response');
-    }
-    if (!await bindTyping(tx).hasCurrentSession()) throw new Error('Typing control session retired');
+    if (incomingCiphertext[0] !== types.Whisper) throw new Error('Typing control requires ordinary Whisper');
     const plain = await bindOrdinary(tx).decryptMessage(incomingAddress, incomingCiphertext,
       { requireExistingSession: true });
-    let digest;
-    try { digest = control.decodeConfirmation(scope, responseRecord.setup, responseRecord.response, plain); }
+    try { return await stageDecryptedConfirmationFromTransaction(tx, input, incomingAddress,
+      incomingCiphertext, plain); }
     finally { plain.fill(0); }
-    const value = { version: 1, phase: 'confirmed', scope, incomingDigest: incoming,
-      incomingAddress,
-      setupDigest: responseRecord.setupDigest, responseDigest: digest };
-    await tx.insertState(stateSpace, stateKey(scope, 'confirmed'), Buffer.from(JSON.stringify(value)));
-    await tx.insertState(mutualSpace, scopeKey(scope), Buffer.from(digest, 'hex'));
-    current(requireCurrent);
-    return { digest, duplicate: false };
   }, () => current(requireCurrent));
 }
 
 module.exports = { prepareOffer, acceptOffer, preparedOffer, prepareSetup, acceptSetup, acceptResponse,
-  acceptConfirmation, prepared };
+  acceptConfirmation, prepared, readOfferEnvelopeFromTransaction, stageDecryptedOfferFromTransaction,
+  stageDecryptedSetupFromTransaction, stageDecryptedResponseFromTransaction,
+  stageDecryptedConfirmationFromTransaction, readReceivedControlEnvelopeFromTransaction };
