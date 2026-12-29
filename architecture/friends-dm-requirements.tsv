@@ -36,7 +36,7 @@ requirement	dag_area	status	verification_reference	revision
 В35	A4	partial	E-195	466b713
 В36	A4	partial	E-45	-
 В37	A3, A4	partial	acceptance: scoped addresses and metadata-only queue records	b059482a
-В38	A4	partial	Owner requires first-release acceptance; exact-consent route and guarded Community ledger exist; 83e1786a verifies a short-lived signed Host artifact and strict response MAC, while 1d1b651e/9f9691c2 stage Linux signing; stock Host/Client key pinning, verified runtime, restore, public proof path and native platform tests remain open	6fcc32cf, 815ca516, 83e1786a, 1d1b651e, 9f9691c2
+В38	A4	partial	Owner requires first-release acceptance; exact-consent Server route and guarded Community ledger exist; 83e1786a verifies a short-lived signed Host artifact and strict response MAC, while 1d1b651e/9f9691c2 stage Linux signing; 560d342e/9d8a67b1 verify Host signature and full reply binding in Client against an independently supplied key; stock key pinning, verified Host runtime, consent/friendship Client checks, restore, public proof path and native platform tests remain open	6fcc32cf, 815ca516, 83e1786a, 1d1b651e, 9f9691c2, 560d342e, 9d8a67b1
 В39	A3	partial	E-28, E-38, E-46	-
 В40	A3, A7	partial	E-28, E-38, E-46	-
 В41	A3	partial	E-28, E-38, E-46	-
