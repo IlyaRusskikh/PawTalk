@@ -4,6 +4,8 @@ Updated: 29 December 2026. Working branch `rename-me-before-pr`. The [single que
 
 ## Current verified milestone
 
+Snapshot `aded60bf`: the combined branch includes the closed Host v4 DM-10 route and checkpoint, the closed DM-04 HTTPS lane with memory cleanup, native DM-03 delivery to two devices with separate receipts, and a pinned HTTPS typing adapter. Focused Go tests, Server vet, and native checks passed. [CI 52493815274](https://github.com/IlyaRusskikh/PawTalk/actions/runs/52493815274) is running on older `22b51ddc`. Stock activation, installed DM-01, and mandatory B38 remain open.
+
 Snapshot `50e37dcc`: the full Client suite at `ac8ce282` passed with 2254 passes, 65 conditional skips, and no failures. DM-03 full-recipient selection combining a candidate and separate sibling route is integrated; the agent's native positive and revocation tests passed. Stock end-to-end delivery remains open. At `50e37dcc`, the full Linux Server suite passed in 486 s; Client build and the full Client suite also passed (2254 passes, 65 conditional skips). Installed DM-01 rerun, stock DM-03/04, DM-10 withdrawal, and B38 remain open.
 
 Snapshot `ac8ce282`: both native Go/Electron HTTPS DM-03 Candidate/Sibling scenarios passed on the combined code in 51.6 s; native DM-04 Signal/SQLCipher checks passed 5/5, as did bilingual docs and `check:public`. The full Client suite at this SHA is running. The full DM-03 cohort, stock DM-04 typing delivery, installed DM-01 rerun, DM-10 withdrawal, and B38 remain open.

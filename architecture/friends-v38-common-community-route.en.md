@@ -1,5 +1,10 @@
 # B38: addressed shared Community proof
 
+The owner's 29 December 2026 decision supersedes the earlier EAR-22 deferral:
+B38 is required for the first release. The route stays closed until independent
+Community authority freshness, Client verification, and native acceptance are
+proven; this decision does not relax those requirements.
+
 `proveCommonCommunity` accepts a request signed by two exact Community devices
 over the existing HTTPS mailbox. The Relay checks current membership, grants,
 rosters, the bilateral route, and the caller's TLS-bound credential in one
