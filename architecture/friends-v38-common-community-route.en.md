@@ -48,8 +48,12 @@ same pinned local channel checks the exact MAC, runtime, expiry, and projection
 before transitions. The stock Windows Relay now attempts to register the
 Server writer guard only for an existing clean Host record and the exact
 protected projection; failure quarantines the independent B38 lane. Windows
-arming and genesis, a public proof issuer key, restore checks, and installed
-SCM acceptance are still missing. The Windows public B38 route remains closed.
+arming and genesis, supported issuer provisioning and Client pinning, restore
+checks, and installed SCM acceptance are still missing. Windows Host can now
+sign a short-lived proof only after validating the clean journal, exact
+runtime, and independent projection, if a protected issuer key already exists;
+there is no automatic key generation. The Windows public B38 route remains
+closed.
 
 Activation requires the full Host transition, Client friendship and consent
 checks, revoke/restore/rollback denials, installed Server and Manager tests,

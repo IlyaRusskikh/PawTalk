@@ -140,15 +140,27 @@ func decodeWindowsCommunityDisclosureHostRequest(raw []byte, binding windowsRela
 
 func answerWindowsCommunityDisclosureHost(ctx context.Context, raw []byte, binding windowsRelayWorkerBinding,
 	secret [32]byte, live func() bool, apply func(context.Context, windowsCommunityDisclosureHostRequest) error,
+	observe ...func(context.Context, windowsCommunityDisclosureHostRequest) (windowsCommunityDisclosureAttestation, error),
 ) ([]byte, error) {
 	if ctx.Err() != nil || live == nil || !live() || apply == nil {
 		return nil, errWindowsCommunityDisclosureHost
 	}
 	request, err := decodeWindowsCommunityDisclosureHostRequest(raw, binding, secret, time.Now())
-	if err != nil || request.Action == "observe" || !live() {
-		// A schema-2 observe reply cannot authorize a public proof. The issuer
-		// must later return a separately signed, schema-3 artifact.
+	if err != nil || !live() {
 		return nil, errWindowsCommunityDisclosureHost
+	}
+	if request.Action == "observe" {
+		if len(observe) != 1 || observe[0] == nil {
+			return nil, errWindowsCommunityDisclosureHost
+		}
+		artifact, err := observe[0](ctx, request)
+		if err != nil || !live() || ctx.Err() != nil || time.Now().UnixMilli() >= request.ExpiresAtMS ||
+			artifact.Scope != request.Scope || artifact.Head != *request.Head ||
+			artifact.RequestDigest != request.RequestDigest || artifact.ProofNonce != request.ProofNonce ||
+			artifact.ExpiresAtMS != request.ExpiresAtMS {
+			return nil, errWindowsCommunityDisclosureHost
+		}
+		return request.observeResponse(secret, artifact)
 	}
 	if apply(ctx, request) != nil || !live() || ctx.Err() != nil || time.Now().UnixMilli() >= request.ExpiresAtMS {
 		return nil, errWindowsCommunityDisclosureHost
@@ -206,5 +218,46 @@ func (owner *windowsRelayResidentOwner) handleCommunityDisclosureHost(ctx contex
 				return errWindowsCommunityDisclosureHost
 			}
 			return nil
+		}, func(call context.Context, request windowsCommunityDisclosureHostRequest) (windowsCommunityDisclosureAttestation, error) {
+			return owner.observeCommunityDisclosureHost(call, active, request, live)
 		})
+}
+
+func (owner *windowsRelayResidentOwner) observeCommunityDisclosureHost(ctx context.Context,
+	active *windowsRelayPinnedCommunitySession, request windowsCommunityDisclosureHostRequest,
+	live func() bool) (windowsCommunityDisclosureAttestation, error) {
+	var denied windowsCommunityDisclosureAttestation
+	if owner == nil || active == nil || ctx.Err() != nil || live == nil || !live() ||
+		request.Action != "observe" || request.Head == nil {
+		return denied, errWindowsCommunityDisclosureHost
+	}
+	lease, err := acquireWindowsRelayHostOperationLock(ctx, owner.root)
+	if err != nil {
+		return denied, errWindowsCommunityDisclosureHost
+	}
+	defer lease.close()
+	identity, err := localWindowsRelaySystem()
+	if err != nil || !live() {
+		return denied, errWindowsCommunityDisclosureHost
+	}
+	journal, err := newWindowsCommunityDisclosureJournal(lease.control, identity)
+	if err != nil {
+		return denied, errWindowsCommunityDisclosureHost
+	}
+	record, err := journal.read()
+	if err != nil || record.Phase != "clean" || record.RuntimeID != request.RuntimeID ||
+		record.Scope != request.Scope || !windowsCommunityDisclosureSameHead(record.Committed, request.Head) ||
+		active.verifyDisclosureProjection(ctx, request.Scope, *request.Head) != nil || !live() {
+		return denied, errWindowsCommunityDisclosureHost
+	}
+	seed, err := windowsCommunityDisclosureReadIssuer(lease.control, identity)
+	if err != nil {
+		return denied, errWindowsCommunityDisclosureHost
+	}
+	defer clear(seed)
+	artifact, err := windowsCommunityDisclosureSign(request, seed, time.Now())
+	if err != nil || !live() || ctx.Err() != nil {
+		return denied, errWindowsCommunityDisclosureHost
+	}
+	return artifact, nil
 }

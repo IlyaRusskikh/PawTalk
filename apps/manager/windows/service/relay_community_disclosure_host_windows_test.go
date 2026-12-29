@@ -4,6 +4,9 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"reflect"
@@ -43,6 +46,94 @@ func testWindowsDisclosureRequest(t *testing.T, action string, now time.Time) (w
 		t.Fatal(err)
 	}
 	return request, binding, secret, wire
+}
+
+func TestWindowsCommunityDisclosureObserveSignsExactHostRequest(t *testing.T) {
+	request, binding, secret, _ := testWindowsDisclosureRequest(t, "observe", time.Now())
+	request.RequestDigest = strings.Repeat("d", 64)
+	request.ProofNonce = strings.Repeat("e", 64)
+	mac, err := request.mac(secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.MAC = hex.EncodeToString(mac)
+	wire, err := json.Marshal(windowsCommunityDisclosureHostEnvelope{Operation: "community-disclosure", Request: request})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := make([]byte, ed25519.SeedSize)
+	seed[0] = 7
+	observe := func(_ context.Context, actual windowsCommunityDisclosureHostRequest) (windowsCommunityDisclosureAttestation, error) {
+		if !reflect.DeepEqual(actual, request) {
+			t.Fatal("signed request changed")
+		}
+		return windowsCommunityDisclosureSign(actual, seed, time.Now())
+	}
+	responseWire, err := answerWindowsCommunityDisclosureHost(t.Context(), wire, binding, secret,
+		func() bool { return true },
+		func(context.Context, windowsCommunityDisclosureHostRequest) error {
+			t.Fatal("observe reached transition callback")
+			return nil
+		}, observe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response struct {
+		Schema      int                                   `json:"schema"`
+		Action      string                                `json:"action"`
+		Nonce       string                                `json:"nonce"`
+		Attestation windowsCommunityDisclosureAttestation `json:"attestation"`
+		MAC         string                                `json:"mac"`
+	}
+	if json.Unmarshal(responseWire, &response) != nil || response.Schema != 3 ||
+		response.Action != "observe" || response.Nonce != request.Nonce ||
+		response.Attestation.RequestDigest != request.RequestDigest ||
+		response.Attestation.ProofNonce != request.ProofNonce {
+		t.Fatalf("Host attestation not bound: %s", responseWire)
+	}
+	public := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	keyID := sha256.Sum256(public)
+	frame, err := windowsCommunityDisclosureAttestationFrame(response.Attestation)
+	signature, decodeErr := base64.RawURLEncoding.Strict().DecodeString(response.Attestation.Signature)
+	if err != nil || decodeErr != nil || response.Attestation.IssuerKeyID != hex.EncodeToString(keyID[:]) ||
+		!ed25519.Verify(public, frame, signature) {
+		t.Fatal("Host attestation signature invalid")
+	}
+	expected, err := request.observeResponse(secret, response.Attestation)
+	if err != nil || string(expected) != string(responseWire) {
+		t.Fatal("Host response MAC not bound to exact signed artifact")
+	}
+	if _, err := answerWindowsCommunityDisclosureHost(t.Context(), wire, binding, secret,
+		func() bool { return false }, func(context.Context, windowsCommunityDisclosureHostRequest) error { return nil }, observe); err == nil {
+		t.Fatal("observe accepted without live pinned process")
+	}
+}
+
+func TestWindowsCommunityDisclosureIssuerMatchesServerFrameVector(t *testing.T) {
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = 0x71
+	}
+	private := ed25519.NewKeyFromSeed(seed)
+	public := private.Public().(ed25519.PublicKey)
+	keyID := sha256.Sum256(public)
+	artifact := windowsCommunityDisclosureAttestation{Schema: 1,
+		Scope: windowsCommunityDisclosureScope{Project: "pawtalk-012345abcdef", ServerID: strings.Repeat("1", 32),
+			CutoverDigest: strings.Repeat("2", 64), RelayID: strings.Repeat("3", 64), GenerationID: strings.Repeat("4", 64)},
+		Head: windowsCommunityDisclosureHead{Sequence: 4, OperationID: strings.Repeat("5", 64),
+			AuthorityDigest: strings.Repeat("6", 64)},
+		RequestDigest: strings.Repeat("7", 64), ProofNonce: strings.Repeat("8", 64),
+		ExpiresAtMS: 1700000030000, IssuerKeyID: hex.EncodeToString(keyID[:])}
+	frame, err := windowsCommunityDisclosureAttestationFrame(artifact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frameHash := sha256.Sum256(frame)
+	signature := base64.RawURLEncoding.EncodeToString(ed25519.Sign(private, frame))
+	if hex.EncodeToString(frameHash[:]) != "d99c4a9af3ea992029ef6833783d5c50f95fe9cfd48170e7c59acba5555a45b8" ||
+		signature != "PdjtAVjBTRtCp_gwDtgsDLZL77gYJPZlinXNjxH0zFr0v3rQIbJE_rDZK__SQoU0dvlLYFXGaUrNSM_jm4WAAA" {
+		t.Fatal("Windows Host/Server attestation frame diverged")
+	}
 }
 
 func TestWindowsCommunityDisclosureHostWireMatchesServerVector(t *testing.T) {
