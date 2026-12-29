@@ -35,6 +35,7 @@ const received = 'own-device-profile-inbox';
 const maxPacketBytes = 2048;
 const maxStoredBytes = 16 * 1024;
 const maxSeen = 32;
+const maxInteractivePages = 96;
 const maxOfferRevisions = 24;
 const historyPages = 'own-device-history-pages';
 const historySelection = 'own-device-history-selection';
@@ -91,15 +92,17 @@ function readBody(bytes, binding, reference) {
 
 function offerPacket(binding, envelopeId, expiresAtMs, revision, offer) {
   const thumbnail = offer?.category === 'thumbnail';
+  const interactive = offer?.category === 'poll' || offer?.category === 'checklist';
   if (!isId(envelopeId) || !positive(expiresAtMs) || !positive(revision) || revision > maxOfferRevisions ||
       !exact(offer, ['category', 'peerId', 'episodeId', 'transferId',
-        ...(thumbnail ? ['messageId'] : ['snapshotDigest', 'rowCount'])]) ||
-      !['text-history', 'thumbnail'].includes(offer.category) || ![offer.peerId, offer.episodeId].every(isId) ||
+        ...(thumbnail ? ['messageId'] : interactive ? ['eventId'] : ['snapshotDigest', 'rowCount'])]) ||
+      !['text-history', 'thumbnail', 'poll', 'checklist'].includes(offer.category) || ![offer.peerId, offer.episodeId].every(isId) ||
       !isOperation(offer.transferId) || (thumbnail ? !isId(offer.messageId) :
-        !isId(offer.snapshotDigest) || !positive(offer.rowCount) || offer.rowCount > maxReviewedHistoryRows)) throw invalid();
+        interactive && !isId(offer.eventId) || !interactive && !thumbnail &&
+        (!isId(offer.snapshotDigest) || !positive(offer.rowCount) || offer.rowCount > maxReviewedHistoryRows))) throw invalid();
   return { version: 1, kind: 'own-history-offer', binding, envelopeId, expiresAtMs, revision,
     offer: { category: offer.category, peerId: offer.peerId, episodeId: offer.episodeId,
-      transferId: offer.transferId, ...(thumbnail ? { messageId: offer.messageId } :
+      transferId: offer.transferId, ...(thumbnail ? { messageId: offer.messageId } : interactive ? { eventId: offer.eventId } :
         { snapshotDigest: offer.snapshotDigest, rowCount: offer.rowCount }) } };
 }
 
@@ -139,7 +142,7 @@ function readSent(row, publisher, activity, history) {
   return row;
 }
 
-function readReceived(row, history, sharedPin, presence, relationship, sharedUnpin, offer) {
+function readReceived(row, history, sharedPin, presence, relationship, sharedUnpin, offer, interactive) {
   const field = offer ? 'offerDigest' : sharedUnpin ? 'unpinDigest' : relationship ? 'relationshipDigest' : presence ? 'presenceDigest'
     : sharedPin ? 'sharedPinDigest' : history ? 'historyDigest' : 'nickname';
   const reviewed = history && row && Object.hasOwn(row, 'reviewedRowCount');
@@ -148,7 +151,7 @@ function readReceived(row, history, sharedPin, presence, relationship, sharedUnp
       row.version !== (offer ? 7 : sharedUnpin ? 6 : relationship ? 5 : presence ? 4 : sharedPin ? 3 : history ? 2 : 1) || !positive(row.revision) ||
       !isId(row.binding) || (sharedPin ? row.revision !== 1 || !isId(row.sharedPinDigest) :
         history || presence || relationship || sharedUnpin || offer ? !isId(row[field]) : normalizeNickname(row.nickname) !== row.nickname) ||
-      (history && (!positive(row.pageCount) || row.pageCount > maxHistoryPages || row.revision > row.pageCount ||
+      (history && (!positive(row.pageCount) || row.pageCount > (interactive ? maxInteractivePages : maxHistoryPages) || row.revision > row.pageCount ||
         !positive(row.historyExpiresAtMs) || (reviewed && (!positive(row.reviewedRowCount) || row.reviewedRowCount < row.pageCount)))) ||
       !Array.isArray(row.seen) || row.seen.length < 1 || row.seen.length > maxSeen) throw invalid();
   const ids = new Set();
@@ -210,20 +213,27 @@ async function writeState(tx, namespace, key, value, limit = maxStoredBytes) {
 // role, exact device, pinned route and scope revision. It must only start a
 // network request inside the provided synchronous handoff callback.
 function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, history, sharedPin, sharedUnpin, presenceChange,
-  relationship, preview, offer }) {
+  relationship, preview, offer, interactive }) {
   const authority = readOwnDeviceSyncAuthority(capability);
   if (!authority || typeof storage?.transaction !== 'function' || typeof storage.delivery !== 'function' ||
       !Number.isInteger(api?.CiphertextMessageType?.Whisper) || typeof clock !== 'function' ||
-      [history, sharedPin, sharedUnpin, presenceChange, relationship, preview, offer].filter(value => value !== undefined).length > 1) throw invalid();
+      [history, sharedPin, sharedUnpin, presenceChange, relationship, preview, offer, interactive].filter(value => value !== undefined).length > 1) throw invalid();
   const { context, role, deviceId } = capability;
   const { profileId, senderDeviceId, recipientDeviceId } = context;
   const temporary = temporaryOwnDeviceStateBinding(context, authority.consentBinding);
   if (context.temporaryRoom && !temporary) throw invalid();
   if (temporary && (sharedPin !== undefined || sharedUnpin !== undefined || presenceChange !== undefined)) throw invalid();
-  if (temporary && relationship === undefined && history === undefined && preview === undefined && offer === undefined &&
+  if (temporary && relationship === undefined && history === undefined && preview === undefined && offer === undefined && interactive === undefined &&
       authority.nicknameCategoryApproved !== true) throw invalid();
+  if (interactive !== undefined && (!temporary || !['poll', 'checklist'].includes(authority.category) ||
+      !exact(interactive, ['peerId', 'episodeId', 'transferId', 'eventId', 'requireCurrent',
+        'authorizeInTransaction', 'check', role === 'sender' ? 'capture' : 'apply']) ||
+      ![interactive.peerId, interactive.episodeId, interactive.eventId].every(isId) ||
+      interactive.peerId === profileId || !isOperation(interactive.transferId) ||
+      ['requireCurrent', 'authorizeInTransaction', 'check', role === 'sender' ? 'capture' : 'apply']
+        .some(field => typeof interactive[field] !== 'function'))) throw invalid();
   if (temporary && history !== undefined && authority.category !== 'text-history') throw invalid();
-  if (offer !== undefined && (!temporary || !['text-history', 'thumbnail'].includes(authority.category) ||
+  if (offer !== undefined && (!temporary || !['text-history', 'thumbnail', 'poll', 'checklist'].includes(authority.category) ||
       !exact(offer, ['requireCurrent', role === 'sender' ? 'capture' : 'apply']) ||
       typeof offer.requireCurrent !== 'function' || typeof offer[role === 'sender' ? 'capture' : 'apply'] !== 'function')) throw invalid();
   if (preview !== undefined && (!temporary || authority.category !== 'thumbnail' ||
@@ -297,12 +307,13 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   const attachmentScope = requested && Object.freeze({ direction: requested.direction, messageId: requested.messageId,
     ...(groupedArchive && { gallery: true }) });
   const attachmentDirectory = requested?.directory;
-  const transferScope = history ?? preview;
+  const transferScope = history ?? preview ?? interactive;
   const historyScope = transferScope && Object.freeze({ profileId, senderDeviceId, recipientDeviceId,
     rosterHead: context.rosterHead, route: context.route, routeRevision: context.routeRevision, expiresAtMs: context.expiresAtMs,
     role, peerId: transferScope.peerId, transferId: transferScope.transferId,
     ...(transferScope.episodeId && { episodeId: transferScope.episodeId }),
     ...(preview && { previewMessageId: preview.messageId }),
+    ...(interactive && { interactiveEventId: interactive.eventId }),
     ...(attachmentScope && { attachment: attachmentScope }),
     ...(approvedText && { reviewedText: approvedText.review }) });
   const verifyHistory = scope => transferScope.requireCurrent(scope) === true &&
@@ -311,6 +322,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   const legacyBaseKey = unpin ? unpin.key : pin ? pin.key : [profileId, senderDeviceId, recipientDeviceId, ...(historyScope ? [historyScope.peerId, historyScope.transferId] : []),
     ...(historyScope?.episodeId ? [historyScope.episodeId] : []),
     ...(preview ? [preview.messageId, 'preview'] : []),
+    ...(interactive ? [interactive.eventId, 'interactive'] : []),
     ...(attachmentScope ? [attachmentScope.direction, attachmentScope.messageId] : []),
     ...(groupedArchive ? ['gallery'] : []), ...(temporary ? [temporary] : [])].join('.');
   // The added episode/category terms can exceed the protected writer's 400-byte
@@ -321,25 +333,27 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     digest(signatureFrame('pawtalk-friends-own-relationship-closure-v1', contextDigest(context), peerProfileId, episodeId, action));
   const key = outboundClosure ? `${baseKey}.${closureBinding(outboundClosure)}`
     : relationshipScope?.peerId ? `${baseKey}.${relationshipScope.peerId}` : baseKey;
-  const outbox = offer ? 'own-device-offer-outbox' : outboundClosure ? 'own-device-closure-outbox' : relationshipScope ? 'own-device-relationship-outbox'
+  const outbox = interactive ? 'own-interactive-author-outbox' : offer ? 'own-device-offer-outbox' : outboundClosure ? 'own-device-closure-outbox' : relationshipScope ? 'own-device-relationship-outbox'
     : presence ? `own-presence-${presenceChange.kind}-outbox`
     : unpin ? 'own-device-unpin-outbox' : pin ? 'own-device-pin-outbox' : attachmentScope ? 'own-device-history-file-outbox' : historyScope ? 'own-device-history-outbox' : sent;
   const relationshipInbox = 'own-device-relationship-inbox';
-  const inbox = offer ? 'own-device-offer-inbox' : discoverRelationship ? 'own-device-relationship-seen' : relationshipScope ? relationshipInbox : presence ? `own-presence-${presenceChange.kind}-inbox`
+  const inbox = interactive ? 'own-interactive-author-inbox' : offer ? 'own-device-offer-inbox' : discoverRelationship ? 'own-device-relationship-seen' : relationshipScope ? relationshipInbox : presence ? `own-presence-${presenceChange.kind}-inbox`
     : unpin ? 'own-device-unpin-inbox' : pin ? 'own-device-pin-inbox' : attachmentScope ? 'own-device-history-file-inbox' : historyScope ? 'own-device-history-inbox' : received;
   const receivedRow = row => {
-    const saved = readReceived(row, historyScope, pin, presence, relationshipScope, unpin, offer);
+    const saved = readReceived(row, historyScope, pin, presence, relationshipScope, unpin, offer, interactive);
     if (!matchesApprovedText(saved.historyDigest, saved.historyExpiresAtMs) ||
         saved.reviewedRowCount !== approvedText?.review?.rowCount) throw new ScopeLost();
     return saved;
   };
   const relationshipBinding = peerId => digest(signatureFrame('pawtalk-friends-own-relationship-v1', contextDigest(context), peerId));
-  const binding = offer ? digest(signatureFrame('pawtalk-own-history-offer-v1', contextDigest(context), authority.consentBinding))
+  const binding = interactive ? digest(signatureFrame('pawtalk-own-interactive-author-v1', contextDigest(context),
+    authority.consentBinding, interactive.peerId, interactive.episodeId, interactive.transferId, interactive.eventId))
+    : offer ? digest(signatureFrame('pawtalk-own-history-offer-v1', contextDigest(context), authority.consentBinding))
     : discoverRelationship ? digest(signatureFrame('pawtalk-friends-own-relationship-seen-v1', contextDigest(context)))
     : outboundClosure ? closureBinding(outboundClosure) : relationshipScope ? relationshipBinding(relationshipScope.peerId)
     : historyScope?.episodeId ? digest(signatureFrame('pawtalk-friends-own-history-episode-v1', contextDigest(context),
       authority.consentBinding, historyScope.peerId, historyScope.episodeId, historyScope.transferId,
-      preview?.messageId ?? 'text'))
+      preview?.messageId ?? interactive?.eventId ?? 'text'))
     : presence ? digest(signatureFrame('pawtalk-friends-own-presence-queue-v1', contextDigest(context),
     presenceChange.kind, publisher ? '' : ownPresenceAuthorizationDigest(presencePolicy.authorization)))
     : unpin ? digest(signatureFrame('pawtalk-friends-own-unpin-binding-v1', contextDigest(context), unpin.approvalDigest)) : contextDigest(context);
@@ -408,6 +422,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       }, () => {
         current(deadline, onExpiry);
         if (unpin && !unpin.check(held)) throw new ScopeLost();
+        if (interactive && interactive.check(held) !== true) throw new ScopeLost();
       });
     });
   }
@@ -432,8 +447,12 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   });
 
   function historyPacket(envelopeId, expiresAtMs, revision, pageCount, snapshotDigest, rows) {
-    if (!positive(revision) || !positive(pageCount) || revision > pageCount || pageCount > maxHistoryPages || !isId(snapshotDigest)) throw invalid();
+    if (!positive(revision) || !positive(pageCount) || revision > pageCount ||
+        pageCount > (interactive ? maxInteractivePages : maxHistoryPages) || !isId(snapshotDigest)) throw invalid();
     const { transferId, peerId } = historyScope;
+    if (interactive) return { version: 1, kind: 'own-interactive-author-page', binding, envelopeId, expiresAtMs,
+      revision, pageCount, snapshotDigest, transferId, peerId, episodeId: interactive.episodeId,
+      eventId: interactive.eventId, chunk: decodeArchiveChunk(rows) };
     if (preview) return ownPreviewPage({ binding, envelopeId, expiresAtMs, revision, pageCount,
       snapshotDigest, transferId, peerId, episodeId: preview.episodeId }, rows);
     if (!attachmentScope) {
@@ -453,7 +472,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > maxHistoryPlaintextBytes) throw invalid();
     const parsed = JSON.parse(bytes.toString('utf8'));
     const expected = historyPacket(envelopeId, expiresAtMs, parsed?.revision, parsed?.pageCount, parsed?.snapshotDigest,
-      preview ? parsed?.fragment : attachmentScope ? parsed?.chunk : parsed?.rows);
+      interactive || attachmentScope ? parsed?.chunk : preview ? parsed?.fragment : parsed?.rows);
     if (!matchesApprovedText(expected.snapshotDigest, expiresAtMs) ||
         (approvedText && (expected.pageCount > approvedText.review.rowCount || expected.rows.length > approvedText.review.rowCount))) throw invalid();
     const canonical = Buffer.from(JSON.stringify(expected));
@@ -478,6 +497,18 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
 
   async function captureHistory(tx, deadline, previous) {
     const live = () => current(deadline);
+    if (interactive) {
+      const record = await interactive.capture(tx, deadline);
+      if (!record) return null;
+      const encoded = Buffer.from(JSON.stringify(record));
+      try {
+        const serialized = encoded.toString('base64url');
+        const pages = [];
+        for (let offset = 0; offset < serialized.length; offset += chunkLength) pages.push(serialized.slice(offset, offset + chunkLength));
+        if (!pages.length || pages.length > maxInteractivePages) throw new HistoryTooLarge();
+        return { pages, snapshotDigest: digest(encoded) };
+      } finally { encoded.fill(0); }
+    }
     if (preview) {
       const record = await captureVerifiedOwnPreviewTransfer(tx, { profileId, peerId: preview.peerId,
         episodeId: preview.episodeId, messageId: preview.messageId, deviceId, requireCurrent: () => Boolean(live()) });
@@ -527,8 +558,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       throw invalid();
     }
     const pageKey = revision => key + '.' + revision;
-    const readPage = attachmentScope || preview ? decodeArchiveChunk : readFriendsHistoryTransferRows;
-    const payload = preview ? body.fragment : attachmentScope ? body.chunk : body.rows;
+    const readPage = interactive || attachmentScope || preview ? decodeArchiveChunk : readFriendsHistoryTransferRows;
+    const payload = interactive || attachmentScope ? body.chunk : preview ? body.fragment : body.rows;
     if (body.revision < body.pageCount) {
       if (await readState(tx, historyPages, pageKey(body.revision), readPage) !== null) throw invalid();
       await writeState(tx, historyPages, pageKey(body.revision), payload);
@@ -541,6 +572,21 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       pages.push(rows);
     }
     pages.push(payload);
+    if (interactive) {
+      const serialized = pages.join('');
+      const encoded = Buffer.from(serialized, 'base64url');
+      try {
+        if (encoded.toString('base64url') !== serialized || digest(encoded) !== body.snapshotDigest) throw invalid();
+        const parsed = JSON.parse(encoded.toString('utf8'));
+        const canonical = Buffer.from(JSON.stringify(parsed));
+        try { if (!encoded.equals(canonical)) throw invalid(); }
+        finally { canonical.fill(0); }
+        const result = await interactive.apply(tx, parsed, body.expiresAtMs);
+        if (!['applied', 'duplicate', 'history-conflict', 'deleted'].includes(result)) throw invalid();
+        for (let revision = 1; revision < body.revision; revision++) await tx.removeState(historyPages, pageKey(revision));
+        return result;
+      } finally { encoded.fill(0); }
+    }
     if (preview) {
       const chunks = pages.map(fragment => Buffer.from(fragment, 'base64url'));
       const encoded = Buffer.concat(chunks);
@@ -982,7 +1028,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
           if (!open || !transportCurrent(transport, method) || !await work(tx)) throw new ScopeLost();
           current(deadline, onExpiry);
           signal?.throwIfAborted();
-          if (!open || !transportCurrent(transport, method) || (unpin && !unpin.check(tx))) throw new ScopeLost();
+          if (!open || !transportCurrent(transport, method) || (unpin && !unpin.check(tx)) ||
+              (interactive && interactive.check(tx) !== true)) throw new ScopeLost();
           started = true;
           start();
           return true;
@@ -1218,7 +1265,10 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
           const row = await readState(tx, outbox, key, sentRow);
           if (row && (row.binding !== binding || row.expiresAtMs <= current())) return unavailable;
           const stagedThrough = row?.revision ?? 0;
-          return { status: 'progress', stagedThrough, relayAcceptedThrough: stagedThrough - (row && !row.accepted ? 1 : 0) };
+          const relayAcceptedThrough = stagedThrough - (row && !row.accepted ? 1 : 0);
+          const snapshot = interactive && row && await captureHistory(tx, row.expiresAtMs, row);
+          return { status: 'progress', stagedThrough, relayAcceptedThrough,
+            ...(interactive && { complete: !!snapshot && relayAcceptedThrough === snapshot.pages.length }) };
         }
         const row = await readState(tx, inbox, key, receivedRow);
         if (row && (row.binding !== binding || row.historyExpiresAtMs <= current())) return unavailable;
@@ -1255,7 +1305,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   if (outboundClosure) return Object.freeze({ planClosure, stageClosure, sendPending });
   if (relationshipScope) return Object.freeze({ planRelationship, stageRelationship, sendPending, receive, readRelationshipSubmission: readSubmission });
   if (offer) return role === 'sender' ? Object.freeze({ stageOffer, sendPending, readOfferProgress }) : Object.freeze({ receive });
-  return historyScope ? Object.freeze({ [preview ? 'stageThumbnail' : attachmentScope ? 'stageHistoryAttachment' : 'stageHistoryText']: stageHistory,
+  return historyScope ? Object.freeze({ [interactive ? 'stageInteractive' : preview ? 'stageThumbnail' : attachmentScope ? 'stageHistoryAttachment' : 'stageHistoryText']: stageHistory,
     sendPending, receive, readHistoryProgress })
     : Object.freeze({ stageNickname, sendPending, receive, readNickname });
 }

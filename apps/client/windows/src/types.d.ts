@@ -366,12 +366,14 @@ interface Window {
     listTemporaryFriendsOwnDeviceSync?(serverId: string): Promise<
       { status: 'ready'; devices: { deviceId: string; name: string | null; status: 'off' | 'waiting' | 'approved' | 'closing'; category: 'nickname' | 'friendship' | 'text-history' | 'thumbnail' | 'poll' | 'checklist' | null }[] } |
       { status: 'unavailable' | 'locked' }>;
-    changeTemporaryFriendsOwnDeviceSync?(serverId: string, peerDeviceId: string, action: 'approve' | 'approve-friendship' | 'approve-text-history' | 'approve-thumbnail' | 'revoke'): Promise<
+    changeTemporaryFriendsOwnDeviceSync?(serverId: string, peerDeviceId: string, action: 'approve' | 'approve-friendship' | 'approve-text-history' | 'approve-thumbnail' | 'approve-poll' | 'approve-checklist' | 'revoke'): Promise<
       { status: 'waiting' | 'approved' | 'closing' | 'closed' | 'unavailable' | 'locked' | 'cancelled' }>;
     queueTemporaryFriendsOwnDeviceTextTransfer?(serverId: string, peerDeviceId: string, peerId: string,
       role: 'sender' | 'recipient'): Promise<{ status: 'queued' | 'unavailable' | 'locked' | 'cancelled' }>;
     queueTemporaryFriendsOwnDeviceThumbnailTransfer?(serverId: string, peerDeviceId: string, peerId: string,
       role: 'sender' | 'recipient', messageId?: string | null): Promise<{ status: 'queued' | 'unavailable' | 'locked' | 'cancelled' }>;
+    queueTemporaryFriendsOwnDeviceInteractiveTransfer?(serverId: string, peerDeviceId: string, peerId: string,
+      role: 'sender' | 'recipient', category: 'poll' | 'checklist'): Promise<{ status: 'queued' | 'unavailable' | 'locked' | 'cancelled' }>;
     checkTemporaryFriendsOwnDeviceThumbnailSource?(serverId: string, peerDeviceId: string, peerId: string,
       messageId: string): Promise<{ status: 'ready' | 'none' | 'unavailable' | 'locked' }>;
     listTemporaryFriendsRelationships?(serverId: string): Promise<

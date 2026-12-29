@@ -126,6 +126,19 @@ async function readTemporaryOwnDeviceSelection(input) {
   return live(pair) ? selected : null;
 }
 
+// Transactional read for an already selected, exact own-device pair. This is
+// local consent evidence only; Relay permission and episode freshness remain
+// separate gates at dispatch and import.
+async function readTemporaryOwnDeviceSelectionFromTransaction(tx, { profileId, deviceId, peerDeviceId }) {
+  if (![profileId, deviceId, peerDeviceId].every(value => hex(value)) || deviceId === peerDeviceId) throw invalid();
+  await tx.readInboxActivityHead({ profileId });
+  const pairKey = [profileId, deviceId, peerDeviceId].join('.');
+  const temporaryRoom = await selectedRoom(tx, { pairKey });
+  if (!temporaryRoom) return null;
+  const choice = await read(tx, keyFor({ pairKey }, temporaryRoom));
+  return choice.revision ? Object.freeze({ temporaryRoom, choice }) : null;
+}
+
 function change(scope, expectedRevision, select, selecting = false) {
   if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) return null;
   return gated(scope, async leases => {
@@ -250,6 +263,7 @@ async function acquireTemporaryOwnDeviceApproval(input, { expectedRevision, allo
 }
 
 module.exports = {
-  readTemporaryOwnDeviceChoice, readTemporaryOwnDeviceSelection, beginTemporaryOwnDeviceChoice, settleTemporaryOwnDeviceChoice,
+  readTemporaryOwnDeviceChoice, readTemporaryOwnDeviceSelection, readTemporaryOwnDeviceSelectionFromTransaction,
+  beginTemporaryOwnDeviceChoice, settleTemporaryOwnDeviceChoice,
   closeTemporaryOwnDeviceChoice, acknowledgeTemporaryOwnDeviceRevocation, acquireTemporaryOwnDeviceApproval,
 };

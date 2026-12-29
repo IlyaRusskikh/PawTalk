@@ -187,6 +187,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
           }
           worker = await openWorker({ identity, devices, rosters, api, storage, clock,
             packetTTL: policy.packetTTL, preKeyTTL: policy.preKeyTTL, signal,
+            ...(policy.interactiveAuthor && { interactiveAuthor: policy.interactiveAuthor }),
             selection: { profileId, deviceId: localDeviceId, peerDeviceId,
               requireCurrent: () => current() && approval.requireCurrent(),
               withCurrent: approved.withCurrent, temporary: { relayId, generationId, acquireCapability: capability,

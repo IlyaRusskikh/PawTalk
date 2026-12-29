@@ -12,6 +12,8 @@ import envelope from '../electron/dm-interactive-envelope.cjs';
 import storage from '../electron/dm-transactional-state.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
 import identity from '../electron/friends-root-public.cjs';
+import transferJobs from '../electron/friends-own-transfer-jobs.cjs';
+import authorJobs from '../electron/friends-own-interactive-author-jobs.cjs';
 
 const { createDMInteractiveOutbox } = outgoing;
 const { DMTransactionalState } = storage;
@@ -55,7 +57,7 @@ function memoryConnection(rows) {
   };
 }
 
-async function fixture(t, { native, caps = limits } = {}) {
+async function fixture(t, { native, caps = limits, queueOwnOriginal } = {}) {
   const directory = native && await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-interactive-outbox-'));
   const database = directory && path.join(directory, 'outbox.db');
   const key = Buffer.alloc(32, 53);
@@ -96,6 +98,7 @@ async function fixture(t, { native, caps = limits } = {}) {
     return recipient ? { originAuthorization, recipientAuthorization: recipient } : null;
   }
   const outbox = createDMInteractiveOutbox({ storage, profileId, deviceId, limits: caps, now: () => time,
+    ...(queueOwnOriginal && { queueOwnOriginal }),
     requireCurrent: () => current, authorizePeer: ({ address: target }) => authorizedDevice(target),
     resolveObject: ({ objectId }) => objectId === scope.objectId ? { scope, kind: 'poll', options, closeDeviceRef } : null });
   t.after(async () => {
@@ -201,6 +204,56 @@ async function verifyAuthoredSource(t, native) {
 
 test('locally authored interactive source is atomic, exact and inert without current friendship',
   t => verifyAuthoredSource(t));
+
+test('one at-origin sibling job shares the original author transaction and never follows a replay', async t => {
+  let queued = 0;
+  const f = await fixture(t, { queueOwnOriginal: async (tx, original) => {
+    queued++;
+    assert.equal(original.episodeId?.length, 64);
+    assert.deepEqual(original.body, body());
+    await tx.insertState('test-own-interactive-job', original.body.event.id, Buffer.from(original.eventDigest));
+  } });
+  f.onEncrypt(() => { throw new Error('late packet failure'); });
+  await assert.rejects(f.stage(), /late packet failure/);
+  assert.equal(await f.raw(tx => tx.getState('test-own-interactive-job', root.id)), null);
+  f.onEncrypt(undefined);
+  assert.deepEqual(await f.stage(), { status: 'staged' });
+  assert.equal((await f.raw(tx => tx.getState('test-own-interactive-job', root.id))).toString(),
+    createHash('sha256').update(JSON.stringify(body())).digest('hex'));
+  const second = { ...address, recipientDeviceId: id(27), envelopeId: id(28) };
+  f.setDevice(second.recipientDeviceId, id(29));
+  assert.deepEqual(await f.stage(body(), second), { status: 'staged' });
+  assert.equal(queued, 2, 'one rolled-back attempt and one committed original; recipient replay did not enqueue');
+});
+
+async function verifyProtectedOriginalJob(t, native) {
+  const approval = { profileId, deviceId, peerDeviceId: id(34), category: 'poll',
+    consentDigest: id(35), rosterHead: id(36), relayId: id(37), generationId: id(38), expiresAtMs: 500 };
+  let f;
+  f = await fixture(t, { native, queueOwnOriginal: (tx, original) =>
+    authorJobs.enqueueOwnInteractiveAuthorJobFromTransaction(tx, { storage: f.storage, approval,
+      ...original, nowMs: 100, requireConsent: async () => true }) });
+  await f.raw(tx => transferJobs.enqueueOwnTransferJobFromTransaction(tx, { storage: f.storage, approval,
+    role: 'sender', peerId, nowMs: 80, expiresAtMs: 300 }));
+  assert.deepEqual(await f.stage(), { status: 'staged' });
+  const read = () => f.raw(tx => authorJobs.listOwnInteractiveAuthorJobsFromTransaction(tx,
+    { profileId, deviceId, nowMs: 101 }));
+  const [job] = await read();
+  assert.deepEqual(job.body, body());
+  assert.equal(job.approval.peerDeviceId, approval.peerDeviceId);
+  await f.reopen();
+  assert.deepEqual(await read(), [job]);
+  const second = { ...address, recipientDeviceId: id(39), envelopeId: id(40) };
+  f.setDevice(second.recipientDeviceId, id(41));
+  assert.deepEqual(await f.stage(body(), second), { status: 'staged' });
+  assert.deepEqual(await read(), [job]);
+  await f.block();
+  assert.deepEqual(await read(), [job], 'closure does not erase the evidence; worker must reauthorize before send');
+}
+
+test('protected original author job persists once through peer fanout', t => verifyProtectedOriginalJob(t));
+test('SQLCipher retains one exact original author job across reopen', { skip: !nativePath },
+  t => verifyProtectedOriginalJob(t, createRequire(import.meta.url)(path.resolve(nativePath))));
 test('native SQLCipher retains the original authoring source across reopen', { skip: !nativePath },
   t => verifyAuthoredSource(t, createRequire(import.meta.url)(path.resolve(nativePath))));
 

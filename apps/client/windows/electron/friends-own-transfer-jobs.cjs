@@ -16,13 +16,14 @@ const exact = (value, fields) => value !== null && typeof value === 'object' && 
   Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 const invalid = () => Object.assign(new Error('Invalid protected own-device transfer job'), { code: 'DM_OWN_TRANSFER_JOB_INVALID' });
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const interactive = category => category === 'poll' || category === 'checklist';
 
 // The category consent and its Relay room are separate from the dialogue grant.
 // A caller must supply the *current* protected consent, never a renderer claim.
 function readApproval(input) {
   const fields = ['profileId', 'deviceId', 'peerDeviceId', 'category', 'consentDigest', 'rosterHead',
     'relayId', 'generationId', 'expiresAtMs'];
-  if (!exact(input, fields) || !['text-history', 'thumbnail'].includes(input.category) ||
+  if (!exact(input, fields) || !['text-history', 'thumbnail', 'poll', 'checklist'].includes(input.category) ||
       ![input.profileId, input.deviceId, input.peerDeviceId, input.consentDigest, input.rosterHead,
         input.relayId, input.generationId].every(id) || input.deviceId === input.peerDeviceId ||
       !time(input.expiresAtMs)) throw invalid();
@@ -47,7 +48,8 @@ function readJob(value, profileId) {
       ![friendSinceMs, pairRevision, createdAtMs, expiresAtMs].every(time) || createdAtMs < friendSinceMs ||
       expiresAtMs <= createdAtMs || expiresAtMs > approval.expiresAtMs ||
       (thumbnail ? value.role === 'sender' && !id(messageId) || hasMessage && !id(messageId) : hasMessage) ||
-      (text ? hasReview !== (value.role === 'sender') : hasReview) || !operation(operationId) ||
+      (text ? hasReview !== (value.role === 'sender') : hasReview) ||
+      (interactive(approval.category) && hasMessage) || !operation(operationId) ||
       operationId !== jobId(approval, peerId, episodeId, messageId)) throw invalid();
   const reviewedText = hasReview && readFriendsHistoryTextReview(value.reviewedText,
     { sender: true, deadline: expiresAtMs });
@@ -133,29 +135,41 @@ async function listCurrentOwnTransferJobsFromTransaction(tx, { storage, approval
   return current;
 }
 
+// Discovery only. A caller must still check the exact current protected
+// category choice and Relay permission before treating a job as authority.
+async function listOwnTransferJobsForAuthorFromTransaction(tx, { profileId, nowMs }) {
+  if (!id(profileId) || !time(nowMs)) throw invalid();
+  return (await readJobs(tx, profileId)).filter(job => job.role === 'sender' &&
+    ['poll', 'checklist'].includes(job.approval.category) && job.createdAtMs <= nowMs && job.expiresAtMs > nowMs);
+}
+
 function offerKey(job) {
   return digest(['pawtalk-own-transfer-offer-state-v1', job.approval, job.peerId, job.episodeId]);
 }
 
 function readOffer(value) {
   const thumbnail = value?.category === 'thumbnail';
+  const event = interactive(value?.category);
   if (!exact(value, ['category', 'peerId', 'episodeId', 'transferId',
-    ...(thumbnail ? ['messageId'] : ['snapshotDigest', 'rowCount'])]) ||
-      !['text-history', 'thumbnail'].includes(value.category) || ![value.peerId, value.episodeId].every(id) ||
-      !operation(value.transferId) || (thumbnail ? !id(value.messageId) :
+    ...(thumbnail ? ['messageId'] : event ? ['eventId'] : ['snapshotDigest', 'rowCount'])]) ||
+      !['text-history', 'thumbnail', 'poll', 'checklist'].includes(value.category) || ![value.peerId, value.episodeId].every(id) ||
+      !operation(value.transferId) || (thumbnail ? !id(value.messageId) : event ? !id(value.eventId) :
         !id(value.snapshotDigest) || !time(value.rowCount) || value.rowCount > 800)) throw invalid();
   return Object.freeze({ category: value.category, peerId: value.peerId, episodeId: value.episodeId,
     transferId: value.transferId, ...(thumbnail ? { messageId: value.messageId } :
-      { snapshotDigest: value.snapshotDigest, rowCount: value.rowCount }) });
+      event ? { eventId: value.eventId } : { snapshotDigest: value.snapshotDigest, rowCount: value.rowCount }) });
 }
 
-function ownTransferOfferFromJob(job, revision) {
-  if (job?.role !== 'sender' || !['text-history', 'thumbnail'].includes(job.approval.category) ||
+function ownTransferOfferFromJob(job, revision, eventId) {
+  if (job?.role !== 'sender' || !['text-history', 'thumbnail', 'poll', 'checklist'].includes(job.approval.category) ||
       !time(revision) || revision > 24) throw invalid();
+  if (interactive(job.approval.category) && !id(eventId)) throw invalid();
   return readOffer({ category: job.approval.category, peerId: job.peerId, episodeId: job.episodeId,
-    transferId: digest(['pawtalk-own-transfer-offer-revision-v1', job.operationId, revision]).slice(0, 32),
+    transferId: digest(['pawtalk-own-transfer-offer-revision-v1', job.operationId, revision,
+      ...(eventId ? [eventId] : [])]).slice(0, 32),
     ...(job.approval.category === 'thumbnail' ? { messageId: job.messageId } :
-      { snapshotDigest: job.reviewedText.snapshotDigest, rowCount: job.reviewedText.rowCount }) });
+      interactive(job.approval.category) ? { eventId } :
+        { snapshotDigest: job.reviewedText.snapshotDigest, rowCount: job.reviewedText.rowCount }) });
 }
 
 async function acceptOwnTransferOfferFromTransaction(tx, { storage, approval: input, offer: inputOffer,
@@ -215,12 +229,12 @@ async function readAcceptedOwnTransferOfferFromTransaction(tx, { storage, approv
         !raw.equals(Buffer.from(JSON.stringify({ version: 1, jobId: job.operationId, offer,
           expiresAtMs: saved.expiresAtMs, revision: saved.revision })))) throw invalid();
     return Object.freeze({ job, transferId: offer.transferId,
-      ...(approval.category === 'thumbnail' ? { messageId: offer.messageId } : { reviewedText: Object.freeze({
+      ...(approval.category === 'thumbnail' ? { messageId: offer.messageId } : interactive(approval.category) ? { eventId: offer.eventId } : { reviewedText: Object.freeze({
         snapshotDigest: offer.snapshotDigest, rowCount: offer.rowCount, expiresAtMs: saved.expiresAtMs,
       }) }) });
   } finally { raw.fill(0); }
 }
 
 module.exports = { readOwnTransferApproval: readApproval, enqueueOwnTransferJobFromTransaction,
-  listCurrentOwnTransferJobsFromTransaction, ownTransferOfferFromJob,
+  listCurrentOwnTransferJobsFromTransaction, listOwnTransferJobsForAuthorFromTransaction, ownTransferOfferFromJob,
   acceptOwnTransferOfferFromTransaction, readAcceptedOwnTransferOfferFromTransaction };

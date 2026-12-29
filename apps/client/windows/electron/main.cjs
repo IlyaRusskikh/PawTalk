@@ -741,9 +741,15 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     onChanged(peerDeviceId) { ownDeviceRelay?.wake(peerDeviceId); },
     async confirmTransfer({ role, peerId, peerDeviceId, episodeId, rowCount, category, messageId }) {
       const thumbnail = category === 'thumbnail';
-      const title = t(thumbnail ? 'Подтвердить перенос миниатюры' : 'Подтвердить перенос текстовой истории');
+      const interactive = category === 'poll' || category === 'checklist';
+      const title = t(thumbnail ? 'Подтвердить перенос миниатюры' : interactive
+        ? category === 'poll' ? 'Подтвердить перенос событий опросов' : 'Подтвердить перенос событий чек-листов'
+        : 'Подтвердить перенос текстовой истории');
       const result = await dialog.showMessageBox(win, { type: 'question', title,
-        message: t(thumbnail ? role === 'sender'
+        message: t(interactive ? role === 'sender'
+          ? 'Передавать новые оригинальные события этой категории из выбранного диалога своему устройству? История без исходного авторского пути не восстанавливается.'
+          : 'Принимать новые оригинальные события этой категории из выбранного диалога от устройства-автора? История без исходного авторского пути не восстанавливается.'
+          : thumbnail ? role === 'sender'
           ? 'Передать выбранную миниатюру этого диалога своему устройству? Оригинал файла не переносится.'
           : 'Принять одну миниатюру, выбранную на другом устройстве, из этого диалога? Оригинал файла не переносится.'
           : role === 'sender' ? 'Передать выбранную текстовую историю этого диалога своему устройству?'

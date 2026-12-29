@@ -11,7 +11,8 @@ type Renewals = Awaited<ReturnType<NonNullable<Desktop['listTemporaryFriendsDeli
 type Renewal = Extract<Renewals, { status: 'ready' }>['routes'][number];
 type Friends = Awaited<ReturnType<NonNullable<Desktop['listFriendsContacts']>>>;
 type Friend = Extract<Friends, { status: 'ready' }>['rows'][number];
-type Action = 'approve' | 'approve-friendship' | 'approve-text-history' | 'approve-thumbnail' | 'revoke';
+type Action = 'approve' | 'approve-friendship' | 'approve-text-history' | 'approve-thumbnail' | 'approve-poll' | 'approve-checklist' | 'revoke';
+type TransferCategory = 'text-history' | 'thumbnail' | 'poll' | 'checklist';
 const maxTransferPages = 16;
 
 const deviceStatuses = {
@@ -59,6 +60,7 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
   const { listTemporaryFriendsOwnDeviceSync: list, changeTemporaryFriendsOwnDeviceSync: change,
     queueTemporaryFriendsOwnDeviceTextTransfer: queueText,
     queueTemporaryFriendsOwnDeviceThumbnailTransfer: queueThumbnail,
+    queueTemporaryFriendsOwnDeviceInteractiveTransfer: queueInteractive,
     checkTemporaryFriendsOwnDeviceThumbnailSource: checkThumbnailSource,
     readFriendsHistory: readHistory, listFriendsContacts: listFriends,
     listTemporaryFriendsRelationships: listContacts, approveTemporaryFriendsRelationship: approveContact,
@@ -75,7 +77,7 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
   const [transferPages, setTransferPages] = useState(0);
   const [transferPageError, setTransferPageError] = useState(false);
   const [transferDeviceId, setTransferDeviceId] = useState<string>();
-  const [transferCategory, setTransferCategory] = useState<'text-history' | 'thumbnail'>('text-history');
+  const [transferCategory, setTransferCategory] = useState<TransferCategory>('text-history');
   const [previewFriendId, setPreviewFriendId] = useState<string>();
   const [previewRows, setPreviewRows] = useState<Extract<Awaited<ReturnType<NonNullable<Desktop['readFriendsHistory']>>>, { status: 'ready' }>['items']>();
   const [previewCursor, setPreviewCursor] = useState<string | null>(null);
@@ -214,7 +216,7 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
     });
   }
 
-  function showTransfer(peer: Peer, category: 'text-history' | 'thumbnail') {
+  function showTransfer(peer: Peer, category: TransferCategory) {
     if (!listFriends || peer.status !== 'approved' || peer.category !== category) return;
     void perform(async current => {
       const reply = await listFriends(null).catch(() => ({ status: 'unavailable' as const }));
@@ -319,6 +321,21 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
     });
   }
 
+  function queueInteractiveTransfer(peer: Peer, friend: Friend, role: 'sender' | 'recipient') {
+    if (!queueInteractive || !['poll', 'checklist'].includes(transferCategory) ||
+        peer.category !== transferCategory || peer.deviceId !== transferDeviceId ||
+        friends?.status !== 'ready' || !friends.rows.includes(friend)) return;
+    void perform(async current => {
+      const ui = active.current;
+      const result = await queueInteractive(serverId, peer.deviceId, friend.peerId, role,
+        transferCategory as 'poll' | 'checklist').catch(() => ({ status: 'unavailable' as const }));
+      if (!ui.mounted || active.current !== ui) return;
+      ui.transferOutcome = result.status;
+      ui.refresh = true;
+      if (current()) { setTransferNotice(result.status); ui.transferOutcome = undefined; }
+    });
+  }
+
   function showContacts() {
     if (!listContacts) return;
     void perform(async current => {
@@ -377,7 +394,9 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
         <p role="status">{t(deviceStatuses[peer.status])} {peer.category && t(peer.category === 'nickname'
           ? 'Категория: псевдоним.' : peer.category === 'friendship' ? 'Категория: дружба и блокировки.'
             : peer.category === 'text-history' ? 'Категория: текстовая история.'
-              : peer.category === 'thumbnail' ? 'Категория: миниатюры.' : 'Категория: отдельные данные.')}</p>
+              : peer.category === 'thumbnail' ? 'Категория: миниатюры.'
+                : peer.category === 'poll' ? 'Категория: события опросов.'
+                  : peer.category === 'checklist' ? 'Категория: события чек-листов.' : 'Категория: отдельные данные.')}</p>
         <div className="modal-actions">
           {peer.status !== 'closing' && peer.status !== 'waiting' && <>
             {peer.category !== 'nickname' && <Button type="button" disabled={busy}
@@ -388,6 +407,10 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
               onClick={() => changeAccess(peer, 'approve-text-history')}>{t('Разрешить перенос текстовой истории')}</Button>}
             {peer.category !== 'thumbnail' && <Button type="button" disabled={busy}
               onClick={() => changeAccess(peer, 'approve-thumbnail')}>{t('Разрешить перенос миниатюр')}</Button>}
+            {peer.category !== 'poll' && <Button type="button" disabled={busy}
+              onClick={() => changeAccess(peer, 'approve-poll')}>{t('Разрешить перенос событий опросов')}</Button>}
+            {peer.category !== 'checklist' && <Button type="button" disabled={busy}
+              onClick={() => changeAccess(peer, 'approve-checklist')}>{t('Разрешить перенос событий чек-листов')}</Button>}
           </>}
           {peer.status !== 'off' && <Button type="button" variant="danger" disabled={busy}
             aria-label={t('Отозвать доступ к синхронизации для устройства {0}', label)} onClick={() => changeAccess(peer, 'revoke')}>
@@ -401,6 +424,10 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
             <Button type="button" disabled={busy} onClick={() => showTransfer(peer, 'thumbnail')}>
               {t('Выбрать диалог для переноса миниатюры')}
             </Button>}
+          {peer.status === 'approved' && (peer.category === 'poll' || peer.category === 'checklist') && queueInteractive && listFriends &&
+            <Button type="button" disabled={busy} onClick={() => showTransfer(peer, peer.category as 'poll' | 'checklist')}>
+              {t('Выбрать диалог для переноса оригинальных событий')}
+            </Button>}
         </div>
         {transferDeviceId === peer.deviceId && <div className="form-fields">
           {friends?.status === 'ready' && (!friends.rows.length ? <p role="status">{t('Нет доступных диалогов.')}</p>
@@ -411,6 +438,14 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
                   {t('Передать текст этого диалога')}</Button>
                 <Button type="button" disabled={busy} onClick={() => queueTextTransfer(peer, friend, 'recipient')}>
                   {t('Принять текст этого диалога')}</Button>
+              </div> : transferCategory === 'poll' || transferCategory === 'checklist' ? <div className="form-fields">
+                <p>{t('Переносится только новое оригинальное событие устройства-автора при действующем согласии. Старые события без исходного авторского пути остаются нерешёнными.')}</p>
+                <div className="modal-actions">
+                  <Button type="button" disabled={busy} onClick={() => queueInteractiveTransfer(peer, friend, 'sender')}>
+                    {t('Передавать оригинальные события этого диалога')}</Button>
+                  <Button type="button" disabled={busy} onClick={() => queueInteractiveTransfer(peer, friend, 'recipient')}>
+                    {t('Принимать оригинальные события этого диалога')}</Button>
+                </div>
               </div> : <div className="form-fields">
                 <div className="modal-actions">
                   <Button type="button" disabled={busy} onClick={() => showPreviews(peer, friend)}>

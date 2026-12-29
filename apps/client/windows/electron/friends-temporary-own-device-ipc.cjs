@@ -113,10 +113,12 @@ function registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain, authorized, capture
     if (!scope.requireCurrent() || scope.profileId !== profileId || scope.localDeviceId !== deviceId) return unavailable;
     const savedScope = { ...baseScope(scope, peerDeviceId), temporaryRoom: room };
     const input = controlInput(scope, room.serverId, peerDeviceId, room, rosterHead);
-    return action === 'approve' || action === 'approve-friendship' || action === 'approve-text-history' || action === 'approve-thumbnail'
+    return action === 'approve' || action === 'approve-friendship' || action === 'approve-text-history' ||
+      action === 'approve-thumbnail' || action === 'approve-poll' || action === 'approve-checklist'
       ? approve(scope, savedScope, input, choice, offer,
         action === 'approve' ? 'nickname' : action === 'approve-friendship' ? 'friendship'
-          : action === 'approve-text-history' ? 'text-history' : 'thumbnail')
+          : action === 'approve-text-history' ? 'text-history' : action === 'approve-thumbnail' ? 'thumbnail'
+            : action === 'approve-poll' ? 'poll' : 'checklist')
       : revoke(scope, savedScope, input, choice);
   }
 
@@ -150,7 +152,8 @@ function registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain, authorized, capture
   ipcMain.handle('friends-temporary-own-device-sync-change', async (event, serverId, peerDeviceId, action, ...extra) => {
     authorized(event);
     if (applying || extra.length || !hex(serverId, 32) || !hex(peerDeviceId, 64) ||
-        !['approve', 'approve-friendship', 'approve-text-history', 'approve-thumbnail', 'revoke'].includes(action)) {
+        !['approve', 'approve-friendship', 'approve-text-history', 'approve-thumbnail',
+          'approve-poll', 'approve-checklist', 'revoke'].includes(action)) {
       return unavailable;
     }
     applying = true;
@@ -196,7 +199,8 @@ function registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain, authorized, capture
       const preview = category === 'thumbnail' && role === 'sender' ? await scope.storage.transaction(tx =>
         captureVerifiedOwnPreviewTransfer(tx, { profileId: scope.profileId, peerId, episodeId,
           messageId, deviceId: scope.localDeviceId, requireCurrent: current })) : null;
-      if (!current() || role === 'sender' && (category === 'text-history' ? reviewed?.status !== 'ready' : !preview)) return null;
+      if (!current() || role === 'sender' && (category === 'text-history' ? reviewed?.status !== 'ready' :
+        category === 'thumbnail' && !preview)) return null;
       return { serverId, peerDeviceId, peerId, role, episodeId, choiceRevision: selected.choice.revision,
         category, ...(category === 'thumbnail' && role === 'sender' && { messageId }),
         digest: lease.digest, rosterHead: lease.rosterHead, temporaryRoom: selected.temporaryRoom,
@@ -226,8 +230,9 @@ function registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain, authorized, capture
         captureVerifiedOwnPreviewTransfer(tx, { profileId: scope.profileId, peerId, episodeId,
           messageId: prepared.messageId, deviceId: scope.localDeviceId, requireCurrent: current })) : null;
       if (!current() || role === 'sender' && (prepared.category === 'thumbnail' ? !preview :
-          reviewed?.status !== 'ready' || reviewed.review.snapshotDigest !== prepared.reviewedText.snapshotDigest ||
-          reviewed.review.rowCount !== prepared.reviewedText.rowCount)) return unavailable;
+        prepared.category === 'text-history' && (reviewed?.status !== 'ready' ||
+          reviewed.review.snapshotDigest !== prepared.reviewedText.snapshotDigest ||
+          reviewed.review.rowCount !== prepared.reviewedText.rowCount))) return unavailable;
       const approval = { profileId: scope.profileId, deviceId: scope.localDeviceId, peerDeviceId,
         category: prepared.category, consentDigest: lease.digest, rosterHead: lease.rosterHead,
         relayId: lease.temporaryRoom.relayId, generationId: lease.temporaryRoom.generationId,
@@ -275,6 +280,29 @@ function registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain, authorized, capture
       const document = captureDocument(event);
       const prepared = await withAccess(document, captureForeground(), scope =>
         prepareTransfer(scope, serverId, peerDeviceId, peerId, role, 'thumbnail', messageId));
+      if (!prepared) return unavailable;
+      document();
+      if (await confirmTransfer(prepared) !== true) return { status: 'cancelled' };
+      document();
+      const foreground = captureForeground();
+      const result = await withAccess(document, foreground, scope => commitTransfer(scope, prepared));
+      document();
+      foreground();
+      return result ?? unavailable;
+    } catch { return locked; }
+    finally { applying = false; }
+  });
+
+  ipcMain.handle('friends-temporary-own-device-interactive-transfer', async (event, serverId, peerDeviceId, peerId, role, category, ...extra) => {
+    authorized(event);
+    if (applying || extra.length || !hex(serverId, 32) || !hex(peerDeviceId, 64) || !hex(peerId, 64) ||
+        !['sender', 'recipient'].includes(role) || !['poll', 'checklist'].includes(category) ||
+        typeof confirmTransfer !== 'function') return unavailable;
+    applying = true;
+    try {
+      const document = captureDocument(event);
+      const prepared = await withAccess(document, captureForeground(), scope =>
+        prepareTransfer(scope, serverId, peerDeviceId, peerId, role, category));
       if (!prepared) return unavailable;
       document();
       if (await confirmTransfer(prepared) !== true) return { status: 'cancelled' };

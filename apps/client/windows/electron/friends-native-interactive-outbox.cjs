@@ -3,6 +3,7 @@
 const { createDMInteractiveOutbox } = require('./dm-interactive-outgoing.cjs');
 const { createDMSignalBinding, readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
 const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
+const { queueCurrentOwnInteractiveAuthorEventFromTransaction } = require('./friends-own-interactive-author-jobs.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
@@ -87,6 +88,8 @@ function createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, with
 
   function outbox(storage, profileId, deviceId, requireCurrent, scopeFor) {
     return createDMInteractiveOutbox({ storage, profileId, deviceId, limits, now: clock, requireCurrent,
+      queueOwnOriginal: (tx, original) => queueCurrentOwnInteractiveAuthorEventFromTransaction(tx,
+        { storage, profileId, deviceId, original, nowMs: clock() }),
       resolveObject: () => null,
       authorizePeer({ address }) {
         const scope = scopeFor?.(address);

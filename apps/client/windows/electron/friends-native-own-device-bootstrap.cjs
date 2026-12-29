@@ -35,7 +35,7 @@ function ownDeviceBootstrapRetryCap(packetTTL) {
 // device IDs. Nothing here derives a selection from a roster or an admission.
 async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, rosters, api, storage,
   selection, packetTTL, preKeyTTL, sharedPinPolicy, sharedUnpinPolicy, sharedUnpinProgress, presencePolicy, presenceProgress = {}, retainReadyChannels = false,
-  signal: lifetime, clock = Date.now, openTLS } = {}) {
+  interactiveAuthor, signal: lifetime, clock = Date.now, openTLS } = {}) {
   const { profileId, deviceId, peerDeviceId, requireCurrent, withCurrent, temporary } = selection ?? {};
   const route = temporary ? null : readPrivateContactCardRoutes([selection?.route])?.[0];
   if ((!route && !temporary) || ![profileId, deviceId, peerDeviceId].every(isId) || deviceId === peerDeviceId ||
@@ -159,14 +159,15 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
           }
         }
       }
-      if (['text-history', 'thumbnail'].includes(temporary?.transferChoice?.category)) {
+      if (['text-history', 'thumbnail', 'poll', 'checklist'].includes(temporary?.transferChoice?.category)) {
         const progress = temporary.relationshipProgress.textTransfer ??= {};
         try {
           await dispatchFriendsOwnTransfer({ api, storage,
             sender: localInitiates ? session.forward : session.reverse,
             recipient: localInitiates ? session.reverse : session.forward,
             choice: temporary.transferChoice, openTransport,
-            requireCurrent: () => live() && session === active, signal, progress, packetTTL, clock });
+            requireCurrent: () => live() && session === active, signal, progress, packetTTL, clock,
+            interactiveAuthor });
         } catch (error) {
           if (error?.code === 'DM_RELAY_MAILBOX_DENIED') {
             disconnect();

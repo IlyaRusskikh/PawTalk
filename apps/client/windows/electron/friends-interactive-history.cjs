@@ -8,6 +8,7 @@ const { createFriendsInteractiveJournal } = require('./friends-interactive-journ
 const definitions = 'friends-interactive-definition';
 const locators = 'friends-interactive-history';
 const admissions = 'friends-interactive-admission';
+const ownAuthorFaults = 'friends-own-interactive-faults';
 const maxStateBytes = 1024 * 1024;
 const scopeFields = ['profileId', 'peerId', 'objectId', 'rootMessageId', 'rootEventId', 'authorProfileId'];
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}(?![\s\S])/.test(value);
@@ -201,7 +202,9 @@ async function readFriendsInteractiveHistorySnapshot(tx, { profileId, peerId, ro
   const { kind } = definition;
   const journal = createFriendsInteractiveJournal({ profileId, limits, requireCurrent: () => requireCurrent(),
     verifyEvent() { throw invalid(); } });
-  const fork = await hasDMInteractiveWriterFork(tx, record.scope, digestDMInteractiveDefinition(definition));
+  const ownFault = await readRecord(tx, ownAuthorFaults, objectKey(record.scope));
+  if (ownFault && (JSON.stringify(ownFault) !== JSON.stringify({ version: 1, fault: true }))) throw invalid();
+  const fork = ownFault !== null || await hasDMInteractiveWriterFork(tx, record.scope, digestDMInteractiveDefinition(definition));
   const projection = await journal.read(tx, record.scope, { checklistDisplayOrder: true });
   check();
   if (fork || projection?.status === 'history-conflict') return { kind, status: 'history-conflict' };

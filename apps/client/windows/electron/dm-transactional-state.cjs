@@ -456,6 +456,7 @@ function openTransaction(connection, profileId) {
     await connection.remove(keys.attachmentMetadata);
     await connection.remove(keys.attachmentGallery);
     await connection.remove(keys.attachmentPreview);
+    await connection.remove(interactiveHistoryKey(timeline.owner, timeline.peerId, direction, messageId));
     await connection.remove((direction === 'outgoing' ? timeline.outgoingBookmark : timeline.incoming.bookmark) + messageId);
     return true;
   }
@@ -769,8 +770,14 @@ function openTransaction(connection, profileId) {
     if (await read(deleted + messageId, 32, 32) !== null) return null;
     if (outgoing) {
       const item = await readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs);
-      if (!item || item.attachment) throw new Error('Missing outgoing interactive history');
-      return item;
+      if (item) {
+        if (item.attachment) throw new Error('Invalid outgoing interactive history');
+        return item;
+      }
+      const imported = await readVisibleImportedHistory(timeline, 'outgoing', messageId);
+      if (imported === null) return null;
+      if (!imported || imported.attachment) throw new Error('Missing outgoing interactive history');
+      return projectImportedHistory(timeline, owner, peerId, 'outgoing', messageId);
     }
     const address = { senderProfileId: peerId, recipientProfileId: owner };
     const content = await read(logicalMessageKey(address, messageId), maxTextBytes);
@@ -1858,6 +1865,36 @@ function openTransaction(connection, profileId) {
         }
         return inserted.length;
       });
+    },
+    importOwnInteractiveRootHistory({ profileId: owner, peerId, messageId, title, sentAtMs, requireCurrent }) {
+      const timeline = timelineKeys(owner, peerId);
+      const [row] = readFriendsHistoryTransferRows([{ direction: 'outgoing', messageId, text: title, timeMs: sentAtMs }]);
+      if (typeof requireCurrent !== 'function') throw new Error('Missing own interactive author authorization');
+      const keys = importedHistoryKeys(timeline, 'outgoing', messageId);
+      const marker = interactiveHistoryKey(owner, peerId, 'outgoing', messageId);
+      return run(async () => {
+        if (requireCurrent() !== true) throw new Error('Expired own interactive author authorization');
+        if (await read(keys.localDeleted, 32, 32) !== null || await read(keys.importedDeleted, 1, 1) !== null) return 'deleted';
+        const local = await connection.get(keys.local);
+        if (local !== null) return await hasInteractiveHistory(marker) ? 'duplicate' : 'conflict';
+        const previous = await readVisibleImportedHistory(timeline, 'outgoing', messageId);
+        if (previous !== undefined) return previous?.text === row.text && await hasInteractiveHistory(marker)
+          ? 'duplicate' : 'conflict';
+        if (await hasInteractiveHistory(marker)) throw new Error('Orphaned own interactive history marker');
+        if (requireCurrent() !== true) throw new Error('Expired own interactive author authorization');
+        await connection.put(keys.imported, blob(Buffer.from(JSON.stringify(row)), maxImportedHistoryBytes), true);
+        await connection.put(marker, Buffer.from(bookmarkMarker), true);
+        const index = await importedHistoryIndex(timeline);
+        await writeImportedHistoryIndex(timeline, index, [...index, importedReference('outgoing', messageId)].sort());
+        await advanceActivity(timeline.incoming);
+        return 'imported';
+      });
+    },
+    hasOwnInteractiveRootTombstone({ profileId: owner, peerId, messageId }) {
+      const timeline = timelineKeys(owner, peerId);
+      const keys = importedHistoryKeys(timeline, 'outgoing', messageId);
+      return run(async () => await read(keys.localDeleted, 32, 32) !== null ||
+        await read(keys.importedDeleted, 1, 1) !== null);
     },
     importFriendsHistoryPreview({ profileId: owner, peerId, direction, messageId, episodeId, transfer, requireCurrent }) {
       const timeline = timelineKeys(owner, peerId);
@@ -3062,6 +3099,7 @@ function openTransaction(connection, profileId) {
     delete operations.importFriendsHistoryText;
     delete operations.importFriendsHistoryAttachment;
     delete operations.importFriendsHistoryPreview;
+    delete operations.importOwnInteractiveRootHistory;
     delete operations.readImportedFriendsHistoryPreview;
     delete operations.readImportedFriendsHistoryAttachment;
     delete operations.readConversationTimelineHead;

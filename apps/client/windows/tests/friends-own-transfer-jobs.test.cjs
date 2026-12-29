@@ -11,6 +11,8 @@ const { enqueueOwnTransferJobFromTransaction, listCurrentOwnTransferJobsFromTran
 const { ownTransferOfferFromJob, acceptOwnTransferOfferFromTransaction,
   readAcceptedOwnTransferOfferFromTransaction } = require('../electron/friends-own-transfer-jobs.cjs');
 const { ownTransferOperationId } = require('../electron/friends-own-transfer-dispatch.cjs');
+const { enqueueOwnInteractiveAuthorJobFromTransaction, listOwnInteractiveAuthorJobsFromTransaction } =
+  require('../electron/friends-own-interactive-author-jobs.cjs');
 
 const id = digit => digit.repeat(64);
 const profileId = id('1');
@@ -90,6 +92,75 @@ test('own transfer job storage rejects conflicting or corrupt protected rows', a
   storage.rows.set(key, Buffer.from(JSON.stringify(corrupt)));
   await assert.rejects(() => storage.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,
     { storage, approval: thumbnail, nowMs: 3000 })), { code: 'DM_OWN_TRANSFER_JOB_INVALID' });
+});
+
+test('poll and checklist offers bind category, dialogue, episode and original event', async () => {
+  const storage = store();
+  const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+  await pairs.compareAndSetPair(profileId, peerId, null, { peerRoot, peerTrust: 'tofu', pair: pair() });
+  for (const category of ['poll', 'checklist']) {
+    const scoped = { ...approval, category, consentDigest: category === 'poll' ? id('b') : id('d') };
+    const recipientStorage = store();
+    const recipientPairs = new FriendsPairStore({ storage: recipientStorage, localProfileId: profileId });
+    await recipientPairs.compareAndSetPair(profileId, peerId, null, { peerRoot, peerTrust: 'tofu', pair: pair() });
+    const sender = await storage.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
+      { storage, approval: scoped, role: 'sender', peerId, nowMs: 2000, expiresAtMs: 9000 }));
+    const recipient = await recipientStorage.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
+      { storage: recipientStorage, approval: scoped, role: 'recipient', peerId, nowMs: 2000, expiresAtMs: 9000 }));
+    assert.ok(sender);
+    assert.ok(recipient);
+    const offer = ownTransferOfferFromJob(sender, 1, id('1'));
+    assert.deepEqual(Object.keys(offer), ['category', 'peerId', 'episodeId', 'transferId', 'eventId']);
+    assert.notEqual(ownTransferOfferFromJob(sender, 1, id('2')).transferId, offer.transferId);
+    assert.equal(await recipientStorage.transaction(tx => acceptOwnTransferOfferFromTransaction(tx,
+      { storage: recipientStorage, approval: scoped, offer: { ...offer, category: category === 'poll' ? 'checklist' : 'poll' },
+        expiresAtMs: 9000, revision: 1, nowMs: 3000 })), null);
+    assert.equal(await recipientStorage.transaction(tx => acceptOwnTransferOfferFromTransaction(tx,
+      { storage: recipientStorage, approval: scoped, offer: { ...offer, episodeId: id('e') },
+        expiresAtMs: 9000, revision: 1, nowMs: 3000 })), null);
+    assert.equal(await recipientStorage.transaction(tx => acceptOwnTransferOfferFromTransaction(tx,
+      { storage: recipientStorage, approval: scoped, offer, expiresAtMs: 9000, revision: 1, nowMs: 3000 })), 'applied');
+    assert.equal((await recipientStorage.transaction(tx => readAcceptedOwnTransferOfferFromTransaction(tx,
+      { storage: recipientStorage, approval: scoped, peerId, nowMs: 3000 }))).transferId, offer.transferId);
+  }
+});
+
+test('new original author event queues only with exact category job and current consent', async () => {
+  const storage = store();
+  const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+  const currentPair = pair();
+  await pairs.compareAndSetPair(profileId, peerId, null, { peerRoot, peerTrust: 'tofu', pair: currentPair });
+  const episodeId = acceptedFriendsEpisode(currentPair, profileId, peerId);
+  const scoped = { ...approval, category: 'poll' };
+  const scope = { profileId, peerId, objectId: id('a'), rootMessageId: id('b'),
+    rootEventId: id('c'), authorProfileId: profileId };
+  const body = { objectId: scope.objectId, rootMessageId: scope.rootMessageId, rootEventId: scope.rootEventId,
+    authorProfileId: profileId, writerSequence: 1, previousWriterEventId: null,
+    event: { id: scope.rootEventId, type: 'poll.create', actorProfileId: profileId, parents: [] } };
+  let live = true;
+  const enqueue = () => storage.transaction(tx => enqueueOwnInteractiveAuthorJobFromTransaction(tx,
+    { storage, approval: scoped, scope, body, episodeId, originAuthorization: id('d'),
+      definitionDigest: id('e'), pairRevision: 1, friendSinceMs: 1000, nowMs: 2000,
+      requireConsent: async (_tx, supplied) => live && supplied.consentDigest === scoped.consentDigest }));
+  assert.equal(await enqueue(), null, 'category approval without a dialogue job cannot copy an event');
+  await storage.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
+    { storage, approval: scoped, role: 'sender', peerId, nowMs: 1500, expiresAtMs: 9000 }));
+  live = false;
+  assert.equal(await enqueue(), null, 'revoked category consent cannot stage a job');
+  live = true;
+  const saved = await enqueue();
+  assert.ok(saved);
+  assert.equal(saved.body.event.id, body.event.id);
+  assert.equal(saved.approval.category, 'poll');
+  assert.deepEqual(await storage.transaction(tx => listOwnInteractiveAuthorJobsFromTransaction(tx,
+    { profileId, deviceId: scoped.deviceId, nowMs: 2001 })), [saved]);
+  assert.deepEqual(await enqueue(), saved, 'same original event cannot create a second job');
+  assert.equal(await storage.transaction(tx => enqueueOwnInteractiveAuthorJobFromTransaction(tx,
+    { storage, approval: { ...scoped, category: 'checklist' }, scope, body, episodeId,
+      originAuthorization: id('d'), definitionDigest: id('e'), pairRevision: 1, friendSinceMs: 1000,
+      nowMs: 2000, requireConsent: async () => true })), null);
+  assert.deepEqual(await storage.transaction(tx => listOwnInteractiveAuthorJobsFromTransaction(tx,
+    { profileId, deviceId: scoped.deviceId, nowMs: 9000 })), []);
 });
 
 test('queuing one consent preserves other live category and device-pair jobs', async () => {

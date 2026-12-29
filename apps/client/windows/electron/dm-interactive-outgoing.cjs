@@ -8,6 +8,7 @@ const { admitFriendsInteractiveDefinition, resolveAdmittedFriendsInteractiveObje
   resolveFriendsInteractiveAction } = require('./friends-interactive-history.cjs');
 const { createFriendsInteractiveJournal } = require('./friends-interactive-journal.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
+const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
 
 const envelopes = 'dm-interactive-out-envelope';
 const targets = 'dm-interactive-out-target';
@@ -104,10 +105,12 @@ async function writeRecord(tx, namespace, key, value, insert = false) {
   }
 }
 
-function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requireCurrent, authorizePeer, resolveObject, now = Date.now }) {
+function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requireCurrent, authorizePeer, resolveObject,
+  queueOwnOriginal, now = Date.now }) {
   const { maxPayloadBytes, maxPendingEnvelopes, journal: journalLimits } = limits ?? {};
   if (![profileId, deviceId].every(isId) || typeof storage?.transaction !== 'function' ||
       [requireCurrent, authorizePeer, resolveObject, now].some(fn => typeof fn !== 'function') ||
+      (queueOwnOriginal !== undefined && typeof queueOwnOriginal !== 'function') ||
       !positive(maxPayloadBytes) || maxPayloadBytes > 64 * 1024 ||
       !positive(maxPendingEnvelopes) || maxPendingEnvelopes > Math.floor((stateCeiling - 64) / 195)) throw invalid();
   const owner = { senderProfileId: profileId, senderDeviceId: deviceId };
@@ -197,7 +200,7 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
     await writeRecord(tx, queue, ownerKey, { entries: [...entries, entry].sort() });
   }
 
-  async function recordEvent(tx, scope, body, authorization, definitionDigest, pairRevision, friendSinceMs) {
+  async function recordEvent(tx, scope, body, authorization, definitionDigest, pairRevision, friendSinceMs, episodeId) {
     const object = `${profileId}.${scope.peerId}.${scope.objectId}`;
     const writerKey = `${object}.${deviceId}.${authorization.originAuthorization}`;
     const eventKey = `${object}.${body.event.id}`;
@@ -231,6 +234,8 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
       // protected author record. A later own-device category may read this
       // source, but this record alone grants no transfer authority.
       await writeRecord(tx, originals, eventKey, { scope, body, pairRevision, friendSinceMs, ...author }, true);
+      if (queueOwnOriginal) await queueOwnOriginal(tx, { scope, body, episodeId, pairRevision, friendSinceMs,
+        originAuthorization: authorization.originAuthorization, definitionDigest, eventDigest });
       await writeRecord(tx, writers, writerKey, { sequence: body.writerSequence, eventId: body.event.id });
     }
     return !known;
@@ -299,7 +304,8 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
         return { status: 'already-staged' };
       }
       if (typeof tx.encryptMessage !== 'function') throw new OutgoingUnavailable();
-      const freshEvent = await recordEvent(tx, scope, body, authorization, definitionDigest, revision, currentPair.friendSinceMs);
+      const freshEvent = await recordEvent(tx, scope, body, authorization, definitionDigest, revision,
+        currentPair.friendSinceMs, acceptedFriendsEpisode(currentPair, profileId, scope.peerId));
       const sentAtMs = check(expiresAtMs);
       await queueEnvelope(tx, address, sentAtMs);
       const ciphertext = await tx.encryptMessage(address, plaintext, { requireWhisper: true });

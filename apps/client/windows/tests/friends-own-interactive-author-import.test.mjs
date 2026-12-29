@@ -1,0 +1,124 @@
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync } from 'node:crypto';
+import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import transactional from '../electron/dm-transactional-state.cjs';
+import pairsModule from '../electron/friends-pair-store.cjs';
+import rootPublic from '../electron/friends-root-public.cjs';
+import episodeModule from '../electron/friends-accepted-episode.cjs';
+import history from '../electron/friends-interactive-history.cjs';
+import envelope from '../electron/dm-interactive-envelope.cjs';
+import authorJobs from '../electron/friends-own-interactive-author-jobs.cjs';
+import importerModule from '../electron/friends-own-interactive-author-import.cjs';
+
+const id = digit => digit.repeat(64);
+const profileId = id('1');
+const peerRoot = generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x;
+const peerId = rootPublic.friendsProfileIdForRoot(peerRoot);
+const authorDeviceId = id('2');
+const recipientDeviceId = id('3');
+const originAuthorization = id('4');
+const scope = { profileId, peerId, objectId: id('5'), rootMessageId: id('6'),
+  rootEventId: id('7'), authorProfileId: profileId };
+const options = [id('8'), id('9')];
+const closeDeviceRef = envelope.interactiveDeviceRef(authorDeviceId, originAuthorization);
+const root = { id: scope.rootEventId, parents: [], actorProfileId: profileId, type: 'poll.create', options, closeDeviceRef };
+const body = { objectId: scope.objectId, rootMessageId: scope.rootMessageId, rootEventId: scope.rootEventId,
+  authorProfileId: profileId, writerSequence: 1, previousWriterEventId: null, event: root,
+  definition: { title: 'Original poll', labels: [{ optionId: options[0], label: 'A' },
+    { optionId: options[1], label: 'B' }], showInterim: false } };
+const approval = { profileId, deviceId: authorDeviceId, peerDeviceId: recipientDeviceId, category: 'poll',
+  consentDigest: id('a'), rosterHead: id('b'), relayId: id('c'), generationId: id('d'), expiresAtMs: 20000 };
+const recipientApproval = { ...approval, deviceId: recipientDeviceId, peerDeviceId: authorDeviceId,
+  consentDigest: id('0') };
+const limits = { maxEventBytes: 2048, maxEvents: 64, maxJournalBytes: 8192 };
+const pair = { localProfileId: profileId, peerProfileId: peerId, blocked: false, closedThroughMs: 0,
+  revision: 1, changedAtMs: 1000, friendSinceMs: 1000,
+  requests: [{ requestId: id('e'), requestDigest: id('f'), senderProfileId: profileId,
+    recipientProfileId: peerId, issuedAtMs: 500, expiresAtMs: 20000, status: 'accepted' }] };
+const episodeId = episodeModule.acceptedFriendsEpisode(pair, profileId, peerId);
+const definitionDigest = history.digestDMInteractiveDefinition({ kind: 'poll', options, closeDeviceRef });
+const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+function connection(rows) {
+  let pending;
+  return {
+    begin() { pending = new Map(rows); },
+    commit() { rows.clear(); for (const entry of pending) rows.set(...entry); },
+    rollback() { pending = undefined; },
+    get(key) { return pending.has(key) ? Buffer.from(pending.get(key)) : null; },
+    put(key, bytes, insertOnly) {
+      if (insertOnly && pending.has(key)) throw new Error('duplicate fixture row');
+      pending.set(key, Buffer.from(bytes));
+    },
+    remove(key) { pending.delete(key); }, close() {},
+    listInbox() { return []; },
+    listConversationTimeline() { return []; },
+  };
+}
+
+async function fixture(t, native) {
+  const directory = native && await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-own-interactive-'));
+  const database = directory && path.join(directory, 'import.db');
+  const key = Buffer.alloc(32, 63);
+  const rows = new Map();
+  const open = mode => new transactional.DMTransactionalState(native ? native.open(database, key, mode) : connection(rows), profileId);
+  let raw = open('initialize');
+  const storage = { transaction: work => raw.transaction(work) };
+  const pairs = new pairsModule.FriendsPairStore({ storage, localProfileId: profileId });
+  await pairs.compareAndSetPair(profileId, peerId, null, { peerRoot, peerTrust: 'tofu', pair });
+  const importer = importerModule.createOwnInteractiveAuthorImporter({ storage, profileId, limits,
+    requireCurrent: () => true, resolveObject: () => null });
+  const job = { approval, peerId, episodeId, scope, body, originAuthorization, definitionDigest,
+    pairRevision: 1, friendSinceMs: 1000, bodyDigest: digest(body),
+    operationId: authorJobs.ownInteractiveAuthorOperationId(approval, peerId, episodeId, root.id),
+    createdAtMs: 2000, expiresAtMs: 9000 };
+  const accepted = { job: { role: 'recipient', peerId, episodeId, approval: recipientApproval }, transferId: '1'.repeat(32) };
+  t.after(async () => { await raw.close(); key.fill(0); if (directory) await fs.rm(directory, { recursive: true, force: true }); });
+  return { job, accepted, storage, pairs, apply: (candidate = job, extras = {}) => storage.transaction(tx => importer.apply(tx,
+    candidate, { approval: recipientApproval, accepted, authorDeviceId, nowMs: 3000, current: () => true, ...extras })),
+  async reopen() { await raw.close(); raw = open('open'); },
+  async history() { return storage.transaction(tx => tx.readConversationInteractiveItem({ profileId, peerId,
+    messageId: scope.rootMessageId, direction: 'outgoing', nowMs: 3000 })); },
+  async deleteRoot() { return storage.transaction(tx => tx.deleteConversationHistory?.({ profileId, peerId,
+    direction: 'outgoing', messageId: scope.rootMessageId })); } };
+}
+
+async function verifyImport(t, native) {
+  const f = await fixture(t, native);
+  assert.equal(await f.apply(f.job, { authorDeviceId: id('0') }).then(() => 'accepted', () => 'rejected'), 'rejected');
+  assert.equal(await f.apply({ ...f.job, episodeId: id('0') }).then(() => 'accepted', () => 'rejected'), 'rejected');
+  assert.equal(await f.apply(), 'applied');
+  assert.equal((await f.history())?.text, 'Original poll');
+  assert.deepEqual(await f.storage.transaction(tx => tx.readIncomingUnread({ profileId, peerId })),
+    { head: 0, readThrough: 0 }, 'author import does not create an incoming notification');
+  assert.equal(await f.apply(), 'duplicate');
+  await f.reopen();
+  assert.equal(await f.apply(), 'duplicate');
+  assert.equal((await f.history())?.text, 'Original poll');
+}
+
+test('deleted original remains deleted and a local block rejects a fresh import', async t => {
+  const deleted = await fixture(t);
+  assert.equal(await deleted.apply(), 'applied');
+  assert.equal(await deleted.storage.transaction(tx => tx.removeOutgoingHistory({ profileId, peerId,
+    messageId: scope.rootMessageId })), true);
+  assert.equal(await deleted.apply(), 'deleted');
+  assert.equal(await deleted.history(), null);
+  const blocked = await fixture(t);
+  const first = { peerRoot, peerTrust: 'tofu', pair };
+  const closed = { ...first, pair: { ...pair, revision: 2, blocked: true, friendSinceMs: null,
+    changedAtMs: 2500, closedThroughMs: 2500,
+    requests: pair.requests.map(request => ({ ...request, status: 'closed' })) } };
+  assert.equal(await blocked.pairs.compareAndSetPair(profileId, peerId, first, closed), true);
+  assert.equal(await blocked.apply().then(() => 'accepted', () => 'rejected'), 'rejected');
+  assert.equal(await blocked.history(), null);
+});
+
+test('original Signal author import is atomic and idempotent', t => verifyImport(t));
+const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
+test('SQLCipher reopens the authenticated original author import', { skip: !nativePath },
+  t => verifyImport(t, createRequire(import.meta.url)(path.resolve(nativePath))));
