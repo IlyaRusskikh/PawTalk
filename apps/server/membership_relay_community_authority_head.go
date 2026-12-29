@@ -1,0 +1,131 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+)
+
+const communityDisclosureHeadTable = "community_disclosure_authority"
+
+var errCommunityDisclosureHead = errors.New("Community disclosure authority head unavailable")
+
+// Scope belongs to the Host record independently of the monotonic head.
+type relayCommunityAuthorityScope struct {
+	Project       string `json:"project"`
+	ServerID      string `json:"serverId"`
+	CutoverDigest string `json:"cutoverDigest"`
+	RelayID       string `json:"relayId"`
+	GenerationID  string `json:"generationId"`
+}
+
+type relayCommunityAuthorityHead struct {
+	Sequence        int64  `json:"sequence"`
+	OperationID     string `json:"operationId"`
+	AuthorityDigest string `json:"authorityDigest"`
+}
+
+func (scope relayCommunityAuthorityScope) valid() bool {
+	return strings.HasPrefix(scope.Project, "pawtalk-") &&
+		validHexID(strings.TrimPrefix(scope.Project, "pawtalk-"), 12) && validHexID(scope.ServerID, 32) &&
+		validHexID(scope.CutoverDigest, 64) && validHexID(scope.RelayID, 64) &&
+		validHexID(scope.GenerationID, 64)
+}
+
+func (head relayCommunityAuthorityHead) valid() bool {
+	return head.Sequence >= 1 && head.Sequence <= relayHostSafeInteger &&
+		validHexID(head.OperationID, 64) && validHexID(head.AuthorityDigest, 64)
+}
+
+// This table is only installed by a separately authorized Host genesis. A
+// restored Community database must never create its own trusted head.
+func ensureCommunityDisclosureHeadSchema(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS main.community_disclosure_authority (
+		id INTEGER PRIMARY KEY CHECK(id=1),
+		project TEXT NOT NULL, server_id TEXT NOT NULL, cutover_digest TEXT NOT NULL,
+		relay_id TEXT NOT NULL, generation_id TEXT NOT NULL,
+		sequence INTEGER NOT NULL CHECK(sequence>0), operation_id TEXT NOT NULL,
+		authority_digest TEXT NOT NULL
+	) STRICT`)
+	return err
+}
+
+func readCommunityDisclosureHead(ctx context.Context, tx *sql.Tx,
+	scope relayCommunityAuthorityScope, verifyProjection bool,
+) (relayCommunityAuthorityHead, error) {
+	var denied relayCommunityAuthorityHead
+	if tx == nil || !scope.valid() {
+		return denied, errCommunityDisclosureHead
+	}
+	var observed relayCommunityAuthorityScope
+	var head relayCommunityAuthorityHead
+	err := tx.QueryRowContext(ctx, `SELECT project,server_id,cutover_digest,relay_id,generation_id,
+		sequence,operation_id,authority_digest FROM main.community_disclosure_authority WHERE id=1`).
+		Scan(&observed.Project, &observed.ServerID, &observed.CutoverDigest, &observed.RelayID,
+			&observed.GenerationID, &head.Sequence, &head.OperationID, &head.AuthorityDigest)
+	if err != nil || observed != scope || !head.valid() {
+		return denied, errors.Join(errCommunityDisclosureHead, err)
+	}
+	if verifyProjection {
+		digest, err := communityDisclosureAuthorityDigest(ctx, tx)
+		if err != nil || digest != head.AuthorityDigest {
+			return denied, errors.Join(errCommunityDisclosureHead, err)
+		}
+	}
+	return head, nil
+}
+
+// The caller obtains Host PREPARE before entering this transaction and Host
+// FINALIZE only after it commits. No positive proof is available while Host
+// is prepared or when the independent runtime continuity is unverified.
+func commitPreparedCommunityDisclosure(ctx context.Context, db *sql.DB,
+	scope relayCommunityAuthorityScope, predecessor relayCommunityAuthorityHead,
+	nextSequence int64, operationID string,
+	verifyHostPrepared func(context.Context, relayCommunityAuthorityHead, int64, string) error,
+	mutate func(context.Context, *sql.Tx) error,
+) (relayCommunityAuthorityHead, error) {
+	var denied relayCommunityAuthorityHead
+	if db == nil || !scope.valid() || !predecessor.valid() ||
+		nextSequence != predecessor.Sequence+1 || nextSequence > relayHostSafeInteger ||
+		!validHexID(operationID, 64) || operationID == predecessor.OperationID ||
+		verifyHostPrepared == nil || mutate == nil {
+		return denied, errCommunityDisclosureHead
+	}
+	if err := verifyHostPrepared(ctx, predecessor, nextSequence, operationID); err != nil {
+		return denied, errors.Join(errCommunityDisclosureHead, err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return denied, err
+	}
+	defer tx.Rollback()
+	current, err := readCommunityDisclosureHead(ctx, tx, scope, true)
+	if err != nil || current != predecessor {
+		return denied, errors.Join(errCommunityDisclosureHead, err)
+	}
+	if err := mutate(ctx, tx); err != nil {
+		return denied, err
+	}
+	digest, err := communityDisclosureAuthorityDigest(ctx, tx)
+	if err != nil {
+		return denied, err
+	}
+	next := relayCommunityAuthorityHead{Sequence: nextSequence, OperationID: operationID,
+		AuthorityDigest: digest}
+	result, err := tx.ExecContext(ctx, `UPDATE main.community_disclosure_authority
+		SET sequence=?,operation_id=?,authority_digest=? WHERE id=1 AND sequence=?
+		AND operation_id=? AND authority_digest=?`, next.Sequence, next.OperationID, next.AuthorityDigest,
+		predecessor.Sequence, predecessor.OperationID, predecessor.AuthorityDigest)
+	if err != nil {
+		return denied, err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil || changed != 1 {
+		return denied, errors.Join(errCommunityDisclosureHead, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return denied, err
+	}
+	return next, nil
+}

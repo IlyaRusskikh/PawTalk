@@ -107,7 +107,15 @@ func (gate *relayAuthorityGate) commonCommunityProofWithAuthentication(ctx conte
 	}
 	defer release()
 	var proof relayCommonCommunityProof
-	err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
+	// The membership database uses an immediate SQLite writer transaction.
+	// Retain it through the bounded response handoff so an ordinary Community
+	// writer cannot change membership after verification but before disclosure.
+	tx, err := gate.authority.db.BeginTx(held, nil)
+	if err != nil {
+		return denied, errRelayCommonCommunityDenied
+	}
+	defer tx.Rollback()
+	err = func(ctx context.Context) error {
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
 		}
@@ -128,7 +136,7 @@ func (gate *relayAuthorityGate) commonCommunityProofWithAuthentication(ctx conte
 			return err
 		}
 		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
-	})
+	}(held)
 	if err != nil || held.Err() != nil || gate.clock().UnixMilli() >= proof.ExpiresAtMS {
 		return denied, errRelayCommonCommunityDenied
 	}
