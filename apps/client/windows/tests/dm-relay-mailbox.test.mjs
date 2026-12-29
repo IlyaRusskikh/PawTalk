@@ -3533,7 +3533,10 @@ test('native consent provider opens TLS only for the exact selected Relay revisi
     [`pawtalk:friends:device:v1:${local.profileId}`, JSON.stringify({ version: 1, profileId: local.profileId,
       privateKey: local.device.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64url') })],
   ]);
-  const credentials = { async load(slot) { return fixtureKeys.get(slot) ?? null; }, async save(slot, value) { fixtureKeys.set(slot, value); } };
+  const archiveEvents = [];
+  const credentials = { async load(slot) { return fixtureKeys.get(slot) ?? null; }, async save(slot, value) {
+    archiveEvents.push('persist'); fixtureKeys.set(slot, value);
+  } };
   const rosters = new DMRosterReader(new DMRosterCheckpointStore(credentials));
   for (const participant of [local, peer, otherPeer]) {
     assert.equal((await rosters.observe({ localProfileId: local.profileId, pinnedRoot: participant.proof.root,
@@ -3588,6 +3591,25 @@ test('native consent provider opens TLS only for the exact selected Relay revisi
   const dial = relay.options({ origin: route.origin }).openTLS;
   let failNextDial = false;
   const provider = createFriendsNativeConsentProvider({ credentials, friendsIdentity: new FriendsIdentity(credentials),
+    lifecycleArchive: {
+      archiveLifecycleRosterChainFromTransaction(_tx, input) {
+        assert.deepEqual(input.scope, { profileId: local.profileId, peerId: peer.profileId,
+          episodeId: acceptedFriendsEpisode({ localProfileId: local.profileId, peerProfileId: peer.profileId,
+            blocked: false, closedThroughMs: 0, revision: 1, changedAtMs: friendSinceMs,
+            friendSinceMs, requests: [request] }, local.profileId, peer.profileId) });
+        assert.deepEqual(input.proofs, [rosterPublicationWire(peer.proof), roster]);
+        assert.deepEqual(input.retirementsByHead, {});
+        assert.equal(input.requireCurrent(), true);
+        archiveEvents.push('archive');
+        return 'archived';
+      },
+      confirmLifecycleRosterArchiveFromTransaction(_tx, input) {
+        assert.equal(input.currentRosterHead, nextHead);
+        assert.equal(input.requireCurrent(), true);
+        archiveEvents.push('confirm');
+        return true;
+      },
+    },
     now: () => at, openTLS(...args) {
       if (failNextDial) {
         failNextDial = false;
@@ -3648,7 +3670,10 @@ test('native consent provider opens TLS only for the exact selected Relay revisi
   const signed = await discovery.mailbox.getDirectConsentRefreshRoster(args, { withSend: discovery.withCurrent });
   assert.equal(await discovery.rosterDiscovery.observe(signed.roster, signed.chain, () => false), false);
   assert.equal((await rosters.readCheckpoint({ localProfileId: local.profileId, pinnedRoot: peer.proof.root })).head.digest, peer.rosterHead);
+  archiveEvents.length = 0;
   assert.equal(await discovery.rosterDiscovery.observe(signed.roster, signed.chain, () => true), true);
+  assert.deepEqual(archiveEvents, ['archive', 'persist', 'confirm'],
+    'the protected archive must precede CredentialStore persistence and confirmation');
   const refresh = await provider.authorizeRefresh({ ...input, previousAuthority: expectedAuthority });
   assert.equal(refresh.authority.peerRosterHead, nextHead);
   assert.equal(await discovery.withCurrent(() => assert.fail('old peer proof reached a handoff')), null);

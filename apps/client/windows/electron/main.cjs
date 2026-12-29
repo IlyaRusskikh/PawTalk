@@ -63,6 +63,9 @@ const { activateTemporaryFriendsReception, readTemporaryFriendsReception } = req
 const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('./dm-roster-reader.cjs');
 const { createFriendsNativeConsentProvider } = require('./friends-native-consent-provider.cjs');
+const { createLifecycleControlPolicy } = require('./friends-lifecycle-control-policy.cjs');
+const { archiveLifecycleRosterChainFromTransaction,
+  confirmLifecycleRosterArchiveFromTransaction } = require('./friends-lifecycle-freshness.cjs');
 const { createNativeTemporaryFriendsConsent } = require('./friends-native-temporary-consent.cjs');
 const { createNativeTemporaryDirectRoute } = require('./friends-native-temporary-direct-route.cjs');
 const { createNativeFriendsDirectOutbox } = require('./friends-native-direct-outbox.cjs');
@@ -212,14 +215,22 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     openPublication: input => presence?.openContactPublication(input),
   });
   const nativeContext = { ...nativeSignal, identity, devices: relayDevice, rosters: rosterReader };
+  const lifecycleControl = nativeSignal?.directTextTTL && createLifecycleControlPolicy({
+    deviceIdentity: relayDevice, rosters: rosterReader, readIdentity: () => identity.get(),
+  });
   const publishStandbyCapability = (feature, scope) => publishNativeStandbyCapability({ ...nativeContext, ...scope, feature });
   const openStandbyCapability = (feature, scope) => openNativeStandbyCapability({ ...scope, feature });
   const consent = nativeSignal && createFriendsNativeConsentProvider({ credentials, friendsIdentity: identity,
-    trackRevocations: true, ...(nativeSignal.openTLS && { openTLS: nativeSignal.openTLS }) });
+    trackRevocations: true, ...(nativeSignal.openTLS && { openTLS: nativeSignal.openTLS }),
+    lifecycleArchive: { archiveLifecycleRosterChainFromTransaction, confirmLifecycleRosterArchiveFromTransaction } });
   // Qualification only. No user or Relay input may enable predecessor writes.
   const enableReauthPredecessorCapture = false;
+  // Qualification only. Enable after the combined native freshness and
+  // application-completion route has passed its production gate.
+  const enableOwnInteractiveAuthor = false;
   const direct = nativeSignal?.directTextTTL && createNativeFriendsDirectMessaging({
     api: nativeSignal.api, devices: relayDevice, consent, textTTL: nativeSignal.directTextTTL,
+    lifecycleControl,
     requireCompleteTextRoster: nativeSignal.requireCompleteTextRoster,
     enablePendingText: nativeSignal.requireCompleteTextRoster === true,
     enableSiblingBootstrap: nativeSignal.requireCompleteTextRoster === true,
@@ -734,7 +745,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     withAccess: work => history.withOwnDeviceRelayAccess(profileId => relayDevice.get(profileId), work),
     identity, devices: relayDevice, rosters: rosterReader, api: nativeSignal.api,
     policy: { ...nativeSignal.ownDeviceSync,
-      ...(nativeInteractive && direct?.lifecycleFreshness && { interactiveAuthor: {
+      ...(enableOwnInteractiveAuthor && nativeInteractive && direct?.lifecycleFreshness && { interactiveAuthor: {
         limits: nativeInteractive.limits.journal,
         forStorage: storage => direct.lifecycleFreshness.forStorage(storage),
         requestFreshness: input => direct.lifecycleFreshness.request(input),
