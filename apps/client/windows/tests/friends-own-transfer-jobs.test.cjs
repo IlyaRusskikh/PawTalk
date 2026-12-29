@@ -155,6 +155,16 @@ test('new original author event queues only with exact category job and current 
   assert.deepEqual(await storage.transaction(tx => listOwnInteractiveAuthorJobsFromTransaction(tx,
     { profileId, deviceId: scoped.deviceId, nowMs: 2001 })), [saved]);
   assert.deepEqual(await enqueue(), saved, 'same original event cannot create a second job');
+  let consentReads = 0;
+  await assert.rejects(storage.transaction(tx => enqueueOwnInteractiveAuthorJobFromTransaction(tx,
+    { storage, approval: scoped, scope, body: { ...body, writerSequence: 2,
+      previousWriterEventId: body.event.id, event: { id: id('f'), type: 'poll.vote',
+        actorProfileId: profileId, parents: [body.event.id] } }, episodeId, originAuthorization: id('d'),
+      definitionDigest: id('e'), pairRevision: 1, friendSinceMs: 1000, nowMs: 2000,
+      requireConsent: async () => ++consentReads === 1 })), { code: 'DM_OWN_INTERACTIVE_JOB_INVALID' });
+  assert.equal(consentReads, 2, 'late consent loss rolls back an obligatory exact event job');
+  assert.deepEqual(await storage.transaction(tx => listOwnInteractiveAuthorJobsFromTransaction(tx,
+    { profileId, deviceId: scoped.deviceId, nowMs: 2001 })), [saved]);
   assert.equal(await storage.transaction(tx => enqueueOwnInteractiveAuthorJobFromTransaction(tx,
     { storage, approval: { ...scoped, category: 'checklist' }, scope, body, episodeId,
       originAuthorization: id('d'), definitionDigest: id('e'), pairRevision: 1, friendSinceMs: 1000,

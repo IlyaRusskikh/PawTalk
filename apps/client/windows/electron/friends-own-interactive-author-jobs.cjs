@@ -97,9 +97,15 @@ async function enqueueOwnInteractiveAuthorJobFromTransaction(tx, { storage, appr
     createdAtMs: nowMs, expiresAtMs: selected.expiresAtMs }, approval.profileId, approval.deviceId);
   const jobs = await load(tx, approval.profileId, approval.deviceId);
   const previous = jobs.find(job => job.operationId === wanted);
-  if (previous) return JSON.stringify(previous) === JSON.stringify(value) ? previous : null;
+  if (previous) {
+    if (JSON.stringify(previous) !== JSON.stringify(value)) throw invalid();
+    return previous;
+  }
   const active = jobs.filter(job => job.expiresAtMs > nowMs);
-  if (active.length >= maxJobs || await requireConsent(tx, approval) !== true) return null;
+  // Once the current category consent and exact sender dialogue job have been
+  // observed, an original event requires this durable sibling job in the same
+  // transaction. Capacity or a late consent change must roll back the peer E.
+  if (active.length >= maxJobs || await requireConsent(tx, approval) !== true) throw invalid();
   active.push(value);
   active.sort((left, right) => left.operationId < right.operationId ? -1 : 1);
   await save(tx, approval.profileId, approval.deviceId, active);

@@ -254,6 +254,40 @@ async function verifyProtectedOriginalJob(t, native) {
 test('protected original author job persists once through peer fanout', t => verifyProtectedOriginalJob(t));
 test('SQLCipher retains one exact original author job across reopen', { skip: !nativePath },
   t => verifyProtectedOriginalJob(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+async function verifyRequiredQueueCapacity(t, native) {
+  const approval = { profileId, deviceId, peerDeviceId: id(34), category: 'poll',
+    consentDigest: id(35), rosterHead: id(36), relayId: id(37), generationId: id(38), expiresAtMs: 500 };
+  let f;
+  f = await fixture(t, { native, queueOwnOriginal: (tx, original) =>
+    authorJobs.enqueueOwnInteractiveAuthorJobFromTransaction(tx, { storage: f.storage, approval,
+      ...original, nowMs: 100, requireConsent: async () => true }) });
+  const selected = await f.raw(tx => transferJobs.enqueueOwnTransferJobFromTransaction(tx,
+    { storage: f.storage, approval, role: 'sender', peerId, nowMs: 80, expiresAtMs: 300 }));
+  assert.ok(selected);
+  for (let index = 0; index < 32; index++) {
+    const eventId = id(100 + index);
+    const dummyScope = { ...scope, objectId: id(200 + index), rootMessageId: id(300 + index), rootEventId: eventId };
+    const dummyBody = { ...body(), objectId: dummyScope.objectId, rootMessageId: dummyScope.rootMessageId,
+      rootEventId: eventId, event: { ...root, id: eventId } };
+    const saved = await f.raw(tx => authorJobs.enqueueOwnInteractiveAuthorJobFromTransaction(tx,
+      { storage: f.storage, approval, scope: dummyScope, body: dummyBody, episodeId: selected.episodeId,
+        originAuthorization, definitionDigest: id(50), pairRevision: 1, friendSinceMs: 60,
+        nowMs: 100, requireConsent: async () => true }));
+    assert.ok(saved);
+  }
+  await assert.rejects(f.stage(), { code: 'DM_OWN_INTERACTIVE_JOB_INVALID' });
+  assert.equal(await f.raw(tx => tx.getOutgoing(address)), null);
+  assert.equal(await f.raw(tx => tx.getState('dm-interactive-out-original',
+    `${profileId}.${peerId}.${scope.objectId}.${root.id}`)), null);
+  assert.equal(await f.raw(tx => tx.getState('test-ratchet', 'last')), null);
+  assert.equal(f.stats().encryptions, 0);
+  assert.deepEqual(await f.outbox.list({ limit: 1 }), { items: [], nextCursor: null });
+}
+test('full required sibling queue rolls back original peer event and ciphertext', t => verifyRequiredQueueCapacity(t));
+test('SQLCipher full sibling queue rolls back original peer event and ciphertext', { skip: !nativePath },
+  t => verifyRequiredQueueCapacity(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
 test('native SQLCipher retains the original authoring source across reopen', { skip: !nativePath },
   t => verifyAuthoredSource(t, createRequire(import.meta.url)(path.resolve(nativePath))));
 
