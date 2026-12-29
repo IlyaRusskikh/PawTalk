@@ -2102,7 +2102,12 @@ async function qualifyTemporaryOwnFriendship({ room, branded, roomTLS, carrierRo
         temporaryRoom: rooms.get(sender) });
       assert.equal(recovered?.routeBinding.digest, ready.digest,
         'stock candidate must recheck the active B route after its protected commit');
+      assert.equal(recovered.requireCurrent(), true,
+        'the A carrier and B room leases must remain live after acquireRoute returns');
+      assert.equal(await sender.storage.transaction(tx => recovered.verifyPair(tx)), true,
+        'the returned route must retain its exact protected A pair and B candidate');
       recovered?.release();
+      assert.equal(recovered.requireCurrent(), false, 'release must close the retained authority');
       if (process.env.PAWTALK_QUALIFY_POST_ACCEPT_SIBLING === '1') {
         postAcceptCandidate = { digest: ready.digest, expiresAtMs: ready.routeExpiresAtMs,
           senderChoice: selected[1], proposal: proposals.sender, senderCandidate };

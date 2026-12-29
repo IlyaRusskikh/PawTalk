@@ -65,6 +65,7 @@ function createNativeTemporaryPostAcceptCandidate({ identity, devices, rosters, 
     if (!selected || signal.aborted || requireCurrent() !== true) return null;
     const carrier = await acquireCarrier({ profileId, peerId, peerDeviceId, route: input.carrierRoute,
       signal, requireCurrent, localOnly: true });
+    let retainedCarrier = false;
     try {
       if (!carrier?.pin || typeof carrier.verifyPair !== 'function' || !carrier.requireCurrent() ||
           !carrier.context?.route || !carrier.routeBinding) return null;
@@ -105,11 +106,12 @@ function createNativeTemporaryPostAcceptCandidate({ identity, devices, rosters, 
         const outcome = await work({ scope, selected, carrier, proof, lease, live, saved });
         if (outcome?.retainLease === lease) {
           retained = true;
+          retainedCarrier = true;
           return outcome.value;
         }
         return outcome;
       } finally { if (!retained) lease.release(); }
-    } finally { carrier?.release?.(); }
+    } finally { if (!retainedCarrier) carrier?.release?.(); }
   }
 
   async function withMailbox(state, work) {
@@ -215,7 +217,8 @@ function createNativeTemporaryPostAcceptCandidate({ identity, devices, rosters, 
                 if (released) return;
                 released = true;
                 heldMailbox.close();
-                lease.release();
+                try { lease.release(); }
+                finally { carrier.release?.(); }
               },
             }) };
           } finally { mailbox?.close(); }
