@@ -1715,6 +1715,14 @@ class Controller:
         from .relay_preaccept_migration import establish
         return establish(self, operation)
 
+    def stage_relay_preaccept_reset(self):
+        from .relay_preaccept_reset import stage
+        return stage(self)
+
+    def complete_relay_preaccept_reset(self):
+        from .relay_preaccept_reset import complete
+        return complete(self)
+
     def provision_relay_authority(self, relay_id, generation):
         """Record the initial head derived by the current verified Server, without activating it."""
         self.relay_recovery._require_admin()
@@ -2530,11 +2538,22 @@ class Controller:
                     # The prior disabled scope and its evidence stay on the
                     # host. Import Community without issuing Relay authority.
                     return self._import_snapshot(meta, archive, resume=resume)
+                if sys.platform == 'linux' and not WINDOWS and floor['minimumProtocol'] == 4:
+                    from .relay_preaccept_reset import require_restore_ready
+                    require_restore_ready(self, previous, floor)
                 self.relay_recovery._quarantine_restore_locked()
                 authority = floor['authority']
                 if sys.platform == 'linux' and not WINDOWS and 'relayId' in authority:
                     previous_relay_id, previous_generation = authority['relayId'], authority['generation']
-                    self.relay_recovery._read_reset_locked(previous['project'], previous_relay_id, previous_generation)
+                    if floor['minimumProtocol'] == 4:
+                        current = self.relay_recovery._read_scoped(previous['project'], previous_generation,
+                                                                   require_artifact=True, relay_id=previous_relay_id)
+                        self.relay_recovery._lineage_check(current)
+                        if not _relay_authority_quarantined(current['authority']):
+                            raise ValueError('Managed Relay v4 restore did not enter quarantine')
+                    else:
+                        self.relay_recovery._read_reset_locked(previous['project'], previous_relay_id,
+                                                               previous_generation)
                     with archive.open('rb') as source, self.runtime.relay_reset_daemon():
                         archive_digest = hashlib.file_digest(source, 'sha256').hexdigest()
                         if archive_digest != meta.get('sha256'):

@@ -59,14 +59,22 @@ def _drive_relay_deny_policy_reset(manager, policy, binding, plan, secret, read_
     with _isolated_deny_policy_worker(manager, policy, binding, plan, secret, read_frame, deadline,
                                       require_live, verify_isolation) as (scope, binding, plan, windows):
         with lock(recovery.lock_file, timeout=_remaining_relay_host_window(deadline, 'deny policy issue')):
-            permit = _read_reset_permit_locked(manager, scope, plan, windows, 'ready')
+            floor = recovery._read_scoped(scope[0], plan.previous_generation,
+                                          require_artifact=True, relay_id=scope[1])
+            intent = floor['authority'].get('reset')
+            phase = intent.get('phase') if type(intent) is dict else None
+            if phase != 'ready' and not (plan.protocol == 4 and phase == 'issued'):
+                raise ValueError('No resumable Relay deny policy reset permit')
+            permit = _read_reset_permit_locked(manager, scope, plan, windows, phase)
             rows, stamps = _read_staged_snapshot_locked(policy, binding['generation'], plan)
             _require_page_worker_live(deadline, require_live, verify_isolation)
             # Issue once. If a reply is lost, a fresh worker cannot silently
-            # consume the same ready operation or switch to legacy recovery.
+            # switch the operation or fall back to legacy recovery. An exact
+            # issued permit may be retried after the old worker is fenced.
             floor = permit[0]
-            floor['authority']['reset']['phase'] = 'issued'
-            recovery._save_floor(floor)
+            if phase == 'ready':
+                floor['authority']['reset']['phase'] = 'issued'
+                recovery._save_floor(floor)
             _require_page_worker_live(deadline, require_live, verify_isolation)
             write_frame({'ready': True})
 

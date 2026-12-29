@@ -1,12 +1,12 @@
 """Publish verified Host deny rows on the private, isolated reset stream only."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import hashlib
 import math
 import sys
 import time
 
-from .config import lock
+from .config import lock, lock_held_by_current_thread
 from .controller import (_RELAY_HOST_SOCKET_LIMIT, _RESET_WORKER_ISOLATED_DOMAIN, _relay_authority_head,
                          _relay_authority_quarantined, _relay_deny_head_fields, _relay_host_binding_scope,
                          _relay_host_mac, _relay_observation_matches, _relay_reset_head, _relay_reset_intent,
@@ -162,7 +162,9 @@ def _isolated_deny_policy_worker(manager, policy, binding, plan, secret, read_fr
         fields += ('windows-ntfs-retirement', plan.retirement_digest)
     fields += ('relay-deny-policy', str(plan.protocol),
                *_relay_deny_head_fields(plan.previous_head), plan.policy_digest)
-    with manager.relay_recovery.reset_runtime_lease():
+    lease = (nullcontext() if lock_held_by_current_thread(manager.relay_recovery.reset_lock_file)
+             else manager.relay_recovery.reset_runtime_lease())
+    with lease:
         _require_page_worker_live(deadline, require_live, verify_isolation)
         _require_reset_worker_receipt(read_frame(), 'isolated', secret, _RESET_WORKER_ISOLATED_DOMAIN, fields)
         yield scope, binding, plan, windows

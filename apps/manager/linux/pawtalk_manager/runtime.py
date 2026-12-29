@@ -732,6 +732,41 @@ class Runtime:
             raise ValueError('Invalid Relay reset plan response')
         return plan
 
+    def relay_preaccept_reset_plan(self, state, relay_id, generation, operation, projection):
+        """Plan a v4 successor from retained Host policy without mounting Server data."""
+        from .relay_deny_policy import _MAX_ROWS, _rows, _encoded, deny_policy_digest
+        from .controller import _relay_reset_head
+
+        image, floor = self._relay_reset_image(state)
+        if (floor['minimumProtocol'] != 4 or
+                not all(_relay_reset_hex(value) for value in (relay_id, generation, operation)) or
+                type(projection) is not dict or set(projection) != {'rows', 'policyDigest'} or
+                not _relay_reset_hex(projection['policyDigest'])):
+            raise ValueError('Invalid Relay pre-accept reset plan scope')
+        rows = _rows(projection['rows'], _MAX_ROWS)
+        raw = _encoded(rows).encode('ascii')
+        if (len(raw) > 12_000_000 or
+                deny_policy_digest(rows) != projection['policyDigest']):
+            raise ValueError('Relay pre-accept reset Host projection changed')
+        args = ['run', '--rm', '-i', *self._relay_reset_container_options(), image,
+                'serve', 'relay-preaccept-reset-plan', relay_id, generation, operation,
+                projection['policyDigest']]
+        with self.relay_reset_daemon():
+            try:
+                result = _docker_run(*args, input=raw, timeout=_RELAY_RESET_DOCKER_TIMEOUT)
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                raise RuntimeError('Unable to read the Relay pre-accept reset plan') from None
+        if not 1 <= len(result) <= _RELAY_RESET_LINE_LIMIT:
+            raise ValueError('Invalid Relay pre-accept reset response')
+        try:
+            head = _relay_reset_head(json.loads(result.decode('ascii'), object_pairs_hook=_unique_relay_reset_object,
+                                           parse_constant=_reject_relay_reset_constant))
+        except (UnicodeError, ValueError, RecursionError):
+            raise ValueError('Invalid Relay pre-accept reset response') from None
+        if head['operation'] != operation:
+            raise ValueError('Relay pre-accept reset plan changed operation')
+        return head
+
     @staticmethod
     def _relay_reset_container_options():
         return ['--pull=never', '--network', 'none', '--read-only', '--user', f'{_RELAY_SERVER_ID}:{_RELAY_SERVER_ID}',
@@ -862,8 +897,13 @@ class Runtime:
         target = {'relayId': binding['relayId'], 'generation': binding['generation'], 'head': bootstrap['head']}
         if 'denyPolicy' in bootstrap:
             policy = bootstrap['denyPolicy']
+            intent = authority.get('reset')
+            allowed_intents = (dict(target, phase='ready'),)
+            if policy['protocol'] == 4:
+                allowed_intents += (dict(target, phase='issued'),)
             if (floor['minimumProtocol'] != policy['protocol'] or not quarantined
-                    or authority.get('reset') != dict(target, phase='ready') or authority['pending'] is not None
+                    or intent not in allowed_intents
+                    or authority['pending'] is not None
                     or 'genesisAvailable' in authority or authority['committed'] != policy['previousHead']):
                 raise ValueError('Relay deny policy worker requires the exact negotiated stopped reset')
         else:
@@ -893,9 +933,29 @@ class Runtime:
                 raise RuntimeError('Unable to identify the created Relay reset worker')
             try:
                 self._require_relay_reset_volume_offline(state, restore_operation)
-                self._drive_relay_reset_worker(container_id, bootstrap, drive)
+                isolation = None
+                if 'denyPolicy' in bootstrap:
+                    isolation = lambda: self._verify_active_reset_worker(state, bootstrap, container_id, image)
+                self._drive_relay_reset_worker(container_id, bootstrap, drive, verify_isolation=isolation)
             finally:
                 self._remove_relay_reset_worker(container_id)
+
+    def _verify_active_reset_worker(self, state, bootstrap, container_id, image):
+        """Require this exact worker to be the only running user of the volume."""
+        ids = _docker_run('ps', '--quiet', '--no-trunc', '--filter', 'volume=' + state['volume'],
+                          timeout=_RELAY_RESET_DOCKER_TIMEOUT).decode('ascii').split()
+        if ids != [container_id]:
+            raise ValueError('Relay reset volume acquired another running container')
+        image_id = _docker_run('image', 'inspect', '--format', '{{.Id}}', image,
+                               timeout=_RELAY_RESET_DOCKER_TIMEOUT).decode('ascii').strip()
+        infos = json.loads(_docker_run('inspect', container_id, timeout=_RELAY_RESET_DOCKER_TIMEOUT),
+                           object_pairs_hook=_unique_relay_reset_object)
+        if not DIGEST.fullmatch(image_id) or type(infos) is not list or len(infos) != 1:
+            raise ValueError('Relay reset worker identity changed')
+        self._require_journaled_reset_worker(infos[0], state, bootstrap['head']['operation'], container_id, image_id)
+        running = infos[0].get('State') or {}
+        if running.get('Running') is not True or running.get('Paused') is not False:
+            raise ValueError('Relay reset worker is no longer running')
 
     def run_relay_deny_bootstrap_worker(self, state, request):
         """Export one current v2 deny projection from a stopped, pinned Server.
@@ -1052,7 +1112,7 @@ class Runtime:
             raise RuntimeError('Unable to remove the exact Relay reset worker') from None
 
     @staticmethod
-    def _drive_relay_reset_worker(container_id, bootstrap, drive):
+    def _drive_relay_reset_worker(container_id, bootstrap, drive, *, verify_isolation=None):
         deadline = time.monotonic() + _RELAY_RESET_TIMEOUT
         try:
             child = subprocess.Popen(_docker_args('start', '-a', '-i', container_id), stdin=subprocess.PIPE,
@@ -1060,7 +1120,13 @@ class Runtime:
             try:
                 pipe = _RelayResetPipe(child, deadline)
                 pipe.write_frame(bootstrap)
-                drive(pipe.read_frame, pipe.write_frame)
+                if verify_isolation is None:
+                    drive(pipe.read_frame, pipe.write_frame)
+                else:
+                    def require_live():
+                        if child.poll() is not None:
+                            raise ValueError('Relay reset worker exited during protected exchange')
+                    drive(pipe.read_frame, pipe.write_frame, require_live, verify_isolation)
                 child.stdin.close()
                 if pipe.read_frame() is not None or child.wait(timeout=pipe.remaining()) != 0:
                     raise ValueError('Relay reset worker did not finish its exchange')

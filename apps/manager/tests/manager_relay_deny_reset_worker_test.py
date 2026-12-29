@@ -1,5 +1,6 @@
 """Verify read-only deny pages behind an issued, isolated Host reset permit."""
 from dataclasses import replace
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -10,7 +11,8 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
-from pawtalk_manager import config, controller, relay_deny_policy, relay_deny_policy_reset, release, runtime
+from pawtalk_manager import (config, controller, relay_deny_policy, relay_deny_policy_reset,
+                             relay_preaccept_reset, release, runtime)
 from manager_relay_authority_test import fixture_mac
 
 
@@ -129,6 +131,12 @@ class RelayDenyResetWorkerTests(unittest.TestCase):
         for path, data in prior.items():
             self.assertEqual(path.read_bytes(), data)
 
+    def test_isolated_worker_reuses_current_thread_reset_lease(self):
+        output = []
+        with self.manager.relay_recovery.reset_runtime_lease():
+            self.serve(iter((self.isolated(), self.page(), self.page(self.rows[15][0]))), output)
+        self.assertEqual(output[1]['rows'] + output[2]['rows'], self.rows)
+
     def test_v4_worker_requires_v4_floor_and_protocol_bound_receipt(self):
         self.plan = replace(self.plan, protocol=4)
         output = []
@@ -156,6 +164,120 @@ class RelayDenyResetWorkerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             runtime._canonical_relay_reset_bootstrap(self.installed, bootstrap | {
                 'denyPolicy': bootstrap['denyPolicy'] | {'protocol': 5}})
+
+    def test_v4_stopped_reset_stage_and_exact_issued_retry(self):
+        self.floor['minimumProtocol'] = 4
+        self.floor['authority'].pop('reset')
+        config.save(self.host_file, self.floor)
+        (self.manager.directory / release.RELAY_PREACCEPT_MARKER).write_bytes(b'v4 migration fence')
+        protected = self.policy._read()
+        protected['pending'] = None
+        self.policy._save(protected)
+        self.manager.relay_reset_journal.unlink()
+        config.atomic(self.manager.directory / release.RELAY_DENY_POLICY_KEY, self.policy._key.hex().encode('ascii'))
+        generation, operation_id = self.binding['generation'], self.plan.head['operation']
+        def exact_plan(state, relay_id, new_generation, operation, projection):
+            self.assertEqual((state, relay_id, new_generation, operation),
+                             (self.installed, self.binding['relayId'], generation, operation_id))
+            self.assertEqual(projection['rows'], self.rows)
+            return self.plan.head
+        with (patch.object(self.manager.runtime, 'relay_reset_daemon', return_value=nullcontext()),
+              patch.object(self.manager.runtime, 'relay_reset_room', return_value=False),
+              patch.object(self.manager.runtime, 'assert_no_reset_worker'),
+              patch.object(self.manager.runtime, 'relay_preaccept_reset_plan', side_effect=exact_plan),
+              patch.object(self.manager, 'config', return_value={'fixture': True}),
+              patch.object(relay_preaccept_reset.secrets, 'token_hex',
+                           side_effect=(generation, operation_id, generation, operation_id,
+                                        generation, operation_id)),
+              patch.object(self.manager.runtime, 'recover_relay_reset_worker'),
+              patch.object(self.manager.runtime, 'run_relay_reset_worker') as worker):
+            staged = self.manager.stage_relay_preaccept_reset()
+            self.assertEqual(staged['head'], self.plan.head)
+            self.assertEqual(self.floor['authority']['committed'], self.plan.previous_head)
+            self.assertEqual(self.policy._read()['pending']['policyDigest'], self.plan.policy_digest)
+            current = release.read_relay_recovery_floor(self.manager.directory)
+            self.assertEqual(current['authority']['reset']['phase'], 'ready')
+            current['authority']['reset']['phase'] = 'issued'
+            config.save(self.host_file, current)
+            self.assertEqual(self.manager.stage_relay_preaccept_reset(), staged)
+            with self.assertRaisesRegex(ValueError, 'did not commit the exact Host head'):
+                self.manager.complete_relay_preaccept_reset()
+            worker.assert_called_once()
+            self.assertTrue(self.manager.relay_reset_journal.exists())
+            self.assertEqual(release.read_relay_recovery_floor(self.manager.directory)['authority']['reset']['phase'],
+                             'issued')
+            def finish_exact_worker(*_args):
+                committed = release.read_relay_recovery_floor(self.manager.directory)
+                committed['authority'] = {'relayId': self.binding['relayId'],
+                                          'generation': generation, 'committed': self.plan.head, 'pending': None}
+                config.save(self.host_file, committed)
+            worker.side_effect = finish_exact_worker
+            finished = self.manager.complete_relay_preaccept_reset()
+            self.assertEqual(finished['head'], self.plan.head)
+            self.assertFalse(self.manager.relay_reset_journal.exists())
+            self.assertEqual(self.policy._read()['pending'], None)
+            self.assertEqual(self.policy._read()['generation'], generation)
+            self.assertEqual(self.policy._read()['head'], self.plan.head)
+            self.assertEqual(controller.read_relay_reset_result(self.manager.directory)['operationId'], operation_id)
+
+    def test_v4_restore_requires_retained_clean_policy_and_no_reset(self):
+        self.floor['minimumProtocol'] = 4
+        self.floor['authority'].pop('reset')
+        config.save(self.host_file, self.floor)
+        (self.manager.directory / release.RELAY_PREACCEPT_MARKER).write_bytes(b'v4 migration fence')
+        config.atomic(self.manager.directory / release.RELAY_DENY_POLICY_KEY, self.policy._key.hex().encode('ascii'))
+        protected = self.policy._read()
+        protected['pending'] = None
+        self.policy._save(protected)
+        self.manager.relay_reset_journal.unlink()
+        self.assertTrue(relay_preaccept_reset.require_restore_ready(self.manager, self.installed, self.floor))
+        self.floor['authority']['reset'] = {'relayId': self.binding['relayId'],
+                                            'generation': self.binding['generation'],
+                                            'head': self.plan.head, 'phase': 'issued'}
+        config.save(self.host_file, self.floor)
+        with self.assertRaisesRegex(ValueError, 'pending Relay v4 authority'):
+            relay_preaccept_reset.require_restore_ready(self.manager, self.installed, self.floor)
+        self.floor['authority'].pop('reset')
+        config.save(self.host_file, self.floor)
+        protected['pending'] = {'generation': self.binding['generation'], 'head': self.plan.head,
+                                'policyDigest': self.plan.policy_digest, 'change': None}
+        self.policy._save(protected)
+        with self.assertRaisesRegex(ValueError, 'policy differs'):
+            relay_preaccept_reset.require_restore_ready(self.manager, self.installed, self.floor)
+
+    def test_v4_managed_restore_retains_host_policy_and_completes_receipt(self):
+        self.floor['minimumProtocol'] = 4
+        self.floor['authority'].pop('reset')
+        self.floor['authority'].pop('quarantined')
+        config.save(self.host_file, self.floor)
+        (self.manager.directory / release.RELAY_PREACCEPT_MARKER).write_bytes(b'v4 migration fence')
+        config.atomic(self.manager.directory / release.RELAY_DENY_POLICY_KEY, self.policy._key.hex().encode('ascii'))
+        protected = self.policy._read()
+        protected['pending'] = None
+        self.policy._save(protected)
+        self.manager.relay_reset_journal.unlink()
+        archive = self.manager.directory / 'fixture-backup.tar'
+        archive.write_bytes(b'fixed archive bytes')
+        meta = {'state': self.installed, 'sha256': hashlib.sha256(archive.read_bytes()).hexdigest()}
+        def exact_import(_meta, source, *, resume, volume, restore_operation):
+            self.assertEqual(source.read(), archive.read_bytes())
+            self.assertFalse(resume)
+            restored = {**self.installed, 'volume': volume, 'relayRoomRestoreOperation': restore_operation}
+            config.save(self.manager.state_file, restored)
+            return restored
+        with (patch.object(self.manager, 'require_compatible_server'),
+              patch.object(self.manager.runtime, 'relay_reset_daemon', return_value=nullcontext()),
+              patch.object(self.manager.runtime, 'assert_no_reset_worker'),
+              patch.object(self.manager.runtime, 'verify_restored_volume') as verify_volume,
+              patch.object(self.manager, '_import_snapshot', side_effect=exact_import)):
+            with controller.lock(self.manager.relay_recovery.lock_file, timeout=0):
+                restored = self.manager._restore_snapshot(meta, archive, resume=False)
+        receipt = self.manager._relay_restore_for_reset(restored, self.binding['relayId'],
+                                                        self.plan.previous_generation, None)
+        self.assertEqual(receipt['phase'], 'complete')
+        self.assertTrue(release.read_relay_recovery_floor(self.manager.directory)['authority']['quarantined'])
+        self.assertEqual(self.policy._read(), protected)
+        verify_volume.assert_called_once_with(restored, receipt['restoreOperation'])
 
     def test_ready_or_mismatched_host_permit_cannot_publish(self):
         for change in ({'phase': 'ready'}, {'generation': 'a' * 64}, {'head': self.head(1, 'a')}):

@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from contextlib import nullcontext
+import json
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import sys
@@ -11,11 +12,33 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager import (config, controller, relay_deny_policy, relay_deny_policy_bootstrap,
-                             relay_preaccept_plan, release)
+                             relay_preaccept_plan, release, runtime)
 from pawtalk_manager.controller import _relay_host_mac
 
 
 class PreacceptPlanTests(unittest.TestCase):
+    def test_stopped_reset_plan_sends_exact_host_rows_without_volume(self):
+        runner = object.__new__(runtime.Runtime)
+        installed = {'project': 'pawtalk-' + '1' * 12}
+        rows = [['1' * 64, True, 1, 1000]]
+        digest = relay_deny_policy.deny_policy_digest(rows)
+        projection = {'rows': rows, 'policyDigest': digest}
+        head = {'revision': 1, 'operation': 'a' * 64, 'digest': 'b' * 64}
+        def fake_docker(*args, **options):
+            self.assertIn('relay-preaccept-reset-plan', args)
+            self.assertNotIn('--mount', args)
+            self.assertEqual(options['input'], relay_deny_policy._encoded(rows).encode('ascii'))
+            self.assertEqual(args[-1], digest)
+            return json.dumps(head, separators=(',', ':')).encode('ascii')
+        with (patch.object(runtime.Runtime, '_relay_reset_image', return_value=('pinned-image', {'minimumProtocol': 4})),
+              patch.object(runtime.Runtime, 'relay_reset_daemon', return_value=nullcontext()),
+              patch.object(runtime, '_docker_run', side_effect=fake_docker)):
+            self.assertEqual(runner.relay_preaccept_reset_plan(installed, '2' * 64, '3' * 64,
+                                                               head['operation'], projection), head)
+            with self.assertRaises(ValueError):
+                runner.relay_preaccept_reset_plan(installed, '2' * 64, '3' * 64,
+                                                  head['operation'], {'rows': rows, 'policyDigest': '0' * 64})
+
     def test_exact_stopped_successor_and_replay_scope(self):
         binding = {'project': 'pawtalk-' + '1' * 12, 'relayId': 'a' * 64,
                    'generation': 'b' * 64, 'runtimeId': 'c' * 32}

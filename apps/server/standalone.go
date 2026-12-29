@@ -288,6 +288,17 @@ func standaloneWithRelayOwner(args []string, relayOwner standaloneRelayOwner) er
 		}
 		return json.NewEncoder(os.Stdout).Encode(head)
 	}
+	if len(args) == 5 && args[0] == "relay-preaccept-reset-plan" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		head, err := planRelayPreacceptResetFromHostRows(ctx,
+			relaypolicy.FriendCodeScope{RelayID: args[1], GenerationID: args[2]},
+			args[3], args[4], os.Stdin)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(head)
+	}
 	if len(args) > 0 && strings.HasPrefix(args[0], "--") {
 		return errors.New("API 2 encryption is mandatory; manual E2EE options are unsupported")
 	}
