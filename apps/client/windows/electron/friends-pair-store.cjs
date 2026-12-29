@@ -77,8 +77,9 @@ function encode(snapshot, local, peer) {
   if (peerTrust !== 'tofu' || friendsProfileIdForRoot(peerRoot) !== peer ||
       !isValidDMFriendshipState(pair, local, peer)) throw invalidPair();
   const requests = pair.requests.map(({ requestId, requestDigest, senderProfileId, recipientProfileId,
-    issuedAtMs, expiresAtMs, status }) => ({
+    issuedAtMs, expiresAtMs, status, version, decisionFloor, recipientDeviceId }) => ({
     requestId, requestDigest, senderProfileId, recipientProfileId, issuedAtMs, expiresAtMs, status,
+    ...(decisionFloor === 'decision-epoch-v2' && { version, decisionFloor, recipientDeviceId }),
   })).sort((left, right) => left.requestId < right.requestId ? -1 : 1);
   const record = { version, peerRoot, peerTrust, pair: {
     localProfileId: local, peerProfileId: peer, blocked: pair.blocked,

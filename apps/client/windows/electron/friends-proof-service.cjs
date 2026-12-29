@@ -81,6 +81,7 @@ async function planPrivateFriendProof({
     const request = Array.isArray(previous?.requests)
       ? previous.requests.find(row => row?.requestId === proof?.requestId) : undefined;
     if (!request) return { status: 'request-unavailable' };
+    if (request.decisionFloor === 'decision-epoch-v2') return { status: 'decision-authority-unverified' };
     if (proof.actorProfileId !== actorProfileId) return { status: 'identity-mismatch' };
     const result = await verifyPrivateFriendResolution({ request, proof, pinnedActorRoot: actorRoot, nowMs });
     if (result.status !== 'verified') return { status: result.status };

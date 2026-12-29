@@ -15,13 +15,17 @@ function validRequest(request, local, peer) {
     && withinPair(local, peer, request.senderProfileId, request.recipientProfileId)
     && timestamp(request.issuedAtMs) && timestamp(request.expiresAtMs)
     && request.expiresAtMs > request.issuedAtMs
-    && request.expiresAtMs - request.issuedAtMs <= friendRequestMaxAgeMs;
+    && request.expiresAtMs - request.issuedAtMs <= friendRequestMaxAgeMs
+    && (request.decisionFloor === undefined || request.decisionFloor === 'decision-epoch-v2' &&
+      request.version === 2 && identifier(request.recipientDeviceId));
 }
 
 function sameRequest(left, right) {
   // The signed digest commits to the send window. A route may only cap the
   // local expiry on first admission. A replay never replaces that deadline.
-  return left.requestDigest === right.requestDigest && left.senderProfileId === right.senderProfileId
+  return left.decisionFloor === right.decisionFloor && left.version === right.version &&
+    left.recipientDeviceId === right.recipientDeviceId &&
+    left.requestDigest === right.requestDigest && left.senderProfileId === right.senderProfileId
     && left.recipientProfileId === right.recipientProfileId && left.issuedAtMs === right.issuedAtMs;
 }
 
@@ -100,6 +104,8 @@ function receiveRequest(state, event, now, policy, maximumRequests) {
   }
 
   const active = state.requests.find(row => row.status === 'pending' && row.expiresAtMs > now);
+  if (active && (active.decisionFloor === 'decision-epoch-v2' ||
+      request.decisionFloor === 'decision-epoch-v2')) return { decision: 'decision-authority-unverified' };
   if (active?.senderProfileId === request.senderProfileId) return { decision: 'already-pending' };
   if (state.requests.length >= maximumRequests) return { decision: 'history-limit' };
 
@@ -113,6 +119,8 @@ function receiveRequest(state, event, now, policy, maximumRequests) {
     requestId: request.requestId, requestDigest: request.requestDigest, senderProfileId: request.senderProfileId,
     recipientProfileId: request.recipientProfileId, issuedAtMs: request.issuedAtMs,
     expiresAtMs: request.expiresAtMs, status: active ? 'accepted' : 'pending',
+    ...(request.decisionFloor === 'decision-epoch-v2' && { version: 2,
+      decisionFloor: request.decisionFloor, recipientDeviceId: request.recipientDeviceId }),
   };
   return update(state, now, active ? 'friends' : 'pending', {
     friendSinceMs: active ? now : null,
@@ -123,6 +131,7 @@ function receiveRequest(state, event, now, policy, maximumRequests) {
 function resolveRequest(state, event, now) {
   if (!identifier(event.requestId) || !identifier(event.requestDigest)) return { decision: 'invalid-request' };
   const row = state.requests.find(request => request.requestId === event.requestId);
+  if (row?.decisionFloor === 'decision-epoch-v2') return { decision: 'decision-authority-unverified' };
   if (row?.requestDigest !== event.requestDigest) return { decision: 'request-unavailable' };
   const actor = event.kind === 'withdraw' ? row.senderProfileId : row.recipientProfileId;
   if (event.actorProfileId !== actor) return { decision: 'wrong-actor' };

@@ -50,6 +50,19 @@ test('a verified request is pending and its exact replay after reopening is idem
   assert.deepEqual(restored, first.nextState);
 });
 
+test('v2 decision floor survives the request row and fences legacy resolution and crossing', () => {
+  const v2 = request(peer, '7', { version: 2, decisionFloor: 'decision-epoch-v2',
+    recipientDeviceId: 'e'.repeat(64) });
+  const first = apply(null, v2);
+  assert.equal(first.decision, 'pending');
+  assert.equal(first.nextState.requests[0].decisionFloor, 'decision-epoch-v2');
+  const restored = JSON.parse(JSON.stringify(first.nextState));
+  expectDenied(apply(restored, { ...v2, request: { ...v2.request, version: 1,
+    decisionFloor: undefined, recipientDeviceId: undefined } }), 'conflicting-request');
+  expectDenied(apply(restored, resolve('accept', local, v2)), 'decision-authority-unverified');
+  expectDenied(apply(restored, request(local, '8')), 'decision-authority-unverified');
+});
+
 test('crossed authenticated requests establish exactly one friendship in either order', () => {
   const incoming = request(peer, '1');
   const outgoing = request(local, '2');
