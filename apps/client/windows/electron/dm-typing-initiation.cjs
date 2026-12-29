@@ -9,6 +9,7 @@ const control = require('./dm-typing-mutual-control.cjs');
 const outboxSpace = 'typing-initiation-outbox-v1';
 const inboxSpace = 'typing-initiation-inbox-v1';
 const usedIDSpace = 'typing-initiation-id-v1';
+const slotSpace = 'typing-initiation-slot-v1';
 const hex = /^[a-f0-9]{64}$/;
 const maxRecordBytes = 20 * 1024;
 
@@ -45,6 +46,44 @@ function inboxKey(base, address) {
 
 function usedIDKey(localProfileId, localDeviceId, sessionId) {
   return key([localProfileId, localDeviceId, sessionId]);
+}
+
+function slotKey(base) {
+  return key([base.conversationId, base.relayId, base.generationId,
+    base.senderProfileId, base.senderDeviceId, base.recipientProfileId, base.recipientDeviceId]);
+}
+
+async function readSlot(tx, base) {
+  const raw = await tx.getState(slotSpace, slotKey(base));
+  if (raw === null) return null;
+  try {
+    if (!Buffer.isBuffer(raw) || raw.length < 2 || raw.length > 1024) throw new Error('Invalid typing initiation slot');
+    const value = JSON.parse(raw.toString('utf8'));
+    const scope = control.exactScope(value?.scope);
+    if (!value || Object.keys(value).length !== 3 || value.version !== 1 ||
+        JSON.stringify(value.scope) !== JSON.stringify(scope) ||
+        JSON.stringify(Object.fromEntries(Object.keys(base).map(field => [field, scope[field]]))) !== JSON.stringify(base) ||
+        !Number.isSafeInteger(value.expiresAtMs) || value.expiresAtMs <= 0 ||
+        !raw.equals(Buffer.from(JSON.stringify(value)))) throw new Error('Changed typing initiation slot');
+    return value;
+  } finally { raw.fill(0); }
+}
+
+async function claimSlot(tx, base, scope, expiresAtMs, nowMs) {
+  const prior = await readSlot(tx, base);
+  if (prior && prior.expiresAtMs > nowMs &&
+      (prior.scope.sessionId !== scope.sessionId || prior.expiresAtMs !== expiresAtMs)) {
+    throw new Error('Another typing initiation is active');
+  }
+  await tx.putState(slotSpace, slotKey(base), Buffer.from(JSON.stringify({ version: 1,
+    scope: control.exactScope(scope), expiresAtMs })));
+}
+
+async function readActiveInitiationFromTransaction(tx, baseScope, nowMs) {
+  const base = control.exactBaseScope(baseScope);
+  if (!Number.isSafeInteger(nowMs) || nowMs <= 0) throw new Error('Invalid typing initiation clock');
+  const value = await readSlot(tx, base);
+  return value && value.expiresAtMs > nowMs ? value.scope : null;
 }
 
 function packet(value) {
@@ -135,6 +174,9 @@ async function prepareInitiation(input, local, intentId, nowMs) {
     if (prior) {
       try {
         liveRecord(prior, nowMs, controlExpiresAtMs);
+        if ((await readSlot(tx, base))?.scope.sessionId !== prior.scope.sessionId) {
+          throw new Error('Typing initiation slot changed');
+        }
         if (!await bindOrdinary(tx).hasCurrentSession()) throw new Error('Typing initiation session retired');
         return prior;
       } catch (error) { prior.ciphertext.fill(0); throw error; }
@@ -142,6 +184,7 @@ async function prepareInitiation(input, local, intentId, nowMs) {
     const sessionId = randomBytes(32).toString('hex');
     const scope = control.exactScope({ sessionId, ...base });
     const expiresAtMs = expiry(nowMs, controlExpiresAtMs);
+    await claimSlot(tx, base, scope, expiresAtMs, nowMs);
     const exactAddress = address(base, randomBytes(32).toString('hex'));
     if (!await bindOrdinary(tx).hasCurrentSession()) throw new Error('Typing initiation requires ordinary session');
     const plaintext = control.encodeInitiation(scope, expiresAtMs);
@@ -166,6 +209,9 @@ async function preparedInitiation(input, intentId, nowMs) {
     const prior = await read(tx, outboxSpace, outboxKey(base, intentId), base);
     try {
       liveRecord(prior, nowMs, controlExpiresAtMs);
+      if ((await readSlot(tx, base))?.scope.sessionId !== prior.scope.sessionId) {
+        throw new Error('Typing initiation slot changed');
+      }
       if (!await bindOrdinary(tx).hasCurrentSession()) throw new Error('Typing initiation session retired');
       return prior;
     } catch (error) { if (prior) prior.ciphertext.fill(0); throw error; }
@@ -189,6 +235,9 @@ async function acceptInitiation(input, incomingAddress, incomingCiphertext, enve
     if (prior) {
       try {
         liveRecord(prior, nowMs, controlExpiresAtMs);
+        if ((await readSlot(tx, base))?.scope.sessionId !== prior.scope.sessionId) {
+          throw new Error('Typing initiation slot changed');
+        }
         if (prior.packetDigest !== incoming || prior.expiresAtMs !== envelopeExpiresAtMs ||
             !sameAddress(prior.address, exactAddress)) throw new Error('Conflicting typing initiation retry');
         if (!await bindOrdinary(tx).hasCurrentSession()) throw new Error('Typing initiation session retired');
@@ -207,6 +256,7 @@ async function acceptInitiation(input, incomingAddress, incomingCiphertext, enve
     if (!Number.isSafeInteger(nowMs + 60_000) || decoded.expiresAtMs > nowMs + 60_000) {
       throw new Error('Typing initiation lifetime exceeded');
     }
+    await claimSlot(tx, base, decoded.scope, decoded.expiresAtMs, nowMs);
     await tx.insertState(usedIDSpace, usedIDKey(base.recipientProfileId, base.recipientDeviceId, decoded.scope.sessionId),
       Buffer.from(key([decoded.scope.sessionId, decoded.scope.conversationId,
         decoded.scope.relayId, decoded.scope.generationId]), 'hex'));
@@ -215,4 +265,5 @@ async function acceptInitiation(input, incomingAddress, incomingCiphertext, enve
   }, () => current(requireCurrent));
 }
 
-module.exports = { prepareInitiation, preparedInitiation, acceptInitiation };
+module.exports = { prepareInitiation, preparedInitiation, acceptInitiation,
+  readActiveInitiationFromTransaction };

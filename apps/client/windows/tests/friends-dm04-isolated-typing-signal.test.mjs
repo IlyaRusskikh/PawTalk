@@ -472,6 +472,8 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       alice.identity, intentId, Date.now());
     assert.deepEqual((await typingInitiation.prepareInitiation(ordinaryInitiation(alice, bob),
       alice.identity, intentId, Date.now())).ciphertext, initiation.ciphertext);
+    await assert.rejects(typingInitiation.prepareInitiation(ordinaryInitiation(alice, bob),
+      alice.identity, id('f'), Date.now()), /Another typing initiation is active/);
     await assert.rejects(typingInitiation.prepareInitiation({ ...ordinaryInitiation(alice, bob),
       baseScope: { ...baseScope, conversationId: id('b') } }, alice.identity, intentId, Date.now()), /scope|Changed/);
     sessionId = initiation.scope.sessionId;
@@ -508,6 +510,8 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       expiresAtMs: initiationQueued.expiresAtMs });
     assert.deepEqual(acceptedInitiation.scope, scope);
     assert.equal(acceptedInitiation.relayAcknowledged, true);
+    assert.deepEqual(await bob.store.transaction(tx =>
+      typingInitiation.readActiveInitiationFromTransaction(tx, baseScope, Date.now())), scope);
     assert.deepEqual((await typingTransport.receiveTypingInitiation({
       ...initiationTransport(bob, alice), reference: initiationReference,
       expiresAtMs: initiationQueued.expiresAtMs })).scope, scope);
@@ -694,9 +698,11 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
       'revocation rolled back the exact offer outbox');
     let initiationChecks = 0;
     await assert.rejects(typingInitiation.prepareInitiation({ ...ordinaryInitiation(alice, bob),
+      baseScope: { ...baseScope, conversationId: id('f') },
       requireCurrent: () => ++initiationChecks < 4 }, alice.identity, id('f'), Date.now()), /authority/);
     assert.equal(initiationChecks, 4, 'initiation rechecks authority before protected commit');
-    await assert.rejects(typingInitiation.preparedInitiation(ordinaryInitiation(alice, bob),
+    await assert.rejects(typingInitiation.preparedInitiation({ ...ordinaryInitiation(alice, bob),
+      baseScope: { ...baseScope, conversationId: id('f') } },
       id('f'), Date.now()), /expired|changed/);
     for (const name of readdirSync(directory)) {
       const disk = readFileSync(join(directory, name));

@@ -27,12 +27,14 @@ session ID and introduces the exact conversation, device pair, Relay and
 generation inside an ordinary Whisper packet. Its intent-bound outbox and the
 receiver's envelope-bound inbox survive restart; an altered retry or expired
 request fails closed. A protected offer step then provisions distinct one-use
-keys and stores
-the exact ordinary E2EE offer in one transaction. The other device checks the
-offer against its pinned peer identity and current deadline before setup. A
+keys and stores the exact ordinary E2EE offer in one transaction. The other
+device checks the offer against its pinned peer identity and current deadline
+before setup. A protected single active-initiation slot resolves the exact
+scope by pair, conversation and route without scanning or permitting two live
+setups. The slot expires with the invitation; used IDs remain tombstoned. A
 production dispatcher must supply a durable initiation intent ID; a fresh ID
-on retry would create a different Signal packet. The
-separate control transport uses the existing authenticated mailbox for exact
+on retry would create a different Signal packet. The separate control
+transport uses the existing authenticated mailbox for exact
 saved-byte submit, fetch and ACK. The native test moves all five control phases
 between two real SQLCipher profiles over a pinned loopback HTTPS fixture,
 including a duplicate offer, altered ciphertext, wrong route, wrong identity
