@@ -88,6 +88,51 @@ test('ordinary first contact without lifecycle signing still serves admitted rou
   }
 });
 
+test('pinned stock receiver stages a generic early opaque event without transport ACK', async () => {
+  const profileId = id('a'), deviceId = id('b'), senderId = id('c'), senderDeviceId = id('d');
+  const storage = testStorage();
+  await storage.transaction(tx => provisionDMSignalIdentity(tx, { profileId, deviceId, registrationId: 42 },
+    { serialize: () => Buffer.of(1) }));
+  const route = { origin: 'https://relay.pawtalk.net', relayId: id('1'), generationId: id('2'), fingerprint: id('3'),
+    grantId: id('4'), profileId, deviceId, expiresAtMs: 1_100_000 };
+  const admissions = new FriendsRelayAdmissions({ storage, profileId, clock: () => 1_000_000 });
+  assert.equal((await admissions.save({ result: route, expectedRevision: 0,
+    requireCurrent: () => true })).status, 'saved');
+  const calls = [];
+  const stages = [];
+  const receiver = await createNativeFriendsFirstContactReceiver({ storage, profileId,
+    clock: () => 1_000_000, requireCurrent: () => true,
+    diagnose: (...args) => stages.push(args),
+    identity: { get: async () => ({ profileId, profileKey: 'fixture-root' }) },
+    devices: { get: async () => ({ profileId, deviceId }) },
+    rosters: { readStoredProof: async () => null },
+    async acquireRoute() { return { rosterHead: id('5'), expiresAtMs: route.expiresAtMs,
+      requireCurrent: () => true, withCurrent: work => work(() => true),
+      signChallenge: () => Buffer.of(1), release() {} }; },
+    async openMailbox() { return {
+      supportsPreacceptEvents: true, close() {},
+      async pendingOpaqueFriendEvents(cursor) {
+        calls.push(['list', cursor]);
+        return { items: [{ senderId, senderDeviceId, requestId: id('e'),
+          eventId: id('f'), expiresAtMs: 1_050_000 }], nextCursor: null };
+      },
+      async fetchOpaqueFriendEvent(input) {
+        calls.push(['fetch', input.envelopeId]);
+        return { ciphertext: Buffer.of(2, 8), expiresAtMs: 1_050_000 };
+      },
+      async ackOpaqueFriendEvent() { assert.fail('transport ACK before application receipt'); },
+    }; },
+    async processPage() { return { nextCursor: null, ackDeferred: 0 }; },
+  });
+  try {
+    assert.deepEqual(await receiver.poll(), { committed: 0, more: false });
+    assert.deepEqual(calls, [['list', null], ['fetch', id('f')]], JSON.stringify(stages));
+    const staged = await storage.transaction(tx => tx.getState('friends-first-contact-v2-stage',
+      [profileId, deviceId, senderId].join('.')));
+    assert.equal(JSON.parse(staged.toString()).requestId, id('e'));
+  } finally { receiver.close(); }
+});
+
 test('a failed ordinary prekey publication retries on the same open cursor without a busy loop', async () => {
   const profileId = id('a'), deviceId = id('b');
   let now = 1_000_000;

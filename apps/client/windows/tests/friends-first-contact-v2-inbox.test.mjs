@@ -137,6 +137,7 @@ test('v2 opaque event arriving first closes the exact signed request after paire
   const withdrawalProof = { ...preparedWithdrawal.proof,
     signature: sign(null, preparedWithdrawal.frame, f.sender.privateKey).toString('base64url') };
   f.input.eventId = id(9);
+  f.input.requestId = f.requestEventId;
   const card = JSON.parse(f.request).senderCard;
   f.request = Buffer.from(JSON.stringify({ version: 2, kind: 'friend-request', proof: requestProof,
     senderCard: card }));
@@ -154,6 +155,10 @@ test('v2 opaque event arriving first closes the exact signed request after paire
   try {
     assert.equal((await stageOpaqueWithdrawal({ ...f.input, storage: store,
       ciphertext: Buffer.from([2, 8]) })).status, 'staged');
+    assert.deepEqual(await commitOpaqueWithdrawalPair({ ...f.input, storage: store,
+      requestEventId: id(6), requestCiphertext: Buffer.from([1, 7]),
+      openPacket() { assert.fail('wrong request must not advance Signal'); } }),
+    { status: 'event-conflict' });
     await store.close();
     store = openStore(file, f.local.profileId);
     assert.deepEqual(await commitFirstContactPacket({ storage: store,

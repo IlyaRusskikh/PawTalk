@@ -10,6 +10,7 @@ const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { commitFirstContactPacket, loadFirstContactReceipt,
   readFirstContactReceiptFromTransaction, readTemporaryIncomingRoom } = require('./friends-first-contact-inbox.cjs');
+const { commitOpaqueWithdrawalPair, readStage } = require('./friends-first-contact-v2-inbox.cjs');
 
 const id = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const time = value => Number.isSafeInteger(value) && value > 0;
@@ -188,6 +189,36 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
     if (!live(deadline)) return 'deferred';
     const ciphertext = Buffer.from(envelope.ciphertext);
 
+    const staged = mailbox.supportsPreacceptEvents && await storage.transaction(async tx => {
+      const raw = await tx.getState('friends-first-contact-v2-stage',
+        [receiver.profileId, receiver.deviceId, senderId].join('.'));
+      return raw === null ? null : readStage(raw);
+    });
+    if (staged) {
+      try {
+        if (staged.senderDeviceId !== senderDeviceId || staged.requestId !== requestId ||
+            !returnRoute || !localDevice || localDevice.rosterHead !== localRosterHead) return 'deferred';
+        await underPeer(requireAuthority => commitOpaqueWithdrawalPair({
+          storage, localProfileId: receiver.profileId, localDeviceId: receiver.deviceId,
+          localRoot, senderProfileId: senderId, senderRoot, senderDeviceId,
+          relayId: returnRoute.relayId, generationId: returnRoute.generationId,
+          requestId, eventId: staged.eventId, expiresAtMs: staged.expiresAtMs,
+          requestEventId: requestId, requestCiphertext: ciphertext,
+          requireCurrent: requireAuthority, now: readTime, policy, maximumRequests,
+          verifySenderDevice: () => ({ authoritative: true, deviceId: senderDeviceId,
+            deviceKey: device.deviceKey, rosterHead: device.rosterHead }),
+          verifyRecipientDevice: () => ({ authoritative: true, deviceId: receiver.deviceId,
+            deviceKey: localDevice.deviceKey }),
+          async openPacket({ tx, address: pairAddress, ciphertext }) {
+            if (ciphertext[0] !== api.CiphertextMessageType.PreKey &&
+                ciphertext[0] !== api.CiphertextMessageType.Whisper) return null;
+            return bindSignal({ api, local: receiver, peer })(tx).decryptMessage(pairAddress, ciphertext);
+          },
+        }));
+        return 'deferred';
+      } finally { staged.ciphertext.fill(0); }
+    }
+
     const result = await underPeer(requireAuthority => commitFirstContactPacket({
       storage, localProfileId: receiver.profileId, localDeviceId: receiver.deviceId,
       localDeviceKey: localDevice && localDevice.rosterHead === localRosterHead ? localDevice.deviceKey : null,
@@ -198,6 +229,7 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
       now: readTime, requireCurrent: requireAuthority, policy, maximumRequests, authorizePending,
       ...(routeBinding && { ...routeBinding, peerSignalPublicKey: Buffer.from(peer.publicKey.serialize()).toString('base64url') }),
       establishedPacket: ciphertext[0] === api.CiphertextMessageType.Whisper,
+      deferOnOpaqueStage: mailbox.supportsPreacceptEvents === true,
       async openPacket({ tx, address: pairAddress, ciphertext }) {
         if (ciphertext[0] !== api.CiphertextMessageType.PreKey && ciphertext[0] !== api.CiphertextMessageType.Whisper) return null;
         return bindSignal({ api, local: receiver, peer })(tx).decryptMessage(pairAddress, ciphertext);

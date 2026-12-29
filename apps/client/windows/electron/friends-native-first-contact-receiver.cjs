@@ -3,6 +3,7 @@
 const { openRelayMailbox } = require('./dm-relay-mailbox.cjs');
 const { readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
 const { processFirstContactInboxPage } = require('./friends-first-contact-receive.cjs');
+const { processEarlyOpaquePage } = require('./friends-first-contact-opaque-page.cjs');
 const { acquireNativeFriendsRequestRoute } = require('./friends-native-request-route.cjs');
 const { acquireTemporaryRoomRoute } = require('./friends-local-relay-route.cjs');
 const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
@@ -15,6 +16,7 @@ const pagesBeforeRotation = 4;
 async function createNativeFriendsFirstContactReceiver({ identity, devices, rosters, membership, api, storage, profileId, signal, temporaryRoute,
   listTemporaryRoutes, requireCurrent, policy, maximumRequests, authorizePending, ordinaryPreKeys, clock = Date.now, openTLS,
   openMailbox = openRelayMailbox, processPage = processFirstContactInboxPage, publishPreKey = publishNativeFriendsPreKey,
+  acquireRoute = acquireNativeFriendsRequestRoute,
   diagnose }) {
   const report = (stage, code) => {
     const safeCode = typeof code === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(code) ? code : 'unknown';
@@ -57,7 +59,7 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
     const currentReception = () => live() && clock() < receptionDeadline;
     const lease = room ? await acquireTemporaryRoomRoute({ ...room, identity, devices, rosters, membership, storage,
       profileId, deviceId: local.deviceId, requireCurrent: currentReception, signal, clock, openTLS }) :
-      await acquireNativeFriendsRequestRoute({ identity, devices, rosters, storage, route,
+      await acquireRoute({ identity, devices, rosters, storage, route,
         profileId, localDeviceId: local.deviceId, receive: true, requireCurrent: live, signal, clock });
     if (!lease) return null;
     const selected = room ? lease.route : route;
@@ -78,7 +80,7 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
         lease.release();
         return null;
       }
-      return { mailbox, lease, cursor: null, pages: 0, nextPreKeyAtMs: 0, route: selected, signal: room ? relaySignal : signal,
+      return { mailbox, lease, cursor: null, opaqueCursor: null, pages: 0, nextPreKeyAtMs: 0, route: selected, signal: room ? relaySignal : signal,
         expiresAtMs: Math.min(lease.expiresAtMs, receptionDeadline),
         withLocal: room ? lease.withAuthority : lease.withCurrent,
         ...(room && { preKeyRoom: Object.freeze({ endpointId: lease.endpointId, relayId, generationId }),
@@ -130,6 +132,20 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
       }
       if (!active) return { committed, more: hasMore() };
       const { mailbox, lease, cursor, route, signal: relaySignal, withLocal, temporaryRoom, preKeyRoom, expiresAtMs } = active;
+      if (mailbox.supportsPreacceptEvents) {
+        const selected = active;
+        const withSend = start => withLocal(requireAuthority => {
+          if (!requireAuthority() || !lease.requireCurrent()) return false;
+          start();
+          return true;
+        });
+        const opaque = await processEarlyOpaquePage({ mailbox, storage,
+          localProfileId: local.profileId, localDeviceId: local.deviceId,
+          cursor: selected.opaqueCursor, signal: relaySignal, withSend,
+          requireCurrent: lease.requireCurrent, now: clock });
+        if (active !== selected || !live()) return { committed: 0, more: false };
+        selected.opaqueCursor = opaque.nextCursor;
+      }
       if (ordinaryPreKeys && clock() >= active.nextPreKeyAtMs) {
         const session = active;
         let complete = true;

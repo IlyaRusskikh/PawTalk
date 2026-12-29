@@ -54,10 +54,18 @@ function readCanonical(raw, expected, limit) {
 }
 function readStage(raw) {
   if (raw === null) return null;
+  if (!Buffer.isBuffer(raw) || raw.length > 2 * maximumCiphertextBytes) {
+    throw new Error('Invalid protected opaque stage');
+  }
+  let hasRequestId;
+  try { hasRequestId = Object.hasOwn(JSON.parse(utf8.decode(raw)), 'requestId'); }
+  catch { throw new Error('Invalid protected opaque stage'); }
   const value = readCanonical(raw, ['version', 'senderProfileId', 'senderDeviceId', 'eventId',
+    ...(hasRequestId ? ['requestId'] : []),
     'expiresAtMs', 'observedAtMs', 'digest', 'ciphertext'],
     2 * maximumCiphertextBytes);
   if (value.version !== 1 || ![value.senderProfileId, value.senderDeviceId, value.eventId, value.digest].every(id) ||
+      (value.requestId !== undefined && !id(value.requestId)) ||
       !time(value.expiresAtMs) ||
       !time(value.observedAtMs) || value.observedAtMs >= value.expiresAtMs ||
       typeof value.ciphertext !== 'string') throw new Error('Invalid protected opaque stage');
@@ -200,6 +208,12 @@ function valid(input) {
       !id(input.eventId) || !time(input.expiresAtMs) || typeof input.requireCurrent !== 'function' ||
       typeof input.now !== 'function') throw new TypeError('Invalid opaque first-contact authority');
 }
+function validStage(input) {
+  scope(input);
+  if (!id(input.eventId) || (input.requestId !== undefined && !id(input.requestId)) ||
+      !time(input.expiresAtMs) || typeof input.requireCurrent !== 'function' ||
+      typeof input.now !== 'function') throw new TypeError('Invalid opaque first-contact stage');
+}
 function requireLive(input, prior = 0) {
   const nowMs = input.now();
   if (!time(nowMs) || nowMs < prior || nowMs >= input.expiresAtMs || input.requireCurrent() !== true) {
@@ -213,7 +227,7 @@ function requireLive(input, prior = 0) {
 // deferred, never dropped or acknowledged. This is intentionally not an inbox
 // sweep or network handler while the v2 issuer and Host projection are open.
 async function stageOpaqueWithdrawal({ storage, ciphertext, ...input }) {
-  valid(input);
+  validStage(input);
   if (!Buffer.isBuffer(ciphertext) || ciphertext.length < 2 || ciphertext.length > maximumCiphertextBytes) {
     return { status: 'invalid-event' };
   }
@@ -231,12 +245,14 @@ async function stageOpaqueWithdrawal({ storage, ciphertext, ...input }) {
         if (prior && !live.includes(input.senderProfileId)) throw new Error('Invalid opaque stage index');
         if (prior && observedAtMs < prior.observedAtMs) return { status: 'clock-rollback' };
         if (prior && observedAtMs < prior.expiresAtMs) return { status: prior.senderProfileId === input.senderProfileId &&
-          prior.senderDeviceId === input.senderDeviceId && prior.eventId === input.eventId && prior.digest === eventDigest ?
+          prior.senderDeviceId === input.senderDeviceId && prior.eventId === input.eventId &&
+          prior.requestId === input.requestId && prior.digest === eventDigest ?
           'staged' : 'capacity' };
         if (!prior && live.length >= maximumStagedSenders) return { status: 'capacity' };
         if (prior) await tx.removeState(stagedNamespace, key);
         const record = Buffer.from(JSON.stringify({ version: 1, senderProfileId: input.senderProfileId,
           senderDeviceId: input.senderDeviceId, eventId: input.eventId,
+          ...(input.requestId && { requestId: input.requestId }),
           expiresAtMs: input.expiresAtMs, observedAtMs, digest: eventDigest, ciphertext: bytes.toString('base64url') }));
         try { await tx.insertState(stagedNamespace, key, record); }
         finally { record.fill(0); }
@@ -271,6 +287,7 @@ async function commitOpaqueWithdrawalPair({ storage, requestCiphertext, requestE
       if (!stage) return { status: 'deferred' };
       try {
         if (stage.senderProfileId !== input.senderProfileId || stage.senderDeviceId !== input.senderDeviceId ||
+            (stage.requestId !== undefined && stage.requestId !== requestEventId) ||
             stage.eventId !== input.eventId || stage.expiresAtMs !== input.expiresAtMs ||
             observedAtMs < stage.observedAtMs) return { status: 'event-conflict' };
         const address = eventId => ({ senderProfileId: input.senderProfileId, senderDeviceId: input.senderDeviceId,
