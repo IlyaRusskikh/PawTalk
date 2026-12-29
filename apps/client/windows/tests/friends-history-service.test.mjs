@@ -834,7 +834,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
   };
   const openStore = t.mock.fn(async () => store);
   function start(messaging, attachmentFiles, onTimelineChanged, readRelayDiagnostics, readRelaySelectionMissing, fetchLinkPreview,
-    readRelaySelectionDevice) {
+    readRelaySelectionDevice, typingPriority) {
     const service = createFriendsHistoryService({
       async readIdentity() { return { profileId: owner }; },
       openStore,
@@ -843,6 +843,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
       onBadgeChanged,
       onTimelineChanged,
       messaging,
+      typingPriority,
       attachmentFiles,
       readRelayDiagnostics,
       readRelaySelectionMissing,
@@ -3773,6 +3774,35 @@ test('send lease rejects changed pairs and rolls a staged operation back on fore
   await invalidation;
   assert.equal(await setup.store.transaction(tx => tx.getState('fixture-outbox', staged)), null);
   assert.deepEqual(await service.sendConversation({ ...input, token }), { status: 'invalid-request' });
+});
+
+test('ordinary text staging invalidates typing before the protected writer commits', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 40);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const events = [];
+  const service = setup.start({ async stage({ store, messageId }) {
+    return store.transaction(async tx => {
+      events.push('writer');
+      entered.resolve();
+      await release.promise;
+      await tx.putState('fixture-priority', messageId, Buffer.of(1));
+      return { status: 'staged' };
+    });
+  } }, undefined, undefined, undefined, undefined, undefined, undefined,
+  { text: { begin() { events.push('begin'); return () => events.push('done'); } } });
+  assert.equal(service.typingOrdinaryIdle, undefined, 'producer hooks alone cannot qualify live typing');
+  assert.equal(service.qualifyTypingOrdinaryIdle, undefined);
+  const { sendToken } = await service.conversation({ peerId: contact.id });
+  const sent = service.sendConversation({ peerId: contact.id, token: sendToken, text: 'priority' });
+  try {
+    await entered.promise;
+    assert.deepEqual(events, ['begin', 'writer']);
+  } finally { release.resolve(); }
+  assert.equal((await sent).status, 'queued');
+  assert.deepEqual(events, ['begin', 'writer', 'done']);
 });
 
 test('local relationship actions close authorization while preserving archived incoming history', async t => {

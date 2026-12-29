@@ -5,6 +5,7 @@ const { setImmediate: nextTurn } = require('node:timers/promises');
 const { createRelayInboxWorker } = require('./dm-relay-inbox-worker.cjs');
 const { createRelayOutboxWorker } = require('./dm-relay-outbox-worker.cjs');
 const { createRelayInteractiveOutboxWorker } = require('./dm-relay-interactive-outbox-worker.cjs');
+const { withOrdinaryPriority } = require('./friends-typing-priority-scheduler.cjs');
 const { registerFriendsStoreScope } = require('./friends-protected-store-identity.cjs');
 const { processFriendsFileOutboxPage } = require('./dm-relay-file-intent-worker.cjs');
 const { processPendingAcceptedConsents } = require('./friends-accepted-consent-worker.cjs');
@@ -720,7 +721,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   onTypingControl,
   onNotificationCandidate, onFirstContactAttempt, onTextOutboxAttempt, onFileOutboxAttempt, onFileInboxAttempt, onResolutionAttempt,
   readRelayDiagnostics, readRelaySelectionMissing, readRelaySelectionDevice, readOwnProfileDetails,
-  messaging, attachmentFiles, fetchLinkPreview, signLifecycleClosure, enablePeerClosureControl = false }) {
+  messaging, attachmentFiles, fetchLinkPreview, signLifecycleClosure, enablePeerClosureControl = false,
+  typingPriority }) {
+  const priority = category => typingPriority?.[category];
   const interactiveHistoryLimits = messaging?.interactiveHistoryLimits === undefined ? undefined
     : Object.freeze(validateFriendsInteractiveJournalLimits(messaging.interactiveHistoryLimits));
   const temporaryConsentPacing = messaging?.temporaryConsent && createTemporaryConsentPacing();
@@ -903,7 +906,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         };
       }
       const workerOptions = { local: { profileId, deviceId }, mayProceed, now,
-        storage,
+        storage, ordinaryPriority: priority(interactive ? 'interactive' : file ? 'file' : 'text'),
         ...(!file && !interactive && onTextOutboxAttempt && { onAttempt: onTextOutboxAttempt }),
         ...(!interactive && { onTransmit(attempt) {
           if (!mayProceed()) return;
@@ -1175,7 +1178,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
               const result = await queueFriendsFileRecovery({ storage: peer.storage, directory: attachment.directory,
                 address: original, messageId: request.messageId, manifestDigest: request.manifestDigest,
                 originAuthorization: recoveryAuthorization, expectedPairRevision: pair.revision,
-                requireCurrent: requireRecovery, signal: operationSignal, now });
+                requireCurrent: requireRecovery, signal: operationSignal, now,
+                ordinaryPriority: priority('file') });
               if (requireRecovery() && ['busy', 'queued', 'already-queued'].includes(result.status)) lease.fileOutbox?.worker?.wake();
               return result;
             },
@@ -1459,8 +1463,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       });
       if (!canProceed()) return { status: 'locked' };
       if (!source || typeof store.delivery !== 'function') return { status: 'none' };
-      const result = await messaging.stageFileRecovery({ store, profileId, peerId, source, signal,
-        expectedPairRevision: scope.pairRevision, friendSinceMs: scope.friendSinceMs, requireCurrent: canProceed });
+      const result = await withOrdinaryPriority(priority('text'), () => messaging.stageFileRecovery({
+        store, profileId, peerId, source, signal, expectedPairRevision: scope.pairRevision,
+        friendSinceMs: scope.friendSinceMs, requireCurrent: canProceed }));
       if (!canProceed()) return { status: 'locked' };
       if (result?.status !== 'recovering' || !validReceivedAt(result.expiresAtMs)) return { status: 'unavailable' };
       lease.outbox?.worker?.wake();
@@ -1684,8 +1689,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         friendSinceMs: slot.friendSinceMs, storage: lifecycle.storage, signal, requireCurrent });
       if (!requireCurrent()) return { status: 'locked' };
       if (!target) return { status: 'unavailable' };
-      const result = await lifecycle.outbox[method]({ peerId, ...mutation, expectedPairRevision: slot.pairRevision,
-        targetDeviceIds: target.targetDeviceIds, expiresAtMs: target.expiresAtMs, requireCurrent });
+      const result = await withOrdinaryPriority(priority('interactive'), () => lifecycle.outbox[method]({ peerId, ...mutation,
+        expectedPairRevision: slot.pairRevision, targetDeviceIds: target.targetDeviceIds,
+        expiresAtMs: target.expiresAtMs, requireCurrent }));
       const staged = result?.status === 'staged' || (create && result?.status === 'already-staged');
       if (staged && !signal.aborted) lifecycle.worker.wake();
       if (!requireCurrent()) return { status: 'locked' };
@@ -2077,10 +2083,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       return await runRequestJob(lease, epoch, async ({ store, profileId, requireCurrent, signal }) => {
         const currentText = () => profileId === scope.profileId && requireCurrent() && currentScope();
         if (!currentText()) return { status: 'locked' };
-        const result = await stage({ store, profileId, peerId: scope.peerId, expectedPairRevision: scope.pairRevision,
+        const result = await withOrdinaryPriority(priority('text'), () => stage({ store, profileId, peerId: scope.peerId,
+          expectedPairRevision: scope.pairRevision,
           friendSinceMs: scope.friendSinceMs, messageId: request.messageId,
           ...(request.action && { action: request.action, text: request.text }),
-          ...(typeof request.pinned === 'boolean' && { pinned: request.pinned, direction: request.direction }), signal, requireCurrent: currentText });
+          ...(typeof request.pinned === 'boolean' && { pinned: request.pinned, direction: request.direction }),
+          signal, requireCurrent: currentText }));
         if (!currentText()) return { status: 'locked' };
         if (result?.status === 'unchanged' && typeof request.pinned === 'boolean') return { status: 'unchanged' };
         if (result?.status !== 'staged') return { status: 'unavailable' };
@@ -2126,11 +2134,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (!local || ![local.deviceId, local.originAuthorization].every(id => typeof id === 'string' && profilePattern.test(id)) ||
           typeof local.requireCurrent !== 'function' || local.requireCurrent() !== true) return { status: 'unavailable' };
       const requireCurrent = () => mayProceed() && local.requireCurrent() === true;
-      return await work({ storage: { transaction: use => {
+      return await withOrdinaryPriority(priority('file'), () => work({ storage: { transaction: use => {
         const write = () => withinAttachmentPair(attachment, lease, requireCurrent, use);
         return typeof local.withCurrent === 'function' ? local.withCurrent(write) : write();
       } }, directory: attachmentFiles.directory(profileId), ...source, profileId, peerId, deviceId: local.deviceId,
-      originAuthorization: local.originAuthorization, expectedPairRevision: pairRevision, requireCurrent, signal, now });
+      originAuthorization: local.originAuthorization, expectedPairRevision: pairRevision, requireCurrent, signal, now }));
     } finally { await local?.release?.(); }
   }
 
@@ -2610,7 +2618,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         return {
           close() {},
           async poll() {
-            const result = await messaging.processPendingText({ storage: store, profileId, signal, requireCurrent, after });
+            const result = await withOrdinaryPriority(priority('text'), () => messaging.processPendingText({
+              storage: store, profileId, signal, requireCurrent, after }));
             after = result.after;
             if (result.committed && requireCurrent()) lease.outbox?.worker?.wake();
             return { committed: result.committed + (result.expired ?? 0) + (result.updated ?? 0), more: false };
@@ -2857,9 +2866,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (!live()) return;
         pending = false;
         nextRosterCheckAtMs = undefined;
-        running = runOutsideWriter(() => runRequestJob(lease, epoch, run,
+        running = runOutsideWriter(() => withOrdinaryPriority(priority('receipt'), () => runRequestJob(lease, epoch, run,
           provider.recoverSiblingReceipts === true || provider.sendReadReceipts === true ||
-            typeof messaging?.profileExchange?.stagePresence === 'function'))
+            typeof messaging?.profileExchange?.stagePresence === 'function')))
           .catch(error => !(error instanceof RequestActionRevoked))
           .then(retry => {
             running = undefined;
@@ -2881,6 +2890,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
 
     function wake() {
       if (!live()) return;
+      priority('receipt')?.invalidate();
       pending = true;
       if (running) return;
       clearTimeout(timer);
@@ -3240,7 +3250,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
               profileId, peerId: slot.peerId, ...proof,
             }) }),
           }, autoTarget.target)) : stage;
-          result = await selectedStage({
+          result = await withOrdinaryPriority(priority('text'), () => selectedStage({
             store: scopedStore, profileId, peerId: slot.peerId, friendSinceMs: slot.friendSinceMs,
             expectedPairRevision: slot.pairRevision, messageId: intent.messageId, text: request.text,
             ...(replyTo && { replyTo, allowReplyV2: true }),
@@ -3248,7 +3258,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             ...(addressed ? { target: choice.target } : {
               onAlternateAnchor(digest) { if (profilePattern.test(digest)) alternateAnchorDigest = digest; },
             }),
-          });
+          }));
           if (autoTarget?.returnPrimary && result?.status === 'staged') {
             await scopedStore.transaction(tx => clearActiveAutoRoute(tx, { profileId, peerId: slot.peerId,
               friendSinceMs: slot.friendSinceMs, pairRevision: slot.pairRevision }, autoTarget.returnPrimary));
