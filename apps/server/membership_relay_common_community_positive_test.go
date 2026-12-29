@@ -57,6 +57,12 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// An admitted guest can become eligible for disclosure without a new
+	// protected policy head. A Host floor over that head alone cannot prove
+	// freshness of Community membership after a database restore.
+	if current.Draft.Revision != policy.Draft.Revision || current.Digest != policy.Digest {
+		t.Fatal("invite admission unexpectedly changed the protected policy head")
+	}
 	friends := [2]testMemberSigner{newTestMemberSigner(74), newTestMemberSigner(75)}
 	communityKeys := [2]ed25519.PrivateKey{fixture.communityKey.device, guestKey.device}
 	profiles := [2]string{owner.ProfileID, guest.ProfileID}

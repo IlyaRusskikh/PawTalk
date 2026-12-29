@@ -25,3 +25,32 @@ Activation requires the full Host transition, Client friendship and consent
 checks, revoke/restore/rollback denials, installed Server and Manager tests,
 and end-to-end external pinned HTTPS. Positive tests with injected providers
 do not establish stock availability.
+
+## Authority writer audit
+
+The focused `TestCommonCommunityTwoCurrentMembersAndRevocation` confirms that
+`RedeemInvite` admits an eligible guest without advancing the signed policy
+head. A policy-only floor therefore cannot witness every B38 authority basis.
+
+A complete Host projection must cover at least these writer paths:
+
+| State | Writer path |
+| --- | --- |
+| Policy and signatures | `internal/access/store.go` (`installInitialState`, `change/persistChange`); `policy_proofs.go` (`commitPolicyInTransaction` and all three public CommitPolicy variants) |
+| Invited members and keys | `internal/access/invites.go` (`CreateInvite`, `RevokeInvite`); `invite_admissions.go` (`RedeemInvite`) |
+| Identity and departure | `internal/access/member_departure.go`, `device_binding.go`, `owner_transfer.go`, `profile_linking.go`, `recovery_device.go`, `recovery_policy.go`; also writes to `devices` and imported bindings outside `internal/access` |
+| Derived Relay authority | `internal/relaypolicy/community.go` (issue/end membership), `grants.go` (issue/revoke), `profile_ban.go`, `grant_expiry.go`, `membership_relay_roster.go` |
+
+`epoch_store.go`, `messages.go`, and `poll_results.go` also change the
+`protected_policy` snapshot without necessarily advancing its revision. Their
+B38 relevance needs explicit classification and projection tests. There are
+currently 45 direct `tx.Commit` sites in `internal/access`; wrapping the HTTP
+policy endpoint alone would miss other transitions.
+
+Each relevant mutation needs Host `PREPARE` before SQLite commit, a checked
+SQLite commit bound to the exact operation ID and projection, then Host
+`FINALIZE`. Host must mark the runtime unfinished before Server startup. On
+IPC loss B38 closes while Community continues. After restart, an unfinished
+runtime or ambiguous commit cannot be trusted merely because an old policy
+head matches. The common effect fence stays held through reply handoff. This
+contract is not implemented yet; stock `proveCommonCommunity` remains closed.

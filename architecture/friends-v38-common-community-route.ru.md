@@ -27,3 +27,34 @@ membership/admission: они могут измениться без новой �
 согласия, отказ после revoke/restore/rollback, установленный Server/Manager и
 сквозной внешний pinned HTTPS. Положительные тесты с внедрёнными провайдерами
 не являются доказательством штатного включения.
+
+## Аудит источников полномочий
+
+Адресный тест `TestCommonCommunityTwoCurrentMembersAndRevocation` подтверждает:
+`RedeemInvite` добавляет допустимого приглашённого участника, сохраняя прежний
+подписанный policy head. Поэтому policy-only floor не может быть свидетелем
+всех оснований В38.
+
+Для полного Host projection нужно покрыть как минимум следующие пути записи:
+
+| Состояние | Путь записи |
+| --- | --- |
+| Policy и её подписи | `internal/access/store.go` (`installInitialState`, `change/persistChange`); `policy_proofs.go` (`commitPolicyInTransaction`, все три публичных CommitPolicy-варианта) |
+| Приглашённые участники и ключи | `internal/access/invites.go` (`CreateInvite`, `RevokeInvite`); `invite_admissions.go` (`RedeemInvite`) |
+| Идентичность и выход участника | `internal/access/member_departure.go`, `device_binding.go`, `owner_transfer.go`, `profile_linking.go`, `recovery_device.go`, `recovery_policy.go`; также запись `devices` и импортных привязок вне `internal/access` |
+| Производные Relay-полномочия | `internal/relaypolicy/community.go` (выдача и окончание membership), `grants.go` (выдача и отзыв), `profile_ban.go`, `grant_expiry.go`, `membership_relay_roster.go` |
+
+Снимок `protected_policy` дополнительно меняют `epoch_store.go`, `messages.go`
+и `poll_results.go` без обязательной новой ревизии policy. Перед подключением
+witness надо классифицировать их влияние на В38 и закрепить полную схему
+проекции тестами. Прямых `tx.Commit` в `internal/access` сейчас 45; охват
+только HTTP policy endpoint не закрывает другие переходы.
+
+Нужен общий порядок для каждой значимой мутации: Host `PREPARE` перед SQLite
+commit, проверяемый SQLite commit с точным operation ID и проекцией, затем
+Host `FINALIZE`. Host должен помечать runtime как незавершённый до запуска
+Server; при потере IPC В38 закрывается, а Community продолжает работу. После
+рестарта незавершённый runtime или неоднозначный commit нельзя автоматически
+признать свежим по совпадению старого policy head. Общий fence удерживается
+до передачи ответа клиенту. Этот контракт пока не реализован; штатный
+`proveCommonCommunity` остаётся закрытым.
