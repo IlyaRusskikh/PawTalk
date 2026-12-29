@@ -90,6 +90,7 @@ type relayMailboxHTTPRequest struct {
 	includeRouteExpiry                        bool
 	terminalOwnDeviceLookup                   bool
 	anchorDigest, attemptID, ticket           string
+	consentDigest                             string
 	siblingDeviceID, replacesDigest           string
 	rendezvousID, peerProfileID, peerDeviceID string
 	grantID                                   string
@@ -110,6 +111,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"signalPublicKey": &request.signalPublicKey, "requestId": &request.requestID, "friendCode": &request.friendCode, "codeId": &request.codeID, "proof": &request.preKeyProof,
 		"requesterId": &request.requesterID, "includeRouteExpiry": &request.includeRouteExpiry,
 		"anchorDigest": &request.anchorDigest, "attemptId": &request.attemptID, "ticket": &request.ticket,
+		"consentDigest":   &request.consentDigest,
 		"siblingDeviceId": &request.siblingDeviceID, "replaceDigest": &request.replacesDigest,
 		"rendezvousId": &request.rendezvousID, "peerProfileId": &request.peerProfileID, "peerDeviceId": &request.peerDeviceID,
 		"grantId": &request.grantID, "roster": &request.rosterPublicationProof,
@@ -646,6 +648,9 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	credential, err := relayMailboxBearer(authorization)
 	if err != nil {
 		return err
+	}
+	if strings.HasSuffix(request.op, "ClosureControl") {
+		return mailbox.closureControlHTTP(ctx, controller, request, credential, binding, reply)
 	}
 	switch request.op {
 	case "prepareTemporaryOwnDeviceConsent", "confirmTemporaryOwnDeviceConsent", "revokeTemporaryOwnDeviceConsent":
