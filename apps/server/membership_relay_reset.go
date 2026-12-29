@@ -459,6 +459,27 @@ func (authority relayAuthorityDatabase) hasResetTarget(ctx context.Context, prev
 	return true, authority.requireResetTarget(ctx, tx, approved)
 }
 
+// A policy-aware reset may already have committed SQLite when the one-shot
+// worker dies before its seeded receipt reaches Host F. This probes only the
+// exact target scope. It grants no completion: the restarted worker must
+// obtain the full authenticated policy projection and prove the pristine
+// target under a fresh Host permit before emitting another seeded receipt.
+func (authority relayAuthorityDatabase) hasDenyPolicyResetTargetScope(ctx context.Context) (bool, error) {
+	if !authority.valid() {
+		return false, errRelayServerAuthorityMismatch
+	}
+	tx, err := authority.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if err := verifyRelayResetWriteBoundary(ctx, tx); err != nil {
+		return false, err
+	}
+	current, found, err := relayResetScope(ctx, tx)
+	return err == nil && found && current == authority.scope, err
+}
+
 // inspectRestoredResetSource accepts only a valid local predecessor or the exact
 // pristine target. A target in the same generation under a different Relay ID
 // cannot be retargeted by rollback. The worker also checks the independent

@@ -31,9 +31,17 @@ func (authority relayAuthorityDatabase) stoppedDenyPolicySource(ctx context.Cont
 	// again after paging and immediately before the SQL write.
 	source, err := authority.inspectRestoredResetSource(ctx, plan.Head)
 	if err != nil {
-		return nil, err
+		// A protected target uses a policy-aware genesis head, so the legacy
+		// pristine-target inspector can reject an already committed target.
+		// At this point only its scope is observed. Full rows and head are
+		// authenticated after the fresh Host ready receipt and page exchange.
+		target, probeErr := authority.hasDenyPolicyResetTargetScope(ctx)
+		if probeErr != nil || !target {
+			return nil, err
+		}
+		source = relayResetSource{scope: authority.scope, found: true, committed: true}
 	}
-	if source.committed || (config.RestoreOperation == "" && source.found && source.scope != plan.Previous) {
+	if !source.committed && config.RestoreOperation == "" && source.found && source.scope != plan.Previous {
 		return nil, errRelayDenyPolicyWire
 	}
 	if config.RestoreOperation != "" {
@@ -76,8 +84,8 @@ func (wire *relayResetWorkerPipe) commitDenyPolicyReset(ctx context.Context, aut
 	if err != nil {
 		return err
 	}
-	if before.committed || (source != nil && *source != before) ||
-		(source == nil && before.found && before.scope != plan.Previous) {
+	if (source != nil && *source != before) ||
+		(source == nil && !before.committed && before.found && before.scope != plan.Previous) {
 		return errRelayDenyPolicyWire
 	}
 	request, fields, err := wire.requestDenyPolicyCommit(ctx, plan, secret, clock)
@@ -92,7 +100,14 @@ func (wire *relayResetWorkerPipe) commitDenyPolicyReset(ctx context.Context, aut
 		}
 		return nil
 	}
-	if err := authority.resetGenerationWithDenyPolicyPermit(seedCtx, plan, source, checkPermit, projection); err != nil {
+	writeSource := source
+	if before.committed {
+		// The exact target was already committed by a prior one-shot worker.
+		// Recheck it transactionally under this fresh permit and regenerate
+		// only the seeded proof. A restore source no longer exists to clear.
+		writeSource = nil
+	}
+	if err := authority.resetGenerationWithDenyPolicyPermit(seedCtx, plan, writeSource, checkPermit, projection); err != nil {
 		return err
 	}
 	after, err := authority.inspectRestoredDenyPolicyResetSource(seedCtx, plan, projection)
