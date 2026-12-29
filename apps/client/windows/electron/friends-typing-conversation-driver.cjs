@@ -9,19 +9,22 @@ const { openTypingCompositePair } = require('./dm-typing-composite-provider.cjs'
 
 // The caller supplies a real ordinary-delivery idle predicate. A false or
 // missing predicate never permits typing control traffic to compete with DM.
-function createFriendsTypingConversationDriver({ api, direct, ordinaryIdle, now = Date.now,
+function createFriendsTypingConversationDriver({ api, direct, ordinaryIdle, qualifyOrdinaryIdle, now = Date.now,
   start = startTypingStockInitiation, stock = createTypingStockSender,
   openQualified = openQualifiedTypingPair,
   readLocal = readDMLocalSignalIdentity, readInitiation = readActiveInitiationFromTransaction,
   readProgress = readTypingControlProgressFromTransaction, compose = openTypingCompositePair }) {
   if (!api?.PublicKey || typeof direct?.typingRoutes?.list !== 'function' ||
       typeof direct.typingRoutes.acquire !== 'function' || typeof ordinaryIdle !== 'function' ||
+      typeof qualifyOrdinaryIdle !== 'function' ||
       typeof now !== 'function' || ![start, stock, openQualified, readLocal, readInitiation,
         readProgress, compose].every(value => typeof value === 'function')) {
     throw new Error('Typing driver prerequisites unavailable');
   }
   return Object.freeze({ async openCurrent({ audience, signal, requested }) {
-    if (!audience?.requireCurrent?.() || signal?.aborted || ordinaryIdle() !== true) return null;
+    if (!audience?.requireCurrent?.() || signal?.aborted ||
+        await qualifyOrdinaryIdle() !== true || ordinaryIdle() !== true ||
+        !audience.requireCurrent() || signal.aborted) return null;
     const routes = direct.typingRoutes.list(audience);
     // Until fanout has a qualified bounded schedule, never silently select
     // one of several recipient devices for a conversation-wide indicator.

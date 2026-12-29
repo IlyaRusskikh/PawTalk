@@ -633,9 +633,11 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   });
   stage.onAbort(() => history.close());
   const typingReady = enableLiveTyping && Boolean(direct && nativeSignal?.api &&
-    typeof history.typingOrdinaryIdle === 'function');
+    typeof history.typingOrdinaryIdle === 'function' &&
+    typeof history.qualifyTypingOrdinaryIdle === 'function');
   const typingDriver = typingReady && createFriendsTypingConversationDriver({ api: nativeSignal.api,
-    direct, ordinaryIdle: () => history.typingOrdinaryIdle() === true });
+    direct, ordinaryIdle: () => history.typingOrdinaryIdle() === true,
+    qualifyOrdinaryIdle: () => history.qualifyTypingOrdinaryIdle() });
   typingBridge = registerFriendsTypingWindowBridge({ ipcMain, authorized, mayRead, contents,
     history, openCurrent: typingDriver ? input => typingDriver.openCurrent(input) : async () => null,
     enabled: Boolean(typingReady) });

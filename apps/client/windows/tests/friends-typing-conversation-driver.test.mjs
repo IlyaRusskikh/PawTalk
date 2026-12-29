@@ -14,7 +14,7 @@ const route = { relayId: id('f'), generationId: id('1') };
 const pin = Buffer.alloc(33, 5).toString('base64url');
 const scope = (base, sessionId) => ({ sessionId, ...base });
 
-function fixture() {
+function fixture(qualify = async () => true) {
   let allowed = true;
   let idle = true;
   let send;
@@ -31,7 +31,8 @@ function fixture() {
   }
   const direct = { typingRoutes: { list: () => [selection], acquire: async () => lease } };
   const driver = createFriendsTypingConversationDriver({ api: { PublicKey }, direct,
-    ordinaryIdle: () => idle, readLocal: async () => ({ registrationId: 7 }),
+    ordinaryIdle: () => idle, qualifyOrdinaryIdle: qualify,
+    readLocal: async () => ({ registrationId: 7 }),
     readInitiation: async (_tx, base) => base.senderProfileId === localProfile ? send : receive,
     readProgress: async (_tx, current) => current.sessionId === id('2') ?
       { offerIn: false, offerOut: true, response: true, mutualDigest: null } :
@@ -63,6 +64,21 @@ test('typing driver creates control only for an exact active foreground request'
   f.revoke();
   await f.driver.openCurrent({ audience: f.audience, signal, requested: true });
   assert.equal(f.actions.length, 1);
+});
+
+test('ordinary-priority qualification must finish before any route or control work', async () => {
+  let finish;
+  const f = fixture(() => new Promise(resolve => { finish = resolve; }));
+  const pending = f.driver.openCurrent({ audience: f.audience,
+    signal: new AbortController().signal, requested: true });
+  f.revoke();
+  finish(true);
+  assert.equal(await pending, null);
+  assert.deepEqual(f.actions, []);
+  const denied = fixture(async () => false);
+  assert.equal(await denied.driver.openCurrent({ audience: denied.audience,
+    signal: new AbortController().signal, requested: true }), null);
+  assert.deepEqual(denied.actions, []);
 });
 
 test('typing driver advances one exact protected phase and does not infer mutuality', async () => {
