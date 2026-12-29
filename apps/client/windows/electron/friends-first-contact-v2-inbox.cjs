@@ -2,13 +2,16 @@
 
 // Disabled transport prototype. The Relay's transport ACK is never an
 // application receipt. Only the exact protected writer may settle this pair.
-const { createHash } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
 const { readPacket } = require('./friends-first-contact-inbox.cjs');
 const { rememberReceivedFriendWithdrawalFromTransaction } = require('./friends-request-withdraw-pending.cjs');
 const { verifyPrivateFriendRequest } = require('./friends-request-proof.cjs');
 const { verifyVersionedRequest } = require('./friends-request-versioned.cjs');
 const { verifyPreacceptWithdrawalV2 } = require('./friends-preaccept-withdraw-v2.cjs');
-const { decodePaddedEvent } = require('./friends-preaccept-receive.cjs');
+const { decodePaddedEvent, saveEarlyPreacceptEventFromTransaction,
+  saveEarlyPreacceptDeadlineFromTransaction } = require('./friends-preaccept-receive.cjs');
+const { verifyDeadlineRevision } = require('./friends-preaccept-deadline-prototype.cjs');
+const { preparePreacceptReceipt, verifyPreacceptReceipt } = require('./friends-preaccept-receipt.cjs');
 const { readFriendsRelationshipRequestFromTransaction } = require('./friends-relationship-proof.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
@@ -224,8 +227,8 @@ function requireLive(input, prior = 0) {
 
 // One unopened Signal packet per sender profile, at most eight senders per local device.
 // Libsignal may emit a second PreKey until the initiator receives a reply. A conflicting event is
-// deferred, never dropped or acknowledged. This is intentionally not an inbox
-// sweep or network handler while the v2 issuer and Host projection are open.
+// deferred, never dropped or acknowledged. The pinned inbox sweep supplies
+// these exact unopened bytes; application receipts are a separate step.
 async function stageOpaqueWithdrawal({ storage, ciphertext, ...input }) {
   validStage(input);
   if (!Buffer.isBuffer(ciphertext) || ciphertext.length < 2 || ciphertext.length > maximumCiphertextBytes) {
@@ -262,6 +265,121 @@ async function stageOpaqueWithdrawal({ storage, ciphertext, ...input }) {
       } finally { prior?.ciphertext.fill(0); }
     }, () => requireLive(input) > 0);
   } finally { bytes.fill(0); }
+}
+
+// Paired v2 path for an opaque event that reached this device before its
+// original PreKey request. The caller has already decrypted and authenticated
+// that request inside this same protected transaction. Its eventual request
+// row (for shorten) and this receipt commit or roll back together.
+async function commitStagedGenericPreacceptFromTransaction({ tx, packet, input,
+  openPacket, sealReceipt, signReceipt, localDeviceKey, verifySenderDevice,
+  verifyRecipientDevice, nowMs, requireCurrent,
+  newId = () => randomBytes(32).toString('hex') }) {
+  valid(input);
+  if (!tx || !packet || packet.proof?.version !== 2 || !id(input.requestId) ||
+      ![openPacket, sealReceipt, signReceipt, verifySenderDevice,
+        verifyRecipientDevice, requireCurrent].every(fn => typeof fn === 'function') ||
+      typeof localDeviceKey !== 'string' || !time(nowMs) || !requireCurrent()) {
+    throw new Error('Invalid paired preaccept authority');
+  }
+  const stage = readStage(await tx.getState(stagedNamespace, stagedKey(input)));
+  if (!stage) return null;
+  let opened;
+  let plaintext;
+  try {
+    if (stage.requestId !== input.requestId || stage.senderProfileId !== input.senderProfileId ||
+        stage.senderDeviceId !== input.senderDeviceId || nowMs < stage.observedAtMs ||
+        stage.expiresAtMs !== packet.proof.expiresAtMs || nowMs >= stage.expiresAtMs) {
+      throw new Error('Staged preaccept event does not match the request');
+    }
+    const original = await verifyVersionedRequest({ proof: packet.proof,
+      expectedSenderProfileId: input.senderProfileId,
+      expectedRecipientProfileId: input.localProfileId,
+      pinnedSenderRoot: input.senderRoot, nowMs,
+      verifySenderDevice, verifyRecipientDevice });
+    if (original.status !== 'verified' || original.request.requestId !== input.requestId ||
+        original.request.senderDeviceId !== input.senderDeviceId ||
+        original.request.recipientDeviceId !== input.localDeviceId) {
+      throw new Error('Invalid paired v2 request proof');
+    }
+    const scope = { localProfileId: input.localProfileId, localDeviceId: input.localDeviceId,
+      peerProfileId: input.senderProfileId, peerDeviceId: input.senderDeviceId,
+      relayId: input.relayId, generationId: input.generationId, requestId: input.requestId };
+    opened = await openPacket({ tx, address: { senderProfileId: input.senderProfileId,
+      senderDeviceId: input.senderDeviceId, recipientProfileId: input.localProfileId,
+      recipientDeviceId: input.localDeviceId, envelopeId: stage.eventId }, ciphertext: stage.ciphertext });
+    const event = decodePaddedEvent(opened, scope, stage.eventId);
+    if (!event) throw new Error('Invalid staged preaccept plaintext');
+    const pair = await new FriendsPairStore({ storage: input.storage,
+      localProfileId: input.localProfileId }).readPairFromTransaction(tx,
+      input.localProfileId, input.senderProfileId);
+    if (pair?.pair.blocked || pair?.pair.friendSinceMs != null ||
+        pair?.pair.requests.some(row => row.status === 'pending' ||
+          row.requestId === input.requestId)) {
+      throw new Error('Paired preaccept conflicts with relationship state');
+    }
+    let decision;
+    let outcome;
+    if (event.proof?.version === 2 && event.proof.kind === 'withdraw') {
+      const verified = await verifyPreacceptWithdrawalV2({ request: original.request,
+        proof: event.proof, pinnedSenderRoot: input.senderRoot, nowMs, verifySenderDevice });
+      if (verified.status !== 'verified') throw new Error('Invalid paired v2 withdrawal');
+      await insertV2Tombstone(tx, input, packet.proof, stage.digest, nowMs);
+      decision = 'withdrawn';
+      outcome = 'closed';
+    } else {
+      const verified = verifyDeadlineRevision({ request: original.request,
+        proof: event.proof, pinnedSenderRoot: input.senderRoot, nowMs });
+      if (!verified) throw new Error('Invalid paired deadline proof');
+      const deadline = await saveEarlyPreacceptDeadlineFromTransaction(tx, scope, original.request, verified, nowMs);
+      decision = deadline.expired ? 'expired' : 'shortened';
+      outcome = 'shortened';
+    }
+    const receiptId = newId();
+    if (!id(receiptId) || receiptId === stage.eventId) throw new Error('Invalid paired receipt ID');
+    const value = { version: 1, requesterProfileId: input.senderProfileId,
+      requesterDeviceId: input.senderDeviceId, recipientProfileId: input.localProfileId,
+      recipientDeviceId: input.localDeviceId, relayId: input.relayId,
+      generationId: input.generationId, requestId: input.requestId,
+      eventId: stage.eventId, receiptId,
+      requestDigest: original.request.requestDigest, eventDigest: stage.digest,
+      outcome, issuedAtMs: nowMs, expiresAtMs: stage.expiresAtMs };
+    const prepared = preparePreacceptReceipt(value);
+    if (!prepared) throw new Error('Invalid paired receipt');
+    const proof = { ...value, signature: await signReceipt(prepared.frame) };
+    const expected = Object.fromEntries(Object.entries(value).filter(([field]) =>
+      !['version', 'outcome', 'issuedAtMs'].includes(field)));
+    if (!verifyPreacceptReceipt({ proof, expected, deviceKey: localDeviceKey,
+      nowMs, eventKind: event.proof.kind })) throw new Error('Unverified paired receipt');
+    const raw = Buffer.from(JSON.stringify({ version: 1, type: 'preaccept-receipt', proof }));
+    try {
+      if (raw.length > 2048) throw new Error('Paired receipt exceeds fixed plaintext');
+      plaintext = Buffer.alloc(2048, 0x20);
+      raw.copy(plaintext);
+    } finally { raw.fill(0); }
+    const ciphertext = await sealReceipt({ tx, address: {
+      senderProfileId: input.localProfileId, senderDeviceId: input.localDeviceId,
+      recipientProfileId: input.senderProfileId, recipientDeviceId: input.senderDeviceId,
+      envelopeId: receiptId }, plaintext });
+    if (!Buffer.isBuffer(ciphertext) || ciphertext.length < 2 || ciphertext.length > 3072) {
+      throw new Error('Invalid paired receipt ciphertext');
+    }
+    const transport = { recipientId: input.senderProfileId,
+      recipientDeviceId: input.senderDeviceId, requestId: stage.eventId,
+      envelopeId: receiptId, expiresAtMs: stage.expiresAtMs, ciphertext };
+    await saveEarlyPreacceptEventFromTransaction(tx, { scope, eventId: stage.eventId,
+      eventDigest: stage.digest, kind: event.proof.kind, packet: transport,
+      proof, localDeviceKey, nowMs });
+    const receipt = Buffer.from(JSON.stringify({ version: 1, digest: stage.digest }));
+    try { await tx.insertState(receiptNamespace, receiptKey(input, stage.eventId), receipt); }
+    finally { receipt.fill(0); }
+    await tx.removeState(stagedNamespace, stagedKey(input));
+    const index = readIndex(await tx.getState(indexNamespace, indexKey(input)));
+    if (!index.entries.includes(input.senderProfileId)) throw new Error('Invalid paired stage index');
+    await writeIndex(tx, input, index.entries.filter(sender => sender !== input.senderProfileId));
+    if (!requireCurrent()) throw new Error('Paired preaccept authority changed');
+    return { decision, packet: { ...transport, ciphertext: Buffer.from(ciphertext) } };
+  } finally { stage.ciphertext.fill(0); opened?.fill(0); plaintext?.fill(0); }
 }
 
 // Caller must have verified the exact current sender roster and pinned local
@@ -440,5 +558,6 @@ async function commitOpaqueWithdrawalAfterRequest({ storage, requestEventId, cip
 // Used only by the opt-in v2 request writer. Invalid protected state is never
 // treated as an expired event or silently discarded.
 module.exports = { stageOpaqueWithdrawal, commitOpaqueWithdrawalPair,
+  commitStagedGenericPreacceptFromTransaction,
   commitOpaqueWithdrawalAfterRequest, readV2TombstoneFromTransaction,
   readStage, pruneStages };

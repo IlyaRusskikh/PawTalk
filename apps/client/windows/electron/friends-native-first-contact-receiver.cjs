@@ -142,6 +142,7 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
         });
         const opaque = await processEarlyOpaquePage({ mailbox, storage,
           localProfileId: local.profileId, localDeviceId: local.deviceId,
+          localDeviceKey: device.deviceKey,
           relayId: route.relayId, generationId: route.generationId,
           receiveKnown: typeof receivePreacceptEvent === 'function',
           cursor: selected.opaqueCursor, signal: relaySignal, withSend,
@@ -168,7 +169,7 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
             ? Math.min(10_000, Math.max(1_000, Math.floor(ordinaryPreKeys.lifetimeMs / 3))) : 5_000);
         }
       }
-      const result = await processPage({ mailbox, local, localRoot: root.profileKey, storage, rosters, api,
+      const result = await processPage({ mailbox, local, localRoot: root.profileKey, storage, rosters, devices, api,
         recordLifecycleOrigin, localRosterHead: lease.rosterHead,
         cursor, signal: relaySignal, leaseExpiresAtMs: expiresAtMs, requireCurrent: lease.requireCurrent, withLocal,
         ...(temporaryRoom && { temporaryRoom }),

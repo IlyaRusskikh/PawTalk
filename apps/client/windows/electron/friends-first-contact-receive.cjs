@@ -10,7 +10,7 @@ const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { commitFirstContactPacket, loadFirstContactReceipt,
   readFirstContactReceiptFromTransaction, readTemporaryIncomingRoom } = require('./friends-first-contact-inbox.cjs');
-const { commitOpaqueWithdrawalPair, readStage } = require('./friends-first-contact-v2-inbox.cjs');
+const { commitStagedGenericPreacceptFromTransaction, readStage } = require('./friends-first-contact-v2-inbox.cjs');
 
 const id = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const time = value => Number.isSafeInteger(value) && value > 0;
@@ -28,7 +28,7 @@ function sameRosterDevice(current, expected) {
 // lease. Optional roster history is obtained before holding any write lock.
 // An acknowledgment settles only the addressed Relay copy and follows the
 // durable local commit or confirmation of an exact replay.
-async function processFirstContactInboxPage({ mailbox, local, localRoot, storage, rosters, api,
+async function processFirstContactInboxPage({ mailbox, local, localRoot, storage, rosters, devices, api,
   cursor = null, signal, leaseExpiresAtMs, requireCurrent, readRosterHistory, policy, maximumRequests,
   authorizePending, withLocal, temporaryRoom: requestedRoom, onCommitted, recordLifecycleOrigin, localRosterHead,
   now = Date.now, bindSignal = createDMSignalBinding }) {
@@ -194,32 +194,13 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
         [receiver.profileId, receiver.deviceId, senderId].join('.'));
       return raw === null ? null : readStage(raw);
     });
-    if (staged) {
-      try {
-        if (staged.senderDeviceId !== senderDeviceId || staged.requestId !== requestId ||
-            !returnRoute || !localDevice || localDevice.rosterHead !== localRosterHead) return 'deferred';
-        await underPeer(requireAuthority => commitOpaqueWithdrawalPair({
-          storage, localProfileId: receiver.profileId, localDeviceId: receiver.deviceId,
-          localRoot, senderProfileId: senderId, senderRoot, senderDeviceId,
-          relayId: returnRoute.relayId, generationId: returnRoute.generationId,
-          requestId, eventId: staged.eventId, expiresAtMs: staged.expiresAtMs,
-          requestEventId: requestId, requestCiphertext: ciphertext,
-          requireCurrent: requireAuthority, now: readTime, policy, maximumRequests,
-          verifySenderDevice: () => ({ authoritative: true, deviceId: senderDeviceId,
-            deviceKey: device.deviceKey, rosterHead: device.rosterHead }),
-          verifyRecipientDevice: () => ({ authoritative: true, deviceId: receiver.deviceId,
-            deviceKey: localDevice.deviceKey }),
-          async openPacket({ tx, address: pairAddress, ciphertext }) {
-            if (ciphertext[0] !== api.CiphertextMessageType.PreKey &&
-                ciphertext[0] !== api.CiphertextMessageType.Whisper) return null;
-            return bindSignal({ api, local: receiver, peer })(tx).decryptMessage(pairAddress, ciphertext);
-          },
-        }));
-        return 'deferred';
-      } finally { staged.ciphertext.fill(0); }
+    if (staged && (staged.senderDeviceId !== senderDeviceId || staged.requestId !== requestId ||
+        !returnRoute || !localDevice || localDevice.rosterHead !== localRosterHead ||
+        typeof devices?.usePreacceptReceiptSigner !== 'function')) {
+      staged.ciphertext.fill(0);
+      return 'deferred';
     }
-
-    const result = await underPeer(requireAuthority => commitFirstContactPacket({
+    const commit = signer => underPeer(requireAuthority => commitFirstContactPacket({
       storage, localProfileId: receiver.profileId, localDeviceId: receiver.deviceId,
       localDeviceKey: localDevice && localDevice.rosterHead === localRosterHead ? localDevice.deviceKey : null,
       recordLifecycleOrigin: captureOrigin,
@@ -230,13 +211,43 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
       ...(routeBinding && { ...routeBinding, peerSignalPublicKey: Buffer.from(peer.publicKey.serialize()).toString('base64url') }),
       establishedPacket: ciphertext[0] === api.CiphertextMessageType.Whisper,
       deferOnOpaqueStage: mailbox.supportsPreacceptEvents === true,
+      ...(staged && { pairedPreaccept: ({ tx, packet, nowMs, requireCurrent }) =>
+        commitStagedGenericPreacceptFromTransaction({ tx, packet,
+          input: { storage, localProfileId: receiver.profileId, localDeviceId: receiver.deviceId,
+            localRoot, senderProfileId: senderId, senderRoot, senderDeviceId,
+            relayId: returnRoute.relayId, generationId: returnRoute.generationId,
+            requestId, eventId: staged.eventId, expiresAtMs: staged.expiresAtMs,
+            requireCurrent, now: readTime },
+          localDeviceKey: signer.localDeviceKey, signReceipt: signer.signReceipt,
+          verifySenderDevice: () => ({ authoritative: true, deviceId: senderDeviceId,
+            deviceKey: device.deviceKey, rosterHead: device.rosterHead }),
+          verifyRecipientDevice: () => ({ authoritative: true, deviceId: receiver.deviceId,
+            deviceKey: localDevice.deviceKey }),
+          nowMs, requireCurrent,
+          openPacket({ tx, address: pairAddress, ciphertext }) {
+            if (ciphertext[0] !== api.CiphertextMessageType.Whisper) return null;
+            return bindSignal({ api, local: receiver, peer })(tx).decryptMessage(pairAddress, ciphertext,
+              { requireExistingSession: true });
+          },
+          sealReceipt({ tx, address: pairAddress, plaintext }) {
+            return bindSignal({ api, local: receiver, peer })(tx).encryptMessage(pairAddress,
+              plaintext, { requireWhisper: true });
+          },
+        }) }),
       async openPacket({ tx, address: pairAddress, ciphertext }) {
         if (ciphertext[0] !== api.CiphertextMessageType.PreKey && ciphertext[0] !== api.CiphertextMessageType.Whisper) return null;
         return bindSignal({ api, local: receiver, peer })(tx).decryptMessage(pairAddress, ciphertext);
       },
     }));
+    let result;
+    try {
+      result = staged ? await devices.usePreacceptReceiptSigner({
+        profileId: receiver.profileId, deviceId: receiver.deviceId,
+        signal, requireCurrent: () => live(deadline), work: commit,
+      }) : await commit(null);
+    } finally { staged?.ciphertext.fill(0); }
     if (result?.status === 'committed' || result?.status === 'duplicate') {
-      if (result.status === 'committed' && result.decision !== 'withdrawn' && onCommitted) {
+      if (result.status === 'committed' && !['withdrawn', 'expired'].includes(result.decision) && onCommitted) {
         try { await onCommitted(); } catch { /* A failed notice cannot undo a durable commit. */ }
       }
       return settle(address, createHash('sha256').update(ciphertext).digest('hex'), expiresAtMs, result.status);

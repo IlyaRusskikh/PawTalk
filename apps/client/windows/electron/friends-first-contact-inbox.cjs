@@ -93,6 +93,7 @@ async function commitFirstContactPacket({
   requestId, expiresAtMs, ciphertext, openPacket, requireCurrent, now = Date.now, policy, maximumRequests, authorizePending,
   returnRoute, temporaryRoom: requestedRoom, peerSignalPublicKey, establishedPacket = false,
   deferOnOpaqueStage = false,
+  pairedPreaccept,
   recordLifecycleOrigin,
 }) {
   const temporaryRoom = readTemporaryIncomingRoom(requestedRoom);
@@ -128,6 +129,7 @@ async function commitFirstContactPacket({
   try {
     requireLive();
     return await storage.transaction(async tx => {
+      let hasOpaqueStage = false;
       const prior = readReceipt(await tx.getState(namespace, key));
       requireLive();
       if (prior) {
@@ -147,8 +149,9 @@ async function commitFirstContactPacket({
           try {
             const currentMs = requireLive();
             if (currentMs < event.observedAtMs) return { status: 'clock-rollback' };
-            if (currentMs < event.expiresAtMs) return { status: 'opaque-stage-pending' };
-            return { status: 'opaque-stage-pending' };
+            if (currentMs < event.expiresAtMs && typeof pairedPreaccept === 'function') {
+              hasOpaqueStage = true;
+            } else return { status: 'opaque-stage-pending' };
           } finally { event.ciphertext.fill(0); }
         }
       }
@@ -176,6 +179,14 @@ async function commitFirstContactPacket({
       if (packet.proof.version === 2 && (packet.proof.recipientDeviceId !== localDeviceId ||
           packet.proof.recipientDeviceKey !== localDeviceKey)) {
         throw new RejectedFirstContactPacket({ status: 'wrong-recipient-device' });
+      }
+      const paired = hasOpaqueStage && await pairedPreaccept({ tx, packet,
+        requestDigest: digest, nowMs: requireLive(), requireCurrent: () => Boolean(requireLive()) });
+      if (hasOpaqueStage && !paired) throw new RejectedFirstContactPacket({ status: 'opaque-stage-pending' });
+      if (paired?.decision === 'withdrawn' || paired?.decision === 'expired') {
+        await tx.insertState(namespace, key, encodeReceipt({ localDeviceId, senderDeviceId, digest, temporaryScope }));
+        requireLive();
+        return { status: 'committed', decision: paired.decision, receiptPacket: paired.packet };
       }
       if (packet.proof.version === 2 && await require('./friends-first-contact-v2-inbox.cjs')
         .readV2TombstoneFromTransaction(tx, { localProfileId, localDeviceId,
@@ -249,7 +260,7 @@ async function commitFirstContactPacket({
       })) throw new RejectedFirstContactPacket({ status: 'storage-conflict' });
       await tx.insertState(namespace, key, encodeReceipt({ localDeviceId, senderDeviceId, digest, temporaryScope }));
       requireLive();
-      return { status: 'committed', decision: status };
+      return { status: 'committed', decision: status, ...(paired && { receiptPacket: paired.packet }) };
     }, requireLive);
   } catch (error) {
     if (error instanceof RejectedFirstContactPacket) return error.result;

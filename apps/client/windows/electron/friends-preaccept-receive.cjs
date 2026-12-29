@@ -88,6 +88,54 @@ async function readCommittedPreacceptReceiptFromTransaction(tx, scope, eventId) 
   return record.packet;
 }
 
+async function readCommittedPreacceptEventFromTransaction(tx, scope, eventId) {
+  if (!tx || typeof tx.getState !== 'function') throw new Error('Invalid protected preaccept event reader');
+  const record = readReceived(await tx.getState(receivedNamespace, receiveKey(scope, eventId)), scope, eventId);
+  if (!record) return null;
+  const index = readIndex(await tx.getState(receivedIndexNamespace, receivedIndexKey(scope)));
+  if (!index.includes(eventId)) throw new Error('Incomplete protected preaccept receive index');
+  return record;
+}
+
+async function saveEarlyPreacceptEventFromTransaction(tx, { scope, eventId, eventDigest,
+  kind, packet, proof, localDeviceKey, nowMs }) {
+  const key = receiveKey(scope, eventId);
+  if (!['shorten', 'withdraw'].includes(kind) || !hex(eventDigest) ||
+      !Buffer.isBuffer(packet?.ciphertext) || packet.ciphertext.length < 2 ||
+      packet.ciphertext.length > maxCiphertextBytes) throw new Error('Invalid early preaccept receipt');
+  const expected = { requesterProfileId: scope.peerProfileId, requesterDeviceId: scope.peerDeviceId,
+    recipientProfileId: scope.localProfileId, recipientDeviceId: scope.localDeviceId,
+    relayId: scope.relayId, generationId: scope.generationId, requestId: scope.requestId,
+    eventId, receiptId: packet.envelopeId, requestDigest: proof.requestDigest,
+    eventDigest, expiresAtMs: packet.expiresAtMs };
+  if (packet.recipientId !== scope.peerProfileId || packet.recipientDeviceId !== scope.peerDeviceId ||
+      packet.requestId !== eventId || !verifyPreacceptReceipt({ proof, expected,
+        deviceKey: localDeviceKey, nowMs, eventKind: kind })) throw new Error('Invalid signed early receipt');
+  const index = readIndex(await tx.getState(receivedIndexNamespace, receivedIndexKey(scope)));
+  if (index.includes(eventId) || await tx.getState(receivedNamespace, key) !== null || index.length >= 8) {
+    throw new Error('Early preaccept receipt conflict');
+  }
+  const record = Buffer.from(JSON.stringify({ version: 1, eventDigest, eventId, kind,
+    packetDigest: digest(packet.ciphertext), packet: { ...packet,
+      ciphertext: packet.ciphertext.toString('base64url') }, proof }));
+  try { await tx.insertState(receivedNamespace, key, record); }
+  finally { record.fill(0); }
+  await tx.putState(receivedIndexNamespace, receivedIndexKey(scope),
+    Buffer.from(JSON.stringify({ version: 1, events: [...index, eventId] })));
+}
+
+async function saveEarlyPreacceptDeadlineFromTransaction(tx, scope, request, verified, nowMs) {
+  const prior = readDeadline(await tx.getState(deadlineNamespace, deadlineKey(scope)), request);
+  if (prior && nowMs < prior.observedAtMs) throw new Error('Preaccept deadline clock rollback');
+  const next = applyDeadlineEvent({ request, state: prior, verified, nowMs });
+  if (!next) throw new Error('Early preaccept deadline is not current');
+  const record = Buffer.from(JSON.stringify({ version: 1, requestDigest: request.requestDigest,
+    revision: next.revision, expiresAtMs: next.expiresAtMs, observedAtMs: nowMs }));
+  try { await tx.putState(deadlineNamespace, deadlineKey(scope), record); }
+  finally { record.fill(0); }
+  return next;
+}
+
 function readIndex(raw) {
   if (raw === null) return [];
   const record = readCanonical(raw, ['version', 'events'], 640);
@@ -582,4 +630,6 @@ async function commitPreacceptHandoffAckAndReceipt({ storage, scope, eventId, ex
 module.exports = { createPreacceptSignalReceiver, commitPreacceptEventAndReceipt,
   commitPreacceptHandoffAckAndReceipt,
   readPreacceptDeadlineFromTransaction, readCommittedPreacceptReceiptFromTransaction,
+  readCommittedPreacceptEventFromTransaction, saveEarlyPreacceptEventFromTransaction,
+  saveEarlyPreacceptDeadlineFromTransaction,
   decodePaddedEvent, plaintextBytes, maxCiphertextBytes };

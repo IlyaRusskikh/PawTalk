@@ -2,6 +2,8 @@
 
 const { stageOpaqueWithdrawal } = require('./friends-first-contact-v2-inbox.cjs');
 const { findFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
+const { readCommittedPreacceptEventFromTransaction } = require('./friends-preaccept-receive.cjs');
+const { verifyPreacceptReceipt } = require('./friends-preaccept-receipt.cjs');
 
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const maxPage = 16;
@@ -10,13 +12,12 @@ const maxPage = 16;
 // No transport ACK or application receipt is emitted here: either requires
 // an authenticated outcome after the original request has been decrypted.
 async function processEarlyOpaquePage({ mailbox, storage, localProfileId, localDeviceId,
-  relayId, generationId, receiveKnown = false,
+  localDeviceKey, relayId, generationId, receiveKnown = false,
   cursor = null, signal, requireCurrent, withSend, now = Date.now }) {
   if (!mailbox?.supportsPreacceptEvents || typeof mailbox.pendingOpaqueFriendEvents !== 'function' ||
       typeof mailbox.fetchOpaqueFriendEvent !== 'function') return { nextCursor: null, staged: 0, known: [] };
-  if (![localProfileId, localDeviceId].every(hex) || typeof storage?.transaction !== 'function' ||
+  if (![localProfileId, localDeviceId, relayId, generationId].every(hex) || typeof storage?.transaction !== 'function' ||
       typeof requireCurrent !== 'function' || typeof withSend !== 'function' ||
-      (receiveKnown && ![relayId, generationId].every(hex)) ||
       (cursor !== null && !hex(cursor))) throw new Error('Invalid early opaque receiver');
   const guard = { signal, withSend };
   if (!requireCurrent()) return { nextCursor: null, staged: 0, known: [] };
@@ -29,6 +30,29 @@ async function processEarlyOpaquePage({ mailbox, storage, localProfileId, localD
     if (![item.senderId, item.senderDeviceId, item.requestId, item.eventId].every(hex) ||
         item.senderId === localProfileId || !Number.isSafeInteger(item.expiresAtMs) ||
         !requireCurrent()) throw new Error('Invalid early opaque item');
+    const scope = { localProfileId, localDeviceId, peerProfileId: item.senderId,
+      peerDeviceId: item.senderDeviceId, relayId, generationId, requestId: item.requestId };
+    const committed = await storage.transaction(tx =>
+      readCommittedPreacceptEventFromTransaction(tx, scope, item.eventId));
+    if (committed) {
+      const expected = { requesterProfileId: item.senderId, requesterDeviceId: item.senderDeviceId,
+        recipientProfileId: localProfileId, recipientDeviceId: localDeviceId,
+        relayId, generationId, requestId: item.requestId, eventId: item.eventId,
+        receiptId: committed.packet.envelopeId,
+        requestDigest: committed.proof.requestDigest,
+        eventDigest: committed.eventDigest, expiresAtMs: item.expiresAtMs };
+      if (committed.packet.expiresAtMs !== item.expiresAtMs || !requireCurrent()) {
+        throw new Error('Committed opaque event has changed');
+      }
+      if (!verifyPreacceptReceipt({ proof: committed.proof, expected,
+        deviceKey: localDeviceKey, nowMs: now(), eventKind: committed.kind })) {
+        throw new Error('Committed opaque event receipt is unverified');
+      }
+      await mailbox.submitOpaqueFriendReceipt(committed.packet, guard);
+      await mailbox.ackOpaqueFriendEvent({ senderId: item.senderId,
+        envelopeId: item.eventId, digest: committed.eventDigest }, guard);
+      continue;
+    }
     if (receiveKnown) {
       const locator = await storage.transaction(tx => findFirstContactReturnFromTransaction(tx, {
         direction: 'incoming', localProfileId, localDeviceId, peerProfileId: item.senderId,
