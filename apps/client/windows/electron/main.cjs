@@ -792,10 +792,12 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     withAccess: work => history.withOwnDeviceRelayAccess(profileId => relayDevice.get(profileId), work),
     identity, devices: relayDevice, rosters: rosterReader, api: nativeSignal.api,
     policy: { ...nativeSignal.ownDeviceSync,
-      ...(enableOwnInteractiveAuthor && nativeInteractive && direct?.lifecycleFreshness && { interactiveAuthor: {
+      ...(enableOwnInteractiveAuthor && nativeInteractive && direct?.lifecycleFreshness &&
+        direct?.interactiveOutbox?.readLocalAuthoredSourceFromTransaction && { interactiveAuthor: {
         limits: nativeInteractive.limits.journal,
         forStorage: storage => direct.lifecycleFreshness.forStorage(storage),
         requestFreshness: input => direct.lifecycleFreshness.request(input),
+        readOriginal: direct.interactiveOutbox.readLocalAuthoredSourceFromTransaction,
       } }) }, presence, mayRun: mayRead,
     temporaryOwnDevice: { membership: membershipClient, onRelationshipClosed: history.ownRelationshipClosed } });
   if (ownDeviceRelay) stage.onAbort(() => ownDeviceRelay.stop());

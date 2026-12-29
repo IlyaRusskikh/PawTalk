@@ -721,6 +721,16 @@ async function exerciseLiveOriginalAuthor({ api, writer, replica, root, profile,
       syntheticFreshness(input);
       return () => requireCurrent();
     }, requestFreshness: async input => syntheticFreshness(input),
+    readOriginal: async (_tx, input) => {
+      assert.equal(input.profileId, profile.profileId);
+      assert.equal(input.deviceId, writer.local.deviceId);
+      assert.equal(input.peerId, peerId);
+      assert.equal(input.objectId, scope.objectId);
+      assert.equal(input.eventId, event.id);
+      return { scope, body, deviceId: writer.local.deviceId, originAuthorization,
+        definitionDigest: job.definitionDigest, eventDigest: job.bodyDigest,
+        pairRevision: 1, friendSinceMs: acceptedAtMs };
+    },
     limits: { maxEventBytes: 2048, maxEvents: 64, maxJournalBytes: 8192 } };
   const progress = new Map([[writer, {}], [replica, {}]]);
   async function run(party, links) {

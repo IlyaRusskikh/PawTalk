@@ -193,6 +193,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
               limits: policy.interactiveAuthor.limits,
               authorizeEpisode: (tx, scope) => policy.interactiveAuthor.forStorage(storage).authorizeEpisode(tx, scope),
               requestFreshness: policy.interactiveAuthor.requestFreshness,
+              readOriginal: policy.interactiveAuthor.readOriginal,
               // This lifetime belongs to the profile/route supervisor, not to
               // one mailbox worker or packet attempt. Any room/choice change
               // invalidates its mutation epoch before another challenge.

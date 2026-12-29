@@ -14,6 +14,7 @@ import pairStore from '../electron/friends-pair-store.cjs';
 import identity from '../electron/friends-root-public.cjs';
 import transferJobs from '../electron/friends-own-transfer-jobs.cjs';
 import authorJobs from '../electron/friends-own-interactive-author-jobs.cjs';
+import nativeOutbox from '../electron/friends-native-interactive-outbox.cjs';
 
 const { createDMInteractiveOutbox } = outgoing;
 const { DMTransactionalState } = storage;
@@ -181,14 +182,23 @@ async function verifyAuthoredSource(t, native) {
   const f = await fixture(t, { native });
   const query = { peerId, objectId: scope.objectId, eventId: root.id };
   const read = () => f.raw(tx => f.outbox.readLocalAuthoredSource(tx, query));
+  const provider = nativeOutbox.createNativeFriendsInteractiveOutbox({
+    api: { PublicKey: { deserialize() {} } }, devices: { async get() {} }, async acquireRoute() {},
+    interactive: { ttl: 100, pageLimit: 2, limits, supportsPeer: () => true }, clock: () => 100,
+  });
+  const throughProductionBridge = () => f.raw(tx => provider.readLocalAuthoredSourceFromTransaction(tx,
+    { storage: f.storage, profileId, deviceId, ...query, requireCurrent: () => true }));
   assert.equal(await read(), null);
+  assert.equal(await throughProductionBridge(), null);
   assert.deepEqual(await f.stage(), { status: 'staged' });
   const source = await read();
   assert.deepEqual(source, { scope, body: body(), pairRevision: 1, friendSinceMs: 60, deviceId, originAuthorization,
     definitionDigest: source.definitionDigest, eventDigest: createHash('sha256').update(JSON.stringify(body())).digest('hex') });
   assert.match(source.definitionDigest, /^[a-f0-9]{64}$/);
+  assert.deepEqual(await throughProductionBridge(), source);
   await f.reopen();
   assert.deepEqual(await read(), source);
+  assert.deepEqual(await throughProductionBridge(), source);
   const second = { ...address, recipientDeviceId: id(27), envelopeId: id(28) };
   f.setDevice(second.recipientDeviceId, id(29));
   assert.deepEqual(await f.stage(body(), second), { status: 'staged' });
@@ -203,6 +213,7 @@ async function verifyAuthoredSource(t, native) {
     { ...query, eventId: id(32) })), null);
   await f.block();
   assert.equal(await read(), null);
+  assert.equal(await throughProductionBridge(), null);
 }
 
 test('locally authored interactive source is atomic, exact and inert without current friendship',

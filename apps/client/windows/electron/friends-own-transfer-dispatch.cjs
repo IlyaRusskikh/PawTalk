@@ -9,6 +9,7 @@ const { readOwnTransferApproval, listCurrentOwnTransferJobsFromTransaction,
 const { listOwnInteractiveAuthorJobsFromTransaction } =
   require('./friends-own-interactive-author-jobs.cjs');
 const { createOwnInteractiveAuthorImporter } = require('./friends-own-interactive-author-import.cjs');
+const { readTemporaryOwnDeviceSelectionFromTransaction } = require('./friends-temporary-own-device-choice.cjs');
 
 const completionNamespace = 'own-interactive-completion';
 const completionKey = (approval, peerId, episodeId, transferId, eventId) => createHash('sha256')
@@ -49,6 +50,14 @@ function exactJob(jobs, wanted) {
     item.expiresAtMs === wanted.expiresAtMs) ?? null;
 }
 
+function matchesOriginalSource(source, wanted, deviceId) {
+  return !!wanted && source?.deviceId === deviceId && source.originAuthorization === wanted.originAuthorization &&
+    source.definitionDigest === wanted.definitionDigest && source.eventDigest === wanted.bodyDigest &&
+    source.pairRevision === wanted.pairRevision && source.friendSinceMs === wanted.friendSinceMs &&
+    JSON.stringify(source.scope) === JSON.stringify(wanted.scope) &&
+    JSON.stringify(source.body) === JSON.stringify(wanted.body);
+}
+
 const operationFor = (job, transferId, kind, revision) => createHash('sha256')
   .update(JSON.stringify(['pawtalk-own-transfer-operation-v1', job.operationId, transferId, kind, revision]))
   .digest('hex').slice(0, 32);
@@ -64,16 +73,28 @@ function interactiveFreshnessOperation(transferId) {
 }
 
 async function dispatchInteractive({ api, storage, sender, recipient, choice, openTransport,
-  requireCurrent, requestCurrent, requestSignal, signal, progress, packetTTL, clock, authorizeEpisode, requestFreshness, limits, approval }) {
+  requireCurrent, requestCurrent, requestSignal, signal, progress, packetTTL, clock,
+  authorizeEpisode, requestFreshness, readOriginal, limits, approval }) {
   // The protected author job exists only on the exact original author device.
   // An offer advertises one event ID; the recipient never guesses an author
   // from a sibling's retelling or a locally reconstructed journal.
-  if (typeof authorizeEpisode !== 'function' || typeof requestCurrent !== 'function' || !limits ||
+  if (typeof authorizeEpisode !== 'function' || typeof readOriginal !== 'function' ||
+      typeof requestCurrent !== 'function' || !limits ||
       !(requestSignal instanceof AbortSignal) || !Number.isSafeInteger(packetTTL) || packetTTL <= 0) return;
   const context = sender.context;
   const current = () => !signal.aborted && requireCurrent() === true &&
     readOwnDeviceSyncAuthority(sender)?.current() && readOwnDeviceSyncAuthority(recipient)?.current();
   const route = { relayId: context.temporaryRoom.relayId, generationId: context.temporaryRoom.generationId };
+  const currentConsent = async tx => {
+    const selected = await readTemporaryOwnDeviceSelectionFromTransaction(tx,
+      { profileId: context.profileId, deviceId: approval.deviceId, peerDeviceId: approval.peerDeviceId });
+    const held = selected?.choice;
+    return held?.status === 'active' && held.digest === approval.consentDigest &&
+      held.approval?.category === approval.category && held.approval.rosterHead === approval.rosterHead &&
+      held.approval.permissionExpiresAtMs === approval.expiresAtMs &&
+      selected.temporaryRoom.relayId === approval.relayId &&
+      selected.temporaryRoom.generationId === approval.generationId && clock() < approval.expiresAtMs;
+  };
   const freshnessScope = (role, transferId) => ({ profileId: context.profileId, peerId: progress.peerId,
       episodeId: progress.episodeId, category: choice.category,
       operationId: interactiveFreshnessOperation(transferId),
@@ -81,7 +102,8 @@ async function dispatchInteractive({ api, storage, sender, recipient, choice, op
       recipientDeviceId: role === 'sender' ? context.recipientDeviceId : context.senderDeviceId,
       route, nowMs: clock(), role });
   const request = async (role, transferId) => {
-    if (typeof requestFreshness === 'function' && current() && requestCurrent()) await requestFreshness({ storage,
+    if (typeof requestFreshness === 'function' && current() && requestCurrent() &&
+        await storage.transaction(currentConsent)) await requestFreshness({ storage,
       ...freshnessScope(role, transferId), signal: requestSignal, requireCurrent: requestCurrent });
   };
   const fenceFor = (role, transferId, held) => async tx => {
@@ -111,11 +133,16 @@ async function dispatchInteractive({ api, storage, sender, recipient, choice, op
       progress.peerId = sending.peerId;
       progress.episodeId = sending.episodeId;
       const authorizeJob = async (tx, wanted) => {
+        if (!await currentConsent(tx)) return false;
         const active = await listCurrentOwnTransferJobsFromTransaction(tx, { storage, approval, nowMs: clock() });
         const original = await listOwnInteractiveAuthorJobsFromTransaction(tx,
           { profileId: context.profileId, deviceId: sender.deviceId, nowMs: clock() });
-        return !!exactJob(active, sending) && original.some(item =>
-          item.operationId === wanted.operationId && JSON.stringify(item) === JSON.stringify(wanted));
+        if (!exactJob(active, sending) || !original.some(item =>
+          item.operationId === wanted.operationId && JSON.stringify(item) === JSON.stringify(wanted))) return false;
+        const source = await readOriginal(tx, { storage, profileId: context.profileId, deviceId: sender.deviceId,
+          peerId: wanted.peerId, objectId: wanted.scope.objectId, eventId: wanted.body.event.id,
+          requireCurrent: current });
+        return matchesOriginalSource(source, wanted, sender.deviceId) && await currentConsent(tx);
       };
       let selected = pending[0];
       // The exact offer ID is learned before the recipient can request its
@@ -206,9 +233,11 @@ async function dispatchInteractive({ api, storage, sender, recipient, choice, op
   const transport = await openTransport(recipient);
   if (!transport || !current()) return;
   const offer = createDMOwnDeviceSync({ api, storage, capability: recipient, clock,
-    offer: { requireCurrent: current, apply: (tx, value, expiresAtMs, revision) =>
-      acceptOwnTransferOfferFromTransaction(tx, { storage, approval, offer: value, expiresAtMs,
-        revision, nowMs: clock() }) } });
+    offer: { requireCurrent: current, apply: async (tx, value, expiresAtMs, revision) => {
+      if (!await currentConsent(tx)) return null;
+      return acceptOwnTransferOfferFromTransaction(tx, { storage, approval, offer: value, expiresAtMs,
+        revision, nowMs: clock() });
+    } } });
   const cursor = progress.receiveTransport === transport ? progress.receiveCursor ?? null : null;
   const { items, nextCursor } = await transport.pending(cursor, { signal });
   const importer = createOwnInteractiveAuthorImporter({ storage, profileId: context.profileId,
@@ -225,6 +254,7 @@ async function dispatchInteractive({ api, storage, sender, recipient, choice, op
     const held = new WeakMap();
     const authorizeFresh = fenceFor('recipient', accepted.transferId, held);
     const authorize = async tx => {
+      if (!await currentConsent(tx)) return false;
       const currentOffer = await readAcceptedOwnTransferOfferFromTransaction(tx,
         { storage, approval, peerId: receiving.peerId, nowMs: clock() });
       return currentOffer?.transferId === accepted.transferId && currentOffer.eventId === eventId &&
@@ -255,6 +285,7 @@ async function dispatchInteractive({ api, storage, sender, recipient, choice, op
   const held = new WeakMap();
   const authorizeFresh = fenceFor('recipient', accepted.transferId, held);
   const authorize = async tx => {
+    if (!await currentConsent(tx)) return false;
     const active = await readAcceptedOwnTransferOfferFromTransaction(tx,
       { storage, approval, peerId: receiving.peerId, nowMs: clock(), allowExpiredCompletion: true });
     return active?.transferId === accepted.transferId && active.eventId === eventId &&
@@ -309,7 +340,8 @@ async function dispatchFriendsOwnTransfer({ api, storage, sender, recipient, cho
       requestCurrent: interactiveAuthor?.requestCurrent, requestSignal: interactiveAuthor?.requestSignal,
       signal, progress, packetTTL, clock, approval,
       authorizeEpisode: interactiveAuthor?.authorizeEpisode,
-      requestFreshness: interactiveAuthor?.requestFreshness, limits: interactiveAuthor?.limits });
+      requestFreshness: interactiveAuthor?.requestFreshness,
+      readOriginal: interactiveAuthor?.readOriginal, limits: interactiveAuthor?.limits });
   }
   const jobs = () => storage.transaction(tx => listCurrentOwnTransferJobsFromTransaction(tx,
     { storage, approval, nowMs: clock() }));
@@ -420,5 +452,6 @@ async function dispatchFriendsOwnTransfer({ api, storage, sender, recipient, cho
 
 module.exports = { dispatchFriendsOwnTransfer, dispatchFriendsOwnTextTransfer: dispatchFriendsOwnTransfer,
   ownTransferOperationId: operationFor, ownInteractiveFreshnessOperationId: interactiveFreshnessOperation,
+  matchesOwnInteractiveOriginalSource: matchesOriginalSource,
   readOwnInteractiveCompletionFromTransaction: readCompletion,
   writeOwnInteractiveCompletionFromTransaction: writeCompletion };

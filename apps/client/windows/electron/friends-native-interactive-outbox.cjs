@@ -102,6 +102,17 @@ function createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, with
     });
   }
 
+  // The at-origin record is committed alongside the ordinary peer E. The
+  // own-device worker reads it under the same protected transaction used to
+  // authorize capture/retry, without acquiring a new peer transport.
+  function readLocalAuthoredSourceFromTransaction(tx, { storage, profileId, deviceId,
+    peerId, objectId, eventId, requireCurrent }) {
+    if (typeof requireCurrent !== 'function' || requireCurrent() !== true ||
+        typeof storage?.transaction !== 'function' || ![profileId, deviceId, peerId, objectId, eventId].every(isId)) return null;
+    return outbox(storage, profileId, deviceId, requireCurrent, () => null)
+      .readLocalAuthoredSource(tx, { peerId, objectId, eventId });
+  }
+
   function withTargetSet({ storage, profileId, peerId, pairRevision, friendSinceMs, signal, requireCurrent }, work) {
     return withRecipients({ storage, profileId, peerId, expectedPairRevision: pairRevision, friendSinceMs, signal, requireCurrent },
       async recipients => {
@@ -291,7 +302,8 @@ function createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, with
     }
   }
 
-  return Object.freeze({ getDeviceId, openOutbox, resolveActionTargets, resolveRoute, pageLimit });
+  return Object.freeze({ getDeviceId, openOutbox, resolveActionTargets, resolveRoute,
+    readLocalAuthoredSourceFromTransaction, pageLimit });
 }
 
 module.exports = { createNativeFriendsInteractiveOutbox };
