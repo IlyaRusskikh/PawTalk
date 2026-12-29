@@ -1657,6 +1657,57 @@ class Controller:
             return {'status': 'activated', 'generation': registered['generation'], 'head': head,
                     'policyDigest': projection['policyDigest']}
 
+    def plan_relay_preaccept_migration(self, operation=None):
+        """Read an authenticated v4 successor from a stopped, exact Server.
+
+        Planning writes neither Host floor nor Server database. The result
+        cannot authorize pre-accept traffic or a schema transition by itself.
+        """
+        from .relay_preaccept_plan import make_request, verify_response
+        from .release import RELAY_PREACCEPT_PROTOCOL, has_relay_preaccept_evidence
+
+        self.relay_recovery._require_admin()
+        if sys.platform != 'linux' or not admin():
+            raise PermissionError('Relay pre-accept plan requires the Linux Manager administrator')
+        operation = operation or secrets.token_hex(32)
+        recovery = self.relay_recovery
+        with (recovery.reset_runtime_lease(), lock(self.directory / 'relay-supervisor.lock', timeout=0),
+              self.runtime.relay_reset_daemon()):
+            with lock(recovery.lock_file, timeout=5):
+                state = read_relay_installation(self.directory)
+                floor = read_relay_recovery_floor(self.directory)
+                if state is None or floor is None or floor['schema'] != 2 or floor['minimumProtocol'] != 3:
+                    raise ValueError('Relay pre-accept plan requires a registered v3 installation')
+                authority = floor['authority']
+                if (authority['pending'] is not None or authority.get('quarantined') is True
+                        or authority.get('genesisAvailable') is True or 'reset' in authority
+                        or has_relay_preaccept_evidence(self.directory) or self.journal.exists()
+                        or self.relay_reset_journal.exists()):
+                    raise ValueError('Relay pre-accept plan requires clean Host authority')
+                current = recovery._read(state['project'], authority['generation'], require_artifact=True,
+                                         relay_id=authority['relayId'])
+                if current != floor:
+                    raise ValueError('Relay pre-accept Host floor changed')
+                require_relay_recovery_artifact({'schema': 1, 'project': state['project'],
+                                                 'minimumProtocol': RELAY_PREACCEPT_PROTOCOL},
+                                                state, windows=False)
+                config = self.config()
+                head = dict(authority['committed'])
+            binding = {'project': state['project'], 'relayId': authority['relayId'],
+                       'generation': authority['generation'], 'runtimeId': secrets.token_hex(16)}
+            secret = secrets.token_bytes(32)
+            request = make_request(binding, head, operation, secret)
+            response = self.runtime.run_relay_preaccept_plan_worker(state, request)
+            successor = verify_response(request, response, secret)
+            with lock(recovery.lock_file, timeout=5):
+                latest = recovery._read(state['project'], authority['generation'], require_artifact=True,
+                                        relay_id=authority['relayId'])
+                if (latest != floor or read_relay_installation(self.directory) != state or
+                        self.config() != config or has_relay_preaccept_evidence(self.directory)):
+                    raise ValueError('Relay pre-accept stopped plan became stale')
+            return {'status': 'planned', 'generation': authority['generation'],
+                    'predecessor': head, 'successor': successor}
+
     def provision_relay_authority(self, relay_id, generation):
         """Record the initial head derived by the current verified Server, without activating it."""
         self.relay_recovery._require_admin()

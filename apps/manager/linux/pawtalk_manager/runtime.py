@@ -952,6 +952,68 @@ class Runtime:
             finally:
                 self._remove_relay_reset_worker(container_id)
 
+    def run_relay_preaccept_plan_worker(self, state, request):
+        """Prove a prospective v4 head from a stopped exact Server volume.
+
+        This worker has a read-only mount and cannot prepare or commit the
+        migration. A v4 artifact receipt is necessary, never sufficient.
+        """
+        from .relay_preaccept_plan import FRAME_LIMIT
+        from .release import (RELAY_PREACCEPT_PROTOCOL, RELAY_RECOVERY_ARTIFACTS,
+                              has_relay_preaccept_evidence)
+
+        image, floor = self._relay_reset_image(state)
+        binding, head = request.get('binding'), request.get('head')
+        authority = floor['authority']
+        protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image.split('@', 1)[1], 0)
+        if (floor['minimumProtocol'] != 3 or protocol < RELAY_PREACCEPT_PROTOCOL
+                or has_relay_preaccept_evidence(self.directory)
+                or type(binding) is not dict or type(head) is not dict
+                or binding.get('project') != state['project'] or binding.get('relayId') != authority.get('relayId')
+                or binding.get('generation') != authority.get('generation')
+                or authority.get('committed') != head or authority.get('pending') is not None
+                or authority.get('quarantined') is True or 'reset' in authority or 'genesisAvailable' in authority):
+            raise ValueError('Relay pre-accept plan requires a clean v3 Host and exact v4 Server')
+        with self.relay_reset_daemon():
+            self.assert_no_reset_worker(state)
+            self._require_relay_reset_volume_offline(state, None)
+            name = state['project'] + '-relay-preaccept-plan'
+            mount = 'type=volume,source=' + state['volume'] + ',target=/data,volume-nocopy,readonly'
+            args = ['create', '--name', name, '-i', *self._relay_reset_container_options(),
+                    '--label', 'io.pawtalk.project=' + state['project'], '--mount', mount,
+                    image, 'serve', 'relay-preaccept-plan-worker']
+            try:
+                container_id = _docker_run(*args, timeout=_RELAY_RESET_DOCKER_TIMEOUT).decode('ascii').strip()
+            except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError):
+                raise RuntimeError('Unable to identify the Relay pre-accept plan worker') from None
+            if not _relay_reset_hex(container_id):
+                raise RuntimeError('Unable to identify the Relay pre-accept plan worker')
+            try:
+                self._require_relay_reset_volume_offline(state, None)
+                deadline = time.monotonic() + _RELAY_RESET_TIMEOUT
+                child = subprocess.Popen(_docker_args('start', '-a', '-i', container_id), stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, env=_docker_cli_env())
+                try:
+                    pipe = _RelayResetPipe(child, deadline, limit=FRAME_LIMIT)
+                    pipe.write_frame(request)
+                    child.stdin.close()
+                    response = pipe.read_frame()
+                    if response is None or pipe.read_frame() is not None or child.wait(timeout=pipe.remaining()) != 0:
+                        raise ValueError('Relay pre-accept plan worker did not finish its exchange')
+                    return response
+                finally:
+                    try:
+                        if child.poll() is None:
+                            child.kill()
+                            child.wait(timeout=3)
+                    finally:
+                        child.stdin.close()
+                        child.stdout.close()
+            except Exception:
+                raise RuntimeError('Relay pre-accept plan worker exchange failed') from None
+            finally:
+                self._remove_relay_reset_worker(container_id)
+
     @staticmethod
     def _remove_relay_reset_worker(container_id):
         try:

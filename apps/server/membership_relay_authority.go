@@ -282,19 +282,30 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 // installed Server artifacts can reject v3 downgrades.
 func (authority relayAuthorityDatabase) authorityDigestForProtocol(ctx context.Context, tx *sql.Tx,
 	protocol int) (string, error) {
+	return authority.authorityDigestWithPreacceptPlan(ctx, tx, protocol, false)
+}
+
+// Compute the exact v4 successor before any schema write. The stopped Host
+// may inspect this plan, but only a separate prepared transition may commit it.
+func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx context.Context, tx *sql.Tx,
+	protocol int, preacceptPlan bool) (string, error) {
 	if !authority.valid() || tx == nil {
 		return "", errRelayServerAuthorityMismatch
 	}
-	if protocol != 3 && protocol != 4 {
+	if (protocol != 3 && protocol != 4) || (preacceptPlan && protocol != 4) {
 		return "", errRelayServerAuthorityMismatch
 	}
 	opaque, err := relayOpaqueAuthorityTables(ctx, tx)
-	if err != nil || opaque != (protocol == 4) {
+	if err != nil || opaque != (protocol == 4 && !preacceptPlan) {
 		return "", errors.Join(errRelayServerAuthorityMismatch, err)
 	}
 	if protocol == 4 {
 		var schema int
-		if err := tx.QueryRowContext(ctx, `SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&schema); err != nil || schema != 2 {
+		expected := 2
+		if preacceptPlan {
+			expected = 1
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&schema); err != nil || schema != expected {
 			return "", errors.Join(errRelayServerAuthorityMismatch, err)
 		}
 	}
@@ -352,6 +363,9 @@ func (authority relayAuthorityDatabase) authorityDigestForProtocol(ctx context.C
 		return rows.Err()
 	}
 	for _, projection := range relayAuthorityProjection {
+		if preacceptPlan && projection.label == "schema" {
+			projection.query = `SELECT json_array(id,2) FROM main.relay_policy_schema ORDER BY id`
+		}
 		if err := project(projection, false, &remaining); err != nil {
 			return "", err
 		}
@@ -398,7 +412,7 @@ func (authority relayAuthorityDatabase) authorityDigestForProtocol(ctx context.C
 			remaining -= int(needed)
 		}
 	}
-	if protocol == 4 {
+	if protocol == 4 && !preacceptPlan {
 		for _, projection := range relayOpaqueFriendAuthorityProjection {
 			if err := project(projection, true, &remaining); err != nil {
 				return "", err

@@ -244,6 +244,9 @@ func standaloneWithRelayOwner(args []string, relayOwner standaloneRelayOwner) er
 	if len(args) == 1 && args[0] == "relay-deny-bootstrap-worker" {
 		return runStandaloneRelayDenyBootstrapWorker()
 	}
+	if len(args) == 1 && args[0] == "relay-preaccept-plan-worker" {
+		return runStandaloneRelayPreacceptPlanWorker()
+	}
 	if len(args) == 1 && args[0] == "relay-wipe-worker" {
 		return runStandaloneRelayWipeWorker()
 	}
