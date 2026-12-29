@@ -89,12 +89,14 @@ class CommunityDisclosureAuthority:
                 raise ValueError('Community disclosure authority is not current')
             return _head(record['committed'])
 
-    def begin_runtime(self, runtime_id):
+    def begin_runtime(self, runtime_id, expected_head):
         if not _hex(runtime_id, _HEX32):
             raise ValueError('Invalid Community disclosure runtime identity')
+        expected = _head(expected_head)
         with lock(self.lock_file, timeout=5):
             record = self._read()
-            if record['phase'] != 'clean' or record['runtimeId'] is not None:
+            if (record['phase'] != 'clean' or record['runtimeId'] is not None
+                    or record['committed'] != expected):
                 raise ValueError('Community disclosure runtime needs verified recovery')
             record['runtimeId'] = runtime_id
             save(self.path, record)
@@ -104,7 +106,7 @@ class CommunityDisclosureAuthority:
         prior = _head(predecessor)
         if (not _hex(runtime_id, _HEX32) or type(next_sequence) is not int
                 or next_sequence != prior['sequence'] + 1 or next_sequence > 2**53 - 1
-                or not _hex(operation_id)):
+                or not _hex(operation_id) or operation_id == prior['operationId']):
             raise ValueError('Invalid Community disclosure transition')
         pending = {'nextSequence': next_sequence, 'operationId': operation_id}
         with lock(self.lock_file, timeout=5):
@@ -121,7 +123,8 @@ class CommunityDisclosureAuthority:
     def finalize(self, runtime_id, predecessor, successor, verify_committed):
         prior, next_head = _head(predecessor), _head(successor)
         if (not _hex(runtime_id, _HEX32) or not callable(verify_committed)
-                or next_head['sequence'] != prior['sequence'] + 1):
+                or next_head['sequence'] != prior['sequence'] + 1
+                or next_head['operationId'] == prior['operationId']):
             raise ValueError('Invalid Community disclosure finalize request')
         # Verification may inspect SQLite; do not hold the Host operation lock
         # while waiting on its writer. The exact Host state is checked again.

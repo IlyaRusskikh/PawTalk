@@ -1,0 +1,125 @@
+"""Exact Host wire and fail-closed transition checks for Community proof."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import json
+import sys
+import time
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
+from pawtalk_manager.config import save
+from pawtalk_manager.controller import RelayRecoveryAuthority, _decode_relay_host_request
+from pawtalk_manager.relay_community_disclosure_authority import FILE
+from pawtalk_manager.relay_community_disclosure_runtime import _mac, _request_fields, handle_disclosure_runtime
+
+
+class CommunityDisclosureRuntimeTests(unittest.TestCase):
+    def test_prepare_mac_matches_server_vector(self):
+        fields = ('pawtalk-012345abcdef', '1' * 32, '2' * 64, '3' * 64, '4' * 64,
+                  '9' * 32, 'a' * 64, '7', '5' * 64, '6' * 64, '8', '7' * 64,
+                  '1700000000000', '1700000005000')
+        self.assertEqual(_mac(bytes([0x11] * 32), 'prepare', fields),
+                         'fdec794e34961c6ee4d6136a24bdcfdbe336f786b967c4fd5994c02db64c33be')
+
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.scope = {'project': 'pawtalk-' + '1' * 12, 'serverId': '2' * 32,
+                      'cutoverDigest': '3' * 64, 'relayId': '4' * 64, 'generationId': '5' * 64}
+        self.binding = {'project': self.scope['project'], 'relayId': self.scope['relayId'],
+                        'generation': self.scope['generationId'], 'runtimeId': '6' * 32}
+        self.secret = bytes(range(1, 33))
+        self.prior = {'sequence': 7, 'operationId': '7' * 64, 'authorityDigest': '8' * 64}
+        self.next = {'sequence': 8, 'operationId': '9' * 64, 'authorityDigest': 'a' * 64}
+        save(self.root / FILE, {'schema': 2, 'scope': self.scope, 'phase': 'clean',
+             'committed': self.prior, 'pending': None, 'runtimeId': None})
+
+    def request(self, action, **extra):
+        now = time.time_ns() // 1_000_000
+        request = {'schema': 2, 'action': action, 'scope': self.scope,
+                   'runtimeId': self.binding['runtimeId'], 'nonce': 'b' * 64,
+                   'issuedAtMs': now - 100, 'expiresAtMs': now + 4000, 'mac': '0' * 64, **extra}
+        # Use the same length-framed fixture that the Server must reproduce.
+        scope_fields = [self.scope[key] for key in ('project', 'serverId', 'cutoverDigest', 'relayId', 'generationId')]
+        fields = (*scope_fields, request['runtimeId'], request['nonce'])
+        if action in ('beginRuntime', 'observe'):
+            fields += (str(extra['head']['sequence']), extra['head']['operationId'], extra['head']['authorityDigest'])
+        if action == 'observe':
+            fields += (extra['requestDigest'], extra['proofNonce'])
+        if action in ('prepare', 'finalize'):
+            prior = extra['predecessor']
+            fields += (str(prior['sequence']), prior['operationId'], prior['authorityDigest'])
+        if action == 'prepare':
+            fields += (str(extra['nextSequence']), extra['operationId'])
+        if action == 'finalize':
+            next_head = extra['successor']
+            fields += (str(next_head['sequence']), next_head['operationId'], next_head['authorityDigest'])
+        if action == 'endRuntime':
+            head = extra['committed']
+            fields += (str(head['sequence']), head['operationId'], head['authorityDigest'])
+        fields += (str(request['issuedAtMs']), str(request['expiresAtMs']))
+        request['mac'] = _mac(self.secret, action, fields)
+        self.assertEqual(_request_fields(request, self.binding, self.secret, now), (action, fields))
+        return request
+
+    def exchange(self, request, verified=lambda *_: True):
+        return handle_disclosure_runtime(self.root, self.binding, request, self.secret,
+                                         time.time_ns() // 1_000_000, verified, lambda: None)
+
+    def test_exact_runtime_transition_and_ambiguous_gap(self):
+        begin = self.request('beginRuntime', head=self.prior)
+        with self.assertRaisesRegex(ValueError, 'projection'):
+            self.exchange(begin, None)
+        response = self.exchange(begin)
+        self.assertEqual(set(response), {'schema', 'action', 'nonce', 'mac'})
+        observe = self.request('observe', head=self.prior,
+                               requestDigest='c' * 64, proofNonce='d' * 64)
+        self.assertEqual(self.exchange(observe)['action'], 'observe')
+        prepare = self.request('prepare', predecessor=self.prior,
+                               nextSequence=8, operationId=self.next['operationId'])
+        self.exchange(prepare)
+        with self.assertRaisesRegex(ValueError, 'not current'):
+            self.exchange(observe)
+        finalize = self.request('finalize', predecessor=self.prior, successor=self.next)
+        with self.assertRaisesRegex(ValueError, 'unverified'):
+            self.exchange(finalize, lambda *_: False)
+        self.exchange(finalize)
+        with self.assertRaisesRegex(ValueError, 'unverified'):
+            self.exchange(observe)
+        self.exchange(self.request('observe', head=self.next,
+                                   requestDigest='c' * 64, proofNonce='d' * 64))
+        self.exchange(self.request('endRuntime', committed=self.next))
+        with self.assertRaisesRegex(ValueError, 'not current'):
+            self.exchange(self.request('observe', head=self.next,
+                                       requestDigest='c' * 64, proofNonce='d' * 64))
+
+    def test_mac_scope_and_action_cannot_be_replayed(self):
+        request = self.request('beginRuntime', head=self.prior)
+        changed = dict(request, nonce='e' * 64)
+        with self.assertRaisesRegex(ValueError, 'MAC'):
+            self.exchange(changed)
+        changed = dict(request, scope={**self.scope, 'relayId': 'f' * 64})
+        with self.assertRaisesRegex(ValueError, 'request'):
+            self.exchange(changed)
+        changed = dict(request, extra=True)
+        with self.assertRaisesRegex(ValueError, 'request'):
+            self.exchange(changed)
+        changed = dict(request, action='close')
+        with self.assertRaisesRegex(ValueError, 'action'):
+            self.exchange(changed)
+        changed = dict(request, action=[])
+        with self.assertRaisesRegex(ValueError, 'action'):
+            self.exchange(changed)
+
+    def test_existing_runtime_socket_rejects_unqualified_disclosure(self):
+        request = self.request('beginRuntime', head=self.prior)
+        frame = json.dumps({'operation': 'community-disclosure', 'request': request},
+                           separators=(',', ':')).encode('utf-8')
+        self.assertEqual(_decode_relay_host_request(frame)[0], 'community-disclosure')
+        with self.assertRaisesRegex(ValueError, 'runtime identity'):
+            RelayRecoveryAuthority(self.root).handle_runtime_request(
+                frame, self.binding, self.secret, time.monotonic() + 2)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -26,9 +26,11 @@ class CommunityDisclosureAuthorityTests(unittest.TestCase):
 
     def test_prepare_commit_finalize_and_crash_are_distinct(self):
         with self.assertRaisesRegex(ValueError, 'missing'):
-            self.anchor.begin_runtime(self.runtime)
+            self.anchor.begin_runtime(self.runtime, self.prior)
         self.seed()
-        self.assertEqual(self.anchor.begin_runtime(self.runtime), self.prior)
+        with self.assertRaisesRegex(ValueError, 'verified recovery'):
+            self.anchor.begin_runtime(self.runtime, self.next)
+        self.assertEqual(self.anchor.begin_runtime(self.runtime, self.prior), self.prior)
         self.anchor.prepare(self.runtime, self.prior, 8, self.next['operationId'])
         self.anchor.prepare(self.runtime, self.prior, 8, self.next['operationId'])
         with self.assertRaisesRegex(ValueError, 'not current'):
@@ -43,28 +45,28 @@ class CommunityDisclosureAuthorityTests(unittest.TestCase):
         self.anchor.finalize(self.runtime, self.prior, self.next, lambda head: head == self.next)
         self.assertEqual(self.anchor.current(self.runtime), self.next)
         with self.assertRaisesRegex(ValueError, 'verified recovery'):
-            CommunityDisclosureAuthority(self.root, *self.scope).begin_runtime('c' * 32)
+            CommunityDisclosureAuthority(self.root, *self.scope).begin_runtime('c' * 32, self.next)
         with self.assertRaisesRegex(ValueError, 'unverified'):
             self.anchor.end_runtime(self.runtime, self.next, lambda _: False)
         self.anchor.end_runtime(self.runtime, self.next, lambda head: head == self.next)
-        self.assertEqual(self.anchor.begin_runtime('c' * 32), self.next)
+        self.assertEqual(self.anchor.begin_runtime('c' * 32, self.next), self.next)
 
     def test_old_policy_floor_cannot_become_authority(self):
         self.seed(schema=1)
         with self.assertRaisesRegex(ValueError, 'Invalid'):
-            self.anchor.begin_runtime(self.runtime)
+            self.anchor.begin_runtime(self.runtime, self.prior)
         self.seed()
         old = CommunityDisclosureAuthority(self.root, self.scope[0], self.scope[1], self.scope[2],
                                            'f' * 64, self.scope[4])
         with self.assertRaisesRegex(ValueError, 'Invalid'):
-            old.begin_runtime(self.runtime)
+            old.begin_runtime(self.runtime, self.prior)
 
     def test_prepared_predecessor_cannot_be_silently_reopened_after_crash(self):
         self.seed(phase='prepared', pending={'nextSequence': 8, 'operationId': self.next['operationId']},
                   runtime=self.runtime)
         restarted = CommunityDisclosureAuthority(self.root, *self.scope)
         with self.assertRaisesRegex(ValueError, 'verified recovery'):
-            restarted.begin_runtime('c' * 32)
+            restarted.begin_runtime('c' * 32, self.prior)
         with self.assertRaisesRegex(ValueError, 'not current'):
             restarted.current(self.runtime)
         with self.assertRaisesRegex(ValueError, 'cannot close cleanly'):

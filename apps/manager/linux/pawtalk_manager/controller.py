@@ -383,7 +383,7 @@ def _decode_relay_host_request(data):
                           parse_constant=_reject_relay_socket_json_constant)
     if (type(envelope) is not dict or envelope.keys() != {'operation', 'request'}
             or type(envelope['operation']) is not str
-            or (envelope['operation'] not in ('observe', 'transition', 'genesis', 'reset')
+            or (envelope['operation'] not in ('observe', 'transition', 'genesis', 'reset', 'community-disclosure')
                 and envelope['operation'] not in _DENY_POLICY_REQUEST_FIELDS)
             or type(envelope['request']) is not dict):
         raise ValueError('Invalid Relay host socket envelope')
@@ -1308,7 +1308,14 @@ class RelayRecoveryAuthority:
         if require_live is not None:
             require_live()
         _remaining_relay_host_window(deadline, 'host exchange')
-        if operation in _DENY_POLICY_REQUEST_FIELDS:
+        if operation == 'community-disclosure':
+            from .relay_community_disclosure_runtime import handle_disclosure_runtime
+            # A bare Server head is not a Host freshness proof. The installed
+            # launcher must supply a pinned-process, same-snapshot verifier;
+            # until then this operation fails closed without affecting Community.
+            response = handle_disclosure_runtime(self.directory, binding, request, secret,
+                time.time_ns() // 1_000_000, getattr(self, '_community_disclosure_verifier', None), require_live)
+        elif operation in _DENY_POLICY_REQUEST_FIELDS:
             response = self.deny_policy_runtime(operation, binding, request, secret, deadline, require_live)
         else:
             handler = {'observe': self.observe_runtime, 'transition': self.transition_runtime,
