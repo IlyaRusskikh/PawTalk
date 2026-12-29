@@ -1197,7 +1197,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     },
   });
   registerFriendsCommonCommunityHostPinIPC({ ipcMain, authorized, captureForeground,
-    captureDocument: captureCurrentDocument, withSelectionAccess: withRelaySelection, membership });
+    captureDocument: captureCurrentDocument, withSelectionAccess: withRelaySelection, membership: membershipClient });
   let enrollmentForeground;
   let relayInvitationForeground;
   clearRelayInvitationPreview = registerFriendsRelayInvitationIPC({
