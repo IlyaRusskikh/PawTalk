@@ -123,6 +123,12 @@ test('DM04 separate native libsignal namespace cannot advance ordinary DM or rec
       .encryptTypingPulse(direction, Buffer.from('pinned scope'))))[0], api.CiphertextMessageType.Whisper);
     const other = await alice.store.transaction(tx => bind(alice, bob, 'live', id('f'))(tx).hasCurrentSession());
     assert.equal(other, false);
+    const foreignRelay = createDMSignalBinding({ api, local: alice.identity,
+      peer: { ...bob.identity, publicKey: bob.publicKey }, isolatedTyping: {
+        sessionId, phase: 'live', relayId: id('8'), generationId, qualificationDigest,
+      } });
+    assert.equal(await alice.store.transaction(tx => foreignRelay(tx).hasCurrentSession()), false,
+      'another Relay reused the isolated Signal ratchet');
     await assert.rejects(alice.store.transaction(tx => bind(alice, bob, 'live', id('f'))(tx)
       .encryptTypingPulse(direction, Buffer.from('no session'))), /active Signal session/);
     for (const party of [alice, bob]) {
@@ -134,7 +140,9 @@ test('DM04 separate native libsignal namespace cannot advance ordinary DM or rec
     const delayed = await alice.store.transaction(tx => bind(alice, bob, 'live')(tx)
       .encryptTypingPulse(direction, Buffer.from('old delayed pulse')));
     const archive = async (local, peer) => local.store.transaction(async tx => {
-      const key = `${local.identity.profileId}.${local.identity.deviceId}:${peer.identity.profileId}.${peer.identity.deviceId}:${sessionId}`;
+      const pairKey = `${local.identity.profileId}.${local.identity.deviceId}:${peer.identity.profileId}.${peer.identity.deviceId}`;
+      const key = createHash('sha256').update('pawtalk-typing-signal-session-v1\n')
+        .update([pairKey, sessionId, relayId, generationId].join('.')).digest('hex');
       const raw = await tx.getState('typing-session-v1', key);
       const record = api.SessionRecord.deserialize(raw);
       raw.fill(0);

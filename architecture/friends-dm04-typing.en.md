@@ -38,7 +38,7 @@ make that change as a separate coordinated commit.
 ## Isolated Client path after the shared-ratchet audit
 
 The Client now has a closed `typing-session-v1` namespace scoped to a random
-session ID. It does not modify the ordinary `session` records. An ID cannot be
+session ID, exact device pair, Relay and generation. It does not modify the ordinary `session` records. An ID cannot be
 reused after archiving. Live mode rejects PreKey, missing or archived current
 sessions, and direct sends through ordinary `encryptMessage`. The separate send
 primitive reserves at most 64 losses in the same SQLCipher transaction as the

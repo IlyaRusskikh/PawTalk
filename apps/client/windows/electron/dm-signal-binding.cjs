@@ -1,5 +1,6 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
 const { reserveIsolatedTypingPulse, requireIsolatedTypingQualification } = require('./dm-typing-isolated-budget.cjs');
 
@@ -255,7 +256,10 @@ function createDMSignalBinding({ api, local, peer, continueExistingSession = fal
   const remoteAddress = api.ProtocolAddress.new(remoteName, nativeDevice);
   const peerRecord = localName + ':' + remoteName;
   const sessionNamespace = typing === null ? 'session' : 'typing-session-v1';
-  const sessionRecord = typing === null ? peerRecord : peerRecord + ':' + typing.sessionId;
+  const sessionRecord = typing === null ? peerRecord : createHash('sha256')
+    .update('pawtalk-typing-signal-session-v1\n')
+    .update([peerRecord, typing.sessionId, typing.relayId, typing.generationId].join('.'))
+    .digest('hex');
 
   function requireRemote(address) {
     if (address.name() !== remoteName || address.deviceId() !== nativeDevice) {
