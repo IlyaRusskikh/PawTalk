@@ -125,8 +125,17 @@ async function publishFriendsFilePreview({ api, lease, storage, signal, requireC
   // Local withdrawal wins even if the Relay never replies. Positive support
   // becomes eligible only once the protected publisher receives acceptance.
   if (!supported && !await persist()) return null;
-  if (!await publish(guard => mailbox.publishSignalIdentity(identity, guard)) ||
-      !await publish(guard => mailbox.publishFilePreviewCapability({ proof }, guard))) return null;
+  let publicationStage = 'identity';
+  try {
+    if (!await publish(guard => mailbox.publishSignalIdentity(identity, guard))) return null;
+    publicationStage = 'preview';
+    if (!await publish(guard => mailbox.publishFilePreviewCapability({ proof }, guard))) return null;
+  } catch (error) {
+    if (process.env.PAWTALK_FRIENDS_STOCK_QA === 'qualified-native-candidate') {
+      console.error(`FRIENDS_STOCK_QA_PREVIEW rejected_stage=${publicationStage} code=${error?.code ?? error?.name ?? 'unknown'}`);
+    }
+    throw error;
+  }
   return supported ? persist() : proof;
 }
 

@@ -252,7 +252,7 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 				 WHERE relay_id=? AND generation_id=? AND device_id=? AND json_extract(proof,'$.supported')=1`,
 				fixture.scope.RelayID, fixture.scope.GenerationID, device).Scan(&count)
 			if err != nil {
-				http.Error(w, "preview check unavailable", http.StatusServiceUnavailable)
+				http.Error(w, "preview check unavailable: "+err.Error(), http.StatusServiceUnavailable)
 				return
 			}
 			_, _ = w.Write([]byte(strconv.Itoa(count)))
