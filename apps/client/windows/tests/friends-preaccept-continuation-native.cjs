@@ -38,6 +38,17 @@ async function worker(home, kind, version) {
   const { createPreacceptReceiptSignalOpener, commitPreacceptApplicationReceipt } =
     require('../electron/friends-preaccept-outcome.cjs');
   const { friendsProfileIdForRoot } = require('../electron/friends-root-public.cjs');
+  const { CredentialStore } = require('../electron/credentials.cjs');
+  const { FriendsPreacceptDecisionCheckpoint } = require('../electron/friends-preaccept-decision-checkpoint.cjs');
+  const { inspectShadowDecisionChainForRequest, prepareShadowDecisionFrame,
+    recordShadowDecisionGenesis, stageShadowDecisionTransfer,
+    applyShadowRequesterDecisionAckFromTransaction, confirmShadowDecisionTransfer,
+    readShadowDecisionRecordFromTransaction } =
+    require('../electron/friends-preaccept-decision-authority-prototype.cjs');
+  const { preparePreacceptDecisionAck } = require('../electron/friends-preaccept-decision-ack.cjs');
+  const { encodeDecisionControlPages, commitDecisionControlPageFromTransaction } =
+    require('../electron/friends-preaccept-decision-pages.cjs');
+  const { fixtureProtector } = require('./dm-relay-roster-publication-client.cjs');
   assert.equal(process.platform, 'win32');
   assert.equal(process.arch, 'x64');
   assert.equal(process.versions.electron, '45.2.1');
@@ -254,9 +265,198 @@ async function worker(home, kind, version) {
       assert.deepEqual(await tx.getState('prekey-ec-spent', `${localName}:21`), Buffer.of(1));
       assert.equal(await tx.getState('prekey-ec', `${localName}:21`), null);
     });
+    let controlPages = 0;
+    let maxControlCipherBytes = 0;
+    if (version === '2') {
+      const decisionScope = { localProfileId: recipient.profileId,
+        peerProfileId: sender.profileId, requestId: request.requestId,
+        requestDigest: request.requestDigest };
+      const signed = (type, fields, key) => ({ ...fields, signature: sign(null,
+        prepareShadowDecisionFrame(type, fields), key).toString('base64url') });
+      const successor = generateKeyPairSync('ed25519');
+      const successorKey = successor.publicKey.export({ format: 'jwk' }).x;
+      const successorId = createHash('sha256').update(Buffer.from(successorKey, 'base64url')).digest('hex');
+      const genesis = signed('genesis', { version: 1, scope: decisionScope,
+        holderDeviceId: recipient.deviceId, holderDeviceKey: recipientDeviceKey,
+        rosterHead: id(8), issuedAtMs: request.issuedAtMs,
+        expiresAtMs: request.expiresAtMs }, recipientKey.privateKey);
+      const head = createHash('sha256').update(JSON.stringify(genesis)).digest('hex');
+      const intent = signed('transfer', { version: 1, scope: decisionScope,
+        fromEpoch: 1, toEpoch: 2, fromDeviceId: recipient.deviceId,
+        toDeviceId: successorId, toDeviceKey: successorKey, rosterHead: id(9),
+        predecessor: head, issuedAtMs: at, expiresAtMs: at + 30_000 }, recipientKey.privateKey);
+      const decisionRecord = { version: 1, scope: decisionScope, genesis,
+        transfers: [], pending: intent, closure: null };
+      assert.equal(inspectShadowDecisionChainForRequest({ request, record: decisionRecord }).phase,
+        'transferring');
+      const decisionCommon = { storage: receiving, scope: decisionScope, request,
+        requireCurrent: () => true, now: () => at + 3 };
+      assert.equal((await recordShadowDecisionGenesis({ ...decisionCommon, input: genesis })).phase, 'active');
+      assert.equal((await stageShadowDecisionTransfer({ ...decisionCommon, input: intent })).phase,
+        'transferring');
+      const pages = encodeDecisionControlPages({ scope: decisionScope,
+        record: Buffer.from(JSON.stringify(decisionRecord)) }).pages;
+      controlPages = pages.length;
+      assert.ok(controlPages >= 2 && controlPages <= 16);
+      const controlWire = await receiving.transaction(async tx => {
+        const signal = createDMSignalBinding({ api, local: recipient,
+          peer: { ...sender, publicKey: identities[1].getPublicKey() } })(tx);
+        const packets = [];
+        for (let index = 0; index < pages.length; index++) {
+          const envelopeId = id(100 + index);
+          const ciphertext = await signal.encryptMessage({ senderProfileId: recipient.profileId,
+            senderDeviceId: recipient.deviceId, recipientProfileId: sender.profileId,
+            recipientDeviceId: sender.deviceId, envelopeId }, pages[index]);
+          assert.ok(ciphertext.length <= 3072);
+          maxControlCipherBytes = Math.max(maxControlCipherBytes, ciphertext.length);
+          await tx.insertState('friends-control-fixture', envelopeId, ciphertext);
+          packets.push({ envelopeId, ciphertext });
+        }
+        return packets;
+      });
+      await receiving.close();
+      receiving = open(0, 'open');
+      let completed = null;
+      for (const packet of controlWire) {
+        const retry = await receiving.transaction(tx => tx.getState('friends-control-fixture', packet.envelopeId));
+        assert.deepEqual(retry, packet.ciphertext);
+        retry.fill(0);
+        const result = await sending.transaction(async tx => {
+          const signal = createDMSignalBinding({ api, local: sender,
+            peer: { ...recipient, publicKey: identities[0].getPublicKey() } })(tx);
+          const plaintext = await signal.decryptMessage({ senderProfileId: recipient.profileId,
+            senderDeviceId: recipient.deviceId, recipientProfileId: sender.profileId,
+            recipientDeviceId: sender.deviceId, envelopeId: packet.envelopeId }, packet.ciphertext);
+          try { return await commitDecisionControlPageFromTransaction(tx,
+            { scope: decisionScope, plaintext }); }
+          finally { plaintext.fill(0); }
+        });
+        if (result.record) completed = result.record;
+      }
+      assert.ok(completed);
+      const imported = JSON.parse(completed.toString('utf8'));
+      completed.fill(0);
+      assert.equal(inspectShadowDecisionChainForRequest({ request, record: imported }).phase,
+        'transferring');
+      const credentialKey = randomBytes(32);
+      const credentialDir = path.join(home, 'sender-decision-credentials');
+      const credentials = () => new CredentialStore(credentialDir, fixtureProtector(credentialKey));
+      assert.equal((await new FriendsPreacceptDecisionCheckpoint(credentials()).observe({
+        request, record: imported })).decision, 'observed');
+      await sending.close();
+      sending = open(1, 'open');
+      assert.equal((await new FriendsPreacceptDecisionCheckpoint(credentials()).observe({
+        request, record: imported })).decision, 'observed');
+      assert.equal((await new FriendsPreacceptDecisionCheckpoint(credentials()).observe({
+        request, record: { ...imported, pending: null } })).decision, 'rollback-or-fork');
+      const preparedAck = preparePreacceptDecisionAck({ request, intent, issuedAtMs: at + 5 });
+      assert.ok(preparedAck);
+      const requesterAck = { ...preparedAck.proof,
+        signature: sign(null, preparedAck.frame, roots[1].privateKey).toString('base64url') };
+      const ackPages = encodeDecisionControlPages({ scope: decisionScope,
+        record: Buffer.from(JSON.stringify({ version: 1, kind: 'handoff-ack', proof: requesterAck })) }).pages;
+      const ackWire = await sending.transaction(async tx => {
+        const signal = createDMSignalBinding({ api, local: sender,
+          peer: { ...recipient, publicKey: identities[0].getPublicKey() } })(tx);
+        const packets = [];
+        for (let index = 0; index < ackPages.length; index++) {
+          const envelopeId = id(200 + index);
+          const ciphertext = await signal.encryptMessage({ senderProfileId: sender.profileId,
+            senderDeviceId: sender.deviceId, recipientProfileId: recipient.profileId,
+            recipientDeviceId: recipient.deviceId, envelopeId }, ackPages[index]);
+          assert.ok(ciphertext.length <= 3072);
+          maxControlCipherBytes = Math.max(maxControlCipherBytes, ciphertext.length);
+          await tx.insertState('friends-control-fixture', envelopeId, ciphertext);
+          packets.push({ envelopeId, ciphertext });
+        }
+        return packets;
+      });
+      await sending.close();
+      sending = open(1, 'open');
+      let verifiedAck = false;
+      for (const packet of ackWire) {
+        const exactRetry = await sending.transaction(tx => tx.getState('friends-control-fixture', packet.envelopeId));
+        assert.deepEqual(exactRetry, packet.ciphertext);
+        exactRetry.fill(0);
+        await receiving.transaction(async tx => {
+          const signal = createDMSignalBinding({ api, local: recipient,
+            peer: { ...sender, publicKey: identities[1].getPublicKey() } })(tx);
+          const plaintext = await signal.decryptMessage({ senderProfileId: sender.profileId,
+            senderDeviceId: sender.deviceId, recipientProfileId: recipient.profileId,
+            recipientDeviceId: recipient.deviceId, envelopeId: packet.envelopeId }, packet.ciphertext);
+          try {
+            const assembled = await commitDecisionControlPageFromTransaction(tx,
+              { scope: decisionScope, plaintext });
+            if (assembled.record) {
+              const control = JSON.parse(assembled.record.toString('utf8'));
+              assembled.record.fill(0);
+              assert.equal(control.kind, 'handoff-ack');
+              assert.equal((await applyShadowRequesterDecisionAckFromTransaction(tx, {
+                scope: decisionScope, request, proof: control.proof, nowMs: at + 6 })).status,
+              'recorded');
+              verifiedAck = true;
+            }
+          } finally { plaintext.fill(0); }
+        });
+      }
+      assert.equal(verifiedAck, true);
+      const confirmation = signed('confirm', { version: 1, scope: decisionScope,
+        transferDigest: createHash('sha256').update(JSON.stringify(intent)).digest('hex'),
+        requesterAckDigest: createHash('sha256').update(JSON.stringify(requesterAck)).digest('hex'),
+        deviceId: successorId, issuedAtMs: at + 7 }, successor.privateKey);
+      assert.equal((await confirmShadowDecisionTransfer({ ...decisionCommon, storage: receiving,
+        now: () => at + 8, input: confirmation })).phase, 'active');
+      const confirmed = await receiving.transaction(tx => readShadowDecisionRecordFromTransaction(tx,
+        decisionScope));
+      assert.equal(inspectShadowDecisionChainForRequest({ request, record: confirmed }).epoch, 2);
+      const finalPages = encodeDecisionControlPages({ scope: decisionScope,
+        record: Buffer.from(JSON.stringify(confirmed)) }).pages;
+      const finalWire = await receiving.transaction(async tx => {
+        const signal = createDMSignalBinding({ api, local: recipient,
+          peer: { ...sender, publicKey: identities[1].getPublicKey() } })(tx);
+        const packets = [];
+        for (let index = 0; index < finalPages.length; index++) {
+          const envelopeId = id(300 + index);
+          const ciphertext = await signal.encryptMessage({ senderProfileId: recipient.profileId,
+            senderDeviceId: recipient.deviceId, recipientProfileId: sender.profileId,
+            recipientDeviceId: sender.deviceId, envelopeId }, finalPages[index]);
+          assert.ok(ciphertext.length <= 3072);
+          maxControlCipherBytes = Math.max(maxControlCipherBytes, ciphertext.length);
+          await tx.insertState('friends-control-fixture', envelopeId, ciphertext);
+          packets.push({ envelopeId, ciphertext });
+        }
+        return packets;
+      });
+      let verifiedFinal = false;
+      for (const packet of finalWire) {
+        await sending.transaction(async tx => {
+          const signal = createDMSignalBinding({ api, local: sender,
+            peer: { ...recipient, publicKey: identities[0].getPublicKey() } })(tx);
+          const plaintext = await signal.decryptMessage({ senderProfileId: recipient.profileId,
+            senderDeviceId: recipient.deviceId, recipientProfileId: sender.profileId,
+            recipientDeviceId: sender.deviceId, envelopeId: packet.envelopeId }, packet.ciphertext);
+          try {
+            const assembled = await commitDecisionControlPageFromTransaction(tx,
+              { scope: decisionScope, plaintext });
+            if (assembled.record) {
+              const control = JSON.parse(assembled.record.toString('utf8'));
+              assembled.record.fill(0);
+              assert.equal(inspectShadowDecisionChainForRequest({ request, record: control }).epoch, 2);
+              assert.equal((await new FriendsPreacceptDecisionCheckpoint(credentials()).observe({
+                request, record: control })).decision, 'observed');
+              verifiedFinal = true;
+            }
+          } finally { plaintext.fill(0); }
+        });
+      }
+      assert.equal(verifiedFinal, true);
+      controlPages += ackPages.length + finalPages.length;
+      credentialKey.fill(0);
+    }
     process.stdout.write(JSON.stringify({ kind, version, eventType: eventPacket.ciphertext[0],
       eventBytes: eventPacket.ciphertext.length, receiptType: result.packet.ciphertext[0],
-      receiptBytes: result.packet.ciphertext.length, eventRequestBytes,
+      receiptBytes: result.packet.ciphertext.length, eventRequestBytes, controlPages,
+      maxControlCipherBytes,
       receiptRequestBytes,
       ...(process.env.PAWTALK_DM10_NATIVE_PACKET_EXPORT === '1' && version === '2' && {
         eventCiphertext: eventPacket.ciphertext.toString('base64'),
@@ -299,6 +499,8 @@ async function parent() {
     assert.equal(results[index].receiptBytes, results[index + 1].receiptBytes);
     assert.equal(results[index].eventRequestBytes, results[index + 1].eventRequestBytes);
     assert.equal(results[index].receiptRequestBytes, results[index + 1].receiptRequestBytes);
+    assert.equal(results[index].controlPages, results[index + 1].controlPages);
+    assert.equal(results[index].maxControlCipherBytes, results[index + 1].maxControlCipherBytes);
   }
   // This compares actual libsignal wire classes and sizes. A live Go Relay
   // transcript gate must still compare the complete HTTPS-visible episode.
@@ -308,7 +510,8 @@ async function parent() {
   }
   process.stdout.write(`DM10_NATIVE_CONTINUATION_PASS event=${results[0].eventBytes}` +
     ` receipt=${results[0].receiptBytes} event_request=${results[0].eventRequestBytes}` +
-    ` receipt_request=${results[0].receiptRequestBytes}\n`);
+    ` receipt_request=${results[0].receiptRequestBytes}` +
+    ` decision_pages=${results[2].controlPages} decision_cipher=${results[2].maxControlCipherBytes}\n`);
 }
 
 if (process.versions.electron) worker(process.argv[2], process.argv[3], process.argv[4]).catch(error => {
