@@ -225,6 +225,11 @@ func TestFriendRequestCommitmentLivePinnedHostV5HTTPS(t *testing.T) {
 				head.HeadDigest != hex.EncodeToString(genesisDigest[:]) {
 				t.Fatalf("signed genesis did not become Host-pinned holder: %+v %v %v", head, err, marshalErr)
 			}
+			requestBytes := sha256.Sum256([]byte("opaque Signal fixture"))
+			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, map[string]any{
+				"op": "acknowledgeFriend", "senderId": commitment.RequesterID,
+				"requestId": requestID, "digest": hex.EncodeToString(requestBytes[:]),
+			}), http.StatusOK, nil)
 			successor := newTestMemberSigner(73)
 			transfer := relayFriendDecisionTransfer{Version: 1, Scope: genesis.Scope,
 				FromEpoch: 1, ToEpoch: 2, FromDeviceID: commitment.RecipientDeviceID,
