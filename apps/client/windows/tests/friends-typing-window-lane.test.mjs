@@ -7,8 +7,15 @@ const { createFriendsTypingWindowLane } = require('../electron/friends-typing-wi
 const peerId = 'a'.repeat(64);
 const token = 'b'.repeat(32);
 const tick = () => new Promise(resolve => setImmediate(resolve));
+async function until(predicate) {
+  const deadline = Date.now() + 2000;
+  while (!predicate() && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(predicate(), true, 'typing lane did not reach the expected state');
+}
 
-function fixture({ enabled = true, opener } = {}) {
+function fixture({ enabled = true, opener, now = Date.now } = {}) {
   let allowed = true;
   const calls = [];
   const events = [];
@@ -18,7 +25,7 @@ function fixture({ enabled = true, opener } = {}) {
   } };
   const lane = createFriendsTypingWindowLane({ history, enabled,
     openCurrent: async input => { calls.push(input); return opener?.(input) ?? null; },
-    publishEvent: event => events.push(event), retryDelayMs: 100 });
+    publishEvent: event => events.push(event), retryDelayMs: 100, now });
   return { lane, calls, events, revoke() { allowed = false; } };
 }
 
@@ -84,6 +91,101 @@ test('typing request wakes only the selected open conversation and rechecks auth
   f.lane.wake({ peerId });
   await tick();
   assert.equal(f.lane.request(id), false);
+  f.lane.dispose();
+});
+
+test('authenticated control retries receive discovery after ordinary traffic quiets', async () => {
+  let ready = false;
+  const f = fixture({ opener: () => ready ? { canSend: false, canReceive: true,
+    close() {}, requireCurrent: () => true,
+    publish: async () => {}, receiveOnce: () => new Promise(() => {}) } : null });
+  f.lane.open({ peerId, token });
+  await tick();
+  assert.equal(f.calls.length, 1);
+  f.lane.wake({ peerId });
+  await tick();
+  assert.equal(f.calls.length, 2);
+  ready = true;
+  await until(() => f.calls.length >= 3);
+  assert.equal(f.calls.length, 3);
+  assert.deepEqual(f.events.map(event => event.type), ['connected']);
+  f.lane.dispose();
+});
+
+test('a failed control discovery stops retrying after its bounded window', async () => {
+  let wall = 1000;
+  const f = fixture({ opener: () => null, now: () => wall });
+  f.lane.open({ peerId, token });
+  await tick();
+  f.lane.wake({ peerId });
+  await tick();
+  assert.equal(f.calls.length, 2);
+  wall = 11_001;
+  await until(() => f.calls.length >= 3);
+  assert.equal(f.calls.length, 3);
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(f.calls.length, 3);
+  f.lane.wake({ peerId });
+  await tick();
+  assert.equal(f.calls.length, 4, 'a new authenticated control can restart discovery');
+  f.lane.dispose();
+});
+
+test('a permanently failing receive socket stops reconnecting after its recovery window', async () => {
+  let wall = 1000;
+  let closed = 0;
+  const f = fixture({ now: () => wall, opener: () => ({ canSend: false, canReceive: true,
+    close() { closed++; }, requireCurrent: () => true,
+    publish: async () => {}, receiveOnce: async () => { throw new Error('socket lost'); } }) });
+  f.lane.open({ peerId, token });
+  await tick();
+  assert.equal(f.calls.length, 1);
+  assert.equal(closed, 1);
+  wall = 11_001;
+  await until(() => f.calls.length >= 2);
+  assert.equal(f.calls.length, 2);
+  assert.equal(closed, 2);
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(f.calls.length, 2);
+  f.lane.wake({ peerId });
+  await tick();
+  assert.equal(f.calls.length, 3, 'a later control can restart receive recovery');
+  f.lane.dispose();
+});
+
+test('receive recovery tolerates a temporary route failure without endless polling', async () => {
+  let attempts = 0;
+  const f = fixture({ opener: () => {
+    attempts++;
+    if (attempts === 2) return null;
+    return { canSend: false, canReceive: true, close() {}, requireCurrent: () => true,
+      publish: async () => {}, receiveOnce: attempts === 1
+        ? async () => { throw new Error('socket lost'); }
+        : () => new Promise(() => {}) };
+  } });
+  f.lane.open({ peerId, token });
+  await until(() => attempts >= 3);
+  assert.equal(attempts, 3);
+  assert.equal(f.events.filter(event => event.type === 'connected').length, 2);
+  f.lane.dispose();
+});
+
+test('a failed idle open retains the foreground subscription for a later control', async () => {
+  let attempts = 0;
+  const f = fixture({ opener: () => {
+    attempts++;
+    if (attempts === 1) throw new Error('ordinary priority still busy');
+    return { canSend: false, canReceive: true, close() {}, requireCurrent: () => true,
+      publish: async () => {}, receiveOnce: () => new Promise(() => {}) };
+  } });
+  f.lane.open({ peerId, token });
+  await tick();
+  assert.equal(attempts, 1);
+  assert.deepEqual(f.events, []);
+  f.lane.wake({ peerId });
+  await tick();
+  assert.equal(attempts, 2);
+  assert.deepEqual(f.events.map(event => event.type), ['connected']);
   f.lane.dispose();
 });
 

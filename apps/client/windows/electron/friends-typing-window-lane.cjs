@@ -17,7 +17,13 @@ function createFriendsTypingWindowLane({ history, openCurrent, publishEvent, ena
   }
   let active;
   const requestLifetimeMs = 5000;
+  // An authenticated control may arrive while ordinary traffic still owns the
+  // priority fence. Retry that discovery briefly, then wait for a new control
+  // or local typing request instead of polling indefinitely.
+  const controlDiscoveryMs = 10_000;
   function requested(entry) { return entry.requestedUntil > now(); }
+  function discovering(entry) { return entry.discoveryUntil > now(); }
+  function recovering(entry) { return entry.recoveryUntil > now(); }
   function current(entry) {
     return enabled && active === entry && !entry.controller.signal.aborted &&
       entry.audience?.requireCurrent?.() === true;
@@ -26,6 +32,10 @@ function createFriendsTypingWindowLane({ history, openCurrent, publishEvent, ena
     if (!current(entry)) return close(entry);
     clearTimeout(entry.timer);
     entry.timer = setTimeout(() => wake(), retryDelayMs);
+  }
+  function retryReceive(entry) {
+    if (entry.recoveryUntil === 0) entry.recoveryUntil = now() + controlDiscoveryMs;
+    if (entry.recoveryUntil > now()) retry(entry);
   }
   function close(entry) {
     if (active !== entry) return;
@@ -45,15 +55,16 @@ function createFriendsTypingWindowLane({ history, openCurrent, publishEvent, ena
             result.expiresAtMs > now() + 5000) {
           entry.pair = undefined;
           pair.close();
-          retry(entry);
+          retryReceive(entry);
           return;
         }
+        entry.recoveryUntil = 0;
         publishEvent({ sessionId: entry.id, type: 'typing', expiresAtMs: result.expiresAtMs });
       } catch {
         if (current(entry) && entry.pair === pair) {
           entry.pair = undefined;
           pair.close();
-          retry(entry);
+          retryReceive(entry);
         }
         return;
       }
@@ -72,7 +83,7 @@ function createFriendsTypingWindowLane({ history, openCurrent, publishEvent, ena
       if (!current(entry) || !result) {
         result?.close?.();
         if (!current(entry)) close(entry);
-        else if (requested(entry)) retry(entry);
+        else if (requested(entry) || discovering(entry) || recovering(entry)) retry(entry);
         return;
       }
       if (typeof result.publish !== 'function' || typeof result.receiveOnce !== 'function' ||
@@ -85,8 +96,8 @@ function createFriendsTypingWindowLane({ history, openCurrent, publishEvent, ena
       publishEvent({ sessionId: entry.id, type: 'connected' });
       if (result.canReceive !== false) void receive(entry, result);
     } catch {
-      if (current(entry)) retry(entry);
-      else close(entry);
+      if (!current(entry)) close(entry);
+      else if (requested(entry) || discovering(entry) || recovering(entry)) retry(entry);
     } finally {
       entry.busy = false;
       if (entry.wakePending && current(entry)) {
@@ -98,6 +109,10 @@ function createFriendsTypingWindowLane({ history, openCurrent, publishEvent, ena
   function wake(notification) {
     const entry = active;
     if (!entry || (notification && notification.peerId !== entry.peerId)) return;
+    if (notification) {
+      entry.discoveryUntil = now() + controlDiscoveryMs;
+      entry.recoveryUntil = 0;
+    }
     if (entry.audience && !current(entry)) return close(entry);
     if (entry.pair) {
       const pairCurrent = entry.pair.requireCurrent?.() === true;
@@ -118,7 +133,7 @@ function createFriendsTypingWindowLane({ history, openCurrent, publishEvent, ena
       if (active) close(active);
       const entry = { id: randomBytes(16).toString('hex'), peerId: request.peerId,
         token: request.token, controller: new AbortController(), requestedUntil: 0,
-        busy: false, wakePending: false };
+        discoveryUntil: 0, recoveryUntil: 0, busy: false, wakePending: false };
       active = entry;
       wake();
       return entry.id;
