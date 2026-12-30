@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -11,6 +14,39 @@ import (
 
 	"pawtalk/server/internal/relaypolicy"
 )
+
+// Exercise the one-shot wrapper in a child process. The core worker test alone
+// cannot detect a platform gate or an incorrect data-directory selection.
+func callStandaloneRelayCommitWorker(t *testing.T, room, kind string, payload []byte) []byte {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRelayMigrationCommitWorkerSubprocess$")
+	cmd.Env = append(os.Environ(), "PAWTALK_DATA_DIR="+room, "PAWTALK_TEST_COMMIT_HELPER="+kind)
+	cmd.Stdin = bytes.NewReader(append(payload, '\n'))
+	output, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("standalone %s commit worker: %v (%s)", kind, err, output)
+	}
+	return output
+}
+
+func TestRelayMigrationCommitWorkerSubprocess(t *testing.T) {
+	var err error
+	switch os.Getenv("PAWTALK_TEST_COMMIT_HELPER") {
+	case "":
+		return
+	case "preaccept":
+		err = runStandaloneRelayPreacceptCommitWorker()
+	case "decision":
+		err = runStandaloneRelayDecisionCommitWorker()
+	default:
+		err = errRelayServerAuthorityMismatch
+	}
+	if err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	os.Exit(0)
+}
 
 func TestRelayPreacceptStoppedCommitWorkerExactRetry(t *testing.T) {
 	room := t.TempDir()
@@ -80,6 +116,13 @@ func TestRelayPreacceptStoppedCommitWorkerExactRetry(t *testing.T) {
 	first, err := call()
 	if err != nil {
 		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output := callStandaloneRelayCommitWorker(t, room, "preaccept", encoded); !bytes.Equal(first, output) {
+		t.Fatalf("standalone exact retry changed receipt: %s", output)
 	}
 	second, err := call()
 	if err != nil || !bytes.Equal(first, second) {

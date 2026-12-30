@@ -31,7 +31,7 @@ func relayPreacceptCommitFields(frame relayPreacceptPlanFrame) []string {
 }
 
 func runStandaloneRelayPreacceptCommitWorker() error {
-	if runtime.GOOS != "linux" {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
 		return errRelayServerAuthorityMismatch
 	}
 	ctx, stop := standaloneOneShotWorkerContext()
@@ -42,7 +42,7 @@ func runStandaloneRelayPreacceptCommitWorker() error {
 }
 
 func runStandaloneRelayDecisionCommitWorker() error {
-	if runtime.GOOS != "linux" {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
 		return errRelayServerAuthorityMismatch
 	}
 	ctx, stop := standaloneOneShotWorkerContext()

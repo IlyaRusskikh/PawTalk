@@ -108,6 +108,13 @@ func TestRelayDecisionV5StoppedWorkersRequireDistinctProofAndExactRetry(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	encoded, err := json.Marshal(frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output := callStandaloneRelayCommitWorker(t, room, "decision", encoded); !bytes.Equal(first, output) {
+		t.Fatalf("standalone decision exact retry changed receipt: %s", output)
+	}
 	second, err := call(false)
 	if err != nil || !bytes.Equal(first, second) {
 		t.Fatalf("exact commit retry: %v", err)
