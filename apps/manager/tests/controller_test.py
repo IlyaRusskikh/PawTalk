@@ -550,6 +550,9 @@ class ControllerTests(unittest.TestCase):
 
     def test_bad_backup_and_paths_leave_room_untouched(self):
         name = self.c.create_backup()
+        metadata = json.loads((self.c.backups/name/'metadata.json').read_text())
+        self.assertNotIn('relayArchiveScope', metadata)
+        self.assertNotIn('relayRecoveryActivated', metadata['state'])
         (self.c.backups/name/'data.tar').write_bytes(b'corrupt')
         for bad in [name,'../elsewhere','backup-'+('a'*12)+'/..']:
             with self.assertRaises((ValueError,OSError)):

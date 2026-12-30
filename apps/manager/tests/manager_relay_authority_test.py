@@ -17,8 +17,10 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import time
 import unittest
+from io import BytesIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager import cli, controller, release, runtime
@@ -1602,6 +1604,71 @@ sys.stdin.buffer.read(1)
         source = self.root / 'original-room'
         source.write_bytes(b'original Community data')
         return meta, archive, source
+
+    @requires_linux_root
+    def test_ordinary_relay_backup_is_community_only_and_restore_quarantines(self):
+        self.explicit_genesis_fixture()
+        installed = {**self.installed, 'volume': self.project, 'dataSchema': 2,
+                     'version': '1.2.3', 'managerVersion': '1.2.3', 'identity': 'fixture room'}
+        save(self.manager.state_file, installed)
+        self.manager.template.parent.mkdir(parents=True, exist_ok=True)
+        self.manager.template.write_bytes(b'fixture template')
+        config = {'PAWTALK_PUBLIC_IP': '203.0.113.10'}
+        controller.write_config(self.manager.etc / 'config.env', config)
+
+        def export(_state, destination):
+            with tarfile.open(destination, 'w') as archive:
+                for name, payload in (('state.json', b'{}'), ('membership-v2.sqlite', b'synthetic SQLite')):
+                    member = tarfile.TarInfo(name)
+                    member.size = len(payload)
+                    archive.addfile(member, BytesIO(payload))
+
+        with (patch.object(self.manager.runtime, 'data_size', return_value=0),
+              patch.object(self.manager.runtime, 'container', return_value={'State': {'Running': False}}),
+              patch.object(self.manager.runtime, 'stop'),
+              patch.object(self.manager.runtime, 'export', side_effect=export),
+              patch.object(self.manager, 'prune')):
+            name = self.manager.create_backup()
+        meta, archive = self.manager.snapshot(name)
+        self.assertEqual(meta['relayArchiveScope'], 'community-only')
+        self.assertIs(meta['state']['relayRecoveryActivated'], True)
+        self.assertFalse(self.manager.state().get('relayRecoveryActivated', False))
+        metadata_path = self.manager.backups / name / 'metadata.json'
+        for invalid in ({**meta, 'relayArchiveScope': 'relay-current'},
+                        {**meta, 'state': {**meta['state'], 'relayRecoveryActivated': False}}):
+            save(metadata_path, invalid)
+            with self.assertRaisesRegex(ValueError, 'Community-only Relay backup scope'):
+                self.manager.snapshot(name)
+        save(metadata_path, meta)
+        self.assertFalse(self.manager.journal.exists())
+
+        with (patch.object(self.manager.runtime, 'relay_reset_daemon', side_effect=nullcontext, create=True),
+              patch.object(self.manager.runtime, 'import_backup') as imported,
+              patch.object(self.manager.runtime, 'verify_restored_volume', create=True),
+              patch.object(self.manager.runtime, 'prepare', create=True),
+              controller.lock(self.authority.lock_file, timeout=5)):
+            restored = self.manager._restore_snapshot(meta, archive, resume=False)
+        imported.assert_called_once()
+        self.assertNotEqual(restored['volume'], installed['volume'])
+        self.assertIs(restored['relayRecoveryActivated'], True)
+        self.assertIs(json.loads(self.authority.path.read_text())['authority']['quarantined'], True)
+        quarantined_floor = self.authority.path.read_bytes()
+        reopened = controller.Controller(self.root)
+        with self.assertRaisesRegex(ValueError, 'quarantined'):
+            reopened.registered_relay_id()
+
+        # Loss of the independent Host floor cannot turn the archived flag into
+        # Relay authority on a replacement host or after a partial wipe.
+        self.authority.path.unlink()
+        with patch.object(self.manager.runtime, 'import_backup') as imported:
+            with self.assertRaisesRegex(ValueError, 'Missing Relay recovery floor'):
+                self.manager._restore_snapshot(meta, archive, resume=False)
+            imported.assert_not_called()
+        controller.atomic(self.authority.path, quarantined_floor)
+        reopened = controller.Controller(self.root)
+        with self.assertRaisesRegex(ValueError, 'quarantined'):
+            reopened.registered_relay_id()
+
 
     @requires_linux_root
     def test_restore_quarantines_before_import_and_keeps_relay_denied_after_community_is_healthy(self):

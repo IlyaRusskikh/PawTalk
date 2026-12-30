@@ -24,7 +24,8 @@ from threading import Event
 from time import monotonic
 from .config import atomic, lock, read_config, remove, save, validate, write_config
 from .release import (DIGEST, FLOOR_FILE, IMAGE, RELAY_DENY_POLICY_PROTOCOL, RELAY_PROVISIONED_FILE,
-                      _read_relay_file, _read_relay_record, has_relay_capacity_evidence, has_relay_native_host_evidence, loads, read_relay_installation,
+                      _read_relay_file, _read_relay_record, has_relay_capacity_evidence, has_relay_native_host_evidence,
+                      has_relay_recovery_evidence, loads, read_relay_installation,
                       read_relay_provisioning_marker, read_relay_recovery_floor, require_compatible_relay_server,
                       require_legacy_relay_authority, require_relay_recovery_artifact, semver, supports_protected_server)
 from .runtime import (RELAY_CAPACITY_FALLBACK_MARKER, RelayCapacityPrelaunchUnavailable,
@@ -2496,8 +2497,20 @@ class Controller:
             archive = temporary/'data.tar'
             self.runtime.export(state,archive)
             os.chmod(archive,0o600)
-            metadata = dict(schema=1,createdAt=int(time.time()),state=state,config=config,
+            archived_state = dict(state)
+            relay_scope = None
+            if (sys.platform == 'linux' and not WINDOWS and
+                    (has_relay_recovery_evidence(self.directory) or
+                     state.get('relayRecoveryActivated', False) is not False or
+                     'relayRoomRestoreOperation' in state)):
+                # This archive is useful for Community recovery, but cannot
+                # establish current Relay authority on this or another host.
+                archived_state['relayRecoveryActivated'] = True
+                relay_scope = 'community-only'
+            metadata = dict(schema=1,createdAt=int(time.time()),state=archived_state,config=config,
                             sha256=checksum(archive),template=entry['template'])
+            if relay_scope is not None:
+                metadata['relayArchiveScope'] = relay_scope
             manager = self.root/'opt/pawtalk-manager/versions'/state['managerVersion']
             if (manager/'verified-bundle.tar.gz').is_file():
                 shutil.copyfile(manager/'verified-bundle.tar.gz',temporary/'manager.tar.gz')
@@ -2530,6 +2543,10 @@ class Controller:
         archive = directory/'data.tar'
         if meta.get('schema') != 1 or archive.is_symlink() or checksum(archive) != meta['sha256']:
             raise ValueError('Backup integrity check failed')
+        if ('relayArchiveScope' in meta and
+                (meta['relayArchiveScope'] != 'community-only' or
+                 meta['state'].get('relayRecoveryActivated') is not True)):
+            raise ValueError('Invalid Community-only Relay backup scope')
         if 'managerSha256' in meta and checksum(directory/'manager.tar.gz') != meta['managerSha256']:
             raise ValueError('Backup Manager bundle integrity check failed')
         validate(meta['config'])
@@ -2558,6 +2575,10 @@ class Controller:
 
     def _restore_snapshot(self,meta,archive,*,resume):
         previous = meta['state']
+        if ('relayArchiveScope' in meta and
+                (meta['relayArchiveScope'] != 'community-only' or
+                 previous.get('relayRecoveryActivated') is not True)):
+            raise ValueError('Invalid Community-only Relay backup scope')
         self.require_compatible_server(previous)
         floor = read_relay_recovery_floor(self.directory)
         if floor is not None and floor['schema'] == 2:
