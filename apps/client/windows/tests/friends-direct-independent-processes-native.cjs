@@ -3,7 +3,7 @@
 // Test-only independent-process direct-consent bootstrap. Each child owns
 // exactly one SQLCipher database; the Go parent supplies one disposable HTTPS Relay.
 const assert = require('node:assert/strict');
-const { createPrivateKey } = require('node:crypto');
+const { createPrivateKey, randomBytes } = require('node:crypto');
 const { existsSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs');
 const { setTimeout: delay } = require('node:timers/promises');
 const path = require('node:path');
@@ -12,10 +12,13 @@ const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
 const { signFriendsSignalIdentityProof } = require('../electron/friends-signal-identity.cjs');
 const { createFriendsNativeConsentProvider } = require('../electron/friends-native-consent-provider.cjs');
 const { createNativeFriendsDirectMessaging } = require('../electron/friends-native-direct-messaging.cjs');
+const { createDMSignalBinding, provisionDMSignalPreKeys } = require('../electron/dm-signal-binding.cjs');
+const { readFriendsSignalIdentity } = require('../electron/friends-signal-local-setup.cjs');
 const { readPrivateContactCardRoutes } = require('../electron/friends-contact-card.cjs');
 const { fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
 const { firstContactParty } = require('./dm-first-contact-relay-native.cjs');
 const { seedPair, seedConsent, fixturePin } = require('./dm-friends-fanout-relay-native.cjs');
+const id = () => randomBytes(32).toString('hex');
 const ownUserData = path.join(path.resolve(process.env.PAWTALK_TEST_SIGNAL_RELAY_DIRECTORY),
   'electron-independent-' + process.env.PAWTALK_TEST_FANOUT_ROLE);
 mkdirSync(ownUserData, { recursive: true });
@@ -35,6 +38,31 @@ async function exercise(fixture, api, native) {
   const openTLS = fixtureTLS(fixture, route.origin, route.tlsFingerprint, { pinOnly: true });
   let mailbox;
   try {
+    if (name !== 'sender') {
+      const identity = await party.storage.transaction(tx => readFriendsSignalIdentity(api, tx, party.local));
+      assert.ok(identity?.privateKey);
+      const oneTime = api.PrivateKey.generate();
+      const signed = api.PrivateKey.generate();
+      const pq = api.KEMKeyPair.generate();
+      const signedPublic = signed.getPublicKey();
+      const pqPublic = pq.getPublicKey();
+      const signedSignature = identity.privateKey.sign(signedPublic.serialize());
+      const pqSignature = identity.privateKey.sign(pqPublic.serialize());
+      await party.storage.transaction(tx => provisionDMSignalPreKeys(tx, party.local, {
+        ec: api.PreKeyRecord.new(21, oneTime.getPublicKey(), oneTime),
+        signed: api.SignedPreKeyRecord.new(22, clock(), signedPublic, signed, signedSignature),
+        kyber: api.KyberPreKeyRecord.new(23, clock(), pq, pqSignature),
+      }));
+      writeFileSync(path.join(directory, `independent-prekeys-${name}.json`), JSON.stringify({
+        registrationId: identity.registrationId,
+        ec: Buffer.from(oneTime.getPublicKey().serialize()).toString('base64url'),
+        signed: Buffer.from(signedPublic.serialize()).toString('base64url'),
+        signedSignature: Buffer.from(signedSignature).toString('base64url'),
+        pq: Buffer.from(pqPublic.serialize()).toString('base64url'),
+        pqSignature: Buffer.from(pqSignature).toString('base64url'),
+        identity: Buffer.from(identity.privateKey.getPublicKey().serialize()).toString('base64url'),
+      }), { flag: 'wx' });
+    }
     mailbox = await openRelayMailbox({ origin: route.origin, expected: party.expected, signal, openTLS,
       signChallenge: fields => party.devices.signRelayChallenge({ ...fields, clock }) });
     const raw = Buffer.from(fixture[name].deviceKey, 'base64');
@@ -77,7 +105,7 @@ async function exercise(fixture, api, native) {
       const peerPin = await fixturePin(api, party, peer, remote.proof, clock);
       const snapshot = await seedConsent({ party, peer, peerPin, mailbox, consent,
         friendSinceMs, route, clock, signal });
-      peers.push({ peer, snapshot });
+      peers.push({ peer, peerPin, snapshot, name: peerName });
     }
     const provider = createFriendsNativeConsentProvider({ credentials: party.credentials,
       friendsIdentity: party.identity, now: clock, openTLS, trackRevocations: true });
@@ -101,6 +129,54 @@ async function exercise(fixture, api, native) {
         await delay(50, undefined, { signal });
       } while (true);
       assert.equal(current, true, 'all signed roster devices need active direct consent');
+      if (name === 'sender') {
+        for (const { peer: target, peerPin, name: targetName } of peers) {
+          const preKeyMarker = path.join(directory, `independent-prekeys-${targetName}.json`);
+          while (!existsSync(preKeyMarker)) {
+            signal.throwIfAborted();
+            await delay(25, undefined, { signal });
+          }
+          const keys = JSON.parse(readFileSync(preKeyMarker, 'utf8'));
+          const pub = encoded => api.PublicKey.deserialize(Buffer.from(encoded, 'base64url'));
+          assert.equal(keys.identity, peerPin);
+          const bundle = api.PreKeyBundle.new(keys.registrationId, 1, 21, pub(keys.ec), 22,
+            pub(keys.signed), Buffer.from(keys.signedSignature, 'base64url'), pub(keys.identity),
+            23, api.KEMPublicKey.deserialize(Buffer.from(keys.pq, 'base64url')),
+            Buffer.from(keys.pqSignature, 'base64url'));
+          const bind = createDMSignalBinding({ api, local: party.local,
+            peer: { ...target.local, publicKey: pub(peerPin) } });
+          const address = { senderProfileId: party.local.profileId, senderDeviceId: party.local.deviceId,
+            recipientProfileId: target.local.profileId, recipientDeviceId: target.local.deviceId,
+            envelopeId: id() };
+          const packet = await party.storage.transaction(async tx => {
+            const crypto = bind(tx);
+            await crypto.prepareSession(bundle);
+            return crypto.encryptMessage(address, Buffer.from('Independent native direct consent'));
+          });
+          assert.equal(packet[0], api.CiphertextMessageType.PreKey);
+          await mailbox.submit({ recipientId: target.local.profileId,
+            recipientDeviceId: target.local.deviceId, envelopeId: address.envelopeId,
+            expiresAtMs: clock() + 30_000, ciphertext: packet });
+          writeFileSync(path.join(directory, `independent-sent-${targetName}.json`),
+            JSON.stringify({ address }), { flag: 'wx' });
+        }
+      } else {
+        const sentMarker = path.join(directory, `independent-sent-${name}.json`);
+        while (!existsSync(sentMarker)) {
+          signal.throwIfAborted();
+          await delay(25, undefined, { signal });
+        }
+        const { address } = JSON.parse(readFileSync(sentMarker, 'utf8'));
+        const pending = await mailbox.pending();
+        const reference = pending.items.find(item => item.senderId === peer.local.profileId &&
+          item.senderDeviceId === peer.local.deviceId && item.envelopeId === address.envelopeId);
+        assert.ok(reference, 'the independent receiver must observe its exact JetStream packet');
+        const { ciphertext } = await mailbox.fetch(reference);
+        const bind = createDMSignalBinding({ api, local: party.local,
+          peer: { ...peer.local, publicKey: api.PublicKey.deserialize(Buffer.from(peers[0].peerPin, 'base64url')) } });
+        const plaintext = await party.storage.transaction(tx => bind(tx).decryptMessage(address, ciphertext));
+        assert.equal(plaintext.toString(), 'Independent native direct consent');
+      }
       return { status: 'independent-process-direct-consent', role: name, pid: process.pid,
         profileId: party.local.profileId };
     } finally { lease.abort(); }
