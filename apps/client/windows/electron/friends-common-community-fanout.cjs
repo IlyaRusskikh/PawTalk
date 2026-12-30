@@ -1,0 +1,145 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { signatureFrame } = require('../../../../shared/framing.mjs');
+const { createDMSignalBinding, readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
+const { stageOutgoingDMSharedCommunity } = require('./dm-outgoing-text.cjs');
+const { validSharedCommunityConsentAction, canonicalSharedCommunityConsentAction } =
+  require('./friends-common-community-action.cjs');
+const { readAcceptedLocalSharedCommunityAction } = require('./friends-common-community-local-action.cjs');
+
+const namespace = 'dm-common-community-fanout';
+const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const positive = value => Number.isSafeInteger(value) && value > 0;
+const unavailable = Object.freeze({ status: 'unavailable' });
+const lost = () => new Error('Shared Community fanout authority lost');
+const maxRecipients = 10;
+
+function readPin(api, encoded) {
+  if (typeof encoded !== 'string' || !/^[A-Za-z0-9_-]{44}$/.test(encoded)) return null;
+  const raw = Buffer.from(encoded, 'base64url');
+  if (raw.length !== 33 || raw[0] !== 5 || raw.toString('base64url') !== encoded) return null;
+  try {
+    const key = api.PublicKey.deserialize(raw);
+    return key instanceof api.PublicKey && Buffer.from(key.serialize()).equals(raw) ? key : null;
+  } catch { return null; }
+}
+
+function describeTargets(api, scope, action, episodeId, profileId, peerId) {
+  if (!id(scope?.localDeviceId) || !id(scope?.rosterHead) ||
+      scope.localDeviceId !== action.friendsDeviceId ||
+      scope.rosterHead !== action.friendsRosterHead ||
+      scope.route?.relayId !== action.relayId ||
+      scope.route?.generationId !== action.generationId ||
+      !Array.isArray(scope.targets) || !scope.targets.length ||
+      scope.targets.length > maxRecipients || typeof scope.requireCurrent !== 'function' ||
+      typeof scope.verifyTargets !== 'function') throw lost();
+  const targets = scope.targets.map(value => {
+    const { peerDeviceId, pin, routeBinding, expiresAtMs, messageDeadlineMs } = value;
+    const key = readPin(api, pin);
+    if (!id(peerDeviceId) || !key || !id(routeBinding?.digest) ||
+        !positive(routeBinding.sendRevision) || !positive(routeBinding.receiveRevision) ||
+        !positive(expiresAtMs) || !positive(messageDeadlineMs) ||
+        value.bootstrapRole !== undefined || value.bootstrapOriginDigest !== undefined ||
+        value.temporaryRoom !== undefined || value.siblingRole !== undefined) throw lost();
+    return { peerDeviceId, key, pin, routeBinding, expiresAtMs: Math.min(expiresAtMs, messageDeadlineMs) };
+  }).sort((a, b) => a.peerDeviceId < b.peerDeviceId ? -1 : 1);
+  if (new Set(targets.map(target => target.peerDeviceId)).size !== targets.length ||
+      targets.some(target => target.peerDeviceId === scope.localDeviceId)) throw lost();
+  const actionDigest = createHash('sha256').update(JSON.stringify(action)).digest('hex');
+  const batchDigest = createHash('sha256').update(signatureFrame('pawtalk-shared-community-fanout-v1',
+    actionDigest, episodeId, scope.rosterHead, JSON.stringify(targets.map(target => [
+      target.peerDeviceId, target.pin, target.routeBinding.digest,
+      target.routeBinding.sendRevision, target.routeBinding.receiveRevision,
+    ])))).digest('hex');
+  const slot = createHash('sha256').update(signatureFrame(namespace,
+    profileId, peerId, scope.localDeviceId, episodeId, actionDigest)).digest('hex');
+  return { targets, batchDigest, slot };
+}
+
+async function stageSharedCommunityFanout({ api, storage, withTextRecipients,
+  consent, action, episodeId, profileId, peerId, expectedPairRevision,
+  friendSinceMs, currentEpisode, requireCurrent, signal,
+  clock = Date.now, packetTTL }) {
+  if (typeof api?.PublicKey?.deserialize !== 'function' ||
+      typeof storage?.delivery !== 'function' || typeof storage?.transaction !== 'function' ||
+      typeof withTextRecipients !== 'function' || typeof currentEpisode !== 'function' ||
+      typeof requireCurrent !== 'function' || typeof clock !== 'function' ||
+      ![profileId, peerId, episodeId].every(id) || profileId === peerId ||
+      !positive(expectedPairRevision) || !positive(friendSinceMs) || !positive(packetTTL) ||
+      !validSharedCommunityConsentAction(action) || action.state !== 'active' ||
+      action.ownerFriendsProfileId !== profileId || action.peerFriendsProfileId !== peerId ||
+      signal?.aborted || requireCurrent() !== true) return unavailable;
+  try {
+    const fixedAction = canonicalSharedCommunityConsentAction(action);
+    return await withTextRecipients({ storage, profileId, peerId, expectedPairRevision,
+      friendSinceMs, signal, requireCurrent, reconcileMissing: false, requireMessageTTL: true },
+    async scope => {
+      const { targets, batchDigest, slot } = describeTargets(api, scope, fixedAction,
+        episodeId, profileId, peerId);
+      if (!scope.requireCurrent() || !requireCurrent()) throw lost();
+      const byDevice = new Map(targets.map(target => [target.peerDeviceId, target]));
+      const delivery = storage.delivery(tx => {
+        let registration;
+        return { async encryptMessage(address, plaintext, options) {
+          const target = byDevice.get(address.recipientDeviceId);
+          if (!target || options?.requireWhisper !== true) throw lost();
+          registration ??= readDMLocalSignalRegistration(tx, { profileId, deviceId: scope.localDeviceId });
+          const binding = createDMSignalBinding({ api,
+            local: { profileId, deviceId: scope.localDeviceId, registrationId: await registration },
+            peer: { profileId: peerId, deviceId: target.peerDeviceId, publicKey: target.key },
+            continueExistingSession: false });
+          return binding(tx).encryptMessage(address, plaintext, options);
+        } };
+      });
+      return delivery.transaction(async tx => {
+        const now = clock();
+        if (!positive(now) || now < action.issuedAtMs || !requireCurrent() || !scope.requireCurrent() ||
+            !await scope.verifyTargets(tx)) throw lost();
+        async function authorized() {
+          const local = await readAcceptedLocalSharedCommunityAction(tx,
+            { consent, relayId: action.relayId, generationId: action.generationId,
+              friendsDeviceId: scope.localDeviceId, currentEpisode });
+          return local?.episodeId === episodeId &&
+            JSON.stringify(local.action) === JSON.stringify(fixedAction) &&
+            await scope.verifyTargets(tx) === true &&
+            requireCurrent() === true && scope.requireCurrent() === true;
+        }
+        if (!await authorized()) throw lost();
+        const saved = await tx.getState(namespace, slot);
+        const ceiling = Math.min(now + packetTTL, action.expiresAtMs,
+          ...targets.map(target => target.expiresAtMs));
+        let expiresAtMs = ceiling;
+        if (saved !== null) {
+          if (!Buffer.isBuffer(saved) || saved.length !== 40 ||
+              saved.toString('hex', 0, 32) !== batchDigest) throw lost();
+          expiresAtMs = Number(saved.readBigUInt64BE(32));
+        }
+        if (!positive(expiresAtMs) || expiresAtMs <= now || expiresAtMs > ceiling && saved === null ||
+            targets.some(target => expiresAtMs > target.expiresAtMs)) throw lost();
+        const proxy = { transaction: work => work(tx) };
+        for (const target of targets) {
+          const envelopeId = createHash('sha256').update(signatureFrame(
+            'pawtalk-shared-community-envelope-v1', batchDigest, target.peerDeviceId)).digest('hex');
+          const address = { senderProfileId: profileId, senderDeviceId: scope.localDeviceId,
+            recipientProfileId: peerId, recipientDeviceId: target.peerDeviceId, envelopeId };
+          const result = await stageOutgoingDMSharedCommunity({ storage: proxy, address, action: fixedAction,
+            episodeId, expiresAtMs, requireCurrent: () => requireCurrent() && scope.requireCurrent(),
+            authorize: authorized, now: clock });
+          if (result.status !== (saved === null ? 'staged' : 'already-staged')) throw lost();
+        }
+        if (saved === null) {
+          const row = Buffer.alloc(40);
+          Buffer.from(batchDigest, 'hex').copy(row);
+          row.writeBigUInt64BE(BigInt(expiresAtMs), 32);
+          await tx.insertState(namespace, slot, row);
+          row.fill(0);
+        }
+        if (!await authorized()) throw lost();
+        return { status: saved === null ? 'staged' : 'already-staged', devices: targets.length };
+      });
+    }) ?? unavailable;
+  } catch { return unavailable; }
+}
+
+module.exports = { stageSharedCommunityFanout };
