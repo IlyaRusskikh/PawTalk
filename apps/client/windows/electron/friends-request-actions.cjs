@@ -7,6 +7,7 @@ const { readStagedFirstContactResolution, stageFirstContactResolution } = requir
 const { createFirstContactResolutionTransport } = require('./friends-first-contact-resolution-transport.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { receiveExactPreacceptEvent } = require('./friends-preaccept-stock-receive.cjs');
+const { sendStagedPreacceptEvent, receiveExactPreacceptReceipt } = require('./friends-preaccept-stock-transport.cjs');
 
 const isId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -165,6 +166,49 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
     return outcome ?? { status: 'unavailable' };
   }
 
+  // These stock entry points are intentionally independent of the UI. They
+  // require a new current route lease on every invocation and cannot stage a
+  // fresh event from a renderer request. The protected outbox is the authority
+  // for each exact packet and its addressed reverse receipts.
+  function submitStagedPreacceptEvent(input) {
+    if (!isId(input?.logicalId)) return { status: 'invalid-request' };
+    return run(input, 'receive', ({ locator, local, mailbox, storage, withCurrent,
+      requireCurrent, signal }) => {
+      const route = locator.temporaryRoom ?? locator.route;
+      return sendStagedPreacceptEvent({ mailbox, storage,
+        scope: { localProfileId: local.profileId, localDeviceId: local.deviceId,
+          peerProfileId: locator.peerProfileId, requestId: locator.requestId,
+          relayId: route.relayId, generationId: route.generationId },
+        logicalId: input.logicalId, expectedRecipientDeviceId: locator.peerDeviceId, signal, now,
+        withCurrent: work => withCurrent(locator, work),
+        requireCurrent: () => requireCurrent(locator) });
+    });
+  }
+
+  function receivePreacceptReceipt(input) {
+    if (!isId(input?.logicalId) || !input.pending) return { status: 'invalid-request' };
+    return run(input, 'receive', ({ locator, local, mailbox, storage, withCurrent,
+      requireCurrent, peerDeviceKey, signal }) => {
+      if (input.pending.senderDeviceId !== locator.peerDeviceId) return { status: 'unavailable' };
+      if (typeof api.PublicKey?.deserialize !== 'function') return { status: 'unavailable' };
+      const raw = Buffer.from(locator.peerSignalPublicKey, 'base64url');
+      let publicKey;
+      try { publicKey = api.PublicKey.deserialize(raw); }
+      catch { return { status: 'unavailable' }; }
+      try { if (!Buffer.from(publicKey.serialize()).equals(raw)) return { status: 'unavailable' }; }
+      catch { return { status: 'unavailable' }; }
+      const route = locator.temporaryRoom ?? locator.route;
+      return receiveExactPreacceptReceipt({ mailbox, pending: input.pending, storage,
+        scope: { localProfileId: local.profileId, localDeviceId: local.deviceId,
+          peerProfileId: locator.peerProfileId, requestId: locator.requestId,
+          relayId: route.relayId, generationId: route.generationId },
+        logicalId: input.logicalId, deviceKey: peerDeviceKey, api, local,
+        peer: { profileId: locator.peerProfileId, deviceId: locator.peerDeviceId, publicKey },
+        signal, now, withCurrent: work => withCurrent(locator, work),
+        requireCurrent: () => requireCurrent(locator) });
+    });
+  }
+
   async function listPendingResolutions({ store, profileId, signal, requireCurrent, cursor }) {
     const identity = await getLocalIdentity(profileId, signal);
     if (signal.aborted || !requireCurrent() || identity?.local?.profileId !== profileId ||
@@ -176,7 +220,7 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
   }
 
   return Object.freeze({ resolveRequest, submitResolution, receiveResolution,
-    receivePreacceptEvent, listPendingResolutions });
+    receivePreacceptEvent, submitStagedPreacceptEvent, receivePreacceptReceipt, listPendingResolutions });
 }
 
 module.exports = { createFriendsRequestActions };

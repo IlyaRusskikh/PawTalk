@@ -18,6 +18,7 @@ import outcomes from '../electron/friends-preaccept-outcome.cjs';
 import receiptProofs from '../electron/friends-preaccept-receipt.cjs';
 import requestV2 from '../electron/friends-request-v2.cjs';
 import withdrawalV2 from '../electron/friends-preaccept-withdraw-v2.cjs';
+import stockTransport from '../electron/friends-preaccept-stock-transport.cjs';
 
 const { stagePreacceptEvent, listStagedPreacceptEvents, plaintextBytes, maxEventsPerDevice } = outbox;
 const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = requestProofs;
@@ -29,6 +30,7 @@ const { planPrivateFriendProof } = proofService;
 const { DMTransactionalState } = transactional;
 const { commitPreacceptApplicationReceipt } = outcomes;
 const { preparePreacceptReceipt } = receiptProofs;
+const { sendStagedPreacceptEvent, receiveExactPreacceptReceipt } = stockTransport;
 const id = character => character.repeat(64);
 const at = 1_800_000_000_000;
 
@@ -345,4 +347,92 @@ test('restart after local withdrawal retains exact remote-pending packets withou
   assert.deepEqual(await listStagedPreacceptEvents({ storage: f.db, scope: f.scope,
     requireCurrent: () => true, now: () => at + 3 }), [{ logicalId: args.logicalId, packets: staged.packets }]);
   assert.equal((await stagePreacceptEvent({ ...args, logicalId: id('8'), now: () => at + 3 })).status, 'unavailable');
+});
+
+test('stock preaccept transport retries protected bytes and checks the lease for every addressed device', async () => {
+  const f = await fixture();
+  const logicalId = id('6');
+  const staged = await stagePreacceptEvent({ storage: f.db, scope: f.scope, logicalId,
+    kind: 'shorten', proof: f.shorten, requestProof: f.requestProof, recipients: f.recipients,
+    sealPacket: async () => Buffer.concat([Buffer.of(2), Buffer.alloc(2100, 7)]),
+    requireCurrent: () => true, now: () => at });
+  assert.equal(staged.status, 'staged');
+  let current = true;
+  let lost = true;
+  const observed = [];
+  const mailbox = { supportsPreacceptEvents: true,
+    async submitOpaqueFriendEvent(packet, guard) {
+      await guard.withSend(() => { observed.push({ ...packet, ciphertext: Buffer.from(packet.ciphertext) }); });
+      if (lost) { lost = false; throw new Error('response lost'); }
+      return '1';
+    } };
+  const run = () => sendStagedPreacceptEvent({ mailbox, storage: f.db, scope: f.scope, logicalId,
+    requireCurrent: () => current, withCurrent: work => work(() => current), now: () => at + 1 });
+  await assert.rejects(run(), /response lost/);
+  assert.deepEqual(await run(), { status: 'submitted', count: 2 });
+  assert.deepEqual(observed[0], observed[1]);
+  assert.deepEqual(observed[2].ciphertext, observed[1].ciphertext);
+  assert.deepEqual(await sendStagedPreacceptEvent({ mailbox, storage: f.db, scope: f.scope,
+    logicalId, expectedRecipientDeviceId: f.recipients[0].deviceId,
+    requireCurrent: () => true, withCurrent: work => work(() => true), now: () => at + 1 }),
+  { status: 'unavailable' });
+  assert.equal(observed.length, 3);
+  current = false;
+  assert.deepEqual(await run(), { status: 'unavailable' });
+  assert.equal(observed.length, 3);
+});
+
+test('stock reverse receipt checks protected audience before fetch and ACK', async () => {
+  const f = await fixture();
+  const device = generateKeyPairSync('ed25519');
+  const deviceKey = device.publicKey.export({ format: 'jwk' }).x;
+  const deviceId = createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex');
+  const logicalId = id('7');
+  const [target] = f.recipients;
+  const staged = await stagePreacceptEvent({ storage: f.db, scope: f.scope, logicalId,
+    kind: 'shorten', proof: f.shorten, requestProof: f.requestProof,
+    recipients: [{ deviceId, opaqueBearer: target.opaqueBearer }],
+    sealPacket: async () => Buffer.concat([Buffer.of(2), Buffer.alloc(2100, 3)]),
+    requireCurrent: () => true, now: () => at });
+  assert.equal(staged.status, 'staged');
+  const packet = staged.packets[0];
+  const receiptId = id('8');
+  const value = { version: 1, requesterProfileId: f.scope.localProfileId,
+    requesterDeviceId: f.scope.localDeviceId, recipientProfileId: f.scope.peerProfileId,
+    recipientDeviceId: deviceId, relayId: f.scope.relayId,
+    generationId: f.scope.generationId, requestId: f.scope.requestId,
+    eventId: packet.envelopeId, receiptId, requestDigest: f.shorten.requestDigest,
+    eventDigest: createHash('sha256').update(packet.ciphertext).digest('hex'),
+    outcome: 'shortened', issuedAtMs: at + 1, expiresAtMs: packet.expiresAtMs };
+  const prepared = preparePreacceptReceipt(value);
+  const proof = { ...value, signature: sign(null, prepared.frame, device.privateKey).toString('base64url') };
+  const plaintext = Buffer.alloc(2048, 0x20);
+  Buffer.from(JSON.stringify({ version: 1, type: 'preaccept-receipt', proof })).copy(plaintext);
+  const pending = { senderId: f.scope.peerProfileId, senderDeviceId: deviceId,
+    requestId: packet.envelopeId, envelopeId: receiptId, expiresAtMs: packet.expiresAtMs };
+  let fetches = 0;
+  let acknowledgements = 0;
+  let opens = 0;
+  const mailbox = { supportsPreacceptEvents: true,
+    async fetchOpaqueFriendReceipt(_request, guard) {
+      await guard.withSend(() => { fetches++; });
+      return { ciphertext: Buffer.from([2, 9]), expiresAtMs: packet.expiresAtMs };
+    },
+    async ackOpaqueFriendReceipt(_request, guard) {
+      await guard.withSend(() => { acknowledgements++; });
+    } };
+  const args = { mailbox, pending, storage: f.db, scope: f.scope, logicalId,
+    deviceKey, openPacket: async () => { opens++; return Buffer.from(plaintext); },
+    requireCurrent: () => true, withCurrent: work => work(() => true), now: () => at + 2 };
+  assert.deepEqual(await receiveExactPreacceptReceipt(args),
+    { status: 'committed', addressed: 'all-addressed-shortened', transportAcknowledged: true });
+  assert.deepEqual(await receiveExactPreacceptReceipt({ ...args,
+    openPacket: () => assert.fail('receipt retry entered Signal') }),
+  { status: 'already-committed', addressed: 'all-addressed-shortened', transportAcknowledged: true });
+  assert.equal(opens, 1);
+  assert.equal(fetches, 2);
+  assert.equal(acknowledgements, 2);
+  await assert.rejects(receiveExactPreacceptReceipt({ ...args,
+    pending: { ...pending, requestId: id('0') } }), /authority changed/);
+  assert.equal(fetches, 2);
 });
