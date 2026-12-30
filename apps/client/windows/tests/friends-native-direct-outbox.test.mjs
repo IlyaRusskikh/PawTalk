@@ -62,7 +62,8 @@ class Record {
   equals(other) { return this.bytes.equals(other.bytes); }
 }
 
-async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = baseTime + 40_000, multi = false, missingSiblingSession = false,
+async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = baseTime + 40_000,
+  messageDeadlineMs = expiresAtMs, preflight = true, multi = false, missingSiblingSession = false,
   fileRecovery = false, native, temporary = false, sharedPin = false, standby = false } = {}) {
   let saved = new Map();
   let pending;
@@ -116,6 +117,7 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
 
   const controller = new AbortController();
   const state = { revision: 1, peerDeviceId, pin: pin.toString('base64url'), time: baseTime, current: true, dropBeforeCommit: false,
+    preflight,
     routeBinding: { digest: id('9'), sendRevision: 17, receiveRevision: 18 }, ...(temporary && { temporaryRoom }),
     ...(sharedPin && { sharedPinEvents: [] }) };
   const mailbox = {};
@@ -170,7 +172,8 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
     if (!target) return null;
     const context = { localProfileId: local, localDeviceId, peerProfileId: peer, peerDeviceId: target.peerDeviceId,
       pairRevision: state.revision, friendSinceMs, ...(fileRecovery && { route: relayRoute }) };
-    return { context, ...(!localOnly && { mailbox }), expiresAtMs, pin: target.pin, routeBinding: target.routeBinding,
+    return { context, ...(!localOnly && { mailbox }), expiresAtMs, messageDeadlineMs,
+      pin: target.pin, routeBinding: target.routeBinding,
       ...(temporary && { temporaryRoom: target.temporaryRoom, peerDeviceCount: state.peerDeviceCount ?? 1 }),
       requireCurrent: () => state.current && requireCurrent(), release,
       async withCurrent(work) {
@@ -192,7 +195,8 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
       }) };
     },
   };
-  const deps = { api, devices, acquireRoute, textTTL, clock: () => state.time, ...(temporary && { temporaryRoute: true }) };
+  const deps = { api, devices, acquireRoute, textTTL, clock: () => state.time,
+    preflightTextRecipients: async () => state.preflight, ...(temporary && { temporaryRoute: true }) };
   const { stage, outbox } = createNativeFriendsDirectOutbox(deps);
   const input = { store, profileId, peerId, friendSinceMs, expectedPairRevision: 1, messageId, text: 'обычный текст',
     signal: controller.signal, requireCurrent: () => true };
@@ -362,6 +366,30 @@ test('native stage binds the selected roster device and exact consent before cha
   target.digest = f.state.routeBinding.digest;
   assert.deepEqual(await stage(f.input), { status: 'staged' });
   assert.equal(f.encryptions(), 1);
+});
+
+test('a 30-day Client policy uses the authenticated 12-minute Relay deadline before Signal encryption', async t => {
+  const deadline = baseTime + 12 * 60_000 - 1000;
+  const f = await fixture(t, { expiresAtMs: baseTime + 15 * 60_000, messageDeadlineMs: deadline });
+  const { stage } = createNativeFriendsDirectOutbox({ ...f.deps, textTTL: 30 * 24 * 60 * 60_000 });
+  assert.deepEqual(await stage(f.input), { status: 'staged' });
+  const saved = await f.db.transaction(tx => tx.getOutgoing(address));
+  assert.ok(saved);
+  const rows = await listStagedOutgoingDMText({ storage: f.db, senderProfileId: profileId,
+    senderDeviceId: localDeviceId, nowMs: baseTime });
+  assert.equal(rows.items[0].expiresAtMs, deadline);
+  assert.deepEqual(await stage(f.input), { status: 'already-staged' });
+  assert.deepEqual(await f.db.transaction(tx => tx.getOutgoing(address)), saved);
+  assert.equal(f.encryptions(), 1);
+});
+
+test('a missing TTL preflight leaves a new message unencrypted', async t => {
+  const f = await fixture(t, { preflight: false });
+  const port = createNativeFriendsDirectOutbox({ ...f.deps, requireCompleteTextRoster: true,
+    resolveTextRecipients: () => assert.fail('no unguarded roster read'), withTextRecipients: f.guarded });
+  assert.deepEqual(await port.stage(f.input), { status: 'unavailable' });
+  assert.equal(f.encryptions(), 0);
+  assert.equal(await f.read(), null);
 });
 
 test('native outbox stages an existing Whisper session and retries with the original bytes and deadline', async t => {
@@ -744,6 +772,29 @@ test('permanent WAIT commits queue and timeline together and promotes the same r
   assert.deepEqual(timeline.items.map(item => [item.messageId, item.text, item.sentAtMs, item.deliveryStatus]),
     [[messageId, f.input.text, saved.createdAtMs, 'queued']]);
   assert.equal(f.acquireRoute.mock.callCount(), 0, 'staging the promoted queue does not submit its packets');
+});
+
+test('an offline TTL preflight preserves the protected pending intent without ratchet progress', async t => {
+  const { f, port, queue, read, ready, process } = await pendingPermanentFixture(t);
+  ready();
+  f.state.preflight = false;
+  assert.deepEqual(await port.stage(f.input), { status: 'waiting-for-devices' });
+  assert.equal((await queue()).length, 1);
+  assert.equal(f.encryptions(), 0);
+  assert.deepEqual(await f.readSession(), Buffer.of(7));
+  f.state.preflight = true;
+  await process();
+  assert.equal(f.encryptions(), 2);
+  assert.ok(await read());
+});
+
+test('a legacy Relay without authenticated TTL keeps the intent and reports incompatibility', async t => {
+  const { f, port, queue } = await pendingPermanentFixture(t);
+  f.state.preflight = 'ttl-unsupported';
+  assert.deepEqual(await port.stage(f.input), { status: 'relay-ttl-unsupported' });
+  assert.equal((await queue()).length, 1);
+  assert.equal(f.encryptions(), 0);
+  assert.deepEqual(await f.readSession(), Buffer.of(7));
 });
 
 test('a permanent waiting text returns to draft only while its exact intent remains unstaged', async t => {

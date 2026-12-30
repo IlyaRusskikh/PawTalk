@@ -91,12 +91,16 @@ function normalizeDirect(entry, input) {
 }
 
 function normalizeActive(entry, input) {
-  const { sendRevision, receiveRevision, expiresAtMs, observedAtMs } = input ?? {};
+  const { sendRevision, receiveRevision, expiresAtMs, observedAtMs, messageDeadlineMs, attachmentDeadlineMs } = input ?? {};
   if (!entry.direct || ![sendRevision, receiveRevision, expiresAtMs, observedAtMs].every(isTime) ||
       observedAtMs < entry.direct.context.friendSinceMs || expiresAtMs <= observedAtMs || expiresAtMs > entry.routeExpiresAtMs) {
     return null;
   }
-  return Object.freeze({ sendRevision, receiveRevision, expiresAtMs, observedAtMs });
+  if (messageDeadlineMs !== undefined && (!isTime(messageDeadlineMs) || messageDeadlineMs <= observedAtMs ||
+      messageDeadlineMs > expiresAtMs || !Number.isSafeInteger(attachmentDeadlineMs) ||
+      attachmentDeadlineMs < 0 || attachmentDeadlineMs > messageDeadlineMs)) return null;
+  return Object.freeze({ sendRevision, receiveRevision, expiresAtMs, observedAtMs,
+    ...(messageDeadlineMs !== undefined && { messageDeadlineMs, attachmentDeadlineMs }) });
 }
 
 function normalizeEntry(localProfileId, input) {
@@ -536,20 +540,22 @@ async function listFriendsDirectRoutes({ storage, ...scope }) {
 }
 
 async function noteFriendsDirectRouteFromTransaction(tx, { localProfileId, digest, binding, sendRevision,
-  receiveRevision, expiresAtMs, observedAtMs }) {
+  receiveRevision, expiresAtMs, observedAtMs, messageDeadlineMs, attachmentDeadlineMs }) {
   checkScope(localProfileId, observedAtMs);
   if (!isId(digest) || !isId(binding)) throw new TypeError('Invalid Friends direct consent binding');
   const entries = await readEntries(tx, localProfileId);
   const entry = entries.find(item => item.digest === digest);
   if (!canReadDirect(entry, observedAtMs) || entry.direct.binding !== binding) return false;
-  const active = normalizeActive(entry, { sendRevision, receiveRevision, expiresAtMs, observedAtMs });
+  const active = normalizeActive(entry, { sendRevision, receiveRevision, expiresAtMs, observedAtMs,
+    messageDeadlineMs, attachmentDeadlineMs });
   if (!active) return false;
   const previous = entry.active;
   if (previous) {
     if (previous.sendRevision !== sendRevision || previous.receiveRevision !== receiveRevision ||
         expiresAtMs > previous.expiresAtMs) return false;
   }
-  if (!previous || observedAtMs !== previous.observedAtMs || expiresAtMs !== previous.expiresAtMs) {
+  if (!previous || observedAtMs !== previous.observedAtMs || expiresAtMs !== previous.expiresAtMs ||
+      messageDeadlineMs !== previous.messageDeadlineMs || attachmentDeadlineMs !== previous.attachmentDeadlineMs) {
     entry.active = active;
     await writeEntries(tx, localProfileId, entries);
   }

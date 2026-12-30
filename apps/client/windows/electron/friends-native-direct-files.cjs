@@ -220,7 +220,8 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, withGaller
           (supportsGallery && !supportsGallery())) return null;
       // The proof gates each handoff. Renewing it on the same route must
       // still allow the worker to resume the original addressed packet.
-      const expiresAtMs = Math.min(lease.expiresAtMs, expected?.expiresAtMs ?? Infinity, clock() + fileTTL);
+      const expiresAtMs = Math.min(lease.expiresAtMs, lease.attachmentDeadlineMs ?? 0,
+        expected?.expiresAtMs ?? Infinity, clock() + fileTTL);
       if (!isTime(expiresAtMs) || expiresAtMs <= clock()) return null;
       const bindCrypto = createDMSignalBinding({ api, local: { profileId, deviceId, registrationId },
         peer: { profileId: peerId, deviceId: scope.peerDeviceId, publicKey },

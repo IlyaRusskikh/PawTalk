@@ -3250,6 +3250,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (changed && !recoveringEarlierSend) {
         choice.intent = intent = newSendIntent(slot.peerId, slot.friendSinceMs, slot.pairRevision);
       }
+      let relayTTLUnsupported = false;
       if (!intent.queued) {
         if (replyTo && typeof messaging.authorizeReply !== 'function') return { status: 'unavailable' };
         if (replyTo?.author === 'sender' && replyTo.messageId === intent.messageId) return { status: 'invalid-request' };
@@ -3304,7 +3305,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           markQueued(intent, true);
         }
         if (result?.status === 'staged' || result?.status === 'already-staged') markQueued(intent);
-        if (!addressed && ['waiting-for-devices', 'authorization-required'].includes(result?.status)) {
+        relayTTLUnsupported = result?.status === 'relay-ttl-unsupported';
+        if (!addressed && ['waiting-for-devices', 'authorization-required', 'relay-ttl-unsupported'].includes(result?.status)) {
           markQueued(intent);
           current?.acceptedConsent?.wake();
           current?.pendingTextReceiver?.wake();
@@ -3349,7 +3351,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         slot[choiceKey] = undefined;
       }
       return {
-        status: recoveringEarlierSend ? 'recovered' : 'queued', messageId: intent.messageId,
+        status: recoveringEarlierSend ? 'recovered' : relayTTLUnsupported
+          ? 'queued-relay-incompatible' : 'queued', messageId: intent.messageId,
         ...(item && { item }),
         sendToken: addressed ? slot.token :
           issueSendToken(profileId, slot.peerId, slot.friendSinceMs, slot.pairRevision, true, slot.temporaryTextOnly),

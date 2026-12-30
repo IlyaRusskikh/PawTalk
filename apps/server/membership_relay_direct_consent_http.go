@@ -75,7 +75,7 @@ func (mailbox relayDeviceMailbox) resolveDirectConsentTerms(ctx context.Context,
 		if actor != first && actor != second {
 			return relayDirectConsentTerms{}, errRelayDirectRouteDenied
 		}
-	case "lookupDirectConsent", "invalidateDirectConsent":
+	case "lookupDirectConsent", "lookupDirectConsentV2", "invalidateDirectConsent":
 		if actor.Device != first.Device && actor.Device != second.Device {
 			return relayDirectConsentTerms{}, errRelayDirectRouteDenied
 		}
@@ -142,8 +142,11 @@ type relayDirectConsentHTTPStatus struct {
 }
 
 func (mailbox relayDeviceMailbox) lookupDirectConsentHTTP(ctx context.Context, controller *http.ResponseController,
-	request relayMailboxHTTPRequest, binding [32]byte, credential string, reply func(any) error) error {
+	request relayMailboxHTTPRequest, binding [32]byte, credential string, reply func(any) error, withTTL bool) error {
 	if !mailbox.directConsentHTTPEnabled() || mailbox.authorize == nil || !validHexID(request.digest, 64) {
+		return errRelayDirectRouteDenied
+	}
+	if withTTL && mailbox.maxTTL <= 0 {
 		return errRelayDirectRouteDenied
 	}
 	gate := mailbox.gate
@@ -194,7 +197,25 @@ func (mailbox relayDeviceMailbox) lookupDirectConsentHTTP(ctx context.Context, c
 	}
 	handoff, cancel := context.WithTimeout(held, deadline.Sub(now))
 	defer cancel()
-	return relayMailboxHandoff(handoff, controller, func() error { return reply(status) })
+	if !withTTL {
+		return relayMailboxHandoff(handoff, controller, func() error { return reply(status) })
+	}
+	// Version 2 binds the TTL ceilings to the same authenticated route lookup.
+	// Legacy callers retain the exact version-1 response shape.
+	result := map[string]any{"version": 2, "active": status.Active}
+	if status.Active {
+		attachmentTTL := int64(0)
+		if mailbox.attachments != nil && mailbox.attachments.limits.MaxTTL > 0 {
+			attachmentTTL = min(mailbox.maxTTL, mailbox.attachments.limits.MaxTTL).Milliseconds()
+		}
+		result["sendRevision"] = status.SendRevision
+		result["receiveRevision"] = status.ReceiveRevision
+		result["expiresAtMs"] = status.ExpiresAtMS
+		result["observedAtMs"] = now.UnixMilli()
+		result["maxMessageTTLms"] = mailbox.maxTTL.Milliseconds()
+		result["maxAttachmentTTLms"] = attachmentTTL
+	}
+	return relayMailboxHandoff(handoff, controller, func() error { return reply(result) })
 }
 
 // A completed ledger entry is historical evidence. The pair is active only

@@ -702,6 +702,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsFriendResolution = false;
   let supportsPreacceptEvents = false;
   let supportsDirectConsent = false;
+  let supportsDirectConsentTTL = false;
   let supportsClosureControl = false;
   let supportsTemporaryOwnDeviceConsent = false;
   let supportsDirectConsentIssue = false;
@@ -794,6 +795,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
               response.headersDistinct['pawtalk-preaccept-events'][0] === '1';
             const consent = response.headersDistinct['pawtalk-direct-consent'];
             supportsDirectConsent = consent?.length === 1 && consent[0] === '1';
+            const consentTTL = response.headersDistinct['pawtalk-direct-consent-ttl'];
+            supportsDirectConsentTTL = supportsDirectConsent && consentTTL?.length === 1 && consentTTL[0] === '2';
             supportsClosureControl = response.headersDistinct['pawtalk-closure-control']?.length === 1 &&
               response.headersDistinct['pawtalk-closure-control'][0] === '1';
             const temporaryOwnDevice = response.headersDistinct['pawtalk-temporary-own-device-consent'];
@@ -1207,6 +1210,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsFriendResolution() { return supportsFriendResolution; },
     get supportsPreacceptEvents() { return !lifetime.signal.aborted && supportsPreacceptEvents; },
     get supportsDirectConsent() { return supportsDirectConsent; },
+    get supportsDirectConsentTTL() { return supportsDirectConsentTTL; },
     get supportsClosureControl() { return supportsClosureControl; },
     get supportsTemporaryOwnDeviceConsent() { return !lifetime.signal.aborted && supportsTemporaryOwnDeviceConsent; },
     get supportsDirectConsentIssue() { return supportsDirectConsentIssue; },
@@ -1704,6 +1708,23 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         if (!isShape(reply, ['active', 'sendRevision', 'receiveRevision', 'expiresAtMs']) || reply.active !== true ||
             ![reply.sendRevision, reply.receiveRevision, reply.expiresAtMs].every(timestamp)) throw mailboxError('PROTOCOL');
         return { active: true, sendRevision: reply.sendRevision, receiveRevision: reply.receiveRevision, expiresAtMs: reply.expiresAtMs };
+      });
+    },
+    async lookupDirectConsentV2(input, guard) {
+      if (!supportsDirectConsentTTL) throw mailboxError('DENIED');
+      return directConsentControl('lookupDirectConsentV2', input, ['digest'], guard, reply => {
+        if (isShape(reply, ['version', 'active']) && reply.version === 2 && reply.active === false) return { active: false };
+        if (!isShape(reply, ['version', 'active', 'sendRevision', 'receiveRevision', 'expiresAtMs',
+          'observedAtMs', 'maxMessageTTLms', 'maxAttachmentTTLms']) || reply.version !== 2 || reply.active !== true ||
+          ![reply.sendRevision, reply.receiveRevision, reply.expiresAtMs, reply.observedAtMs,
+            reply.maxMessageTTLms].every(timestamp) ||
+          !Number.isSafeInteger(reply.maxAttachmentTTLms) || reply.maxAttachmentTTLms < 0 ||
+          reply.maxMessageTTLms < 2000 ||
+          !Number.isSafeInteger(reply.observedAtMs + reply.maxMessageTTLms) ||
+          reply.maxAttachmentTTLms > reply.maxMessageTTLms || reply.expiresAtMs <= reply.observedAtMs) {
+          throw mailboxError('PROTOCOL');
+        }
+        return Object.freeze({ ...reply });
       });
     },
     async fetchConsentSignalIdentity(input, guard) {

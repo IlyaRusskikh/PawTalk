@@ -254,7 +254,11 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   async function lookupRoute(record, authority, storage, signal, requireCurrent) {
     const { localProfileId, digest, direct: { binding } } = record;
     let retired = false;
-    const reply = await authority.mailbox.lookupDirectConsent({ digest }, { signal,
+    const supportsTTL = authority.mailbox.supportsDirectConsentTTL === true;
+    // Legacy lookup still permits retry of exact persisted packets. It does
+    // not authorize preparation of a new packet with an unknown retention TTL.
+    const reply = await (supportsTTL ? authority.mailbox.lookupDirectConsentV2 : authority.mailbox.lookupDirectConsent).call(
+      authority.mailbox, { digest }, { signal,
       withSend: start => authority.withCurrent(() => storage.transaction(async tx => {
         if (!requireCurrent() || !await readExact(tx, record) || !requireCurrent()) return;
         start();
@@ -269,8 +273,14 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       }
       const { sendRevision, receiveRevision, expiresAtMs } = reply;
       if (record.active && (sendRevision !== record.active.sendRevision || receiveRevision !== record.active.receiveRevision)) return null;
+      const observedAtMs = clock();
+      const messageDeadlineMs = supportsTTL
+        ? Math.min(expiresAtMs, reply.observedAtMs + reply.maxMessageTTLms - 1000) : undefined;
+      const attachmentDeadlineMs = supportsTTL && reply.maxAttachmentTTLms > 0
+        ? Math.min(expiresAtMs, reply.observedAtMs + reply.maxAttachmentTTLms - 1000) : 0;
       const saved = await noteFriendsDirectRouteFromTransaction(tx, {
-        localProfileId, digest, binding, sendRevision, receiveRevision, expiresAtMs, observedAtMs: clock(),
+        localProfileId, digest, binding, sendRevision, receiveRevision, expiresAtMs, observedAtMs,
+        ...(supportsTTL && { messageDeadlineMs, attachmentDeadlineMs }),
       });
       return saved ? readExact(tx, record) : null;
     }));
@@ -309,10 +319,13 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       const { sendRevision, receiveRevision } = observed.active;
       const routeBinding = Object.freeze({ digest: record.digest, sendRevision, receiveRevision });
       const expiresAtMs = Math.min(snapshot.expiresAtMs, observed.active.expiresAtMs, authority.expiresAtMs);
+      const messageDeadlineMs = observed.active.messageDeadlineMs;
+      const attachmentDeadlineMs = observed.active.attachmentDeadlineMs;
       const current = () => live() && clock() < expiresAtMs && authority.requireCurrent() === true;
       transferred = true;
       return { context, mailbox: authority.mailbox, transferOptions: authority.transferOptions,
         pin: record.direct.pin, bootstrapRole: record.refreshOf ? undefined : record.direct.bootstrapRole, routeBinding, expiresAtMs, requireCurrent: current,
+        messageDeadlineMs, attachmentDeadlineMs,
         ...(crossedContinuation(context) && { continueExistingSession: true }),
         localRosterHead: authority.authority?.localRosterHead,
         peerDevice: authority.peerDevice, peerDeviceCount: authority.peerDeviceCount, verifyPair: authority.verifyPair,
@@ -509,6 +522,30 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       targets: Object.freeze(targets), rosterHead: roster.rosterHead });
   }
 
+  async function preflightTextRecipients({ storage, profileId, peerId, expectedPairRevision,
+    friendSinceMs, signal, requireCurrent }) {
+    const candidates = [...entries.values()].filter(entry => {
+      const context = entry.snapshot.context;
+      return context.localProfileId === profileId && context.peerProfileId === peerId &&
+        context.pairRevision === expectedPairRevision && context.friendSinceMs === friendSinceMs && isCurrent(entry);
+    });
+    if (!candidates.length) return false;
+    for (const entry of candidates) {
+      let lease;
+      try {
+        lease = await acquireRoute({ profileId, peerId, peerDeviceId: entry.snapshot.context.peerDeviceId,
+          storage, signal, requireCurrent, localOnly: false });
+        if (lease && !lease.messageDeadlineMs) return 'ttl-unsupported';
+        if (!lease?.messageDeadlineMs || lease.messageDeadlineMs <= clock()) return false;
+      } catch {
+        return false;
+      } finally {
+        await lease?.release?.();
+      }
+    }
+    return true;
+  }
+
   // The caller owns the one protected writer. All exact consent observations
   // and the relationship must be checked again in that same transaction.
   async function withTextRecipients(input, work) {
@@ -531,14 +568,18 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         }
         return null;
       }
-      const targets = Object.freeze(candidates.map(({ snapshot, record }) => Object.freeze({
+      const activeRecords = await input.storage.transaction(async tx => Promise.all(candidates.map(entry => readExact(tx, entry.record))));
+      if (activeRecords.some(record => !record?.active || (input.requireMessageTTL &&
+          (!record.active.messageDeadlineMs || record.active.messageDeadlineMs <= clock())))) return null;
+      const targets = Object.freeze(candidates.map(({ snapshot, record }, index) => Object.freeze({
         peerDeviceId: snapshot.context.peerDeviceId, pin: record.direct.pin,
         ...(crossedContinuation(snapshot.context) && snapshot.context.direction === 'incoming' && { continueExistingSession: true }),
         ...(record.direct.bootstrapRole && !record.refreshOf && { bootstrapRole: record.direct.bootstrapRole }),
         ...(record.refreshOf && record.direct.bootstrapRole === 'initiator' && { bootstrapOriginDigest: record.receiptOriginDigest }),
         routeBinding: Object.freeze({ digest: record.digest,
           sendRevision: snapshot.sendRevision, receiveRevision: snapshot.receiveRevision }),
-        expiresAtMs: Math.min(snapshot.expiresAtMs, roster.expiresAtMs),
+        expiresAtMs: Math.min(snapshot.expiresAtMs, roster.expiresAtMs,
+          input.requireMessageTTL ? activeRecords[index].active.messageDeadlineMs : Infinity),
       })));
       let open = true;
       const requireCurrent = () => open && roster.requireCurrent() && candidates.every(isCurrent);
@@ -556,7 +597,9 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
               const record = await readExact(tx, entry.record);
               if (!record?.active || record.active.sendRevision !== target.routeBinding.sendRevision ||
                   record.active.receiveRevision !== target.routeBinding.receiveRevision ||
-                  record.active.expiresAtMs < target.expiresAtMs || record.direct.pin !== target.pin ||
+                  record.active.expiresAtMs < target.expiresAtMs ||
+                  (input.requireMessageTTL && record.active.messageDeadlineMs < target.expiresAtMs) ||
+                  record.direct.pin !== target.pin ||
                   !matchesTextAuthority(record.direct.authority, roster) || !requireCurrent()) return false;
             }
             return requireCurrent();
@@ -1231,6 +1274,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     }));
   }
   const { outbox: primaryOutbox, ...textPort } = createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, clock, requireCompleteTextRoster,
+    preflightTextRecipients,
     ...(textMutations && { textMutations }),
     ...(sharedPins && { sharedPins }),
     ...(ownSharedUnpins && { ownSharedUnpins }),

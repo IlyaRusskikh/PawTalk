@@ -216,7 +216,7 @@ type FriendsContactHiddenResult = { status: 'updated'; hidden: boolean }
   | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
 type FriendsDraftSaveResult = { status: 'saved' | 'superseded' | 'none' }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
-type FriendsConversationSendResult = { status: 'queued' | 'recovered'; messageId: string; sendToken: string; item?: FriendsOutgoingMessage }
+type FriendsConversationSendResult = { status: 'queued' | 'queued-relay-incompatible' | 'recovered'; messageId: string; sendToken: string; item?: FriendsOutgoingMessage }
   | { status: 'retry-ready'; sendToken: string }
   | { status: 'none' | 'temporary-devices-unavailable' | 'signal-recovery-required' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsAlternateDevice = { token: string; label: string };

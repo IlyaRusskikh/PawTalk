@@ -321,7 +321,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"senderId", "senderDeviceId", "envelopeId", "digest"}
 	case "acknowledgeOwnDeviceSync":
 		expected = []string{"senderId", "senderDeviceId", "envelopeId", "digest", "routeRevision"}
-	case "confirmDirectConsent", "confirmAlternateConsent", "lookupDirectConsent", "getConsentSignalIdentity":
+	case "confirmDirectConsent", "confirmAlternateConsent", "lookupDirectConsent", "lookupDirectConsentV2", "getConsentSignalIdentity":
 		expected = []string{"digest"}
 	case "getReadReceiptCapability", "getFileGalleryCapability", "getFilePreviewCapability":
 		if !validHexID(request.digest, 64) {
@@ -550,6 +550,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		}
 		if request.op == "finish" && handler.mailbox.directConsentHTTPEnabled() {
 			w.Header().Set("PawTalk-Direct-Consent", "1")
+			if handler.mailbox.maxTTL > 0 {
+				w.Header().Set("PawTalk-Direct-Consent-TTL", "2")
+			}
 		}
 		if request.op == "finish" && handler.mailbox.closureControlCapacity > 0 && handler.mailbox.closureControlCapacity <= 65536 {
 			w.Header().Set("PawTalk-Closure-Control", "1")
@@ -758,8 +761,9 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	if request.op == "confirmDirectConsent" || request.op == "invalidateDirectConsent" {
 		return mailbox.handleDirectConsentHTTP(ctx, request, binding, credential, reply)
 	}
-	if request.op == "lookupDirectConsent" {
-		return mailbox.lookupDirectConsentHTTP(ctx, controller, request, binding, credential, reply)
+	if request.op == "lookupDirectConsent" || request.op == "lookupDirectConsentV2" {
+		return mailbox.lookupDirectConsentHTTP(ctx, controller, request, binding, credential, reply,
+			request.op == "lookupDirectConsentV2")
 	}
 	if request.op == "getConsentSignalIdentity" {
 		return mailbox.consentSignalIdentityHTTP(ctx, controller, request, binding, credential, reply)

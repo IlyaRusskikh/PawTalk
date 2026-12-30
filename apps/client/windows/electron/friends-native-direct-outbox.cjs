@@ -30,6 +30,7 @@ const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
 const unavailable = Object.freeze({ status: 'unavailable' });
 const pendingDevices = Object.freeze({ status: 'waiting-for-devices' });
+const unsupportedRelayTTL = Object.freeze({ status: 'relay-ttl-unsupported' });
 const temporaryDevicesUnavailable = Object.freeze({ status: 'temporary-devices-unavailable' });
 const recoveryRequired = Object.freeze({ status: 'signal-recovery-required' });
 const recipientSetNamespace = 'dm-native-text-recipients';
@@ -111,7 +112,8 @@ async function stageBoundPacket(tx, { address, routeBinding, temporaryRoom, reco
   return result;
 }
 
-function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTextRecipients, withTextRecipients, textTTL, supportsFileRecovery,
+function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTextRecipients, withTextRecipients,
+  preflightTextRecipients, textTTL, supportsFileRecovery,
   textMutations, sharedPins, ownSharedUnpins,
   requireCompleteTextRoster = false, withPendingTextRoster, withAlternateSendTarget, enableStandbyText = false, temporaryRoute = false,
   prepareTemporarySiblingBootstrap, enableTemporaryPendingText = false, clock = Date.now }) {
@@ -120,6 +122,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       typeof requireCompleteTextRoster !== 'boolean' || (supportsFileRecovery !== undefined && typeof supportsFileRecovery !== 'function') ||
       (withAlternateSendTarget !== undefined && typeof withAlternateSendTarget !== 'function') ||
       (withTextRecipients !== undefined && typeof withTextRecipients !== 'function') ||
+      (preflightTextRecipients !== undefined && typeof preflightTextRecipients !== 'function') ||
       (textMutations !== undefined && (typeof textMutations?.supportsPeer !== 'function' || !requireCompleteTextRoster || !withTextRecipients)) ||
       (sharedPins !== undefined && (typeof sharedPins?.supportsPeer !== 'function' || !requireCompleteTextRoster || !withTextRecipients)) ||
       (ownSharedUnpins !== undefined && (!sharedPins || typeof ownSharedUnpins?.readApproval !== 'function')) ||
@@ -175,7 +178,9 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         return at < expiresAtMs && live() && lease.requireCurrent() === true;
       };
       transferred = true;
-      return { context, mailbox, pin, routeBinding, temporaryRoom, expiresAtMs, peerDeviceCount: lease.peerDeviceCount, requireCurrent: current,
+      return { context, mailbox, pin, routeBinding, temporaryRoom, expiresAtMs,
+        messageDeadlineMs: lease.messageDeadlineMs, attachmentDeadlineMs: lease.attachmentDeadlineMs,
+        peerDeviceCount: lease.peerDeviceCount, requireCurrent: current,
         verifyPair: lease.verifyPair,
         continueExistingSession: !temporaryRoute && lease.continueExistingSession === true && context.kind === undefined && context.direction === 'incoming',
         withCurrent: work => lease.withCurrent(guard => {
@@ -532,7 +537,17 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
 
   async function strictStage(request, pending) {
     const { store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent, temporaryRoom } = request;
+    if (!temporaryRoute) {
+      // Resolve the authenticated Relay retention ceiling before the first
+      // Signal encryption. The pending intent is already durable in SQLCipher;
+      // an offline or older Relay leaves it waiting without advancing ratchet.
+      const preflight = preflightTextRecipients && await preflightTextRecipients({ storage: store, profileId, peerId,
+        expectedPairRevision, friendSinceMs, signal, requireCurrent });
+      if (preflight !== true) return pending
+        ? preflight === 'ttl-unsupported' ? unsupportedRelayTTL : pendingDevices : unavailable;
+    }
     const input = { storage: store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent,
+      requireMessageTTL: !temporaryRoute,
       ...(temporaryRoom && { temporaryRoom }),
       ...(pending && !pending.temporaryRoom && { acceptRoster: roster => matchesPendingRoster(pending, roster) }) };
     let missing;
@@ -794,7 +809,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
           return { registrationId: await readDMLocalSignalRegistration(tx, local), stagedExpiry: prior?.expiresAtMs };
         });
         if (!current() || (temporaryRoute && stagedExpiry === undefined && route.peerDeviceCount !== 1)) return unavailable;
-        const expiresAtMs = stagedExpiry ?? Math.min(route.expiresAtMs, clock() + textTTL);
+        const expiresAtMs = stagedExpiry ?? Math.min(route.expiresAtMs, route.messageDeadlineMs ?? 0, clock() + textTTL);
         const bind = createDMSignalBinding({ api, local: { ...local, registrationId },
           peer: { profileId: peerId, deviceId: peerDeviceId, publicKey }, continueExistingSession: route.continueExistingSession });
         const delivery = store.delivery(bind);

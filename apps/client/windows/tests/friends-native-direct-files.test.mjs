@@ -42,7 +42,7 @@ function fixture(t, local = sender, peer = recipient, sendRevision = 17, receive
       peerDeviceId: member?.deviceId ?? peer.deviceId, route: state.route, pairRevision: state.pairRevision, friendSinceMs: at - 100,
       selectionRevision: 1 },
     routeBinding: { digest: state.digest, sendRevision: state.sendRevision, receiveRevision: state.receiveRevision },
-    pin: member?.pin ?? defaultPin, expiresAtMs: at + 45_000, localRosterHead,
+    pin: member?.pin ?? defaultPin, expiresAtMs: at + 45_000, attachmentDeadlineMs: at + 45_000, localRosterHead,
     peerDevice: member, peerDeviceCount: state.peerDeviceCount,
     mailbox, transferOptions: routeWithPin, requireCurrent: () => state.current,
     verifyPair() { assert.equal(guarded, true); return state.pairValid; }, async withCurrent(work) {

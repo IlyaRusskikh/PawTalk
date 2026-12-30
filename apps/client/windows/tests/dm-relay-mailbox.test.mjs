@@ -802,7 +802,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
   const { friendTargetHeader, directConsentRefreshHeader, directConsentRefreshRosterHeader, directConsentRefreshCompletionHeader,
     refreshedConsentReceiptHeader, alternateConsentHeader, alternateConsentRosterHeader, alternateConsentLookupHeader,
     readReceiptCapabilityHeader, fileGalleryCapabilityHeader, candidateConsentHeader, ownDeviceHeader, relayStorageHeader,
-    sessionMaxAgeHeader, preacceptEventsHeader,
+    sessionMaxAgeHeader, preacceptEventsHeader, directConsentTTLHeader,
     temporaryOwnDeviceConsentHeader, temporarySiblingRosterHeader, temporarySiblingReactivationHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
@@ -875,6 +875,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(resumeHeader !== undefined && { 'PawTalk-Attachment-Resume': resumeHeader }),
             ...(referenceHeader !== undefined && { 'PawTalk-Attachment-References': referenceHeader }),
             ...(directConsentHeader !== undefined && { 'PawTalk-Direct-Consent': directConsentHeader }),
+            ...(directConsentTTLHeader !== undefined && { 'PawTalk-Direct-Consent-TTL': directConsentTTLHeader }),
             ...(directConsentIssueHeader !== undefined && { 'PawTalk-Direct-Consent-Issue': directConsentIssueHeader }),
             ...(candidateConsentHeader !== undefined && { 'PawTalk-Route-Candidate-Consent': candidateConsentHeader }),
             ...(directConsentRefreshHeader !== undefined && { 'PawTalk-Direct-Consent-Refresh': directConsentRefreshHeader }),
@@ -2523,6 +2524,30 @@ test('direct consent lookup requires the guarded digest and exact active or inac
     else assert.deepEqual(await mailbox.lookupDirectConsent(offer, guard), replyBody);
     mailbox.close();
   }
+});
+
+test('authenticated v2 consent lookup binds a 12-minute message TTL without changing v1', async t => {
+  const offer = { digest: hexId('b') };
+  const active = { version: 2, active: true, sendRevision: 8, receiveRevision: 10,
+    expiresAtMs: 1_800_000_900_000, observedAtMs: 1_800_000_000_000,
+    maxMessageTTLms: 720_000, maxAttachmentTTLms: 720_000 };
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.deepEqual(input, { op: 'lookupDirectConsentV2', ...offer });
+    reply(response, 200, active);
+    return true;
+  }, undefined, { scopes: 12, directConsentTTLHeader: '2' }, true, false,
+  undefined, undefined, undefined, undefined, '1');
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsDirectConsentTTL, true);
+  const guard = { withSend: start => start() };
+  assert.deepEqual(await mailbox.lookupDirectConsentV2(offer, guard), active);
+  mailbox.close();
+  const old = await fixture(t, () => assert.fail('v2 request must not reach a legacy Relay'), undefined,
+    { scopes: 12 }, true, false, undefined, undefined, undefined, undefined, '1');
+  const oldMailbox = await old.open();
+  assert.equal(oldMailbox.supportsDirectConsentTTL, false);
+  await assert.rejects(oldMailbox.lookupDirectConsentV2(offer, guard), denied);
+  oldMailbox.close();
 });
 
 test('authenticated lookup marks only its own HTTPS timeout, never a TLS or authorization failure', async t => {

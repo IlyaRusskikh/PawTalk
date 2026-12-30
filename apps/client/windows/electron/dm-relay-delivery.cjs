@@ -38,7 +38,7 @@ function observeRelayTransmit(onTransmit, { peerId, messageId, pairRevision }, r
 // Main obtains a current route lease first. The protected store owns the
 // relationship check, including at the synchronous HTTPS handoff.
 async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent, requireCurrent, checkRouteBinding, routeRevision,
-  standbyDigest, signal, onTransmit, now = Date.now }) {
+  standbyDigest, signal, onTransmit, onAttempt, now = Date.now }) {
   const target = copyDMAddress(address);
   if (typeof withCurrent !== 'function' || typeof requireCurrent !== 'function' || typeof now !== 'function' ||
       (standbyDigest !== undefined && (!validStandbyDigest(standbyDigest) || typeof checkRouteBinding !== 'function'))) {
@@ -49,7 +49,7 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
     signal?.throwIfAborted();
     const at = now();
     if (!Number.isSafeInteger(at) || at <= 0 || at < lastObserved || requireCurrent() !== true) {
-      throw new OutgoingAuthorityLost();
+      throw new OutgoingAuthorityLost('local-time-or-authority');
     }
     lastObserved = at;
     return at;
@@ -85,7 +85,7 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
       const recorded = await withCurrent(() => storage.transaction(async tx => {
         return checkExact(await readPrepared(tx)) && await markTextDispatch(tx, target);
       }));
-      if (recorded !== true) throw new OutgoingAuthorityLost();
+      if (recorded !== true) throw new OutgoingAuthorityLost('dispatch-record');
       const handedOff = await withCurrent(() => storage.transaction(async tx => {
         const current = await readPrepared(tx);
         if (!checkExact(current)) return false;
@@ -98,13 +98,14 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
         }
         return true;
       }));
-      if (handedOff !== true) throw new OutgoingAuthorityLost();
+      if (handedOff !== true) throw new OutgoingAuthorityLost('handoff-record');
     } });
     await storage.transaction(tx => recordOutgoingAcceptance(tx, target, storageClass));
     return { status: 'relay-accepted', sequence, ...(storageClass && { storageClass }) };
   } catch (error) {
     if (error instanceof OutgoingAlreadyDelivered) return { status: 'delivered' };
     if (error instanceof OutgoingAuthorityLost || error?.code === 'DM_RELAY_MAILBOX_DENIED') {
+      try { onAttempt?.('submit-denial', error instanceof OutgoingAuthorityLost ? error.message || 'local-authority' : 'relay-denied'); } catch {}
       return { status: 'authority-expired' };
     }
     if (['DM_RELAY_MAILBOX_CLOSED', 'DM_RELAY_MAILBOX_BUSY'].includes(error?.code) && !signal?.aborted) return { status: 'retry' };
@@ -124,8 +125,20 @@ async function processRelayOutboxPage({ storage, local, cursor = null, resolveRo
     if (mayProceed() !== true) throw new OutgoingAuthorityLost();
   }
   checkCurrent();
-  const { items, nextCursor } = await listStagedOutgoingDMText({ storage, cursor, nowMs: now(),
-    senderProfileId: local.profileId, senderDeviceId: local.deviceId });
+  let page;
+  try {
+    page = await listStagedOutgoingDMText({ storage, cursor, nowMs: now(),
+      senderProfileId: local.profileId, senderDeviceId: local.deviceId });
+  } catch (error) {
+    const code = error?.message === 'Invalid outgoing DM text queue' ? 'queue-invalid' :
+      error?.message === 'Invalid outgoing DM text marker' ? 'marker-invalid' :
+      error?.message === 'Friends delivery lease ended' ? 'delivery-lease-ended' :
+      typeof error?.code === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(error.code) ? error.code :
+      /transaction|sqlite|database|busy|locked/iu.test(error?.message ?? '') ? 'storage-error' : 'unknown';
+    try { onAttempt?.('list-error', code); } catch {}
+    throw error;
+  }
+  const { items, nextCursor } = page;
   checkCurrent();
   const summary = { accepted: 0, delivered: 0, deferred: 0, failed: 0, nextCursor };
   for (const { address, expiresAtMs } of items) {
@@ -143,7 +156,7 @@ async function processRelayOutboxPage({ storage, local, cursor = null, resolveRo
         withCurrent: callback => route.withCurrent(callback),
         ...(route.checkRouteBinding && { checkRouteBinding: (tx, expiresAtMs) => route.checkRouteBinding(tx, expiresAtMs) }),
         routeRevision: route.routeRevision, standbyDigest: route.standbyDigest,
-        requireCurrent: () => mayProceed() === true && route.requireCurrent() === true, signal, onTransmit, now });
+        requireCurrent: () => mayProceed() === true && route.requireCurrent() === true, signal, onTransmit, onAttempt, now });
       checkCurrent();
       try { onAttempt?.('submit', result?.status ?? 'unknown'); } catch {}
       if (result.status === 'relay-accepted') {

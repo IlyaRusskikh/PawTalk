@@ -773,6 +773,13 @@ try {
     let nextReceiverWake = 0;
     const published = reply => reply?.status === 'ready' && reply.items?.some(item => item.messageId === sent.messageId &&
       ['relay-accepted', 'device-delivered', 'read'].includes(item.deliveryStatus));
+    if (!managed) {
+      // Poll the Relay probe while the sender owns the foreground. Repeated
+      // renderer IPC reads can themselves trigger a native focus transition
+      // and retire the in-flight protected handoff on a shared desktop.
+      await eventually(() => readRelayAckCount(sender.identity.profileId),
+        count => count > acknowledgedBeforeText, 'installed text Relay acknowledgement', 120_000);
+    }
     await eventually(async () => {
       const current = await readCurrentDeliveryStatus();
       if (published(current)) return current;
@@ -804,7 +811,7 @@ try {
     const receiverDiagnostics = receiverOpen?.draftToken
       ? await receiver.call('readFriendsRelayDiagnostics', sender.identity.profileId, receiverOpen.draftToken)
         .catch(diagnosticError => ({ status: 'unavailable', reason: diagnosticError.message })) : null;
-    const textStages = sender.stderr.match(/FRIENDS_STOCK_QA_TEXT [a-z0-9-]+ [A-Za-z0-9_-]+/gu)?.slice(-16) ?? [];
+    const textStages = sender.stderr.match(/FRIENDS_STOCK_QA_TEXT [a-z0-9-]+ [A-Za-z0-9_-]+/gu)?.slice(-32) ?? [];
     throw new Error(`${error.message}; ${JSON.stringify({ latestStatus, relayAckCount, diagnostics, receiverDiagnostics,
       textStages,
       senderPhase: sender.phase, receiverPhase: receiver.phase })}`);

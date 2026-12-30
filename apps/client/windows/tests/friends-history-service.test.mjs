@@ -978,6 +978,20 @@ test('a temporary text-only selection retains drafts and delivery while withhold
   assert.ok(restored.attachmentToken);
 });
 
+test('an incompatible Relay TTL is disclosed while the protected text remains queued', async t => {
+  const setup = conversationFixture(t);
+  const friend = setup.peer();
+  await setup.setFriend(friend, 99_000);
+  const stage = t.mock.fn(async () => ({ status: 'relay-ttl-unsupported' }));
+  const service = setup.start({ stage });
+  const opened = await service.conversation({ peerId: friend.id });
+  assert.match(opened.sendToken, /^[a-f0-9]{32}$/);
+  const result = await service.sendConversation({ peerId: friend.id, token: opened.sendToken, text: 'Waiting for a compatible relay' });
+  assert.equal(stage.mock.callCount(), 1);
+  assert.equal(result.status, 'queued-relay-incompatible');
+  assert.equal(typeof result.messageId, 'string');
+});
+
 test('conversation reports only a known missing Relay selection for this device and friend', async t => {
   const setup = conversationFixture(t);
   const friend = setup.peer();

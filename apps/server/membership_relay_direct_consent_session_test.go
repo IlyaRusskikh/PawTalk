@@ -136,6 +136,9 @@ func TestRelayDirectConsentUsesLiveTLSDeviceSession(t *testing.T) {
 		if headers.Get("PawTalk-Direct-Consent") != wantCapability {
 			t.Fatal("mailbox returned unexpected direct consent capability")
 		}
+		if got := headers.Get("PawTalk-Direct-Consent-TTL"); got != map[bool]string{true: "2", false: ""}[wantCapability == "1"] {
+			t.Fatalf("mailbox TTL capability = %q", got)
+		}
 		binding, err := relayConnectionBinding(peer.connection)
 		if err != nil {
 			t.Fatal(err)
@@ -225,6 +228,14 @@ func TestRelayDirectConsentUsesLiveTLSDeviceSession(t *testing.T) {
 	status(left, true)
 	status(right, true)
 	expectState(4, 12)
+	var ttlStatus map[string]any
+	readRelayAttachmentHTTPTestResponse(t, left.peer.post(t, ctx,
+		map[string]any{"op": "lookupDirectConsentV2", "digest": digest}), http.StatusOK, &ttlStatus)
+	if len(ttlStatus) != 8 || ttlStatus["version"] != float64(2) || ttlStatus["active"] != true ||
+		ttlStatus["maxMessageTTLms"] != float64(time.Minute.Milliseconds()) ||
+		ttlStatus["maxAttachmentTTLms"] != float64(0) || ttlStatus["observedAtMs"] == nil {
+		t.Fatalf("unexpected authenticated TTL lookup: %v", ttlStatus)
+	}
 	expectDirectConsentRoutes(t, publisher, pair, [2]int64{1, 1})
 	readRelayAttachmentHTTPTestResponse(t, left.peer.post(t, ctx, packet), http.StatusOK, nil)
 
@@ -255,7 +266,7 @@ func TestRelayDirectConsentUsesLiveTLSDeviceSession(t *testing.T) {
 	readRelayAttachmentHTTPTestResponse(t, right.peer.post(t, ctx, invalidation), http.StatusForbidden, nil)
 	readRelayAttachmentHTTPTestResponse(t, left.peer.post(t, ctx, invalidation), http.StatusOK, nil)
 	readRelayAttachmentHTTPTestResponse(t, left.peer.post(t, ctx, invalidation), http.StatusOK, nil)
-	expectState(10, 16)
+	expectState(10, 17)
 	expectDirectConsentRoutes(t, publisher, pair, [2]int64{})
 	status(left, false)
 	readRelayAttachmentHTTPTestResponse(t, left.peer.post(t, ctx, confirmation), http.StatusForbidden, nil)

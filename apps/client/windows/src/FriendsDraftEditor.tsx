@@ -70,7 +70,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   const [text, setText] = useState(initialText);
   const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>(initialText ? 'saved' : 'idle');
   const [sendStatus, setSendStatus] = useState<
-    'idle' | 'sending' | 'queued' | 'recovered' | 'retry-ready' | 'temporary-devices-unavailable' | 'signal-recovery-required' | 'error'
+    'idle' | 'sending' | 'queued' | 'queued-relay-incompatible' | 'recovered' | 'retry-ready' | 'temporary-devices-unavailable' | 'signal-recovery-required' | 'error'
   >('idle');
   const [attachmentStatus, setAttachmentStatus] = useState<'idle' | 'selecting' | 'queued' | 'error'>('idle');
   const [galleryStatus, setGalleryStatus] = useState<GalleryStatus>();
@@ -387,9 +387,9 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
         ? await alternateSend.send(peerId, submitted.text, sendToken!, alternate)
         : await (reply ? send!(peerId, submitted.text, sendToken!, reply.target) : send!(peerId, submitted.text, sendToken!));
       if (!mayDisplay()) return;
-      if (result.status === 'queued') {
+      if (result.status === 'queued' || result.status === 'queued-relay-incompatible') {
         if (gallerySend && attachmentToken) setGalleryStatus({ token: attachmentToken, status: 'ready' });
-        setSendStatus('queued');
+        setSendStatus(result.status);
         if (!(gallerySend && singleAttachment) && draft.current.revision === submitted.revision) {
           if (!alternate) void persist('');
           else if (sendToken && await persist('') && mayDisplay()) alternateSend?.onDraftCleared(peerId, sendToken, alternate);
@@ -730,6 +730,9 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     </div>}
     {sendStatus === 'sending' && <p role="status">{t('Сохраняем сообщение в очереди…')}</p>}
     {sendStatus === 'queued' && <p role="status">{t('Сообщение добавлено в очередь.')}</p>}
+    {sendStatus === 'queued-relay-incompatible' && <p role="alert" className="text-error">
+      {t('Сообщение сохранено в очереди. Этот узел не сообщает допустимый срок хранения; доставка начнётся после обновления узла или выбора совместимого маршрута.')}
+    </p>}
     {sendStatus === 'recovered' && <p role="status">{t('Предыдущий ответ уже в очереди. Текущий текст остался в редакторе.')}</p>}
     {sendStatus === 'retry-ready' && <p role="status">{t('Текущий текст остался в редакторе. Для отправки нажмите «Отправить» ещё раз.')}</p>}
     {sendStatus === 'temporary-devices-unavailable' && <p role="status">
