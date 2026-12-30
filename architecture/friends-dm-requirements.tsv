@@ -36,7 +36,7 @@ requirement	dag_area	status	verification_reference	revision
 В35	A4	partial	E-195	466b713
 В36	A4	partial	E-45	-
 В37	A3, A4	partial	acceptance: scoped addresses and metadata-only queue records	b059482a
-В38	A4	partial	Owner requires first-release acceptance after full verification. Protected Client Host pin/closed card and Linux/Windows Host guarded startup are integrated. Host-fenced addressed consent ledger, monotonic revocation, generation binding and internal offline-peer v3 proof are integrated and reviewed; full Server tests passed with LiveKit. Public authenticated route, Host-led migration for existing installations, restore and installed acceptance remain open.	6fcc32cf, 815ca516, 9d8a67b1, 9b157f28, 7a6ca1a9, 5d05e77d, 187c9e86, 43b80f6f, f18f5f36, e7a9ece7, c671048c, 4907412c, b22abb76, 28b0f236, f40ac650
+В38	A4	partial	Owner requires first-release acceptance after full verification. Protected Client Host pin/closed card and Linux/Windows Host guarded startup are integrated. Host-fenced addressed consent ledger, monotonic revocation, generation binding and internal offline-peer v3 proof are integrated and reviewed; full Server tests passed with LiveKit. Public authenticated v3 route and one-use Host-led migration are integrated; exact Host issuer epoch gate passed targeted Go tests. Stock Client consent/proof, native two-client HTTPS, restore/downgrade and installed acceptance remain open.	6fcc32cf, 815ca516, 9d8a67b1, 9b157f28, 7a6ca1a9, 5d05e77d, 187c9e86, 43b80f6f, f18f5f36, e7a9ece7, c671048c, 4907412c, b22abb76, 28b0f236, f40ac650, 8a6e93c4, 2e48bd0a, 5976d86f
 В39	A3	partial	E-28, E-38, E-46	-
 В40	A3, A7	partial	E-28, E-38, E-46	-
 В41	A3	partial	E-28, E-38, E-46	-

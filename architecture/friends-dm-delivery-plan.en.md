@@ -1,8 +1,12 @@
 # Friends and DM Relay: delivery plan
 
-Updated: 30 December 2026. This document is the **single tracked task queue** for the integrator and parallel agents. It does not declare the release ready and does not replace `plans/friends-dm/PAWTALK-DM-SPEC.md`, `plans/friends-dm/PAWTALK-DEVELOPMENT-STANDARD.md`, owner decisions, or code. The `plans/` directory exists in this working copy but is excluded from Git; supply those source files separately in another checkout. The [short status](friends-dm-execution-status.en.md) records verified milestones. The [requirements table](friends-dm-requirements.tsv) still has stale status fields.
+Updated: 31 December 2026. This document is the **single tracked task queue** for the integrator and parallel agents. It does not declare the release ready and does not replace `plans/friends-dm/PAWTALK-DM-SPEC.md`, `plans/friends-dm/PAWTALK-DEVELOPMENT-STANDARD.md`, owner decisions, or code. The `plans/` directory exists in this working copy but is excluded from Git; supply those source files separately in another checkout. The [short status](friends-dm-execution-status.en.md) records verified milestones. The [requirements table](friends-dm-requirements.tsv) still has stale status fields.
 
-## Current integration snapshot — 30 December
+## Current integration snapshot — 31 December
+
+- **Snapshot `daa91f3c` (local):** DM-03 stock original-author poll/checklist transfer is integrated after fixing concurrent lifecycle responses; 29 focused Node tests passed (13 native skips), the Client built, and full `npm test` passed (2370 pass, 72 skip). The full Server suite (438.7 s) and 794 Linux Manager tests passed on the preceding `a6b62484` tree; the later B38 Host issuer guard passed targeted Go tests and `go vet`. DM-03 installed three-client acceptance, B38 stock Client flow, DM-01 installed delivery, DM-10 offline PreKey/privacy proof, and final acceptance remain open. General and source-native CI still run on earlier `d83e0f53`.
+
+- **Snapshot `2e48bd0a` (local):** public B38 v3 and distinct Host migration are integrated; targeted Server and 32 Linux Manager tests passed, and independent static review found no P0/P1. The stock card remains off until native two-client/restore acceptance. General and source-native CI on earlier `d83e0f53` continue.
 
 - **Snapshot `0d058184` (local):** DM-01 TTL V2, the DM-10 release ledger, the B38 Host-fenced consent ledger and the DM-03 offer lifecycle fence are integrated; DM-05 gained installed interactive Hello QA without stock activation. Full Server tests with LiveKit, `go vet`, full `npm test` (2367 pass, 72 skip) and the Client build passed on this combined code. Installed DM-01 delivery, stock DM-03/04/05, B38 public/migration, DM-10 privacy E2E and final acceptance remain open. Separate EAR-14 [installed QA 52712467242](https://github.com/IlyaRusskikh/PawTalk/actions/runs/52712467242) passed on earlier `806c412a`.
 
