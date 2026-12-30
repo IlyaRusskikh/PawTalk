@@ -213,6 +213,7 @@ func testCommonCommunityTwoMemberHTTPSHost(t *testing.T, electron string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	initialHostHead := hostHead
 	if _, err := tx.ExecContext(ctx, `INSERT INTO community_disclosure_authority
 		(id,project,server_id,cutover_digest,relay_id,generation_id,sequence,operation_id,authority_digest,mutation_serial)
 		VALUES(1,?,?,?,?,?,?,?,?,?)`, hostScope.Project, hostScope.ServerID, hostScope.CutoverDigest,
@@ -334,6 +335,27 @@ func testCommonCommunityTwoMemberHTTPSHost(t *testing.T, electron string) {
 		base64.RawURLEncoding.EncodeToString(issuerPublic), true); err != nil {
 		t.Fatal(err)
 	}
+	var restoreHostHead *relayCommunityAuthorityHead
+	served := http.Handler(handler)
+	if electron != "" {
+		// Test-only control acts on the independent Host record; it never edits
+		// the Server SQLite ledger. The application route stays unchanged.
+		served = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/qa/v38/host-rollback" && restoreHostHead == nil {
+				before := hostHead
+				restoreHostHead = &before
+				hostHead = initialHostHead
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			if r.Method == http.MethodPost && r.URL.Path == "/qa/v38/host-restore" && restoreHostHead != nil {
+				hostHead, restoreHostHead = *restoreHostHead, nil
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			handler.ServeHTTP(w, r)
+		})
+	}
 
 	// A real TLS 1.3 connection, with an exact certificate pin, is used for
 	// both device session authentication and the Community operations.
@@ -341,7 +363,7 @@ func testCommonCommunityTwoMemberHTTPSHost(t *testing.T, electron string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewUnstartedServer(handler)
+	server := httptest.NewUnstartedServer(served)
 	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}}
 	server.StartTLS()
 	defer server.Close()

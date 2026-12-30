@@ -160,6 +160,19 @@ async function exercise(fixture, api, native) {
     } catch (error) { socket.destroy(); throw error; }
   }
 
+  async function hostQA(action) {
+    const { socket } = await openTLS(routeOrigin, fingerprint, { signal });
+    const chunks = [];
+    socket.on('data', part => chunks.push(part));
+    try {
+      const ended = once(socket, 'end', { signal });
+      socket.write(`POST /qa/v38/host-${action} HTTP/1.1\r\nHost: relay.pawtalk.net\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
+      await ended;
+      const response = Buffer.concat(chunks).toString('ascii');
+      assert.match(response, /^HTTP\/1\.1 204 No Content\r\n/);
+    } finally { socket.destroy(); }
+  }
+
   try {
     for (let index = 0; index < parties.length; index++) {
       const local = parties[index], peer = parties[1 - index];
@@ -322,6 +335,12 @@ async function exercise(fixture, api, native) {
       assert.equal((await local.handlers.get('friends-common-community-card')({},
         peer.source.friendsProfileId, hostBundle)).status, 'ready');
     }
+    await hostQA('rollback');
+    assert.equal((await parties[0].handlers.get('friends-common-community-card')({},
+      parties[1].source.friendsProfileId, hostBundle)).status, 'unavailable');
+    await hostQA('restore');
+    assert.equal((await parties[0].handlers.get('friends-common-community-card')({},
+      parties[1].source.friendsProfileId, hostBundle)).status, 'ready');
     const revoked = await parties[0].handlers.get('friends-common-community-revoke')({},
       parties[1].source.friendsProfileId, hostBundle);
     assert.equal(revoked.status, 'revoked');
