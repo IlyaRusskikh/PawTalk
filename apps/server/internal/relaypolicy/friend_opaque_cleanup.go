@@ -20,6 +20,14 @@ type OpaqueFriendCleanupSweep struct {
 
 func (sweep *OpaqueFriendCleanupSweep) Reconcile(ctx context.Context, db *sql.DB,
 	broker DeviceMailboxCleanupBroker, scope FriendCodeScope, now time.Time, batch int) (int, error) {
+	return sweep.ReconcileChecked(ctx, db, broker, scope, now, batch, nil)
+}
+
+// check runs in the release writer after insertion, immediately before commit.
+// A Host caller must pass the same observation held across broker fencing.
+func (sweep *OpaqueFriendCleanupSweep) ReconcileChecked(ctx context.Context, db *sql.DB,
+	broker DeviceMailboxCleanupBroker, scope FriendCodeScope, now time.Time, batch int,
+	check func(context.Context, *sql.Tx) error) (int, error) {
 	if sweep == nil || db == nil || broker == nil || !scope.valid() || now.UnixMilli() <= 0 ||
 		batch < 1 || batch > maxOpaqueFriendCleanupBatch {
 		return 0, ErrOpaqueFriendDenied
@@ -78,9 +86,9 @@ func (sweep *OpaqueFriendCleanupSweep) Reconcile(ctx context.Context, db *sql.DB
 		}
 		var changed bool
 		if item.kind == "e" {
-			changed, err = ReconcileOpaqueFriendPrototypeEvent(ctx, db, broker, scope, now, item.id)
+			changed, err = reconcileOpaqueFriendPrototypeEvent(ctx, db, broker, scope, now, item.id, check)
 		} else {
-			changed, err = ReconcileOpaqueFriendReceipt(ctx, db, broker, scope, now, item.id)
+			changed, err = reconcileOpaqueFriendReceipt(ctx, db, broker, scope, now, item.id, check)
 		}
 		sweep.afterKind, sweep.afterID = item.kind, item.id
 		if changed {
@@ -100,6 +108,12 @@ func (sweep *OpaqueFriendCleanupSweep) Reconcile(ctx context.Context, db *sql.DB
 func ReconcileOpaqueFriendPrototypeEvent(ctx context.Context, db *sql.DB,
 	broker DeviceMailboxCleanupBroker, scope FriendCodeScope, now time.Time,
 	eventID string) (bool, error) {
+	return reconcileOpaqueFriendPrototypeEvent(ctx, db, broker, scope, now, eventID, nil)
+}
+
+func reconcileOpaqueFriendPrototypeEvent(ctx context.Context, db *sql.DB,
+	broker DeviceMailboxCleanupBroker, scope FriendCodeScope, now time.Time,
+	eventID string, check func(context.Context, *sql.Tx) error) (bool, error) {
 	if db == nil || broker == nil || !scope.valid() || now.UnixMilli() <= 0 || !validGrantID(eventID) {
 		return false, ErrOpaqueFriendDenied
 	}
@@ -137,6 +151,11 @@ func ReconcileOpaqueFriendPrototypeEvent(ctx context.Context, db *sql.DB,
 	}
 	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
 		return false, ErrOpaqueFriendJournal
+	}
+	if check != nil {
+		if err := check(ctx, tx); err != nil {
+			return false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err
@@ -185,6 +204,12 @@ func opaqueEventCleanupRecord(ctx context.Context, tx *sql.Tx, scope FriendCodeS
 func ReconcileOpaqueFriendReceipt(ctx context.Context, db *sql.DB,
 	broker DeviceMailboxCleanupBroker, scope FriendCodeScope, now time.Time,
 	eventID string) (bool, error) {
+	return reconcileOpaqueFriendReceipt(ctx, db, broker, scope, now, eventID, nil)
+}
+
+func reconcileOpaqueFriendReceipt(ctx context.Context, db *sql.DB,
+	broker DeviceMailboxCleanupBroker, scope FriendCodeScope, now time.Time,
+	eventID string, check func(context.Context, *sql.Tx) error) (bool, error) {
 	if db == nil || broker == nil || !scope.valid() || now.UnixMilli() <= 0 || !validGrantID(eventID) {
 		return false, ErrOpaqueFriendDenied
 	}
@@ -222,6 +247,11 @@ func ReconcileOpaqueFriendReceipt(ctx context.Context, db *sql.DB,
 	}
 	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
 		return false, ErrOpaqueFriendJournal
+	}
+	if check != nil {
+		if err := check(ctx, tx); err != nil {
+			return false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err

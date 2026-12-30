@@ -11,6 +11,7 @@ import (
 )
 
 var errOpaqueCleanupFixture = errors.New("opaque broker outcome unknown")
+var errOpaqueObservationLost = errors.New("Host observation invalidated")
 
 // A marker keeps the exact key occupied after the ciphertext is removed.
 // Lookup intentionally hides it, just like the embedded broker's public API.
@@ -157,6 +158,13 @@ func TestOpaqueFriendCleanupReleasesOnlyAfterBrokerFenceAndRetainsIDs(t *testing
 		t.Fatalf("uncertain deletion was charged: %d %v", released, err)
 	}
 	broker.failConfirm = false
+	if done, err := reconcileOpaqueFriendReceipt(t.Context(), db, broker, scope, now, event.EventID,
+		func(context.Context, *sql.Tx) error { return errOpaqueObservationLost }); done || !errors.Is(err, errOpaqueObservationLost) {
+		t.Fatalf("Host loss after receipt terminal released quota: %v %v", done, err)
+	}
+	if err := db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM main.relay_friend_opaque_receipt_released`).Scan(&released); err != nil || released != 0 {
+		t.Fatalf("Host loss committed receipt release: %d %v", released, err)
+	}
 	if done, err := ReconcileOpaqueFriendReceipt(t.Context(), db, broker, scope, now, event.EventID); err != nil || !done {
 		t.Fatalf("receipt cleanup after terminal proof: %v %v", done, err)
 	}
@@ -277,5 +285,46 @@ func TestOpaqueFriendCleanupSweepAdvancesPastAmbiguousDeletion(t *testing.T) {
 	broker.failKey = ""
 	if count, err := sweep.Reconcile(t.Context(), db, broker, scope, expired, 1); count != 1 || err != nil {
 		t.Fatalf("ambiguous event did not recover on later pass: %d %v", count, err)
+	}
+}
+
+func TestOpaqueFriendCleanupRejectsHostLossAfterBrokerTerminal(t *testing.T) {
+	db, now, scope, limits, event := opaquePrototypeFixture(t)
+	broker := &opaqueCleanupBroker{}
+	if _, _, err := reserveOpaqueFixture(t, db, scope, now, limits, event); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope,
+		opaqueFixedClock(now), event.EventID, event.Ciphertext); err != nil {
+		t.Fatal(err)
+	}
+	expired := event.ExpiresAt.Add(time.Second)
+	var sweep OpaqueFriendCleanupSweep
+	key, err := OpaqueFriendPrototypeBrokerKey(scope, event.EventID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(_ context.Context, _ *sql.Tx) error {
+		if _, ok := broker.markers[key]; !ok {
+			t.Fatal("Host check ran before broker terminal proof")
+		}
+		return errOpaqueObservationLost
+	}
+	if count, err := sweep.ReconcileChecked(t.Context(), db, broker, scope, expired, 1, check); count != 0 || !errors.Is(err, errOpaqueObservationLost) {
+		t.Fatalf("Host loss after broker terminal released charge: %d %v", count, err)
+	}
+	var released int
+	if err := db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM main.relay_friend_opaque_event_released`).Scan(&released); err != nil || released != 0 {
+		t.Fatalf("Host loss committed release tombstone: %d %v", released, err)
+	}
+	if count, err := opaqueCleanupCheckpoint(t, db, broker, scope, limits); !errors.Is(err, ErrOpaqueFriendJournal) || count != 0 {
+		t.Fatalf("broker terminal with rollback went unnoticed: %d %v", count, err)
+	}
+	// A subsequent verified observation can finish the same terminal marker.
+	if count, err := sweep.ReconcileChecked(t.Context(), db, broker, scope, expired, 1, nil); count != 0 || err != nil {
+		t.Fatalf("failed cursor did not finish pass: %d %v", count, err)
+	}
+	if count, err := sweep.ReconcileChecked(t.Context(), db, broker, scope, expired, 1, nil); count != 1 || err != nil {
+		t.Fatalf("verified retry did not finish release: %d %v", count, err)
 	}
 }

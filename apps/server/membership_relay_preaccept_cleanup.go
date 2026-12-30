@@ -31,5 +31,8 @@ func (mailbox relayDeviceMailbox) reconcileOpaqueFriendEvents(ctx context.Contex
 	}); err != nil {
 		return 0, err
 	}
-	return sweep.Reconcile(held, gate.authority.db, cleaner, gate.authority.scope, gate.clock(), batch)
+	return sweep.ReconcileChecked(held, gate.authority.db, cleaner, gate.authority.scope, gate.clock(), batch,
+		func(ctx context.Context, tx *sql.Tx) error {
+			return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
+		})
 }
