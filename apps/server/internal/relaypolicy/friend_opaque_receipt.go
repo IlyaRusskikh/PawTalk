@@ -30,6 +30,7 @@ type OpaqueFriendReceiptRecord struct {
 	ExpiresAt                                                time.Time
 	Sequence                                                 uint64
 	Acknowledged                                             bool
+	Released                                                 bool
 }
 
 type OpaqueFriendReceiptCursor struct {
@@ -48,30 +49,34 @@ func readOpaqueFriendReceipt(ctx context.Context, tx *sql.Tx, scope FriendCodeSc
 	eventID string) (OpaqueFriendReceiptRecord, error) {
 	var row OpaqueFriendReceiptRecord
 	var digest []byte
-	var expiresMS, sequence, acknowledged int64
+	var expiresMS, sequence, acknowledged, released int64
 	err := tx.QueryRowContext(ctx, `SELECT receipt_id,sender_id,sender_device_id,recipient_id,
-		recipient_device_id,ciphertext_digest,ciphertext_bytes,expires_at_ms,broker_sequence,acknowledged
-		FROM main.relay_friend_opaque_receipts WHERE relay_id=? AND generation_id=? AND event_id=?`,
+		recipient_device_id,ciphertext_digest,ciphertext_bytes,expires_at_ms,broker_sequence,acknowledged,
+		EXISTS(SELECT 1 FROM main.relay_friend_opaque_receipt_released AS x WHERE x.relay_id=r.relay_id
+			AND x.generation_id=r.generation_id AND x.event_id=r.event_id)
+		FROM main.relay_friend_opaque_receipts AS r WHERE relay_id=? AND generation_id=? AND event_id=?`,
 		scope.RelayID, scope.GenerationID, eventID).Scan(&row.ReceiptID, &row.SenderID,
 		&row.SenderDeviceID, &row.RecipientID, &row.RecipientDeviceID, &digest,
-		&row.CiphertextBytes, &expiresMS, &sequence, &acknowledged)
+		&row.CiphertextBytes, &expiresMS, &sequence, &acknowledged, &released)
 	if err != nil {
 		return row, err
 	}
 	if len(digest) != sha256.Size || row.CiphertextBytes <= 0 || sequence < 0 ||
-		(acknowledged != 0 && acknowledged != 1) || !validGrantID(row.ReceiptID) || expiresMS <= 0 {
+		(acknowledged != 0 && acknowledged != 1) || (released != 0 && released != 1) ||
+		!validGrantID(row.ReceiptID) || expiresMS <= 0 {
 		return OpaqueFriendReceiptRecord{}, ErrOpaqueFriendJournal
 	}
 	copy(row.Digest[:], digest)
 	row.EventID, row.ExpiresAt, row.Sequence = eventID, time.UnixMilli(expiresMS), uint64(sequence)
 	row.Acknowledged = acknowledged == 1
+	row.Released = released == 1
 	return row, nil
 }
 
 func opaqueFriendReceiptAuthorized(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
 	now time.Time, receipt OpaqueFriendReceiptRecord, senderGrantID string) error {
 	event, err := readOpaqueFriendRecord(ctx, tx, scope, receipt.EventID)
-	if err != nil || event.Sequence == 0 || !event.ExpiresAt.After(now) ||
+	if err != nil || receipt.Released || event.Released || event.Sequence == 0 || !event.ExpiresAt.After(now) ||
 		receipt.ExpiresAt.UnixMilli() != event.ExpiresAt.UnixMilli() || receipt.SenderID != event.RecipientID ||
 		receipt.SenderDeviceID != event.RecipientDeviceID || receipt.RecipientID != event.SenderID ||
 		receipt.RecipientDeviceID != event.SenderDeviceID {
@@ -121,7 +126,7 @@ func ReserveOpaqueFriendReceipt(ctx context.Context, tx *sql.Tx, scope FriendCod
 	}
 	existing, err := readOpaqueFriendReceipt(ctx, tx, scope, envelope.EventID)
 	if err == nil {
-		if existing.EventID != row.EventID || existing.ReceiptID != row.ReceiptID ||
+		if existing.Released || existing.EventID != row.EventID || existing.ReceiptID != row.ReceiptID ||
 			existing.SenderID != row.SenderID || existing.SenderDeviceID != row.SenderDeviceID ||
 			existing.RecipientID != row.RecipientID || existing.RecipientDeviceID != row.RecipientDeviceID ||
 			existing.Digest != row.Digest || existing.CiphertextBytes != row.CiphertextBytes ||
@@ -136,13 +141,15 @@ func ReserveOpaqueFriendReceipt(ctx context.Context, tx *sql.Tx, scope FriendCod
 	var used, reserved, repeated int64
 	err = tx.QueryRowContext(ctx, `SELECT
 		(SELECT COUNT(*) FROM main.relay_friend_opaque_receipts WHERE relay_id=? AND generation_id=?),
-		(SELECT COALESCE(SUM(ciphertext_bytes),0) FROM main.relay_friend_opaque_events
-			WHERE relay_id=? AND generation_id=? AND expires_at_ms>?) +
-		(SELECT COALESCE(SUM(ciphertext_bytes),0) FROM main.relay_friend_opaque_receipts
-			WHERE relay_id=? AND generation_id=? AND expires_at_ms>?),
+		(SELECT COALESCE(SUM(e.ciphertext_bytes),0) FROM main.relay_friend_opaque_events AS e
+			LEFT JOIN main.relay_friend_opaque_event_released AS r USING (relay_id,generation_id,event_id)
+			WHERE e.relay_id=? AND e.generation_id=? AND r.event_id IS NULL) +
+		(SELECT COALESCE(SUM(e.ciphertext_bytes),0) FROM main.relay_friend_opaque_receipts AS e
+			LEFT JOIN main.relay_friend_opaque_receipt_released AS r USING (relay_id,generation_id,event_id)
+			WHERE e.relay_id=? AND e.generation_id=? AND r.event_id IS NULL),
 		(SELECT COUNT(*) FROM main.relay_friend_opaque_receipts WHERE relay_id=? AND generation_id=? AND receipt_id=?)`,
-		scope.RelayID, scope.GenerationID, scope.RelayID, scope.GenerationID, now.UnixMilli(),
-		scope.RelayID, scope.GenerationID, now.UnixMilli(), scope.RelayID, scope.GenerationID,
+		scope.RelayID, scope.GenerationID, scope.RelayID, scope.GenerationID,
+		scope.RelayID, scope.GenerationID, scope.RelayID, scope.GenerationID,
 		envelope.ReceiptID).Scan(&used, &reserved, &repeated)
 	if err != nil {
 		return OpaqueFriendReceiptRecord{}, false, err

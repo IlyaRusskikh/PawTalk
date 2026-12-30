@@ -206,6 +206,8 @@ var relayOptionalAuthorityProjection = []struct {
 const relayOpaqueFriendCapabilityTable = "relay_friend_opaque_capabilities"
 const relayOpaqueFriendEventTable = "relay_friend_opaque_events"
 const relayOpaqueFriendReceiptTable = "relay_friend_opaque_receipts"
+const relayOpaqueFriendEventReleasedTable = "relay_friend_opaque_event_released"
+const relayOpaqueFriendReceiptReleasedTable = "relay_friend_opaque_receipt_released"
 
 // Host authority commits only admission-changing capability state. Events,
 // broker sequences and transport ACKs are payload/queue state, reconciled by
@@ -219,13 +221,14 @@ var relayOpaqueFriendAuthorityProjection = []relayAuthorityRows{
 
 func relayOpaqueAuthorityTables(ctx context.Context, tx *sql.Tx) (bool, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT lower(name),type,strict FROM pragma_table_list
-		WHERE schema='main' AND name COLLATE NOCASE IN (?,?,?)`,
-		relayOpaqueFriendCapabilityTable, relayOpaqueFriendEventTable, relayOpaqueFriendReceiptTable)
+		WHERE schema='main' AND name COLLATE NOCASE IN (?,?,?,?,?)`,
+		relayOpaqueFriendCapabilityTable, relayOpaqueFriendEventTable, relayOpaqueFriendReceiptTable,
+		relayOpaqueFriendEventReleasedTable, relayOpaqueFriendReceiptReleasedTable)
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
-	present := make(map[string]bool, 3)
+	present := make(map[string]bool, 5)
 	for rows.Next() {
 		var name, kind string
 		var strict bool
@@ -241,7 +244,9 @@ func relayOpaqueAuthorityTables(ctx context.Context, tx *sql.Tx) (bool, error) {
 		return false, err
 	}
 	if present[relayOpaqueFriendCapabilityTable] != present[relayOpaqueFriendEventTable] ||
-		present[relayOpaqueFriendCapabilityTable] != present[relayOpaqueFriendReceiptTable] {
+		present[relayOpaqueFriendCapabilityTable] != present[relayOpaqueFriendReceiptTable] ||
+		present[relayOpaqueFriendCapabilityTable] != present[relayOpaqueFriendEventReleasedTable] ||
+		present[relayOpaqueFriendCapabilityTable] != present[relayOpaqueFriendReceiptReleasedTable] {
 		return false, errRelayServerAuthorityMismatch
 	}
 	return present[relayOpaqueFriendCapabilityTable], nil
@@ -325,7 +330,10 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 	}
 	domain := "pawtalk-relay-server-authority-prototype-v1"
 	if protocol == 4 {
-		domain = "pawtalk-relay-server-authority-preaccept-v2"
+		// v4 with durable release tombstones is incompatible with earlier
+		// unpublished v4 ledgers. An older binary computes the old domain and
+		// cannot match this Host head even before the first release.
+		domain = "pawtalk-relay-server-authority-preaccept-release-v3"
 	}
 	if err := writeFrame(domain, authority.scope.RelayID, authority.scope.GenerationID); err != nil {
 		return "", err

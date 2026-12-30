@@ -12,9 +12,9 @@ import (
 	"time"
 )
 
-// This v2 ledger is deliberately not included in EnsureSchema or any running
-// mailbox. The capability issuer, recipient receipt and Client Signal receive
-// path require separate qualification before a production migration can use it.
+// The v4/schema2 ledger requires a stopped Host migration. Stock mailbox
+// construction still keeps the opaque path disabled pending Client and Signal
+// qualification.
 var (
 	ErrOpaqueFriendDenied   = errors.New("opaque friend event denied")
 	ErrOpaqueFriendConflict = errors.New("opaque friend event conflicts with retained bytes")
@@ -61,6 +61,7 @@ type OpaqueFriendRecord struct {
 	ExpiresAt                                                time.Time
 	Sequence                                                 uint64
 	Acknowledged                                             bool
+	Released                                                 bool
 }
 
 // InstallOpaqueFriendPrototypeSchema is called by isolated QA and the stopped
@@ -114,18 +115,33 @@ func InstallOpaqueFriendPrototypeSchema(ctx context.Context, tx *sql.Tx) error {
 		CREATE INDEX relay_friend_opaque_receipt_recipient ON relay_friend_opaque_receipts
 			(relay_id, generation_id, recipient_id, recipient_device_id, broker_sequence, receipt_id)
 			WHERE broker_sequence>0 AND acknowledged=0;
+		CREATE TABLE relay_friend_opaque_event_released (
+			relay_id TEXT NOT NULL, generation_id TEXT NOT NULL, event_id TEXT NOT NULL,
+			released_at_ms INTEGER NOT NULL CHECK (released_at_ms > 0),
+			PRIMARY KEY (relay_id, generation_id, event_id),
+			FOREIGN KEY (relay_id, generation_id, event_id)
+				REFERENCES relay_friend_opaque_events (relay_id, generation_id, event_id)
+		) STRICT, WITHOUT ROWID;
+		CREATE TABLE relay_friend_opaque_receipt_released (
+			relay_id TEXT NOT NULL, generation_id TEXT NOT NULL, event_id TEXT NOT NULL,
+			released_at_ms INTEGER NOT NULL CHECK (released_at_ms > 0),
+			PRIMARY KEY (relay_id, generation_id, event_id),
+			FOREIGN KEY (relay_id, generation_id, event_id)
+				REFERENCES relay_friend_opaque_receipts (relay_id, generation_id, event_id)
+		) STRICT, WITHOUT ROWID;
 	`)
 	return err
 }
 
 func requireOpaqueFriendLedgerSchema(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `SELECT name,type,strict FROM pragma_table_list
-		WHERE schema='main' AND name IN ('relay_friend_opaque_capabilities','relay_friend_opaque_events','relay_friend_opaque_receipts')`)
+		WHERE schema='main' AND name IN ('relay_friend_opaque_capabilities','relay_friend_opaque_events',
+			'relay_friend_opaque_receipts','relay_friend_opaque_event_released','relay_friend_opaque_receipt_released')`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	seen := make(map[string]bool, 3)
+	seen := make(map[string]bool, 5)
 	for rows.Next() {
 		var name, kind string
 		var strict bool
@@ -141,7 +157,8 @@ func requireOpaqueFriendLedgerSchema(ctx context.Context, tx *sql.Tx) error {
 		return err
 	}
 	if !seen["relay_friend_opaque_capabilities"] || !seen["relay_friend_opaque_events"] ||
-		!seen["relay_friend_opaque_receipts"] {
+		!seen["relay_friend_opaque_receipts"] || !seen["relay_friend_opaque_event_released"] ||
+		!seen["relay_friend_opaque_receipt_released"] {
 		return ErrUnsupportedSchema
 	}
 	return nil
@@ -280,24 +297,27 @@ func readOpaqueFriendRecord(ctx context.Context, tx *sql.Tx, scope FriendCodeSco
 	eventID string) (OpaqueFriendRecord, error) {
 	var row OpaqueFriendRecord
 	var digest, secret []byte
-	var expiresMS, sequence, acknowledged int64
+	var expiresMS, sequence, acknowledged, released int64
 	err := tx.QueryRowContext(ctx, `SELECT sender_id,sender_device_id,recipient_id,recipient_device_id,
-		secret_digest,ciphertext_digest,ciphertext_bytes,expires_at_ms,broker_sequence,acknowledged
-		FROM relay_friend_opaque_events WHERE relay_id=? AND generation_id=? AND event_id=?`,
+		secret_digest,ciphertext_digest,ciphertext_bytes,expires_at_ms,broker_sequence,acknowledged,
+		EXISTS(SELECT 1 FROM main.relay_friend_opaque_event_released AS r WHERE r.relay_id=e.relay_id
+			AND r.generation_id=e.generation_id AND r.event_id=e.event_id)
+		FROM relay_friend_opaque_events AS e WHERE relay_id=? AND generation_id=? AND event_id=?`,
 		scope.RelayID, scope.GenerationID, eventID).Scan(&row.SenderID, &row.SenderDeviceID,
 		&row.RecipientID, &row.RecipientDeviceID, &secret, &digest, &row.CiphertextBytes, &expiresMS, &sequence,
-		&acknowledged)
+		&acknowledged, &released)
 	if err != nil {
 		return row, err
 	}
 	if len(secret) != 32 || len(digest) != 32 || sequence < 0 || row.CiphertextBytes <= 0 ||
-		(acknowledged != 0 && acknowledged != 1) {
+		(acknowledged != 0 && acknowledged != 1) || (released != 0 && released != 1) {
 		return OpaqueFriendRecord{}, ErrOpaqueFriendJournal
 	}
 	copy(row.Digest[:], digest)
 	row.CapabilityDigest = hex.EncodeToString(secret)
 	row.EventID, row.ExpiresAt, row.Sequence = eventID, time.UnixMilli(expiresMS), uint64(sequence)
 	row.Acknowledged = acknowledged == 1
+	row.Released = released == 1
 	return row, nil
 }
 
@@ -352,6 +372,9 @@ func ReserveOpaqueFriendPrototypeEvent(ctx context.Context, tx *sql.Tx, scope Fr
 	digest := sha256.Sum256(envelope.Ciphertext)
 	row, err := readOpaqueFriendRecord(ctx, tx, scope, envelope.EventID)
 	if err == nil {
+		if row.Released {
+			return OpaqueFriendRecord{}, false, ErrOpaqueFriendConflict
+		}
 		if row.CapabilityDigest != hex.EncodeToString(secret[:]) || row.SenderID != envelope.SenderID ||
 			row.SenderDeviceID != envelope.SenderDeviceID || row.RecipientID != envelope.RecipientID ||
 			row.RecipientDeviceID != envelope.RecipientDeviceID || row.ExpiresAt.UnixMilli() != expiresMS ||
@@ -367,12 +390,14 @@ func ReserveOpaqueFriendPrototypeEvent(ctx context.Context, tx *sql.Tx, scope Fr
 	err = tx.QueryRowContext(ctx, `SELECT
 		(SELECT COUNT(*) FROM relay_friend_opaque_events WHERE relay_id=? AND generation_id=?),
 		(SELECT COUNT(*) FROM relay_friend_opaque_events WHERE relay_id=? AND generation_id=? AND secret_digest=?),
-		(SELECT COALESCE(SUM(ciphertext_bytes),0) FROM relay_friend_opaque_events
-			WHERE relay_id=? AND generation_id=? AND expires_at_ms>?) +
-		(SELECT COALESCE(SUM(ciphertext_bytes),0) FROM relay_friend_opaque_receipts
-			WHERE relay_id=? AND generation_id=? AND expires_at_ms>?)`,
+		(SELECT COALESCE(SUM(e.ciphertext_bytes),0) FROM relay_friend_opaque_events AS e
+			LEFT JOIN relay_friend_opaque_event_released AS r USING (relay_id,generation_id,event_id)
+			WHERE e.relay_id=? AND e.generation_id=? AND r.event_id IS NULL) +
+		(SELECT COALESCE(SUM(e.ciphertext_bytes),0) FROM relay_friend_opaque_receipts AS e
+			LEFT JOIN relay_friend_opaque_receipt_released AS r USING (relay_id,generation_id,event_id)
+			WHERE e.relay_id=? AND e.generation_id=? AND r.event_id IS NULL)`,
 		scope.RelayID, scope.GenerationID, scope.RelayID, scope.GenerationID, secret[:],
-		scope.RelayID, scope.GenerationID, nowMS, scope.RelayID, scope.GenerationID, nowMS).
+		scope.RelayID, scope.GenerationID, scope.RelayID, scope.GenerationID).
 		Scan(&retained, &used, &reserved)
 	if err != nil {
 		return OpaqueFriendRecord{}, false, err
@@ -407,6 +432,9 @@ func OpaqueFriendPrototypeBrokerKey(scope FriendCodeScope, eventID string) (stri
 
 func opaqueFriendPrototypeAuthorized(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
 	now time.Time, row OpaqueFriendRecord) error {
+	if row.Released {
+		return ErrOpaqueFriendDenied
+	}
 	secret, err := hex.DecodeString(row.CapabilityDigest)
 	if err != nil || len(secret) != 32 {
 		return ErrOpaqueFriendJournal

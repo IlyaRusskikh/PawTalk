@@ -102,6 +102,33 @@ func TestRelayPreacceptV4AuthorityPlansAndCommitsExactSuccessor(t *testing.T) {
 	}
 }
 
+func TestRelayPreacceptReleaseLedgerRejectsOldV4Shape(t *testing.T) {
+	fixture := newRelayRosterTestFixture(t)
+	install := fixture.tx(t)
+	if err := relaypolicy.InstallOpaqueFriendPrototypeSchema(t.Context(), install); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := install.ExecContext(t.Context(), `UPDATE main.relay_policy_schema SET version=2 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := install.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.store.db.ExecContext(t.Context(), `DROP TABLE main.relay_friend_opaque_event_released`); err != nil {
+		t.Fatal(err)
+	}
+	// Earlier unpublished v4 had only three opaque tables. The new binary
+	// must fail closed instead of creating a tombstone table at runtime.
+	tx := fixture.tx(t)
+	defer tx.Rollback()
+	if _, err := relayOpaqueAuthorityTables(t.Context(), tx); !errors.Is(err, errRelayServerAuthorityMismatch) {
+		t.Fatalf("old v4 shape accepted by Host authority: %v", err)
+	}
+	if err := relaypolicy.EnsureSchema(t.Context(), tx); err == nil {
+		t.Fatal("old v4 shape accepted by relay policy")
+	}
+}
+
 func TestRelayPreacceptStoppedCommitIsAtomicAndIdempotent(t *testing.T) {
 	fixture := newRelayRosterTestFixture(t)
 	v3 := relayAuthorityDatabase{db: fixture.store.db, scope: fixture.scope, maxRows: 128}
