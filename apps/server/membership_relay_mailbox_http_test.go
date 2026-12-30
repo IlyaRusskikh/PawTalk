@@ -358,6 +358,10 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 				mailbox.limits.MaxReservations = 16
 				if nativeHistoryMode == "interactive-sibling" {
 					mailbox.limits.MaxReservations = 20
+					// The combined scenario retains earlier settled IDs for exact retry.
+					// Keep the live queue bounded at 20 while allowing tombstones
+					// through both independently authorized category transfers.
+					mailbox.limits.MaxRetainedReservations = 64
 				}
 				mailbox.limits.MaxReservedBytes = 64 * 1024
 			}
@@ -408,6 +412,17 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		}
 	}
 	if nativeHistoryMode == "interactive-sibling" {
+		t.Cleanup(func() {
+			var all, ack, released, physical int
+			err := fixture.store.db.QueryRowContext(context.Background(), `SELECT
+				(SELECT count(*) FROM relay_device_mailbox),
+				(SELECT count(*) FROM relay_device_mailbox_ack),
+				(SELECT count(*) FROM relay_device_mailbox_released),
+				(SELECT count(*) FROM relay_device_mailbox_broker_slots)`).Scan(&all, &ack, &released, &physical)
+			t.Logf("DM03 primary mailbox retained=%d ack=%d released=%d physical=%d/%d liveLimit=%d err=%v",
+				all, ack, released, physical, mailbox.limits.DeviceBrokerBudget.MaxRecords,
+				mailbox.limits.MaxReservations, err)
+		})
 		mailbox.directConsent.limits.maxLease = 3 * time.Minute
 		publisher := relayDirectConsentPublisher{gate: gate, limits: mailbox.directConsent.limits}
 		a := (relayFanoutRoster{sender, senderProof, senderGrantID}).participant(t, sender.device)
@@ -418,6 +433,12 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	initialTransitions := len(transitions)
 	if embeddedLive {
 		nativeBroker = prepareNativeCombinedFirstContactBroker(t, ctx, &mailbox)
+		if nativeHistoryMode == "interactive-sibling" {
+			// Production reconciles acknowledged ciphertext in the background.
+			// Exercise that same sweep so settled fixture packets free live quota.
+			t.Cleanup(startStandaloneRelayMaintenance(ctx,
+				relayDeviceMailbox{gate: mailbox.gate, broker: mailbox.broker}, 100*time.Millisecond))
+		}
 		initialTransitions = len(transitions)
 		if initialTransitions != 2+interactiveSiblingTransitionOffset || prepared != (relayHostAuthorityHead{}) {
 			t.Fatalf("native fixture did not finalize the combined broker budget before HTTPS startup: transitions=%d offset=%d prepared=%+v", initialTransitions, interactiveSiblingTransitionOffset, prepared)

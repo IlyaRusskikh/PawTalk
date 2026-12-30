@@ -22,8 +22,9 @@ const { DMStorageKeyProvider } = require('../electron/dm-storage-keys.cjs');
 const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
 const { createDMSignalBinding } = require('../electron/dm-signal-binding.cjs');
 const { createDMInteractiveOutbox, initializeOriginalIndexEra } = require('../electron/dm-interactive-outgoing.cjs');
+const { readFriendsInteractiveHistorySnapshot } = require('../electron/friends-interactive-history.cjs');
 const { queueFriendsFileIntent } = require('../electron/dm-outgoing-file-intent.cjs');
-const { listFriendsConsentRevocations, listFriendsDirectRoutesFromTransaction } =
+const { listFriendsConsentRevocations, listFriendsDirectRoutes, listFriendsDirectRoutesFromTransaction } =
   require('../electron/friends-consent-revocations.cjs');
 const { nativeInteractiveScope } = require('../electron/friends-native-interactive-scope.cjs');
 const { encodeTemporaryRouteRendezvous, decodeTemporaryRouteRendezvous, prepareTemporaryRouteRendezvous,
@@ -59,6 +60,7 @@ const { createNativeTemporarySiblingConsent, readNativeTemporarySiblingConsent }
 const { createNativeTemporaryOwnDeviceConsentControl } = require('../electron/friends-native-temporary-own-device-consent.cjs');
 const { registerTemporaryFriendsOwnDeviceSyncIPC } = require('../electron/friends-temporary-own-device-ipc.cjs');
 const { listOwnInteractiveAuthorJobsFromTransaction } = require('../electron/friends-own-interactive-author-jobs.cjs');
+const { listCurrentOwnTransferJobsFromTransaction } = require('../electron/friends-own-transfer-jobs.cjs');
 const { readTemporaryOwnDeviceChoice, beginTemporaryOwnDeviceChoice,
   settleTemporaryOwnDeviceChoice, acquireTemporaryOwnDeviceApproval,
   closeTemporaryOwnDeviceChoice, acknowledgeTemporaryOwnDeviceRevocation } = require('../electron/friends-temporary-own-device-choice.cjs');
@@ -441,6 +443,16 @@ const interactiveLimits = Object.freeze({ maxPayloadBytes: 8192, maxPendingEnvel
   maxAdmissionBytes: 64 * 1024, journal: { maxEventBytes: 4096, maxEvents: 32, maxJournalBytes: 64 * 1024 } });
 const pollTitle = 'Weekend plans';
 const checklistTitle = 'Packing list';
+
+async function readSiblingInteractiveProjection(sibling, peerId, messageId) {
+  return sibling.storage.transaction(async tx => {
+    const row = await tx.readConversationInteractiveItem({ profileId: sibling.local.profileId,
+      peerId, messageId, direction: 'incoming', nowMs: clock() });
+    return row && readFriendsInteractiveHistorySnapshot(tx, { profileId: sibling.local.profileId,
+      peerId, row: { ...row, direction: 'incoming' }, limits: interactiveLimits.journal,
+      requireCurrent, localDeviceId: sibling.local.deviceId });
+  });
+}
 
 async function sendInteractiveThroughHistory({ sender, recipient, senderHistory, recipientHistory, signal, reopenRecipient }) {
   const to = { peerId: recipient.local.profileId };
@@ -2780,6 +2792,154 @@ async function queueSiblingInteractiveOriginal({ room, roomTLS, approved, recipi
   return { outbound, inbound };
 }
 
+async function deliverSiblingInteractiveOriginal({ room, roomTLS, api, approved, recipient, sibling, sender,
+  route, openTLS, signal, category, selections, originals }) {
+  const parties = [recipient, sibling];
+  const current = approved.current;
+  const direct = new Map();
+  const controls = new Map();
+  const resources = [];
+  const freshnessTrace = [];
+  const lastPoll = new Map();
+  const lastInbox = new Map();
+  const lastRefresh = new Map();
+  const trace = (stage, turn) => {
+    if (process.env.PAWTALK_DM03_TRANSFER_TRACE) writeFileSync(process.env.PAWTALK_DM03_TRANSFER_TRACE,
+      JSON.stringify({ category, stage, turn, at: clock() }));
+  };
+  const { createNativeFriendsDirectMessaging } = require('../electron/friends-native-direct-messaging.cjs');
+  const peerRouteTLS = (origin, fingerprint, options) => openTLS(origin, fingerprint, options);
+  try {
+    for (const party of [sender, ...parties]) {
+      const control = createLifecycleControlPolicy({ deviceIdentity: party.devices, rosters: party.rosters,
+        readIdentity: () => party.identity.get(), clock });
+      controls.set(party, control);
+      direct.set(party, createNativeFriendsDirectMessaging({ api, devices: party.devices,
+        consent: createFriendsNativeConsentProvider({ credentials: party.credentials,
+          friendsIdentity: party.identity, now: clock, openTLS: peerRouteTLS, trackRevocations: true }),
+        lifecycleControl: control, clock, textTTL: 30_000 }));
+    }
+    const workers = new Map();
+    for (const party of parties) {
+      const other = party === recipient ? sibling : recipient;
+      const selected = selections.get(party);
+      assert.equal(selected?.approval?.category, category);
+      const approval = await acquireTemporaryOwnDeviceApproval(approved.scopeFor(party),
+        { expectedRevision: selected.revision, clock });
+      assert.ok(approval);
+      resources.push(() => approval.release());
+      const lease = await acquireNativeTemporaryOwnDeviceRelay({ identity: party.identity,
+        devices: party.devices, rosters: party.rosters, membership: approved.membership,
+        storage: party.storage, profileId: party.local.profileId, deviceId: party.local.deviceId,
+        peerDeviceId: other.local.deviceId, serverId: room.serverId, expected: approved.rooms.get(party),
+        expectedRosterHead: party.expected.rosterHead, openTLS: roomTLS, clock, signal,
+        requireCurrent: () => current() && approval.requireCurrent() });
+      assert.ok(lease);
+      resources.push(() => lease.release());
+      const acquireCapability = async (role, { signal: operation }) => {
+        const localSignalProof = role === 'sender' ? await party.devices.issueSignalIdentityProof({
+          profileId: party.local.profileId, deviceId: party.local.deviceId, rosterProof: room.roster,
+          rosters: party.rosters, storage: party.storage, api, clock, signal: operation }) : undefined;
+        return lease.acquireCapability(role, { approval, api, localSignalProof, signal: operation });
+      };
+      const interactiveAuthor = { limits: interactiveLimits.journal, requestSignal: signal,
+        requestCurrent: () => current() && approval.requireCurrent(),
+        authorizeEpisode: (tx, scope) => controls.get(party).forStorage(party.storage).authorizeEpisode(tx, scope),
+        async requestFreshness(input) {
+          const result = await direct.get(party).lifecycleFreshness.request(input);
+          freshnessTrace.push([party === recipient ? 'B1' : 'B2', input.role, result?.status]);
+          if (freshnessTrace.length > 30) freshnessTrace.shift();
+          return result;
+        },
+        readOriginal: (tx, input) => party === recipient
+          ? originals.readLocalAuthoredSource(tx, { peerId: input.peerId, objectId: input.objectId,
+            eventId: input.eventId }) : null };
+      const worker = await createNativeFriendsOwnDeviceBootstrapWorker({ identity: party.identity,
+        devices: party.devices, rosters: party.rosters, api, storage: party.storage, signal, clock,
+        packetTTL: 25_000, preKeyTTL: 30_000, interactiveAuthor,
+        selection: { profileId: party.local.profileId, deviceId: party.local.deviceId,
+          peerDeviceId: other.local.deviceId, requireCurrent: () => current() && approval.requireCurrent(),
+          withCurrent: approval.withCurrent, temporary: { relayId: room.relayId,
+            generationId: room.generationId, acquireCapability, temporaryRoom: approved.rooms.get(party),
+            relationshipProgress: {}, transferChoice: { ...selected.approval, digest: selected.digest } } } });
+      assert.ok(worker);
+      workers.set(party, worker);
+      resources.push(() => worker.close());
+    }
+    const deadline = clock() + 40_000;
+    let turns = 0;
+    while (current() && clock() < deadline && turns++ < 80) {
+      for (const party of parties) {
+        trace(`poll-${party === recipient ? 'B1' : 'B2'}-begin`, turns);
+        lastPoll.set(party, await workers.get(party).poll());
+        trace(`poll-${party === recipient ? 'B1' : 'B2'}-end`, turns);
+      }
+      for (const party of [sender, ...parties]) {
+        trace(`refresh-${party === sender ? 'A' : party === recipient ? 'B1' : 'B2'}-begin`, turns);
+        lastRefresh.set(party, await direct.get(party).acceptedConsent.refreshActiveRoutes({ storage: party.storage,
+          profileId: party.local.profileId, leaseSignal: signal, signal, requireCurrent: current }));
+        trace(`refresh-${party === sender ? 'A' : party === recipient ? 'B1' : 'B2'}-end`, turns);
+        const inbox = await openRelayMailbox({ origin: route.origin, expected: party.expected, signal,
+          openTLS, signChallenge: challenge => party.devices.signRelayChallenge({ ...challenge, clock }) });
+        try {
+          const result = await processRelayInboxPage({ inbox, local: party.local, signal, mayProceed: current, now: clock,
+            resolvePeer: (address, operationSignal, fetchSignalIdentity, selected, envelopeId) =>
+              direct.get(party).inbox.resolvePeer({ address, envelopeId, route: { ...route, ...selected },
+                store: party.storage, storageIdentity: party.storage,
+                signal: operationSignal, requireCurrent: current, fetchSignalIdentity }) });
+          lastInbox.set(party, result);
+        } finally { if (typeof inbox.release === 'function') await inbox.release(); else inbox.close(); }
+      }
+      const jobs = await recipient.storage.transaction(tx => listOwnInteractiveAuthorJobsFromTransaction(tx,
+        { profileId: recipient.local.profileId, deviceId: recipient.local.deviceId, nowMs: clock() }));
+      if (!jobs.some(job => job.approval.category === category)) return;
+      if (turns === 8 && !(await recipient.storage.transaction(tx =>
+        readLifecycleAuthorsFromTransaction(tx, { profileId: recipient.local.profileId,
+          peerId: sender.local.profileId, episodeId: jobs[0]?.episodeId })))) break;
+      await delay(50, undefined, { signal });
+    }
+    const jobs = await Promise.all(parties.map(party => party.storage.transaction(tx =>
+      listCurrentOwnTransferJobsFromTransaction(tx, { storage: party.storage,
+        approval: { profileId: party.local.profileId, deviceId: party.local.deviceId,
+          peerDeviceId: (party === recipient ? sibling : recipient).local.deviceId,
+          category, consentDigest: selections.get(party).digest,
+          rosterHead: party.expected.rosterHead, relayId: room.relayId,
+          generationId: room.generationId, expiresAtMs: selections.get(party).approval.permissionExpiresAtMs },
+        nowMs: clock() }))));
+    const episodeId = jobs[0]?.[0]?.episodeId;
+    const authors = await Promise.all(parties.map(party => party.storage.transaction(tx =>
+      readLifecycleAuthorsFromTransaction(tx, { profileId: party.local.profileId,
+        peerId: sender.local.profileId, episodeId }))));
+    const challenge = await Promise.all(parties.map(party => party.storage.transaction(async tx => {
+      const key = [party.local.profileId, party.local.deviceId,
+        sender.local.profileId, sender.local.deviceId].join('.');
+      const raw = await tx.getState('friends-lifecycle-challenge-v1', key);
+      if (!raw) return null;
+      try { const row = JSON.parse(raw.toString('utf8')); return { accepted: row.accepted,
+        active: row.expiresAtMs > clock() }; } finally { raw.fill(0); }
+    })));
+    const routes = await Promise.all([sender, ...parties].map(party => listFriendsDirectRoutes({
+      storage: party.storage, localProfileId: party.local.profileId, nowMs: clock() })));
+    const originOutbox = await Promise.all(parties.map(party => sender.storage.transaction(async tx => {
+      const key = [sender.local.profileId, sender.local.deviceId,
+        party.local.profileId, party.local.deviceId].join('.');
+      const raw = await tx.getState('friends-lifecycle-origin-send-v1', key);
+      if (!raw) return null;
+      try { const row = JSON.parse(raw.toString('utf8')); return { accepted: row.accepted,
+        active: row.expiresAtMs > clock() }; } finally { raw.fill(0); }
+    })));
+    assert.fail(`${category} original transfer did not complete: ${JSON.stringify({ turns,
+      jobs: jobs.map(rows => rows.map(row => [row.role, row.peerId, row.episodeId])),
+      authors: authors.map(value => value?.authors?.map(author => author.deviceId)), challenge, originOutbox,
+      routes: routes.map(rows => rows.map(row => [row.peerDeviceId, row.active?.sendRevision,
+        row.active?.receiveRevision, row.active?.expiresAtMs - clock(), row.direct?.authority?.grantRevision])),
+      poll: parties.map(party => lastPoll.get(party)),
+      refresh: [sender, ...parties].map(party => ({ active: lastRefresh.get(party)?.activeSnapshots?.length,
+        retry: lastRefresh.get(party)?.retry })),
+      inbox: [sender, ...parties].map(party => lastInbox.get(party)), freshnessTrace })}`);
+  } finally { for (const release of resources.reverse()) await release(); }
+}
+
 
 async function runDirectly() {
   assert.equal(process.platform, 'win32');
@@ -2913,12 +3073,34 @@ async function runDirectly() {
             'the recipient original vote must remain an indexed protected source after peer delivery');
           await queueSiblingInteractiveOriginal({ room, roomTLS, approved, recipient, sibling,
             sender, category: 'poll', originals, signal });
+          await deliverSiblingInteractiveOriginal({ room, roomTLS, api, approved, recipient, sibling,
+            sender, route, openTLS, signal, category: 'poll', selections: pollChoice, originals });
+          const pollOnSibling = await readSiblingInteractiveProjection(sibling,
+            sender.local.profileId, ids.get(pollTitle));
+          assert.equal(pollOnSibling?.tally?.votingProfiles, 1,
+            'B2 must project the exact B1-authored vote over A original poll: ' + JSON.stringify(pollOnSibling));
           await noteStage('poll');
           const checklistChoice = await qualifySiblingInteractiveCategory({ room, roomTLS, api,
             recipient, sibling, signal, approved, category: 'checklist' });
           await queueSiblingInteractiveOriginal({ room, roomTLS, approved, recipient, sibling,
             sender, category: 'checklist', originals, signal });
+          await deliverSiblingInteractiveOriginal({ room, roomTLS, api, approved, recipient, sibling,
+            sender, route, openTLS, signal, category: 'checklist', selections: checklistChoice, originals });
+          const checklistOnSibling = await readSiblingInteractiveProjection(sibling,
+            sender.local.profileId, ids.get(checklistTitle));
+          assert.equal(checklistOnSibling?.items?.[0]?.mark, 'checked',
+            'B2 must project the exact B1-authored mark over A original checklist');
           await noteStage('checklist');
+          await sibling.storage.close();
+          sibling.storage = sibling.open('open');
+          const reopenedPoll = await readSiblingInteractiveProjection(sibling,
+            sender.local.profileId, ids.get(pollTitle));
+          const reopenedChecklist = await readSiblingInteractiveProjection(sibling,
+            sender.local.profileId, ids.get(checklistTitle));
+          assert.equal(reopenedPoll?.tally?.votingProfiles, 1,
+            'B2 poll projection must survive SQLCipher restart');
+          assert.equal(reopenedChecklist?.items?.[0]?.mark, 'checked',
+            'B2 checklist projection must survive SQLCipher restart');
           for (const party of [recipient, sibling]) {
             assert.notEqual(pollChoice.get(party).digest, checklistChoice.get(party).digest,
               'checklist must require a distinct signed consent after poll');

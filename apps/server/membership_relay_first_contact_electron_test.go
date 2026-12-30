@@ -711,7 +711,12 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 			t.Fatal("native acceptance acknowledgement did not match the addressed encrypted response")
 		}
 	}
-	packets, err := broker.verifiedPackets(ctx)
+	var packets map[string]string
+	if !lost.interactiveSibling {
+		// This reader rejects cleanup markers by design. The combined fixture
+		// runs maintenance while its client continues with later categories.
+		packets, err = broker.verifiedPackets(ctx)
+	}
 	wantPackets := 2
 	if os.Getenv("PAWTALK_QUALIFY_FIRST_CONTACT_OWN_BOOTSTRAP") == "1" {
 		// The authorized sibling handshake commits one packet in each direction.
@@ -774,7 +779,11 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 			delete(events, committed.EnvelopeID)
 			receipt, exists := unique[direction{committed.EnvelopeID, committed.SenderDeviceID}]
 			if !exists || receipt.digest != committed.Digest || event.digest == receipt.digest ||
-				countRelayPacketDigest(packets, event.digest) != 1 || countRelayPacketDigest(packets, receipt.digest) != 1 {
+				// The three-client fixture runs production cleanup while moving
+				// categories. Earlier acknowledged broker bytes may be gone;
+				// unique records above are captured from exact successful submits.
+				(os.Getenv("PAWTALK_QUALIFY_INTERACTIVE_SIBLING") != "1" &&
+					(countRelayPacketDigest(packets, event.digest) != 1 || countRelayPacketDigest(packets, receipt.digest) != 1)) {
 				t.Fatal("protected device receipt did not match the exact reverse broker packet")
 			}
 		}
@@ -940,7 +949,10 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		t.Log("both native histories restored the original active consent after first-contact expiry and delivered the text queued during outage")
 	}
 	receiptCount, resolutionCount := countRelayPacketDigest(packets, result.ReceiptDigest), countRelayPacketDigest(packets, result.ResolutionDigest)
-	if err != nil || len(packets) != wantPackets || receiptCount != 1 || resolutionCount != 1 {
+	// This three-client scenario deliberately runs the normal ACK cleanup
+	// while transferring two categories. Earlier first-contact bytes may have
+	// been removed from the live broker after exact retry/ACK checks above.
+	if err != nil || (!lost.interactiveSibling && (len(packets) != wantPackets || receiptCount != 1 || resolutionCount != 1)) {
 		t.Fatalf("expected one committed copy of the request and acceptance, got %d/%d broker packets, receipt=%d, resolution=%d: %v",
 			len(packets), wantPackets, receiptCount, resolutionCount, err)
 	}

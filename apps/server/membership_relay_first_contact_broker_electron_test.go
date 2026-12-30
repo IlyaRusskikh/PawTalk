@@ -31,9 +31,10 @@ func TestNativeCombinedFirstContactFixtureUsesResolvedStream(t *testing.T) {
 func prepareNativeCombinedFirstContactBroker(t *testing.T, ctx context.Context, mailbox *relayDeviceMailbox) relaySignalQualificationBroker {
 	t.Helper()
 	limits := mailbox.limits
+	physicalRecords := max(limits.MaxReservations, limits.MaxRetainedReservations)
 	limits.DeviceBrokerBudget = &relaypolicy.DeviceMailboxBrokerBudget{
-		MaxRecords:           limits.MaxReservations,
-		MaxBytes:             limits.MaxReservedBytes + limits.MaxReservations*relayBrokerMinPayloadCharge,
+		MaxRecords:           physicalRecords,
+		MaxBytes:             limits.MaxReservedBytes + physicalRecords*relayBrokerMinPayloadCharge,
 		PayloadOverheadBytes: relayBrokerMinPayloadCharge,
 		MarkerBytes:          relayBrokerMinMarkerCharge,
 	}
