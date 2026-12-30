@@ -364,7 +364,10 @@ async function openRoute(api, relay, name, sender, recipients) {
       targets.push({ peer, options, mailbox });
       const consent = relay.consents.find(value => value.deviceId === peer.local.deviceId);
       const supplied = { digest: consent.digest, peerProfileId: peer.local.profileId, peerDeviceId: peer.local.deviceId, peerRosterHead: peer.rosterHead };
-      const activeRoute = await senderBox.lookupDirectConsent({ digest: consent.digest }, guard);
+      assert.equal(senderBox.supportsDirectConsentTTL, true,
+        'The qualified attachment route must advertise consent TTL v2');
+      assert.equal(mailbox.supportsDirectConsentTTL, true);
+      const activeRoute = await senderBox.lookupDirectConsentV2({ digest: consent.digest }, guard);
       assert.equal(activeRoute.active, true);
       const expiresAtMs = Math.min(activeRoute.expiresAtMs, clock() + 55_000);
       const { relayId, generationId } = options.expected;
@@ -378,7 +381,7 @@ async function openRoute(api, relay, name, sender, recipients) {
       assert.ok(support);
       assert.equal(senderBox.supportsFilePreviewCapability, true);
       assert.equal(mailbox.supportsFilePreviewCapability, true);
-      const receiveRoute = await mailbox.lookupDirectConsent({ digest: consent.digest }, guard);
+      const receiveRoute = await mailbox.lookupDirectConsentV2({ digest: consent.digest }, guard);
       assert.equal(receiveRoute.active, true);
       assert.equal(activeRoute.sendRevision, receiveRoute.receiveRevision);
       const lookup = { ...supplied, routeRevision: activeRoute.sendRevision };
@@ -388,8 +391,14 @@ async function openRoute(api, relay, name, sender, recipients) {
         const transferOptions = receiving ? options : senderOptions;
         const { expected } = transferOptions;
         const status = receiving ? receiveRoute : activeRoute;
+        // The real direct-route lease carries a separate attachment deadline.
+        // Keep this native fixture bound to the Relay's observed TTL as well;
+        // a missing deadline must not make file authorization appear usable.
+        const attachmentDeadlineMs = status.maxAttachmentTTLms > 1000
+          ? Math.min(expiresAtMs, status.observedAtMs + status.maxAttachmentTTLms - 1000) : 0;
         const identity = () => ({ ...local.local, rosterProof: local.rosterProof, rosters: local.rosters, storage: local.storage, api, clock, signal });
-        return { mailbox: receiving ? mailbox : senderBox, transferOptions, expiresAtMs, localRosterHead: local.rosterHead,
+        return { mailbox: receiving ? mailbox : senderBox, transferOptions, expiresAtMs, attachmentDeadlineMs,
+          localRosterHead: local.rosterHead,
           localPreviewDevice: rosterDevice(local), issueSignalIdentityProof: () => local.devices.issueSignalIdentityProof(identity()),
           issueFilePreviewCapability: ({ previewBinding, requireRoute }) => local.devices.issueFilePreviewCapability(identity(), {
             relayId, generationId, rosterHead: local.rosterHead, authorityExpiresAtMs: expiresAtMs,
@@ -461,9 +470,13 @@ async function submitMember(api, sender, target, member, group, directory, prima
   const files = createNativeFriendsDirectFiles({ api, devices: { get: async () => sender.local },
     acquireRoute: async () => target.lease(false), attachments: { directory: () => directory, fileTTL: 60_000, supportsPeer: active,
       previewQualification } });
-  const select = async () => (await files.fileOutbox.resolveTargets({ storage: sender.storage, profileId: address.senderProfileId,
-    peerId: address.recipientProfileId, deviceId: address.senderDeviceId, peerDeviceId: address.recipientDeviceId,
-    originAuthorization, pairRevision: 1, signal, requireCurrent: active }))[0];
+  const select = async () => {
+    const targets = await files.fileOutbox.resolveTargets({ storage: sender.storage, profileId: address.senderProfileId,
+      peerId: address.recipientProfileId, deviceId: address.senderDeviceId, peerDeviceId: address.recipientDeviceId,
+      originAuthorization, pairRevision: 1, signal, requireCurrent: active });
+    assert.equal(targets?.length, 1, 'No current exact file route for the native preview fixture');
+    return targets[0];
+  };
   let selected = await select();
   const { recipientAuthorization, expiresAtMs } = selected;
   const deliver = () => deliverRelayDMFile({ storage: nativeStorage(api, sender, peer), directory, address,
