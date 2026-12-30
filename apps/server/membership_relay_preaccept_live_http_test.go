@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"slices"
@@ -36,6 +37,16 @@ func TestOpaqueFriendEventAndReceiptLiveHTTPShape(t *testing.T) {
 			} else if !slices.Equal(first, shape) {
 				t.Fatalf("opaque live HTTP shapes differ: first=%v, %s=%v", first, kind, shape)
 			}
+		})
+	}
+}
+
+func TestOpaqueFriendControlPagesLiveHostV4HTTPS(t *testing.T) {
+	for _, kind := range []string{"shorten", "withdraw"} {
+		t.Run(kind, func(t *testing.T) {
+			// Both kinds use identical opaque control-page admission and wire shape.
+			// The plaintext remains exclusively inside the native Signal fixture.
+			runOpaqueFriendHTTPWorldWithControl(t, kind, nil, nil, true)
 		})
 	}
 }
@@ -90,10 +101,17 @@ func TestOpaqueFriendNativePacketsLiveHTTPShape(t *testing.T) {
 }
 
 func runOpaqueFriendHTTPWorld(t *testing.T, kind string, packet, receipt []byte) []int {
+	return runOpaqueFriendHTTPWorldWithControl(t, kind, packet, receipt, false)
+}
+
+func runOpaqueFriendHTTPWorldWithControl(t *testing.T, kind string, packet, receipt []byte, control bool) []int {
 	t.Helper()
 	ctx := t.Context()
 	scope, budget := testEmbeddedRelayBrokerConfig(t, "b")
 	budget.MaxRecords = 8
+	if control {
+		budget.MaxRecords = 32
+	}
 	broker, err := openEmbeddedRelayBroker(ctx, t.TempDir(), scope, budget, 8192, true)
 	if err != nil {
 		t.Fatal(err)
@@ -184,6 +202,12 @@ func runOpaqueFriendHTTPWorld(t *testing.T, kind string, packet, receipt []byte)
 	limits := relaypolicy.OpaqueFriendLimits{MaxCapabilities: 2, MaxRetainedEvents: 4,
 		MaxEventsPerCapability: 2, MaxEnvelopeBytes: 4096, MaxReservedBytes: 16 << 10,
 		MaxLifetime: time.Minute}
+	if control {
+		capacity.maxQueuedBytes = 256 << 10
+		limits = relaypolicy.OpaqueFriendLimits{MaxCapabilities: 4, MaxCapabilitiesPerRequest: 4,
+			MaxRetainedEvents: 32, MaxEventsPerCapability: 16, MaxEnvelopeBytes: 3072,
+			MaxReservedBytes: 128 << 10, MaxLifetime: time.Minute}
+	}
 	mailbox := relayDeviceMailbox{gate: publisher.gate, broker: broker,
 		friendRequests:    &relayFriendRequestPolicy{maxTTL: time.Minute},
 		signalPreKeys:     &relaySignalPreKeyPolicy{maxTotal: 8, maxPerDevice: 4},
@@ -197,11 +221,20 @@ func runOpaqueFriendHTTPWorld(t *testing.T, kind string, packet, receipt []byte)
 		if headers.Get("PawTalk-Preaccept-Events") != "1" {
 			t.Fatal("qualified Relay omitted preaccept feature")
 		}
+		if (headers.Get("PawTalk-Preaccept-Control") == "1") != control {
+			t.Fatalf("control qualification header mismatch: %q", headers.Get("PawTalk-Preaccept-Control"))
+		}
 		return peer
 	}
-	requester := open(sender, fixture.permission.SenderDeviceID, fixture.senderSigner.device, relayRequestSubmit)
+	requesterScopes := relayRequestSubmit
+	receiverScopes := relayRequestReceive
+	if control {
+		requesterScopes |= relayRequestReceive
+		receiverScopes |= relayRequestSubmit
+	}
+	requester := open(sender, fixture.permission.SenderDeviceID, fixture.senderSigner.device, requesterScopes)
 	defer requester.connection.Close()
-	receiver := open(recipient, fixture.permission.RecipientDeviceID, fixture.recipientSigner.device, relayRequestReceive)
+	receiver := open(recipient, fixture.permission.RecipientDeviceID, fixture.recipientSigner.device, receiverScopes)
 	defer receiver.connection.Close()
 	bearer := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
 	expires := fixture.now.Add(40 * time.Second).UnixMilli()
@@ -215,6 +248,104 @@ func runOpaqueFriendHTTPWorld(t *testing.T, kind string, packet, receipt []byte)
 	}), http.StatusOK, &issued)
 	if issued.ExpiresAtMS != expires {
 		t.Fatalf("issued unexpected expiry: %+v", issued)
+	}
+	if control {
+		controlBearer := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{8}, 32))
+		var reverse struct {
+			ExpiresAtMS int64 `json:"expiresAtMs"`
+		}
+		issue := map[string]any{"op": "issueOpaqueFriendControlCapability", "recipientId": sender,
+			"recipientDeviceId": fixture.permission.SenderDeviceID, "requestId": requestID,
+			"opaqueBearer": controlBearer, "expiresAtMs": expires}
+		readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, issue), http.StatusOK, &reverse)
+		if reverse.ExpiresAtMS != expires {
+			t.Fatalf("reverse expiry: %+v", reverse)
+		}
+		readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, issue), http.StatusOK, &reverse)
+		for _, fill := range []byte{9, 10} {
+			additional := map[string]any{}
+			for key, value := range issue {
+				additional[key] = value
+			}
+			additional["opaqueBearer"] = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{fill}, 32))
+			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, additional), http.StatusOK, nil)
+		}
+		full := map[string]any{}
+		for key, value := range issue {
+			full[key] = value
+		}
+		full["opaqueBearer"] = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{11}, 32))
+		readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, full), http.StatusForbidden, nil)
+		for _, changed := range []map[string]any{
+			{"recipientId": recipient},
+			{"requestId": strings.Repeat("f", 64)},
+			{"recipientDeviceId": fixture.permission.RecipientDeviceID},
+		} {
+			wrong := map[string]any{}
+			for key, value := range issue {
+				wrong[key] = value
+			}
+			for key, value := range changed {
+				wrong[key] = value
+			}
+			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, wrong), http.StatusForbidden, nil)
+		}
+		readRelayAttachmentHTTPTestResponse(t, requester.post(t, ctx, issue), http.StatusForbidden, nil)
+		page := bytes.Repeat([]byte{0x5a}, 1307)
+		for index := 0; index < 16; index++ {
+			pageID := fmt.Sprintf("%064x", index+20)
+			post := map[string]any{"op": "submitOpaqueFriendEvent", "recipientId": sender,
+				"recipientDeviceId": fixture.permission.SenderDeviceID, "requestId": requestID,
+				"envelopeId": pageID, "opaqueBearer": controlBearer, "expiresAtMs": expires,
+				"ciphertext": base64.StdEncoding.EncodeToString(page)}
+			var published struct {
+				Sequence string `json:"sequence"`
+			}
+			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, post), http.StatusOK, &published)
+			if published.Sequence == "" {
+				t.Fatal("missing reverse page sequence")
+			}
+		}
+		readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, map[string]any{
+			"op": "submitOpaqueFriendEvent", "recipientId": sender,
+			"recipientDeviceId": fixture.permission.SenderDeviceID, "requestId": requestID,
+			"envelopeId": fmt.Sprintf("%064x", 40), "opaqueBearer": controlBearer, "expiresAtMs": expires,
+			"ciphertext": base64.StdEncoding.EncodeToString(page),
+		}), http.StatusForbidden, nil)
+		var pages struct {
+			Items []relayPendingOpaqueFriendEvent `json:"items"`
+		}
+		pageResponse := requester.post(t, ctx, map[string]any{"op": "pendingOpaqueFriendEvent", "cursor": nil})
+		pageBody, pageErr := io.ReadAll(io.LimitReader(pageResponse.Body, 16<<10))
+		pageResponse.Body.Close()
+		if pageErr != nil || pageResponse.StatusCode != http.StatusOK || json.Unmarshal(pageBody, &pages) != nil {
+			t.Fatalf("reverse page index: status=%d bytes=%d error=%v", pageResponse.StatusCode, len(pageBody), pageErr)
+		}
+		if len(pages.Items) != 16 {
+			t.Fatalf("reverse pages: %d", len(pages.Items))
+		}
+		for _, item := range pages.Items {
+			var fetched relayMailboxCiphertextReply
+			readRelayAttachmentHTTPTestResponse(t, requester.post(t, ctx, map[string]any{
+				"op": "fetchOpaqueFriendEvent", "senderId": recipient, "envelopeId": item.EventID,
+			}), http.StatusOK, &fetched)
+			if !bytes.Equal(fetched.Ciphertext, page) {
+				t.Fatal("reverse page changed")
+			}
+			pageDigest := sha256.Sum256(page)
+			readRelayAttachmentHTTPTestResponse(t, requester.post(t, ctx, map[string]any{
+				"op": "ackOpaqueFriendEvent", "senderId": recipient,
+				"envelopeId": item.EventID, "digest": hex.EncodeToString(pageDigest[:]),
+			}), http.StatusOK, nil)
+		}
+		var drained struct {
+			Items []relayPendingOpaqueFriendEvent `json:"items"`
+		}
+		readRelayAttachmentHTTPTestResponse(t, requester.post(t, ctx, map[string]any{
+			"op": "pendingOpaqueFriendEvent", "cursor": nil}), http.StatusOK, &drained)
+		if len(drained.Items) != 0 {
+			t.Fatal("ACKed control page remained pending")
+		}
 	}
 	// Identical outer shape, but different opaque bytes standing in for the two
 	// independently qualified equal-length native Signal packets.
@@ -248,7 +379,7 @@ func runOpaqueFriendHTTPWorld(t *testing.T, kind string, packet, receipt []byte)
 	// The recipient was offline while the event was published. A new
 	// authenticated HTTPS connection must see the same durable queue item.
 	receiver.connection.Close()
-	receiver = open(recipient, fixture.permission.RecipientDeviceID, fixture.recipientSigner.device, relayRequestReceive)
+	receiver = open(recipient, fixture.permission.RecipientDeviceID, fixture.recipientSigner.device, receiverScopes)
 	defer receiver.connection.Close()
 	var pending struct {
 		Items []relayPendingOpaqueFriendEvent `json:"items"`
@@ -308,7 +439,7 @@ func runOpaqueFriendHTTPWorld(t *testing.T, kind string, packet, receipt []byte)
 	// The sender likewise reconnects after the receiver publishes its E2EE
 	// receipt. Reauthentication must not change its pending/fetch/ACK path.
 	requester.connection.Close()
-	requester = open(sender, fixture.permission.SenderDeviceID, fixture.senderSigner.device, relayRequestSubmit)
+	requester = open(sender, fixture.permission.SenderDeviceID, fixture.senderSigner.device, requesterScopes)
 	defer requester.connection.Close()
 	var pendingReceipts struct {
 		Items []relayPendingOpaqueFriendReceipt `json:"items"`

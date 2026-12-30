@@ -265,7 +265,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"objectId"}
 	case "issueFriendCode", "revokeFriendCode":
 		expected = []string{"codeId"}
-	case "issueOpaqueFriendCapability":
+	case "issueOpaqueFriendCapability", "issueOpaqueFriendControlCapability":
 		if nullTargetField || !validHexID(request.recipientID, 64) ||
 			!validHexID(request.recipientDeviceID, 64) || !validHexID(request.requestID, 64) ||
 			request.expiresAtMS <= 0 || request.expiresAtMS > relayHostSafeInteger {
@@ -591,6 +591,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if request.op == "finish" && handler.preacceptEventsHTTPEnabled() {
 			w.Header().Set("PawTalk-Preaccept-Events", "1")
 		}
+		if request.op == "finish" && handler.preacceptControlHTTPEnabled() {
+			w.Header().Set("PawTalk-Preaccept-Control", "1")
+		}
 		if request.op == "finish" && handler.mailbox.directConsentHTTPEnabled() {
 			w.Header().Set("PawTalk-Direct-Consent", "1")
 			if handler.mailbox.maxTTL > 0 {
@@ -795,6 +798,8 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	switch request.op {
 	case "issueOpaqueFriendCapability":
 		return mailbox.issueOpaqueFriendCapabilityHTTP(ctx, request, binding, credential, reply)
+	case "issueOpaqueFriendControlCapability":
+		return mailbox.issueOpaqueFriendControlCapabilityHTTP(ctx, request, binding, credential, reply)
 	case "submitOpaqueFriendEvent", "pendingOpaqueFriendEvent", "fetchOpaqueFriendEvent", "ackOpaqueFriendEvent":
 		return handler.handleOpaqueFriendEventHTTP(ctx, controller, request, binding, credential, reply)
 	case "submitOpaqueFriendReceipt", "pendingOpaqueFriendReceipt", "fetchOpaqueFriendReceipt", "ackOpaqueFriendReceipt":

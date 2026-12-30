@@ -448,6 +448,7 @@ class MailboxAgent extends https.Agent {
 function mailboxRateLimitedOperation(op) {
   return ['begin', 'finish', 'submitFriend', 'submitDeviceFriend', 'claimPreKey', 'claimConsentPreKey',
     'claimOwnDeviceSyncPreKey', 'joinRouteCandidateConsent', 'issueOpaqueFriendCapability',
+    'issueOpaqueFriendControlCapability',
     'submitOpaqueFriendEvent'].includes(op);
 }
 
@@ -704,6 +705,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsFriendTarget = false;
   let supportsFriendResolution = false;
   let supportsPreacceptEvents = false;
+  let supportsPreacceptControl = false;
   let supportsDirectConsent = false;
   let supportsDirectConsentTTL = false;
   let supportsClosureControl = false;
@@ -801,6 +803,9 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsPreacceptEvents = storageClass === 'persistent' &&
               response.headersDistinct['pawtalk-preaccept-events']?.length === 1 &&
               response.headersDistinct['pawtalk-preaccept-events'][0] === '1';
+            supportsPreacceptControl = supportsPreacceptEvents &&
+              response.headersDistinct['pawtalk-preaccept-control']?.length === 1 &&
+              response.headersDistinct['pawtalk-preaccept-control'][0] === '1';
             const consent = response.headersDistinct['pawtalk-direct-consent'];
             supportsDirectConsent = consent?.length === 1 && consent[0] === '1';
             const consentTTL = response.headersDistinct['pawtalk-direct-consent-ttl'];
@@ -1292,6 +1297,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsFriendTarget() { return supportsFriendTarget; },
     get supportsFriendResolution() { return supportsFriendResolution; },
     get supportsPreacceptEvents() { return !lifetime.signal.aborted && supportsPreacceptEvents; },
+    get supportsPreacceptControl() { return !lifetime.signal.aborted && supportsPreacceptControl; },
     get supportsDirectConsent() { return supportsDirectConsent; },
     get supportsDirectConsentTTL() { return supportsDirectConsentTTL; },
     get supportsClosureControl() { return supportsClosureControl; },
@@ -1485,6 +1491,18 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
           input.recipientId === selected.profileId || !base64url(input.opaqueBearer, 32) ||
           !timestamp(input.expiresAtMs)) throw mailboxError('INVALID');
       return serial(() => ({ op: 'issueOpaqueFriendCapability', ...input }), reply => {
+        if (!isShape(reply, ['expiresAtMs']) || !timestamp(reply.expiresAtMs) ||
+            reply.expiresAtMs !== input.expiresAtMs) throw mailboxError('PROTOCOL');
+        return reply;
+      }, maxControlBytes, ...sendGuard(guard));
+    },
+    async issueOpaqueFriendControlCapability(input, guard) {
+      if (!supportsPreacceptControl || !(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
+      if (!isShape(input, ['recipientId', 'recipientDeviceId', 'requestId', 'opaqueBearer', 'expiresAtMs']) ||
+          ![input.recipientId, input.recipientDeviceId, input.requestId].every(value => hex(value)) ||
+          input.recipientId === selected.profileId || !base64url(input.opaqueBearer, 32) ||
+          !timestamp(input.expiresAtMs)) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'issueOpaqueFriendControlCapability', ...input }), reply => {
         if (!isShape(reply, ['expiresAtMs']) || !timestamp(reply.expiresAtMs) ||
             reply.expiresAtMs !== input.expiresAtMs) throw mailboxError('PROTOCOL');
         return reply;

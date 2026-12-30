@@ -94,6 +94,46 @@ func TestOpaqueFriendHTTPAnnouncementRequiresQualifiedPersistentRoute(t *testing
 	}
 }
 
+func TestOpaqueFriendControlAnnouncementRequiresSeparateHostBudget(t *testing.T) {
+	scope := relaypolicy.FriendCodeScope{RelayID: "relay", GenerationID: "generation"}
+	limits := relaypolicy.OpaqueFriendLimits{MaxCapabilities: 4, MaxCapabilitiesPerRequest: 4,
+		MaxRetainedEvents: 32, MaxEventsPerCapability: 16, MaxEnvelopeBytes: 3072,
+		MaxReservedBytes: 128 << 10, MaxLifetime: time.Hour}
+	capacity := relayCapacitySnapshot{relayID: scope.RelayID, generation: scope.GenerationID,
+		maxQueuedBytes: 256 << 10, messageTTL: 2 * time.Hour}
+	handler := &relayMailboxHTTPHandler{storageClass: "persistent", mailbox: relayDeviceMailbox{
+		gate:              &relayAuthorityGate{authority: relayAuthorityDatabase{scope: scope, protocol: 4}},
+		qualifiedCapacity: &capacity, opaqueFriendLimits: &limits,
+		broker: &relayFriendRequestTestBroker{}, friendRequests: &relayFriendRequestPolicy{maxTTL: time.Hour},
+		signalPreKeys: &relaySignalPreKeyPolicy{maxTotal: 8, maxPerDevice: 4}}}
+	if !handler.preacceptControlHTTPEnabled() {
+		t.Fatal("qualified control route not announced")
+	}
+	for name, mutate := range map[string]func(*relayMailboxHTTPHandler){
+		"stock off":                func(h *relayMailboxHTTPHandler) { h.mailbox.opaqueFriendLimits = nil },
+		"old Host":                 func(h *relayMailboxHTTPHandler) { h.mailbox.gate.authority.protocol = 3 },
+		"other generation":         func(h *relayMailboxHTTPHandler) { h.mailbox.qualifiedCapacity.generation = "other" },
+		"volatile":                 func(h *relayMailboxHTTPHandler) { h.storageClass = "volatile" },
+		"underbudget pages":        func(h *relayMailboxHTTPHandler) { h.mailbox.opaqueFriendLimits.MaxRetainedEvents = 31 },
+		"underbudget bytes":        func(h *relayMailboxHTTPHandler) { h.mailbox.opaqueFriendLimits.MaxReservedBytes = 31 * 3072 },
+		"unbounded request issuer": func(h *relayMailboxHTTPHandler) { h.mailbox.opaqueFriendLimits.MaxCapabilitiesPerRequest = 0 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			gateCopy := *handler.mailbox.gate
+			capacityCopy := capacity
+			limitsCopy := limits
+			candidate := &relayMailboxHTTPHandler{storageClass: handler.storageClass,
+				mailbox: relayDeviceMailbox{gate: &gateCopy, qualifiedCapacity: &capacityCopy,
+					opaqueFriendLimits: &limitsCopy, broker: handler.mailbox.broker,
+					friendRequests: handler.mailbox.friendRequests, signalPreKeys: handler.mailbox.signalPreKeys}}
+			mutate(candidate)
+			if candidate.preacceptControlHTTPEnabled() {
+				t.Fatal("unqualified control route announced")
+			}
+		})
+	}
+}
+
 func TestOpaqueFriendReservationRejectsSharedHostQueueOverflow(t *testing.T) {
 	fixture := newRelayRosterTestFixture(t)
 	tx := fixture.tx(t)

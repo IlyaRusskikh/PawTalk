@@ -802,7 +802,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
   const { friendTargetHeader, directConsentRefreshHeader, directConsentRefreshRosterHeader, directConsentRefreshCompletionHeader,
     refreshedConsentReceiptHeader, alternateConsentHeader, alternateConsentRosterHeader, alternateConsentLookupHeader,
     readReceiptCapabilityHeader, fileGalleryCapabilityHeader, candidateConsentHeader, ownDeviceHeader, relayStorageHeader,
-    sessionMaxAgeHeader, sessionReleaseHeader, preacceptEventsHeader, directConsentTTLHeader,
+    sessionMaxAgeHeader, sessionReleaseHeader, preacceptEventsHeader, preacceptControlHeader, directConsentTTLHeader,
     temporaryOwnDeviceConsentHeader, temporarySiblingRosterHeader, temporarySiblingReactivationHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
@@ -871,6 +871,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(friendTargetHeader !== undefined && { 'PawTalk-Friend-Target': friendTargetHeader }),
             ...(friendResolution && { 'PawTalk-Friend-Resolution': '1' }),
             ...(preacceptEventsHeader !== undefined && { 'PawTalk-Preaccept-Events': preacceptEventsHeader }),
+            ...(preacceptControlHeader !== undefined && { 'PawTalk-Preaccept-Control': preacceptControlHeader }),
             ...(attachmentHeader !== undefined && { 'PawTalk-Attachments': attachmentHeader }),
             ...(ownDeviceHeader !== undefined && { 'PawTalk-Own-Device-Sync': ownDeviceHeader }),
             ...(resumeHeader !== undefined && { 'PawTalk-Attachment-Resume': resumeHeader }),
@@ -2503,6 +2504,30 @@ test('preaccept event transport requires an explicit feature and keeps the seman
   assert.deepEqual(await mailbox.fetchOpaqueFriendEvent({ senderId, envelopeId }), { ciphertext, expiresAtMs });
   await mailbox.ackOpaqueFriendEvent({ senderId, envelopeId, digest: hexId('1') });
   assert.equal(relay.seen.length, 7);
+});
+
+test('reverse preaccept control issuer requires its independent qualified header', async t => {
+  const recipientId = hexId('a'), recipientDeviceId = hexId('b'), requestId = hexId('c');
+  const opaqueBearer = Buffer.alloc(32, 8).toString('base64url');
+  const expiresAtMs = 1_800_000_060_000;
+  const input = { recipientId, recipientDeviceId, requestId, opaqueBearer, expiresAtMs };
+  for (const header of [undefined, '0', '1']) {
+    const relay = await fixture(t, (request, response, reply) => {
+      assert.deepEqual(request, { op: 'issueOpaqueFriendControlCapability', ...input });
+      reply(response, 200, { expiresAtMs });
+      return true;
+    }, undefined, { scopes: 3, relayStorageHeader: 'persistent', preacceptEventsHeader: '1',
+      preacceptControlHeader: header });
+    const mailbox = await relay.open();
+    assert.equal(mailbox.supportsPreacceptControl, header === '1');
+    if (header === '1') {
+      assert.deepEqual(await mailbox.issueOpaqueFriendControlCapability(input), { expiresAtMs });
+      assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'issueOpaqueFriendControlCapability']);
+    } else {
+      await assert.rejects(mailbox.issueOpaqueFriendControlCapability(input), { code: 'DM_RELAY_MAILBOX_DENIED' });
+      assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+    }
+  }
 });
 
 test('preaccept reverse receipts use the same gated opaque transport without a semantic outcome', async t => {

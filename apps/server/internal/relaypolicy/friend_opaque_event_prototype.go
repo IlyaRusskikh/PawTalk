@@ -25,12 +25,15 @@ var (
 const MaxOpaqueFriendEventLifetime = 30 * 24 * time.Hour
 
 type OpaqueFriendLimits struct {
-	MaxCapabilities        int64
-	MaxRetainedEvents      int64
-	MaxEventsPerCapability int64
-	MaxEnvelopeBytes       int64
-	MaxReservedBytes       int64
-	MaxLifetime            time.Duration
+	MaxCapabilities int64
+	// Retained issuer rows, including revoked and expired credentials, count
+	// toward this exact-request limit. Zero keeps legacy isolated fixtures.
+	MaxCapabilitiesPerRequest int64
+	MaxRetainedEvents         int64
+	MaxEventsPerCapability    int64
+	MaxEnvelopeBytes          int64
+	MaxReservedBytes          int64
+	MaxLifetime               time.Duration
 }
 
 type OpaqueFriendCapability struct {
@@ -166,6 +169,7 @@ func requireOpaqueFriendLedgerSchema(ctx context.Context, tx *sql.Tx) error {
 
 func validOpaqueFriendLimits(limits OpaqueFriendLimits) bool {
 	return limits.MaxCapabilities > 0 && limits.MaxRetainedEvents > 0 && limits.MaxEventsPerCapability > 0 &&
+		limits.MaxCapabilitiesPerRequest >= 0 && limits.MaxCapabilitiesPerRequest <= limits.MaxCapabilities &&
 		limits.MaxEnvelopeBytes > 0 && limits.MaxReservedBytes >= limits.MaxEnvelopeBytes &&
 		limits.MaxLifetime > 0 && limits.MaxLifetime <= MaxOpaqueFriendEventLifetime
 }
@@ -225,6 +229,17 @@ func RecordOpaqueFriendPrototypeCapability(ctx context.Context, tx *sql.Tx, scop
 	}
 	if retained >= limits.MaxCapabilities {
 		return ErrOpaqueFriendCapacity
+	}
+	if limits.MaxCapabilitiesPerRequest > 0 {
+		var perRequest int64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM relay_friend_opaque_capabilities
+			WHERE relay_id=? AND generation_id=? AND request_id=?`,
+			scope.RelayID, scope.GenerationID, capability.RequestID).Scan(&perRequest); err != nil {
+			return err
+		}
+		if perRequest >= limits.MaxCapabilitiesPerRequest {
+			return ErrOpaqueFriendCapacity
+		}
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO relay_friend_opaque_capabilities
 		(relay_id,generation_id,secret_digest,request_id,sender_id,sender_device_id,sender_grant_id,
