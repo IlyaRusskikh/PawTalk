@@ -183,12 +183,17 @@ function registerFriendsCommonCommunityStockIPC({ ipcMain, authorized, captureFo
               if (!friendsSignature || !communitySignature || !current()) throw new Error('Community signer changed');
               return { ...base, friendsSignature, communitySignature };
             } });
-          if (retry.status === 'renewed') retry = await recordOwnSharedCommunityConsent({ storage,
-            mailbox: context.lease.mailbox, consent, action: retry.action,
-            episodeId: friendship.episodeId, currentEpisode, withCurrent,
-            requireCurrent: current, signal, clock });
+          if (retry.status === 'renewed') {
+            const renewedAction = retry.action;
+            retry = await recordOwnSharedCommunityConsent({ storage,
+              mailbox: context.lease.mailbox, consent, action: renewedAction,
+              episodeId: friendship.episodeId, currentEpisode, withCurrent,
+              requireCurrent: current, signal, clock });
+            if (retry.status === 'recorded') retry = { ...retry, action: renewedAction };
+          }
         }
-        return ['recorded', 'active'].includes(retry.status) ? { status: 'recorded', action: pending.action, consent,
+        return ['recorded', 'active'].includes(retry.status) ? { status: 'recorded',
+          action: retry.action ?? pending.action, consent,
           episodeId: friendship.episodeId, pairRevision: friendship.pairRevision,
           friendSinceMs: friendship.friendSinceMs } : unavailable;
       }

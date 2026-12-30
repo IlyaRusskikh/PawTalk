@@ -139,3 +139,35 @@ test('expired revoke needs exact accepted Host predecessor', async () => {
     { consent: scope, ...route, friendsDeviceId, currentEpisode }))?.action.friendsSignature,
   fresh.friendsSignature);
 });
+
+test('expired active in a new episode needs exact accepted prior active revision', async () => {
+  const { tx } = store(), nextEpisode = 'b'.repeat(64);
+  const currentEpisode = async () => nextEpisode;
+  await consent.stageSharedCommunityConsent(tx, scope,
+    { state: 'active', episodeId, expectedRevision: 0, nowMs: 100,
+      currentEpisode: async () => episodeId });
+  await local.prepareLocalSharedCommunityAction(tx,
+    { consent: scope, action, episodeId, currentEpisode: async () => episodeId });
+  await local.recordAcceptedLocalSharedCommunityAction(tx,
+    { consent: scope, action, episodeId, relayRevision: 1,
+      currentEpisode: async () => episodeId });
+  await consent.stageSharedCommunityConsent(tx, scope,
+    { state: 'active', episodeId: nextEpisode, expectedRevision: 1,
+      nowMs: 101, currentEpisode });
+  const pending = { ...action, revision: 2, issuedAtMs: 101,
+    friendsSignature: 'C'.repeat(86) };
+  await local.prepareLocalSharedCommunityAction(tx,
+    { consent: scope, action: pending, episodeId: nextEpisode, currentEpisode });
+  const fresh = { ...pending, issuedAtMs: 10001, expiresAtMs: 20001,
+    friendsSignature: 'D'.repeat(86) };
+  const replace = hostResult => local.replaceExpiredPreparedLocalSharedCommunityAction(tx,
+    { consent: scope, previousAction: pending, action: fresh,
+      episodeId: nextEpisode, currentEpisode, hostResult, nowMs: 10002 });
+  await assert.rejects(replace({ status: 'absent' }));
+  await assert.rejects(replace({ status: 'active', revision: 1, actionDigest: 'e'.repeat(64) }));
+  await replace({ status: 'active', revision: 1,
+    actionDigest: reader.sharedCommunityActionDigest(action) });
+  assert.equal((await local.readPreparedLocalSharedCommunityAction(tx,
+    { consent: scope, ...route, friendsDeviceId, currentEpisode }))?.action.friendsSignature,
+  fresh.friendsSignature);
+});

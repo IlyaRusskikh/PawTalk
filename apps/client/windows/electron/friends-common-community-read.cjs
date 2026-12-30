@@ -134,8 +134,10 @@ async function reconcileSharedCommunityConsent({ storage, mailbox, consent, scop
       pinnedHostKey, clock });
     if (!verified || !requireCurrent() || signal?.aborted) return { status: 'unavailable' };
     if (clock() >= pending.action.expiresAtMs && typeof renewAction === 'function' &&
-        ((pending.action.state === 'active' && pending.action.revision === 1 &&
-          verified.status === 'absent') ||
+        ((pending.action.state === 'active' &&
+          ((pending.action.revision === 1 && verified.status === 'absent') ||
+           (verified.status === 'active' &&
+            verified.revision + 1 === pending.action.revision))) ||
          (pending.action.state === 'revoked' && verified.status === 'active' &&
           verified.revision + 1 === pending.action.revision))) {
       const freshAction = await renewAction(pending.action);

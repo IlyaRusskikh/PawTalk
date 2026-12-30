@@ -58,8 +58,9 @@ async function prepareLocalSharedCommunityAction(tx,
           const old = JSON.parse(previous.toString('utf8'));
           const acceptedRaw = await tx.getState(namespace, key);
           try {
-            if (action.state !== 'revoked' || old?.version !== 1 ||
-                old.episodeId !== episodeId || old.action?.state !== 'active' ||
+            if (!['active', 'revoked'].includes(action.state) || old?.version !== 1 ||
+                (action.state === 'revoked' ? old.episodeId !== episodeId : old.episodeId === episodeId) ||
+                old.action?.state !== 'active' ||
                 old.action?.revision + 1 !== action.revision ||
                 !acceptedRaw || !acceptedRaw.equals(previous) ||
                 slot(scope, old.action) !== key) throw invalid();
@@ -116,9 +117,22 @@ async function replaceExpiredPreparedLocalSharedCommunityAction(tx, { consent: s
     if (!previous.equals(Buffer.from(JSON.stringify({ version: 1, episodeId,
       action: canonicalSharedCommunityConsentAction(previousAction) })))) throw invalid();
     if (action.state === 'active') {
-      if (action.revision !== 1 || hostResult?.status !== 'absent') throw invalid();
       const accepted = await tx.getState(namespace, key);
-      try { if (accepted) throw invalid(); } finally { accepted?.fill(0); }
+      try {
+        if (action.revision === 1 && hostResult?.status === 'absent') {
+          if (accepted) throw invalid();
+        } else {
+          const prior = accepted && JSON.parse(accepted.toString('utf8'));
+          const { sharedCommunityActionDigest } = require('./friends-common-community-read.cjs');
+          if (hostResult?.status !== 'active' || hostResult.revision + 1 !== action.revision ||
+              !prior || prior.version !== 1 || prior.episodeId === episodeId ||
+              prior.action?.state !== 'active' || prior.action?.revision !== hostResult.revision ||
+              sharedCommunityActionDigest(prior.action) !== hostResult.actionDigest ||
+              !accepted.equals(Buffer.from(JSON.stringify({ version: 1,
+                episodeId: prior.episodeId,
+                action: canonicalSharedCommunityConsentAction(prior.action) })))) throw invalid();
+        }
+      } finally { accepted?.fill(0); }
     } else {
       const accepted = await tx.getState(namespace, key);
       try {
