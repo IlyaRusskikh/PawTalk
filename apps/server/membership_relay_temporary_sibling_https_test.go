@@ -462,8 +462,10 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 		send(retainedPeer, readReceipt, http.StatusForbidden, nil)
 		first := publishSignedConsentPreKey(t, ctx, publisher, sibling, scope, siblingActor.Device, siblingActor.RosterHead,
 			gate.clock().Add(10*time.Second), 7)
+		// Keep the never-spent candidate alive through the later route-expiry wait.
+		// The 45-second fixture raced the full suite's wall-clock duration.
 		fresh := publishSignedConsentPreKey(t, ctx, publisher, sibling, scope, siblingActor.Device, siblingActor.RosterHead,
-			gate.clock().Add(45*time.Second), 8)
+			gate.clock().Add(90*time.Second), 8)
 		previouslyUnspent = fresh
 		var claimed relayConsentPreKeyReply
 		headers := send(retainedPeer, claim, http.StatusOK, &claimed)
@@ -634,7 +636,13 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 			var obtained relayConsentPreKeyReply
 			send(retainedPeer, nextClaim, http.StatusOK, &obtained)
 			if obtained.Proof == nil || (*obtained.Proof != next && *obtained.Proof != previouslyUnspent) {
-				t.Fatal("successor did not allocate a never-spent signed key")
+				if obtained.Proof == nil {
+					t.Fatal("successor returned no signed key")
+				}
+				t.Fatalf("successor allocated unexpected signed key: got EC/PQ %d/%d expiry %d; next %d/%d expiry %d; previous unspent %d/%d expiry %d",
+					obtained.Proof.ECPreKeyID, obtained.Proof.PQPreKeyID, obtained.Proof.ExpiresAtMS,
+					next.ECPreKeyID, next.PQPreKeyID, next.ExpiresAtMS,
+					previouslyUnspent.ECPreKeyID, previouslyUnspent.PQPreKeyID, previouslyUnspent.ExpiresAtMS)
 			}
 			if allocated.ECPreKeyID != 0 && allocated != *obtained.Proof {
 				t.Fatal("successor changed its allocation on an exact retry")

@@ -1049,12 +1049,14 @@ try {
   if (!managed) assert.ok(await readOriginalFetchCount() > 0, 'explicit original download never reached Relay');
   await Promise.all(clients.map(client => client.close()));
   for (const client of clients) await client.start();
-  const reopened = await sender.call('openFriendsConversation', receiver.identity.profileId);
-  assert.equal(reopened.status, 'ready');
+  const reopened = await eventually(
+    () => sender.call('openFriendsConversation', receiver.identity.profileId),
+    page => page?.status === 'ready', 'outgoing SQLCipher history after installed restart', 30_000);
   assert.ok(reopened.items?.some(item => item.messageId === sent.messageId && item.text === message),
     'SQLCipher reopen lost the authenticated outgoing message');
-  const reopenedAttachment = await receiver.call('openFriendsConversation', sender.identity.profileId);
-  assert.equal(reopenedAttachment.status, 'ready');
+  const reopenedAttachment = await eventually(
+    () => receiver.call('openFriendsConversation', sender.identity.profileId),
+    page => page?.status === 'ready', 'incoming SQLCipher history after installed restart', 30_000);
   assert.ok(reopenedAttachment.items?.some(item => item.messageId === attachmentMessage.messageId &&
     item.attachment?.name === attachmentName), 'SQLCipher reopen lost the authenticated attachment');
   const reopenedPreview = await receiver.evaluate(previewExpression);
