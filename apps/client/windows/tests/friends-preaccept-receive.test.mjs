@@ -382,6 +382,61 @@ test('v2 sender-device withdrawal closes only its protected pending pair', async
   } finally { await f.storage.close(); }
 });
 
+test('accepted v2 request produces the same encrypted receipt path for shorten and withdraw', async () => {
+  const outer = [];
+  for (const kind of ['shorten', 'withdraw']) {
+    const f = await handoffFixture();
+    try {
+      const store = new FriendsPairStore({ storage: f.storage, localProfileId: f.scope.localProfileId });
+      const before = await store.readPair(f.scope.localProfileId, f.scope.peerProfileId);
+      const accepted = { ...before, pair: { ...before.pair, revision: before.pair.revision + 1,
+        changedAtMs: at + 1, friendSinceMs: at + 1,
+        requests: before.pair.requests.map(row => ({ ...row, status: 'accepted' })) } };
+      assert.equal(await store.compareAndSetPair(f.scope.localProfileId, f.scope.peerProfileId,
+        before, accepted), true);
+      const prepared = kind === 'withdraw' ? (() => {
+        const deviceFrame = withdrawalV2.preparePreacceptWithdrawalDeviceV2({ request: f.request,
+          issuedAtMs: at + 5 });
+        return withdrawalV2.preparePreacceptWithdrawalV2({ request: f.request,
+          issuedAtMs: at + 5, deviceSignature: sign(null, deviceFrame,
+            f.senderDevice.privateKey).toString('base64url') });
+      })() : prepareDeadlineRevision({ request: f.request, senderRoot: f.senderRoot,
+        revision: 1, issuedAtMs: at + 5, expiresAtMs: at + 30_000 });
+      const proof = { ...(prepared.proof ?? prepared.event),
+        signature: sign(null, prepared.frame, f.sender.privateKey).toString('base64url') };
+      const eventId = id('8');
+      let sealed = 0;
+      const result = await commitPreacceptEventAndReceipt({ storage: f.storage, scope: f.scope,
+        eventId, expiresAtMs: f.request.expiresAtMs, ciphertext: Buffer.from([2, 7]),
+        localRoot: f.localRoot, senderRoot: f.senderRoot, localDeviceKey: f.localDeviceKey,
+        verifyRecipientDevice: f.verifyRecipientDevice, verifySenderDevice: f.verifySenderDevice,
+        requireCurrent: () => true, now: () => at + 5, newId: () => id('9'),
+        signReceipt: frame => sign(null, frame, f.holder.privateKey).toString('base64url'),
+        openAndSeal: async ({ plaintext }) => {
+          sealed++;
+          await plaintext(Buffer.from(f.makeEvent(proof, eventId)));
+          return Buffer.concat([Buffer.of(2), Buffer.alloc(2100, 7)]);
+        } });
+      assert.equal(result.status, 'committed');
+      assert.equal(result.outcome, 'accepted');
+      assert.equal(sealed, 1);
+      assert.equal((await store.readPair(f.scope.localProfileId, f.scope.peerProfileId)).pair
+        .requests[0].status, 'accepted');
+      outer.push({ recipientId: result.packet.recipientId,
+        recipientDeviceId: result.packet.recipientDeviceId, requestId: result.packet.requestId,
+        expiresAtMs: result.packet.expiresAtMs, ciphertextBytes: result.packet.ciphertext.length });
+    } finally { await f.storage.close(); }
+  }
+  for (const packet of outer) {
+    assert.match(packet.recipientId, /^[a-f0-9]{64}$/);
+    assert.match(packet.recipientDeviceId, /^[a-f0-9]{64}$/);
+  }
+  assert.deepEqual(outer.map(({ recipientId: _recipientId,
+    recipientDeviceId: _recipientDeviceId, ...shape }) => shape),
+  [{ requestId: id('8'), expiresAtMs: at + 60_000, ciphertextBytes: 2101 },
+    { requestId: id('8'), expiresAtMs: at + 60_000, ciphertextBytes: 2101 }]);
+});
+
 test('stock opaque mailbox passes exact v2 roster and checkpoint before transport ACK', async () => {
   const f = await handoffFixture();
   try {

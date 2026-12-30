@@ -304,19 +304,21 @@ async function commitPreacceptEventAndReceipt({ storage, scope, eventId, expires
             item.senderProfileId === scope.peerProfileId && item.recipientProfileId === scope.localProfileId);
           if (!row) throw new Error('Preaccept request is not current');
           if (event.proof?.version === 2 && event.proof.kind === 'withdraw') {
-            if (original.request.version !== 2 || row.status !== 'pending') {
-              throw new Error('V2 preaccept withdrawal has no pending request');
-            }
+            if (original.request.version !== 2) throw new Error('V2 preaccept withdrawal has no v2 request');
             const verified = await verifyPreacceptWithdrawalV2({ request: original.request,
               proof: event.proof, pinnedSenderRoot: senderRoot, nowMs: currentMs,
               verifySenderDevice });
             if (verified.status !== 'verified') throw new Error('Invalid v2 preaccept withdrawal');
-            const result = await applyVerifiedPreacceptWithdrawalV2FromTransaction(tx, {
-              storage, scope, request: original.request, verified, nowMs: currentMs });
-            if (result.status !== 'withdrawn-locally') {
-              throw new Error('V2 preaccept withdrawal rejected: ' + result.status);
+            if (row.status === 'accepted' || snapshot.pair.friendSinceMs !== null) outcome = 'accepted';
+            else if (row.status !== 'pending') outcome = 'ignored';
+            else {
+              const result = await applyVerifiedPreacceptWithdrawalV2FromTransaction(tx, {
+                storage, scope, request: original.request, verified, nowMs: currentMs });
+              if (result.status !== 'withdrawn-locally') {
+                throw new Error('V2 preaccept withdrawal rejected: ' + result.status);
+              }
+              outcome = 'closed';
             }
-            outcome = 'closed';
           } else if (exact(event.proof, withdrawalFields) && event.proof.kind === 'withdraw') {
             const checked = await verifyPrivateFriendResolution({ request: original.request,
               proof: event.proof, pinnedActorRoot: senderRoot, nowMs: currentMs });

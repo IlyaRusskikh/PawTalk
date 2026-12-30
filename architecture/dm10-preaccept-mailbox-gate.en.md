@@ -8,6 +8,8 @@ This is a native cryptographic continuation check with two independent protected
 
 ## Separate encrypted receipts
 
+After a valid v2 event reaches a recipient that has already accepted the original request, both `shorten` and `withdraw` now commit the same `accepted` application outcome and encrypted receipt path. The earlier v2 withdrawal branch rejected a non-pending row before producing a receipt, exposing the event kind through the Relay-visible continuation. The recipient does not reverse friendship. A focused protected-writer regression covers both real signed proofs and equal outer receipt shape; the live full-transcript gate remains open.
+
 Schema 2 now has a bounded reverse ledger: one immutable E2EE receipt from the exact recipient device per published event. It does not consume the one-use friend-request response slot. Current grants, rosters and Host v4 are checked on reserve, retry, read and transport ACK; only the Client interprets the receipt after decryption. The shared byte budget covers forward events and receipts. The final checkpoint reconciles both broker queues by ID, size, digest, expiry and sequence, including transport-acknowledged records. HTTPS submit/pending/fetch/ACK are registered, but the stock v4 gate remains closed. Positive delivery between two Clients, equality of the complete Relay-visible transcript and outcome proof from every device able to accept remain mandatory before remote withdrawal can be enabled.
 
 ## Protected Client outbox
