@@ -174,9 +174,10 @@ func TestCommunityDisclosureGuardTracksProtectedAndMembershipWriters(t *testing.
 			}
 			owner, peer, community := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
 			if _, err := consentTx.ExecContext(ctx, `INSERT INTO community_disclosure_consents
-				(owner_friends_profile_id,peer_friends_profile_id,community_profile_id,purpose,revision,state,
+				(relay_id,generation_id,owner_friends_profile_id,peer_friends_profile_id,community_profile_id,purpose,revision,state,
 				friends_device_id,friends_roster_head,grant_id,community_device_id,action_digest,updated_at_ms)
-				VALUES(?,?,?,?,1,'active',?,?,?,?,?,?)`, owner, peer, community, relaySharedCommunityPurpose,
+				VALUES(?,?,?,?,?,?,1,'active',?,?,?,?,?,?)`, scope.RelayID, scope.GenerationID,
+				owner, peer, community, relaySharedCommunityPurpose,
 				strings.Repeat("d", 64), strings.Repeat("e", 64), "grant", strings.Repeat("f", 64),
 				strings.Repeat("1", 64), fixture.clock.UnixMilli()); err != nil {
 				_ = consentTx.Rollback()

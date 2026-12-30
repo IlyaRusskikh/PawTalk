@@ -140,3 +140,43 @@ func CommitDisclosureGuarded(ctx context.Context, db *sql.DB, tx *sql.Tx) error 
 	}
 	return nil
 }
+
+// CommitDisclosureStrict is reserved for optional authority writes such as
+// stored disclosure consent. Unlike ordinary Community writes, a failed Host
+// PREPARE must roll back the entire SQLite transaction, including the consent.
+// A failed FINALIZE after SQLite commit is necessarily ambiguous: report it and
+// leave the guard dirty. The caller must not return a successful consent.
+func CommitDisclosureStrict(ctx context.Context, db *sql.DB, tx *sql.Tx) error {
+	if err := VerifyDisclosureGuarded(ctx, db, tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	value, registered := disclosureCommitGuards.Load(db)
+	if !registered {
+		_ = tx.Rollback()
+		return errors.New("Community disclosure guard unavailable")
+	}
+	guard := value.(DisclosureCommitGuard)
+	finish, err := guard.BeforeCommit(ctx, tx)
+	if err != nil {
+		guard.UnobservedCommit(err)
+		_ = tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		if finish != nil {
+			_ = finish(context.WithoutCancel(ctx), false)
+		}
+		guard.UnobservedCommit(err)
+		return err
+	}
+	if finish != nil {
+		finalizeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := finish(finalizeCtx, true); err != nil {
+			guard.UnobservedCommit(err)
+			return err
+		}
+	}
+	return nil
+}

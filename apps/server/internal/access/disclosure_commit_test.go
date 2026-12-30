@@ -110,3 +110,54 @@ func TestDisclosureCommitGuardPreservesCommunity(t *testing.T) {
 		})
 	}
 }
+
+func TestDisclosureStrictConsentCommit(t *testing.T) {
+	for _, scenario := range []struct {
+		name        string
+		beforeError error
+		finalError  error
+		wantRows    int
+	}{
+		{name: "prepared and finalized", wantRows: 1},
+		{name: "prepare failed", beforeError: errors.New("Host unavailable")},
+		{name: "finalize failed", finalError: errors.New("Host unavailable"), wantRows: 1},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			db, _ := openTestPolicy(t, filepath.Join(t.TempDir(), "policy.db"))
+			ctx := context.Background()
+			if _, err := db.ExecContext(ctx, `CREATE TABLE consent(value TEXT); CREATE TABLE disclosure_marker(value TEXT)`); err != nil {
+				t.Fatal(err)
+			}
+			guard := &testDisclosureGuard{beforeError: scenario.beforeError, finalError: scenario.finalError}
+			unregister, err := RegisterDisclosureCommitGuard(db, guard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unregister()
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO consent(value) VALUES ('active')`); err != nil {
+				t.Fatal(err)
+			}
+			err = CommitDisclosureStrict(ctx, db, tx)
+			if (err != nil) != (scenario.beforeError != nil || scenario.finalError != nil) {
+				t.Fatalf("unexpected strict result: %v", err)
+			}
+			var rows int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM consent`).Scan(&rows); err != nil || rows != scenario.wantRows {
+				t.Fatalf("consent persisted after failed PREPARE: rows=%d error=%v", rows, err)
+			}
+			check, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fresh := VerifyDisclosureGuarded(ctx, db, check)
+			_ = check.Rollback()
+			if (fresh != nil) != (scenario.beforeError != nil || scenario.finalError != nil) {
+				t.Fatalf("Host failure accepted: %v", fresh)
+			}
+		})
+	}
+}

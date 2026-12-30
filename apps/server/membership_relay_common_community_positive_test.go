@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"database/sql"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -269,6 +270,43 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 		!errors.Is(err, errRelayCommonCommunityDenied) {
 		t.Fatalf("stale Host head accepted: %+v, %v", got, err)
 	}
+	// A consent from another Relay generation must not satisfy the same pair,
+	// Community profile, device, roster and grant after a reset.
+	otherGeneration := strings.Repeat("f", 64)
+	if _, err := tx.ExecContext(ctx, `UPDATE community_disclosure_consents SET generation_id=?
+		WHERE owner_friends_profile_id=?`, otherGeneration, request.Second.FriendsProfileID); err != nil {
+		t.Fatal(err)
+	}
+	refreshHost := func(sequence int64) {
+		t.Helper()
+		if err := tx.QueryRowContext(ctx, `SELECT serial FROM community_disclosure_mutation_marker WHERE id=1`).Scan(&serial); err != nil {
+			t.Fatal(err)
+		}
+		hostHead.Sequence = sequence
+		hostHead.OperationID = strings.Repeat(strconv.FormatInt(sequence, 10), 64)
+		hostHead.AuthorityDigest, err = communityDisclosureAuthorityDigest(ctx, tx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE community_disclosure_authority
+			SET sequence=?,operation_id=?,authority_digest=?,mutation_serial=? WHERE id=1`,
+			hostHead.Sequence, hostHead.OperationID, hostHead.AuthorityDigest, serial); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refreshHost(2)
+	if got, err := readStored(hostHead); got != (relayCommonCommunityStoredProof{}) ||
+		!errors.Is(err, errRelayCommonCommunityDenied) {
+		t.Fatalf("consent from another Relay generation accepted: %+v, %v", got, err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE community_disclosure_consents SET generation_id=?
+		WHERE owner_friends_profile_id=?`, request.GenerationID, request.Second.FriendsProfileID); err != nil {
+		t.Fatal(err)
+	}
+	refreshHost(3)
+	if got, err := readStored(hostHead); err != nil || !got.matchesRequest(stored) {
+		t.Fatalf("same-generation consent did not recover: %+v, %v", got, err)
+	}
 	revoke := relaySharedCommunityConsentAction{Version: 1, ServerID: request.ServerID,
 		CutoverDigest: request.CutoverDigest, RelayID: request.RelayID,
 		GenerationID: request.GenerationID, OwnerFriendsProfileID: request.Second.FriendsProfileID,
@@ -295,7 +333,7 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 	if err := tx.QueryRowContext(ctx, `SELECT serial FROM community_disclosure_mutation_marker WHERE id=1`).Scan(&serial); err != nil {
 		t.Fatal(err)
 	}
-	hostHead.Sequence, hostHead.OperationID = 2, strings.Repeat("3", 64)
+	hostHead.Sequence, hostHead.OperationID = 4, strings.Repeat("4", 64)
 	hostHead.AuthorityDigest, err = communityDisclosureAuthorityDigest(ctx, tx)
 	if err != nil {
 		t.Fatal(err)

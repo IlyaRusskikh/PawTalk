@@ -55,6 +55,8 @@ func ensureCommunityDisclosureHeadSchema(ctx context.Context, tx *sql.Tx) error 
 		mutation_serial INTEGER NOT NULL CHECK(mutation_serial BETWEEN 0 AND 9007199254740991)
 	) STRICT;
 	CREATE TABLE main.community_disclosure_consents (
+		relay_id TEXT NOT NULL,
+		generation_id TEXT NOT NULL,
 		owner_friends_profile_id TEXT NOT NULL,
 		peer_friends_profile_id TEXT NOT NULL,
 		community_profile_id TEXT NOT NULL,
@@ -67,7 +69,7 @@ func ensureCommunityDisclosureHeadSchema(ctx context.Context, tx *sql.Tx) error 
 		community_device_id TEXT NOT NULL,
 		action_digest TEXT NOT NULL,
 		updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms>0),
-		PRIMARY KEY(owner_friends_profile_id,peer_friends_profile_id,community_profile_id,purpose),
+		PRIMARY KEY(relay_id,generation_id,owner_friends_profile_id,peer_friends_profile_id,community_profile_id,purpose),
 		CHECK(owner_friends_profile_id<>peer_friends_profile_id)
 	) STRICT`); err != nil {
 		return err

@@ -198,7 +198,8 @@ func (store *membershipStore) applyPreparedSharedCommunityConsent(ctx context.Co
 	var priorRevision int64
 	var priorDigest string
 	err = tx.QueryRowContext(ctx, `SELECT revision,action_digest FROM main.community_disclosure_consents
-		WHERE owner_friends_profile_id=? AND peer_friends_profile_id=? AND community_profile_id=? AND purpose=?`,
+		WHERE relay_id=? AND generation_id=? AND owner_friends_profile_id=? AND peer_friends_profile_id=?
+		AND community_profile_id=? AND purpose=?`, action.RelayID, action.GenerationID,
 		action.OwnerFriendsProfileID, action.PeerFriendsProfileID, action.CommunityProfileID,
 		action.Purpose).Scan(&priorRevision, &priorDigest)
 	if err == nil && priorRevision == action.Revision && priorDigest == digest {
@@ -210,14 +211,15 @@ func (store *membershipStore) applyPreparedSharedCommunityConsent(ctx context.Co
 		return deny()
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO main.community_disclosure_consents
-		(owner_friends_profile_id,peer_friends_profile_id,community_profile_id,purpose,revision,state,
+		(relay_id,generation_id,owner_friends_profile_id,peer_friends_profile_id,community_profile_id,purpose,revision,state,
 		friends_device_id,friends_roster_head,grant_id,community_device_id,action_digest,updated_at_ms)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(owner_friends_profile_id,peer_friends_profile_id,community_profile_id,purpose)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(relay_id,generation_id,owner_friends_profile_id,peer_friends_profile_id,community_profile_id,purpose)
 		DO UPDATE SET revision=excluded.revision,state=excluded.state,friends_device_id=excluded.friends_device_id,
 		friends_roster_head=excluded.friends_roster_head,grant_id=excluded.grant_id,
 		community_device_id=excluded.community_device_id,action_digest=excluded.action_digest,
-		updated_at_ms=excluded.updated_at_ms`, action.OwnerFriendsProfileID, action.PeerFriendsProfileID,
+		updated_at_ms=excluded.updated_at_ms`, action.RelayID, action.GenerationID,
+		action.OwnerFriendsProfileID, action.PeerFriendsProfileID,
 		action.CommunityProfileID, action.Purpose, action.Revision, action.State,
 		action.FriendsDeviceID, action.FriendsRosterHead, action.GrantID, action.CommunityDeviceID,
 		digest, now.UnixMilli())
@@ -267,7 +269,7 @@ func (gate *relayAuthorityGate) recordSharedCommunityConsent(ctx context.Context
 	if err != nil || held.Err() != nil {
 		return deny()
 	}
-	if err := access.CommitDisclosureGuarded(held, gate.authority.db, tx); err != nil {
+	if err := access.CommitDisclosureStrict(held, gate.authority.db, tx); err != nil {
 		return deny()
 	}
 	confirmed, err := gate.authority.db.BeginTx(held, nil)
@@ -289,7 +291,8 @@ func (gate *relayAuthorityGate) recordSharedCommunityConsent(ctx context.Context
 	var committedRevision int64
 	var committedDigest, committedState string
 	err = confirmed.QueryRowContext(held, `SELECT revision,action_digest,state FROM main.community_disclosure_consents
-		WHERE owner_friends_profile_id=? AND peer_friends_profile_id=? AND community_profile_id=? AND purpose=?`,
+		WHERE relay_id=? AND generation_id=? AND owner_friends_profile_id=? AND peer_friends_profile_id=?
+		AND community_profile_id=? AND purpose=?`, action.RelayID, action.GenerationID,
 		action.OwnerFriendsProfileID, action.PeerFriendsProfileID, action.CommunityProfileID,
 		action.Purpose).Scan(&committedRevision, &committedDigest, &committedState)
 	if err != nil || committedRevision != revision || committedDigest != digest ||
@@ -410,8 +413,9 @@ func (store *membershipStore) verifyStoredCommonCommunity(ctx context.Context, t
 		var revision int64
 		err := tx.QueryRowContext(ctx, `SELECT state,revision,community_device_id,grant_id,
 			friends_device_id,friends_roster_head
-			FROM main.community_disclosure_consents WHERE owner_friends_profile_id=?
-			AND peer_friends_profile_id=? AND community_profile_id=? AND purpose=?`,
+			FROM main.community_disclosure_consents WHERE relay_id=? AND generation_id=?
+			AND owner_friends_profile_id=? AND peer_friends_profile_id=? AND community_profile_id=? AND purpose=?`,
+			base.RelayID, base.GenerationID,
 			party.FriendsProfileID, [2]relayCommunityDisclosureParty{base.Second, base.First}[i].FriendsProfileID,
 			party.CommunityProfileID, relaySharedCommunityPurpose).Scan(&state, &revision, &communityDevice,
 			&consentGrant, &consentDevice, &consentRoster)
