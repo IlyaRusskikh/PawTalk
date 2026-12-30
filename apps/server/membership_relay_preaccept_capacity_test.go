@@ -83,11 +83,10 @@ func TestOpaqueFriendHTTPAnnouncementRequiresQualifiedPersistentRoute(t *testing
 		"missing prekeys":        func(h *relayMailboxHTTPHandler) { h.mailbox.signalPreKeys = nil },
 	} {
 		t.Run(name, func(t *testing.T) {
-			copy := *ready
-			copy.mailbox = ready.mailbox
+			copy := &relayMailboxHTTPHandler{storageClass: ready.storageClass, mailbox: ready.mailbox}
 			gate := *ready.mailbox.gate
 			copy.mailbox.gate = &gate
-			mutate(&copy)
+			mutate(copy)
 			if copy.preacceptEventsHTTPEnabled() {
 				t.Fatal("unqualified preaccept route announced")
 			}
