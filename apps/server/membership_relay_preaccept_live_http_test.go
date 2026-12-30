@@ -51,6 +51,38 @@ func TestOpaqueFriendControlPagesLiveHostV4HTTPS(t *testing.T) {
 	}
 }
 
+func TestOpaqueFriendControlExpiresWithPublishedRequest(t *testing.T) {
+	runOpaqueFriendHTTPWorldWithHook(t, "shorten", nil, nil, true,
+		func(mailbox relayDeviceMailbox, fixture *relayDirectRouteTestFixture) {
+			ctx := t.Context()
+			dial := startRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))
+			peer := dial(ctx)
+			defer peer.connection.Close()
+			base := &managedAttachmentTestFixture{relaySessionTestFixture: fixture.relaySessionTestFixture}
+			signInRelayAttachmentHTTPTestPeer(t, ctx, peer, base,
+				fixture.permission.RecipientID, fixture.permission.RecipientDeviceID,
+				relayRequestSubmit|relayRequestReceive, fixture.recipientSigner.device, "")
+			bearer := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
+			request := map[string]any{"op": "issueOpaqueFriendControlCapability",
+				"recipientId":       fixture.permission.SenderID,
+				"recipientDeviceId": fixture.permission.SenderDeviceID,
+				"requestId":         strings.Repeat("1", 64), "opaqueBearer": bearer,
+				"expiresAtMs": fixture.now.Add(40 * time.Second).UnixMilli()}
+			readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, request), http.StatusOK, nil)
+			expired := fixture.now.Add(41 * time.Second)
+			mailbox.gate.clock = func() time.Time { return expired }
+			mailbox.gate.runtime.clock = func() time.Time { return expired }
+			readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, request), http.StatusForbidden, nil)
+			readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, map[string]any{
+				"op": "submitOpaqueFriendEvent", "recipientId": fixture.permission.SenderID,
+				"recipientDeviceId": fixture.permission.SenderDeviceID, "requestId": strings.Repeat("1", 64),
+				"envelopeId": strings.Repeat("5", 64), "opaqueBearer": bearer,
+				"expiresAtMs": fixture.now.Add(40 * time.Second).UnixMilli(),
+				"ciphertext":  base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x5a}, 1307)),
+			}), http.StatusForbidden, nil)
+		})
+}
+
 // Set PAWTALK_DM10_NATIVE_PACKETS_JSON to the opt-in encrypted packet export
 // from friends-preaccept-continuation-native.cjs. It transports the exact
 // native Signal bytes through the real Go route; the local native fixture
@@ -479,6 +511,27 @@ func runOpaqueFriendHTTPWorldWithHook(t *testing.T, kind string, packet, receipt
 	}), http.StatusOK, &laterReceipts)
 	if len(laterReceipts.Items) != 0 {
 		t.Fatalf("receipt remained pending after transport ACK: %+v", laterReceipts)
+	}
+	if control {
+		// A previously issued bearer cannot outlive an explicit grant revoke.
+		if _, err := publisher.gate.change(ctx, strings.Repeat("9", 64), func(ctx context.Context, tx *sql.Tx) error {
+			_, err := relaypolicy.RevokeGrantLineage(ctx, tx, fixture.now, fixture.permission.RecipientGrantID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		controlBearer := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{8}, 32))
+		readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, map[string]any{
+			"op": "issueOpaqueFriendControlCapability", "recipientId": sender,
+			"recipientDeviceId": fixture.permission.SenderDeviceID, "requestId": requestID,
+			"opaqueBearer": controlBearer, "expiresAtMs": expires,
+		}), http.StatusForbidden, nil)
+		readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, map[string]any{
+			"op": "submitOpaqueFriendEvent", "recipientId": sender,
+			"recipientDeviceId": fixture.permission.SenderDeviceID, "requestId": requestID,
+			"envelopeId": fmt.Sprintf("%064x", 50), "opaqueBearer": controlBearer,
+			"expiresAtMs": expires, "ciphertext": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x5a}, 1307)),
+		}), http.StatusForbidden, nil)
 	}
 	return []int{len(packet), len(receipt), len(eventWire), len(receiptWire),
 		int(eventResponseBytes), int(receiptResponseBytes), len(published.Sequence),
