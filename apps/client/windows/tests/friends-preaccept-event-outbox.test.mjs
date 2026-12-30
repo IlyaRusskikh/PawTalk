@@ -20,6 +20,7 @@ import receiptProofs from '../electron/friends-preaccept-receipt.cjs';
 import requestV2 from '../electron/friends-request-v2.cjs';
 import withdrawalV2 from '../electron/friends-preaccept-withdraw-v2.cjs';
 import stockTransport from '../electron/friends-preaccept-stock-transport.cjs';
+import stockPoll from '../electron/friends-preaccept-stock-poll.cjs';
 
 const { stagePreacceptEvent, listStagedPreacceptEvents, plaintextBytes, maxEventsPerDevice } = outbox;
 const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = requestProofs;
@@ -32,6 +33,7 @@ const { DMTransactionalState } = transactional;
 const { commitPreacceptApplicationReceipt } = outcomes;
 const { preparePreacceptReceipt } = receiptProofs;
 const { sendStagedPreacceptEvent, receiveExactPreacceptReceipt } = stockTransport;
+const { pollPreacceptPage } = stockPoll;
 const id = character => character.repeat(64);
 const at = 1_800_000_000_000;
 
@@ -463,4 +465,30 @@ test('stock preaccept send rejects a block installed after recovery and before H
     logicalId, requireCurrent: () => true, withCurrent: work => work(() => true), now: () => at + 1 }),
   /authority changed/);
   assert.equal(handedOff, false);
+});
+
+test('reverse poll maps only a protected exact event to its logical operation', async () => {
+  const f = await fixture();
+  const logicalId = id('a');
+  const staged = await stagePreacceptEvent({ storage: f.db, scope: f.scope, logicalId,
+    kind: 'shorten', proof: f.shorten, requestProof: f.requestProof,
+    recipients: [f.recipients[0]], sealPacket: async () => Buffer.alloc(2101, 2),
+    requireCurrent: () => true, now: () => at });
+  assert.equal(staged.status, 'staged');
+  const packet = staged.packets[0];
+  const pending = { senderId: f.scope.peerProfileId, senderDeviceId: packet.recipientDeviceId,
+    requestId: packet.envelopeId, envelopeId: id('b'), expiresAtMs: packet.expiresAtMs };
+  const seen = [];
+  const result = await pollPreacceptPage({ mailbox: { supportsPreacceptEvents: true,
+    async pendingOpaqueFriendReceipts(_cursor, guard) {
+      await guard.withSend(() => {});
+      return { items: [{ ...pending, requestId: id('0') }, pending], nextCursor: null };
+    } }, direction: 'receipt', scope: { ...f.scope, peerDeviceId: packet.recipientDeviceId },
+  storage: f.db, requireCurrent: () => true, withCurrent: work => work(() => true),
+  now: () => at + 1, receive: async item => {
+    seen.push(item);
+    return { status: 'committed', transportAcknowledged: true };
+  } });
+  assert.deepEqual(result, { status: 'page', processed: 1, nextCursor: null });
+  assert.deepEqual(seen, [{ pending, logicalId }]);
 });

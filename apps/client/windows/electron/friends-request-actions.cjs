@@ -8,6 +8,7 @@ const { createFirstContactResolutionTransport } = require('./friends-first-conta
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { receiveExactPreacceptEvent } = require('./friends-preaccept-stock-receive.cjs');
 const { sendStagedPreacceptEvent, receiveExactPreacceptReceipt } = require('./friends-preaccept-stock-transport.cjs');
+const { pollPreacceptPage } = require('./friends-preaccept-stock-poll.cjs');
 
 const isId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -209,6 +210,58 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
     });
   }
 
+  function pollPreacceptEventsPage(input) {
+    return run(input, 'send', ({ locator, local, localRoot, mailbox, storage, withCurrent,
+      requireCurrent, peerDeviceKey, peerRosterHead, signal }) => {
+      if (!deviceIdentity || typeof api.PublicKey?.deserialize !== 'function') return { status: 'unavailable' };
+      const raw = Buffer.from(locator.peerSignalPublicKey, 'base64url');
+      let publicKey;
+      try { publicKey = api.PublicKey.deserialize(raw); }
+      catch { return { status: 'unavailable' }; }
+      try { if (!Buffer.from(publicKey.serialize()).equals(raw)) return { status: 'unavailable' }; }
+      catch { return { status: 'unavailable' }; }
+      const route = locator.temporaryRoom ?? locator.route;
+      const scope = { localProfileId: local.profileId, localDeviceId: local.deviceId,
+        peerProfileId: locator.peerProfileId, peerDeviceId: locator.peerDeviceId,
+        relayId: route.relayId, generationId: route.generationId, requestId: locator.requestId };
+      const current = () => requireCurrent(locator);
+      const fence = work => withCurrent(locator, work);
+      return pollPreacceptPage({ mailbox, direction: 'event', cursor: input.cursor ?? null,
+        scope, storage, requireCurrent: current, withCurrent: fence, signal, now,
+        receive: ({ pending }) => receiveExactPreacceptEvent({ mailbox, pending, storage, scope,
+          devices: deviceIdentity, api, local, peer: { profileId: locator.peerProfileId,
+            deviceId: locator.peerDeviceId, publicKey }, localRoot, senderRoot: locator.peerRoot,
+          peerDeviceKey, peerRosterHead, policy, maximumRequests, signal, now,
+          withCurrent: fence, requireCurrent: current }) });
+    });
+  }
+
+  function pollPreacceptReceiptsPage(input) {
+    return run(input, 'receive', ({ locator, local, mailbox, storage, withCurrent,
+      requireCurrent, peerDeviceKey, signal }) => {
+      if (typeof api.PublicKey?.deserialize !== 'function') return { status: 'unavailable' };
+      const raw = Buffer.from(locator.peerSignalPublicKey, 'base64url');
+      let publicKey;
+      try { publicKey = api.PublicKey.deserialize(raw); }
+      catch { return { status: 'unavailable' }; }
+      try { if (!Buffer.from(publicKey.serialize()).equals(raw)) return { status: 'unavailable' }; }
+      catch { return { status: 'unavailable' }; }
+      const route = locator.temporaryRoom ?? locator.route;
+      const scope = { localProfileId: local.profileId, localDeviceId: local.deviceId,
+        peerProfileId: locator.peerProfileId, peerDeviceId: locator.peerDeviceId,
+        requestId: locator.requestId, relayId: route.relayId, generationId: route.generationId };
+      const { peerDeviceId: _peerDeviceId, ...outboxScope } = scope;
+      const current = () => requireCurrent(locator);
+      const fence = work => withCurrent(locator, work);
+      return pollPreacceptPage({ mailbox, direction: 'receipt', cursor: input.cursor ?? null,
+        scope, storage, requireCurrent: current, withCurrent: fence, signal, now,
+        receive: ({ pending, logicalId }) => receiveExactPreacceptReceipt({ mailbox, pending,
+          storage, scope: outboxScope, logicalId, deviceKey: peerDeviceKey, api, local,
+          peer: { profileId: locator.peerProfileId, deviceId: locator.peerDeviceId, publicKey },
+          requireCurrent: current, withCurrent: fence, signal, now }) });
+    });
+  }
+
   async function listPendingResolutions({ store, profileId, signal, requireCurrent, cursor }) {
     const identity = await getLocalIdentity(profileId, signal);
     if (signal.aborted || !requireCurrent() || identity?.local?.profileId !== profileId ||
@@ -220,7 +273,8 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
   }
 
   return Object.freeze({ resolveRequest, submitResolution, receiveResolution,
-    receivePreacceptEvent, submitStagedPreacceptEvent, receivePreacceptReceipt, listPendingResolutions });
+    receivePreacceptEvent, submitStagedPreacceptEvent, receivePreacceptReceipt,
+    pollPreacceptEventsPage, pollPreacceptReceiptsPage, listPendingResolutions });
 }
 
 module.exports = { createFriendsRequestActions };
