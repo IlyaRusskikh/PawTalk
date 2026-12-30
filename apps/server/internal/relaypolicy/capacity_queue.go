@@ -40,7 +40,7 @@ func ChargedRelayQueuedBytes(ctx context.Context, tx *sql.Tx, scope FriendCodeSc
 	if err := tx.QueryRowContext(ctx, `SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&schema); err != nil {
 		return 0, err
 	}
-	if schema == 2 {
+	if schema >= 2 {
 		// Opaque rows remain charged after transport ACK or expiry. Neither is
 		// proof that the broker has durably removed the ciphertext. The v2
 		// tables are installed only by the stopped Host migration.

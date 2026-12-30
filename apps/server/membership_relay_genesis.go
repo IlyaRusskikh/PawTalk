@@ -28,7 +28,7 @@ func planRelayGenesisWithSeedProtocol(ctx context.Context, scope relaypolicy.Fri
 	if !validHexID(scope.RelayID, 64) || !validHexID(scope.GenerationID, 64) || !validHexID(operation, 64) {
 		return relayHostAuthorityHead{}, errRelayServerAuthorityMismatch
 	}
-	if protocol != 3 && protocol != 4 {
+	if protocol != 3 && protocol != 4 && protocol != 5 {
 		return relayHostAuthorityHead{}, errRelayServerAuthorityMismatch
 	}
 	db, err := sql.Open("sqlite", ":memory:")
@@ -44,8 +44,25 @@ func planRelayGenesisWithSeedProtocol(ctx context.Context, scope relaypolicy.Fri
 	if err := relaypolicy.EnsureSchema(ctx, tx); err != nil {
 		return relayHostAuthorityHead{}, err
 	}
-	if protocol == 4 {
+	if protocol >= 4 {
 		if err := ensureRelayPreacceptGenesisSchema(ctx, tx); err != nil {
+			return relayHostAuthorityHead{}, err
+		}
+	}
+	if protocol == 5 {
+		present, err := relayFriendDecisionHeadTablePresent(ctx, tx)
+		if err != nil {
+			return relayHostAuthorityHead{}, err
+		}
+		if !present {
+			if err := relaypolicy.InstallFriendDecisionHeadSchema(ctx, tx); err != nil {
+				return relayHostAuthorityHead{}, err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE main.relay_policy_schema SET version=3 WHERE id=1 AND version=2`); err != nil {
+				return relayHostAuthorityHead{}, err
+			}
+		}
+		if err := relaypolicy.EnsureSchema(ctx, tx); err != nil {
 			return relayHostAuthorityHead{}, err
 		}
 	}

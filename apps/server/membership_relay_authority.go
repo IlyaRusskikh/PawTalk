@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -24,7 +25,7 @@ type relayAuthorityDatabase struct {
 func (authority relayAuthorityDatabase) valid() bool {
 	return authority.db != nil && validHexID(authority.scope.RelayID, 64) &&
 		validHexID(authority.scope.GenerationID, 64) && authority.maxRows > 0 && int64(authority.maxRows) <= relayHostSafeInteger &&
-		(authority.protocol == 0 || authority.protocol == 3 || authority.protocol == 4)
+		(authority.protocol == 0 || authority.protocol == 3 || authority.protocol == 4 || authority.protocol == 5)
 }
 
 type relayAuthorityRows struct {
@@ -219,6 +220,32 @@ var relayOpaqueFriendAuthorityProjection = []relayAuthorityRows{
 		ORDER BY secret_digest`, true},
 }
 
+const relayFriendDecisionHeadTable = "relay_friend_decision_heads"
+
+var relayFriendDecisionHeadAuthorityProjection = relayAuthorityRows{
+	"preaccept-decision-heads", `SELECT json_array(requester_id,request_id,request_digest,recipient_id,
+		current_device_id,epoch,head_digest,phase,pending_digest,ack_digest,closed_at_ms)
+		FROM main.relay_friend_decision_heads WHERE relay_id=? AND generation_id=?
+		ORDER BY requester_id,request_id`, true,
+}
+
+func relayFriendDecisionHeadTablePresent(ctx context.Context, tx *sql.Tx) (bool, error) {
+	var kind string
+	var strict bool
+	err := tx.QueryRowContext(ctx, `SELECT type,strict FROM pragma_table_list
+		WHERE schema='main' AND name=?`, relayFriendDecisionHeadTable).Scan(&kind, &strict)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if kind != "table" || !strict {
+		return false, errRelayServerAuthorityMismatch
+	}
+	return true, nil
+}
+
 func relayOpaqueAuthorityTables(ctx context.Context, tx *sql.Tx) (bool, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT lower(name),type,strict FROM pragma_table_list
 		WHERE schema='main' AND name COLLATE NOCASE IN (?,?,?,?,?)`,
@@ -303,18 +330,29 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 	if !authority.valid() || tx == nil {
 		return "", errRelayServerAuthorityMismatch
 	}
-	if (protocol != 3 && protocol != 4) || (preacceptPlan && protocol != 4) {
+	if (protocol != 3 && protocol != 4 && protocol != 5) || (preacceptPlan && protocol == 3) {
 		return "", errRelayServerAuthorityMismatch
 	}
 	opaque, err := relayOpaqueAuthorityTables(ctx, tx)
-	if err != nil || opaque != (protocol == 4 && !preacceptPlan) {
+	wantOpaque := protocol >= 4 && !(protocol == 4 && preacceptPlan)
+	if err != nil || opaque != wantOpaque {
 		return "", errors.Join(errRelayServerAuthorityMismatch, err)
 	}
-	if protocol == 4 {
+	decisionTable, err := relayFriendDecisionHeadTablePresent(ctx, tx)
+	if err != nil || decisionTable != (protocol == 5 && !preacceptPlan) {
+		return "", errors.Join(errRelayServerAuthorityMismatch, err)
+	}
+	if protocol >= 4 {
 		var schema int
 		expected := 2
-		if preacceptPlan {
+		if protocol == 5 {
+			expected = 3
+		}
+		if preacceptPlan && protocol == 4 {
 			expected = 1
+		}
+		if preacceptPlan && protocol == 5 {
+			expected = 2
 		}
 		if err := tx.QueryRowContext(ctx, `SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&schema); err != nil || schema != expected {
 			return "", errors.Join(errRelayServerAuthorityMismatch, err)
@@ -334,6 +372,8 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 		// unpublished v4 ledgers. An older binary computes the old domain and
 		// cannot match this Host head even before the first release.
 		domain = "pawtalk-relay-server-authority-preaccept-release-v3"
+	} else if protocol == 5 {
+		domain = "pawtalk-relay-server-authority-decision-head-v1"
 	}
 	if err := writeFrame(domain, authority.scope.RelayID, authority.scope.GenerationID); err != nil {
 		return "", err
@@ -378,7 +418,11 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 	}
 	for _, projection := range relayAuthorityProjection {
 		if preacceptPlan && projection.label == "schema" {
-			projection.query = `SELECT json_array(id,2) FROM main.relay_policy_schema ORDER BY id`
+			next := 2
+			if protocol == 5 {
+				next = 3
+			}
+			projection.query = fmt.Sprintf(`SELECT json_array(id,%d) FROM main.relay_policy_schema ORDER BY id`, next)
 		}
 		if err := project(projection, false, &remaining); err != nil {
 			return "", err
@@ -426,11 +470,16 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 			remaining -= int(needed)
 		}
 	}
-	if protocol == 4 && !preacceptPlan {
+	if protocol >= 4 && !(protocol == 4 && preacceptPlan) {
 		for _, projection := range relayOpaqueFriendAuthorityProjection {
 			if err := project(projection, true, &remaining); err != nil {
 				return "", err
 			}
+		}
+	}
+	if protocol == 5 && !preacceptPlan {
+		if err := project(relayFriendDecisionHeadAuthorityProjection, true, &remaining); err != nil {
+			return "", err
 		}
 	}
 	return hex.EncodeToString(digest.Sum(nil)), nil

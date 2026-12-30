@@ -76,11 +76,16 @@ func EnsureSchema(ctx context.Context, tx *sql.Tx) error {
 	if err := tx.QueryRowContext(ctx, "SELECT version FROM main.relay_policy_schema WHERE id = 1").Scan(&version); err != nil {
 		return err
 	}
-	if version != relaySchemaVersion && version != 2 {
+	if version != relaySchemaVersion && version != 2 && version != 3 {
 		return ErrUnsupportedSchema
 	}
-	if version == 2 {
+	if version >= 2 {
 		if err := requireOpaqueFriendLedgerSchema(ctx, tx); err != nil {
+			return err
+		}
+	}
+	if version == 3 {
+		if err := requireFriendDecisionHeadSchema(ctx, tx); err != nil {
 			return err
 		}
 	}
