@@ -1288,6 +1288,26 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     return await withTextRecipients({ ...input, reconcileMissing: false }, scope =>
       input.storage.transaction(tx => scope.verifyTargets(tx))) === true;
   }
+  const sharedCommunityRoutes = sharedCommunity && Object.freeze({
+    withRecipients: (input, work) => withTextRecipients({ ...input,
+      reconcileMissing: false, requireMessageTTL: true }, scope => {
+      if (!Array.isArray(scope?.targets) || !scope.targets.length ||
+          !scope.targets.every(target => {
+            const permission = nativeInteractiveScope({ routeBinding: target.routeBinding,
+              context: { localProfileId: input.profileId, localDeviceId: scope.localDeviceId,
+                peerProfileId: input.peerId, peerDeviceId: target.peerDeviceId, route: scope.route } }, true)?.permission;
+            return permission && sharedCommunity.supportsPeer(permission) === true;
+          })) return null;
+      return work(scope);
+    }),
+    async acquire(input) {
+      if (!isId(input?.peerDeviceId) || !input?.signal || typeof input.requireCurrent !== 'function') return null;
+      const lease = await acquireRoute(input);
+      const permission = lease && nativeInteractiveScope(lease, true)?.permission;
+      return lease?.context?.kind === undefined &&
+        permission && sharedCommunity.supportsPeer(permission) === true ? lease : null;
+    },
+  });
   const primaryInbox = createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, clock,
     typingControlEnabled: enableTypingControl === true,
     attachments: files?.incoming, interactive, profileExchange, textMutations, sharedPins, sharedCommunity, routeDisclosure, lifecycleControl });
@@ -1347,6 +1367,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     ...(enableSiblingReceiptRecovery && { recoverSiblingReceipts: true }) }),
     ...textPort, ...deliveryWorkers,
     typingRoutes: Object.freeze({ list: listTypingRoutes, acquire: acquireTypingRoute }),
+    ...(sharedCommunityRoutes && { sharedCommunityRoutes }),
     ...(enableTemporaryPostAcceptCarrier && { acquireTemporaryPostAcceptCarrier: acquireRoute }),
     ...(textPort.retryExpiredText && { textRetryRoutesReady }),
     ...(files && { fileOutbox: Object.freeze({ ...files.fileOutbox,
