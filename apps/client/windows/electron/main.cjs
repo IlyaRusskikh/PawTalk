@@ -64,6 +64,7 @@ const { activateTemporaryFriendsReception, readTemporaryFriendsReception } = req
 const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('./dm-roster-reader.cjs');
 const { createFriendsNativeConsentProvider } = require('./friends-native-consent-provider.cjs');
+const { createOwnInteractiveAuthorPolicy } = require('./friends-own-interactive-author-policy.cjs');
 const { createLifecycleControlPolicy } = require('./friends-lifecycle-control-policy.cjs');
 const { createLocalLifecycleRosterArchive } = require('./friends-lifecycle-own-roster-archive.cjs');
 const { archiveLifecycleRosterChainFromTransaction,
@@ -243,9 +244,6 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   // Requires a qualified installed HTTPS mux and an ordinary-delivery idle
   // contract covering messages, receipts and uploads. Both gates remain open.
   const enableLiveTyping = false;
-  // Qualification only. Enable after the combined native freshness and
-  // application-completion route has passed its production gate.
-  const enableOwnInteractiveAuthor = false;
   // Native qualification only. Stock and packaged Clients never run this lane.
   const enablePeerClosureControl = !app.isPackaged && nativeSignal?.enablePeerClosureControl === true;
   const direct = nativeSignal?.directTextTTL && createNativeFriendsDirectMessaging({
@@ -798,17 +796,13 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   });
   registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
     captureForeground, identity, credentials, presencePolicy: presence?.profilePolicy });
+  const interactiveAuthor = createOwnInteractiveAuthorPolicy({ lifecycleControl,
+    interactive: nativeInteractive, direct });
   if (nativeSignal?.ownDeviceSync) ownDeviceRelay = createFriendsOwnDeviceRelayRuntime({
     withAccess: work => history.withOwnDeviceRelayAccess(profileId => relayDevice.get(profileId), work),
     identity, devices: relayDevice, rosters: rosterReader, api: nativeSignal.api,
     policy: { ...nativeSignal.ownDeviceSync,
-      ...(enableOwnInteractiveAuthor && nativeInteractive && direct?.lifecycleFreshness &&
-        direct?.interactiveOutbox?.readLocalAuthoredSourceFromTransaction && { interactiveAuthor: {
-        limits: nativeInteractive.limits.journal,
-        forStorage: storage => direct.lifecycleFreshness.forStorage(storage),
-        requestFreshness: input => direct.lifecycleFreshness.request(input),
-        readOriginal: direct.interactiveOutbox.readLocalAuthoredSourceFromTransaction,
-      } }) }, presence, mayRun: mayRead,
+      ...(interactiveAuthor && { interactiveAuthor }) }, presence, mayRun: mayRead,
     temporaryOwnDevice: { membership: membershipClient, onRelationshipClosed: history.ownRelationshipClosed } });
   if (ownDeviceRelay) stage.onAbort(() => ownDeviceRelay.stop());
   if (nativeSignal?.ownDeviceSync) registerTemporaryFriendsOwnDeviceSyncIPC({

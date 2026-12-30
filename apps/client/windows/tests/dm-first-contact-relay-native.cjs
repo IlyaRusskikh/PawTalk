@@ -76,6 +76,7 @@ const { readFriendsRelationshipEvidenceFromTransaction,
 const { readLifecycleAuthorsFromTransaction, readLifecycleOriginFromTransaction } =
   require('../electron/friends-lifecycle-freshness.cjs');
 const { createLifecycleControlPolicy } = require('../electron/friends-lifecycle-control-policy.cjs');
+const { ownInteractiveFreshnessOperationId } = require('../electron/friends-own-transfer-dispatch.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
 const { friendsRelayCapabilityFeatures, probeFriendsRelayCapabilities } = require('../electron/friends-relay-capabilities.cjs');
@@ -753,11 +754,46 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
   async function qualifyLifecycleControl() {
     let lastPumpAt = 0;
     let pumpSender = false;
+    const controlTrace = [];
+    const note = (kind, value) => {
+      controlTrace.push([kind, value]);
+      if (controlTrace.length > 16) controlTrace.shift();
+    };
+    async function challengeState(party, peer) {
+      const slot = [party.local.profileId, party.local.deviceId,
+        peer.local.profileId, peer.local.deviceId].join('.');
+      const raw = await party.storage.transaction(tx => tx.getState('friends-lifecycle-challenge-v1', slot));
+      if (!raw) return null;
+      try {
+        const value = JSON.parse(raw.toString('utf8'));
+        return { accepted: value.accepted, active: value.expiresAtMs > clock(),
+          challenge: value.challengeId?.slice(0, 8) };
+      } finally { raw.fill(0); }
+    }
+    async function responseState(party, peer, episodeId) {
+      const pair = [party.local.profileId, peer.local.profileId].join('.');
+      const replySlot = [peer.local.profileId, peer.local.deviceId,
+        party.local.profileId, party.local.deviceId].join('.');
+      const authorSlot = [pair, episodeId, peer.local.deviceId].join('.');
+      const read = async (owner, space, slot) => {
+        const raw = await owner.storage.transaction(tx => tx.getState(space, slot));
+        if (!raw) return null;
+        try {
+          const value = JSON.parse(raw.toString('utf8'));
+          return { accepted: value.accepted, active: value.expiresAtMs > clock(),
+            challenge: value.challengeId?.slice(0, 8), state: value.state };
+        } finally { raw.fill(0); }
+      };
+      return { peerReply: await read(peer, 'friends-lifecycle-reply-v1', replySlot),
+        localResponse: await read(party, 'friends-lifecycle-responses-v1', authorSlot),
+        localWatermark: await read(party, 'friends-lifecycle-watermarks-v1', authorSlot) };
+    }
     async function pumpControl() {
       if (clock() - lastPumpAt < 1_000) return;
       lastPumpAt = clock();
       pumpSender = !pumpSender;
       await (pumpSender ? senderHistory : recipientHistory).resumeOutbox();
+      note('pump', pumpSender ? 'sender' : 'recipient');
     }
     const peers = [[sender, recipient], [recipient, sender]];
     const episodes = new Map();
@@ -781,24 +817,61 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
     }, 'signed genesis did not physically cross established Signal/Relay', 60_000);
     const port = lifecyclePorts.get(recipient);
     assert.ok(port?.request && port?.forStorage);
+    const transferId = randomBytes(16).toString('hex');
     const operation = { profileId: recipient.local.profileId, peerId: sender.local.profileId,
-      episodeId: episodes.get(recipient), category: 'poll', operationId: randomBytes(32).toString('hex'),
+      episodeId: episodes.get(recipient), category: 'poll', operationId: ownInteractiveFreshnessOperationId(transferId),
       senderDeviceId: recipient.local.deviceId, recipientDeviceId: sender.local.deviceId,
       role: 'sender', route: { relayId: route.relayId, generationId: route.generationId } };
     const authorize = candidate => recipient.storage.transaction(tx => port.forStorage(recipient.storage)
       .authorizeEpisode(tx, { ...candidate, nowMs: clock() }));
     assert.equal(await authorize(operation), null, 'genesis alone cannot authorize an operation');
     let lastRequestAt = 0;
-    const fence = await qualifyUntil(async () => {
-      await pumpControl();
-      if (clock() - lastRequestAt >= 5_000) {
-        lastRequestAt = clock();
-        await port.request({ storage: recipient.storage, ...operation, signal, requireCurrent });
-      }
-      return authorize(operation);
-    }, 'live E2EE challenge/response did not authorize the exact operation', 50_000);
+    let fence;
+    try {
+      fence = await qualifyUntil(async () => {
+        await pumpControl();
+        if (clock() - lastRequestAt >= 5_000) {
+          lastRequestAt = clock();
+          const result = await port.request({ storage: recipient.storage, ...operation, signal, requireCurrent });
+          note('poll-request', result?.status);
+        }
+        return authorize(operation);
+      }, 'live E2EE challenge/response did not authorize the exact operation', 50_000);
+    } catch (error) {
+      throw new Error(`${error.message}; trace=${JSON.stringify(controlTrace)}, challenge=${JSON.stringify(
+        await challengeState(recipient, sender))}, reply=${JSON.stringify(
+        await responseState(recipient, sender, episodes.get(recipient)))}`);
+    }
     assert.equal(typeof fence, 'function');
     assert.equal(fence(), true);
+    await qualifyUntil(async () => {
+      await pumpControl();
+      const prior = await responseState(recipient, sender, episodes.get(recipient));
+      return prior.peerReply?.accepted === true &&
+        (await challengeState(recipient, sender))?.accepted === true;
+    }, 'the first exact lifecycle packets did not settle at both Relay senders', 15_000);
+    const checklist = { ...operation, category: 'checklist',
+      operationId: ownInteractiveFreshnessOperationId(randomBytes(16).toString('hex')) };
+    assert.equal(await authorize(checklist), null, 'poll proof cannot authorize checklist transfer');
+    let lastChecklistRequestAt = 0;
+    let checklistFence;
+    try {
+      checklistFence = await qualifyUntil(async () => {
+        await pumpControl();
+        if (clock() - lastChecklistRequestAt >= 5_000) {
+          lastChecklistRequestAt = clock();
+          const result = await port.request({ storage: recipient.storage, ...checklist, signal, requireCurrent });
+          note('checklist-request', result?.status);
+        }
+        return authorize(checklist);
+      }, 'live E2EE challenge/response did not authorize the checklist transfer', 50_000);
+    } catch (error) {
+      throw new Error(`${error.message}; trace=${JSON.stringify(controlTrace)}, challenge=${JSON.stringify(
+        await challengeState(recipient, sender))}, reply=${JSON.stringify(
+        await responseState(recipient, sender, episodes.get(recipient)))}`);
+    }
+    assert.equal(typeof checklistFence, 'function');
+    assert.equal(checklistFence(), true);
     assert.equal(await authorize({ ...operation, operationId: randomBytes(32).toString('hex') }), null);
     assert.equal(await authorize({ ...operation, category: 'checklist' }), null);
     assert.equal(await authorize({ ...operation, route: { ...operation.route,
