@@ -12,6 +12,17 @@ import (
 // objects while SQLite reads them; a rename or reparse-point swap cannot make
 // the proof refer to a different file during the export.
 func pinRelayDenyBootstrapSource(dataDir, path string) (func(), error) {
+	return pinRelayBootstrapSource(dataDir, path, windows.FILE_SHARE_READ)
+}
+
+// A stopped migration must write the same pinned SQLite object. Permit its
+// SQLite handle to open for writing while still forbidding rename/deletion;
+// the read-only export/plan pin retains its narrower sharing mode.
+func pinRelayMigrationCommitSource(dataDir, path string) (func(), error) {
+	return pinRelayBootstrapSource(dataDir, path, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE)
+}
+
+func pinRelayBootstrapSource(dataDir, path string, share uint32) (func(), error) {
 	if !filepath.IsAbs(dataDir) || filepath.Clean(path) != filepath.Join(dataDir, membershipDatabaseFile) {
 		return nil, fmt.Errorf("bootstrap room path: %w", errRelayServerAuthorityMismatch)
 	}
@@ -34,7 +45,7 @@ func pinRelayDenyBootstrapSource(dataDir, path string) (func(), error) {
 		return nil, err
 	}
 	pin, err := windows.CreateFile(name, windows.GENERIC_READ|windows.READ_CONTROL,
-		windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		share, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
 		_ = root.Close()
 		return nil, fmt.Errorf("bootstrap database pin: %w", err)

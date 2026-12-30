@@ -7,3 +7,7 @@ func pinRelayDenyBootstrapSource(dataDir, _ string) (func(), error) {
 	}
 	return func() { _ = lease.close() }, nil
 }
+
+func pinRelayMigrationCommitSource(dataDir, path string) (func(), error) {
+	return pinRelayDenyBootstrapSource(dataDir, path)
+}

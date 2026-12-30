@@ -115,7 +115,7 @@ func runRelayMigrationCommitWorker(ctx context.Context, dataDir string, input io
 	if err != nil || !info.Mode().IsRegular() {
 		return errRelayServerAuthorityMismatch
 	}
-	release, err := pinRelayDenyBootstrapSource(dataDir, path)
+	release, err := pinRelayMigrationCommitSource(dataDir, path)
 	if err != nil {
 		return err
 	}
