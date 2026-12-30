@@ -6,6 +6,7 @@ import v1 from '../electron/friends-request-proof.cjs';
 import v2 from '../electron/friends-request-decision-v2.cjs';
 import chain from '../electron/friends-preaccept-decision-authority-prototype.cjs';
 import service from '../electron/friends-proof-service.cjs';
+import stockInbox from '../electron/friends-first-contact-resolution-inbox.cjs';
 import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
 
 function identity() {
@@ -50,6 +51,7 @@ test('v2 acceptance requires independently verified exact device epoch and rejec
     actorProfileId: recipient.id, actorRoot: recipient.root, decisionEpoch: 1,
     decisionDeviceId: holderId, decisionHead, issuedAtMs: now, deviceSignature }), null);
   const proof = { ...prepared.proof, signature: sign(null, prepared.frame, recipient.privateKey).toString('base64url') };
+  assert.equal(stockInbox.encodeFirstContactResolutionPacket(proof), null);
   const input = { request, proof, pinnedActorRoot: recipient.root, nowMs: now };
   assert.equal((await v1.verifyPrivateFriendResolution(input)).status, 'malformed');
   assert.equal((await v2.verifyPrivateFriendAcceptanceV2(input)).status, 'malformed');
