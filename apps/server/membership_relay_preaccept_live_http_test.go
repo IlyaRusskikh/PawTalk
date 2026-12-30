@@ -105,6 +105,11 @@ func runOpaqueFriendHTTPWorld(t *testing.T, kind string, packet, receipt []byte)
 }
 
 func runOpaqueFriendHTTPWorldWithControl(t *testing.T, kind string, packet, receipt []byte, control bool) []int {
+	return runOpaqueFriendHTTPWorldWithHook(t, kind, packet, receipt, control, nil)
+}
+
+func runOpaqueFriendHTTPWorldWithHook(t *testing.T, kind string, packet, receipt []byte, control bool,
+	hook func(relayDeviceMailbox, *relayDirectRouteTestFixture)) []int {
 	t.Helper()
 	ctx := t.Context()
 	scope, budget := testEmbeddedRelayBrokerConfig(t, "b")
@@ -212,6 +217,10 @@ func runOpaqueFriendHTTPWorldWithControl(t *testing.T, kind string, packet, rece
 		friendRequests:    &relayFriendRequestPolicy{maxTTL: time.Minute},
 		signalPreKeys:     &relaySignalPreKeyPolicy{maxTotal: 8, maxPerDevice: 4},
 		qualifiedCapacity: &capacity, opaqueFriendLimits: &limits}
+	if hook != nil {
+		hook(mailbox, fixture)
+		return nil
+	}
 	dial := startRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))
 	base := &managedAttachmentTestFixture{relaySessionTestFixture: fixture.relaySessionTestFixture}
 	open := func(profile, device string, key ed25519.PrivateKey, scopes relayRequestScope) *relayAttachmentHTTPTestPeer {
