@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
 	"pawtalk/server/internal/access"
 	"pawtalk/server/internal/relaypolicy"
 )
@@ -302,9 +303,32 @@ func testCommonCommunityTwoMemberHTTPSHost(t *testing.T, electron string) {
 			t.Errorf("Host runtime close: %v", err)
 		}
 	}()
-	fixture.gate.runtime.authorizeSelected = relayLedgerSessionAuthority(relayDirectReceive)
+	if electron == "" {
+		fixture.gate.runtime.authorizeSelected = relayLedgerSessionAuthority(relayDirectReceive)
+	} else {
+		fixture.gate.runtime.authorizeSelected = relayLedgerSessionAuthority(relayDirectSend | relayDirectReceive)
+	}
 	fixture.gate.runtime.limits.MaxActive = 4
 	mailbox := relayDeviceMailbox{gate: fixture.gate, authorize: authorizeStoredRelayDirectRoute}
+	if electron != "" {
+		streamID, err := relaypolicy.DeviceMailboxBrokerStreamID(fixture.scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		budget := relaypolicy.DeviceMailboxBrokerBudget{StreamID: streamID, MaxRecords: 32,
+			MaxBytes: 512 << 10, PayloadOverheadBytes: relayBrokerMinPayloadCharge,
+			MarkerBytes: relayBrokerMinMarkerCharge}
+		broker, err := openEmbeddedRelayBrokerStream(ctx, t.TempDir(), fixture.scope,
+			budget, 8192, nil, jetstream.FileStorage, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer broker.Close()
+		mailbox.broker = broker
+		mailbox.maxTTL = time.Minute
+		mailbox.limits = relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 8192,
+			MaxReservedBytes: 65536, MaxReservations: 16}
+	}
 	handler := newRelayMailboxHTTPHandler(mailbox, 2).(*relayMailboxHTTPHandler)
 	if err := attachCommonCommunityHostIssuer(handler, hostClient,
 		base64.RawURLEncoding.EncodeToString(issuerPublic), true); err != nil {
@@ -464,7 +488,7 @@ func runCommonCommunityTwoElectronHTTPSHost(t *testing.T, ctx context.Context, e
 	input, err := json.Marshal(map[string]any{
 		"origin": origin, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate})),
 		"fingerprint": hex.EncodeToString(pin[:]), "scope": scope,
-		"serverNowMs": serverNowMs,
+		"serverNowMs":   serverNowMs,
 		"hostPublicKey": base64.RawURLEncoding.EncodeToString(issuer),
 		"policy":        map[string]any{"revision": policyRevision, "digest": policyDigest},
 		"parties":       parties,
