@@ -20,7 +20,8 @@ const { listOwnInteractiveAuthorJobsFromTransaction, queueCurrentOwnInteractiveA
 const { createDMInteractiveOutbox } = require('../electron/dm-interactive-outgoing.cjs');
 const { dispatchFriendsOwnTransfer, readOwnInteractiveCompletionFromTransaction } =
   require('../electron/friends-own-transfer-dispatch.cjs');
-const { lifecycleContextDigest } = require('../electron/friends-lifecycle-freshness.cjs');
+const { createLifecycleFreshness, captureLifecycleAuthorsFromTransaction,
+  lifecycleContextDigest, originFrame, proofFrame } = require('../electron/friends-lifecycle-freshness.cjs');
 const { enqueueOwnTransferJobFromTransaction, listCurrentOwnTransferJobsFromTransaction,
   readAcceptedOwnTransferOfferFromTransaction } =
   require('../electron/friends-own-transfer-jobs.cjs');
@@ -776,16 +777,58 @@ async function exerciseLiveOriginalAuthor({ api, writer, replica, root, profile,
   const job = (await writer.storage.transaction(tx => listOwnInteractiveAuthorJobsFromTransaction(tx,
     { profileId: profile.profileId, deviceId: writer.local.deviceId, nowMs: clock() })))[0];
   assert.ok(job && expected.has(job.body.event.id), 'the protected job matches one indexed original');
-  const syntheticFreshness = input => {
-    assert.match(lifecycleContextDigest(input), /^[a-f0-9]{64}$/);
+  const peerAuthor = identity();
+  const peerRoster = roster(peer, peerAuthor, [peerAuthor], clock() + 300_000);
+  const peerRosterFrame = friendsRosterRecordFrame(peer.deviceKey,
+    createHash('sha256').update(friendsRosterWriterFrame(peer.deviceKey, peerRoster.approval))
+      .update(Buffer.from(peerRoster.approval.signature, 'base64url')).digest('hex'), peerRoster.record);
+  const peerRosterHead = createHash('sha256').update(peerRosterFrame)
+    .update(Buffer.from(peerRoster.record.signature, 'base64url')).digest('hex');
+  const lifecycleScope = { profileId: profile.profileId, peerId, episodeId };
+  const origin = { version: 1, ...lifecycleScope, rosterHead: peerRosterHead,
+    rosterRevision: peerRoster.record.revision, authorDeviceId: peerAuthor.deviceId,
+    authorsDigest: sha(Buffer.from(JSON.stringify(peerRoster.record.devices))) };
+  const signedOrigin = { ...origin, signature: signFrame(peerAuthor.privateKey, originFrame(origin)) };
+  for (const party of [writer, replica]) {
+    assert.equal(await party.storage.transaction(tx => captureLifecycleAuthorsFromTransaction(tx,
+      { ...lifecycleScope, rosterProof: peerRoster, origin: signedOrigin, expectedRosterHead: peerRosterHead,
+        nowMs: clock(), requireCurrent })), true, 'signed peer origin must seed the protected author ledger');
+  }
+  const freshness = new Map([[writer.storage, createLifecycleFreshness({ storage: writer.storage, clock })],
+    [replica.storage, createLifecycleFreshness({ storage: replica.storage, clock })]]);
+  const lastAuthorized = new Map();
+  const requestFreshness = async input => {
+    const service = freshness.get(input.storage);
+    assert.ok(service && requireCurrent());
     assert.equal(input.episodeId, episodeId);
+    const challenge = service.start({ ...input, requireCurrent });
+    assert.ok(challenge);
+    const bound = await input.storage.transaction(tx => service.bindRoster(tx, challenge, lifecycleScope));
+    assert.equal(bound.rosterHead, peerRosterHead);
+    const beforeReply = await input.storage.transaction(tx => service.authorizeEpisode(tx,
+      { ...input, nowMs: clock() }));
+    if (!lastAuthorized.has(input.storage)) assert.equal(beforeReply, null,
+      'a challenge without the signed author reply cannot authorize transfer');
+    const response = { version: 1, ...lifecycleScope, deviceId: peerAuthor.deviceId,
+      rosterHead: peerRosterHead, challengeId: bound.id,
+      contextDigest: lifecycleContextDigest(input), sequence: 0,
+      state: 'open', stateDigest: sha(Buffer.from('fixture-open-state')) };
+    const signed = { ...response, signature: signFrame(peerAuthor.privateKey, proofFrame(response)) };
+    assert.equal(await input.storage.transaction(tx => service.recordResponse(tx,
+      { response: signed, nowMs: clock(), requireCurrent })), true);
+    const authorized = await input.storage.transaction(tx => service.authorizeEpisode(tx,
+      { ...input, nowMs: clock() }));
+    assert.equal(typeof authorized, 'function');
+    assert.equal(authorized(), true);
+    assert.equal(await input.storage.transaction(tx => service.authorizeEpisode(tx,
+      { ...input, episodeId: id(), nowMs: clock() })), null,
+    'a signed reply cannot authorize another friendship episode');
+    lastAuthorized.set(input.storage, { ...input, nowMs: clock() });
     return { status: 'submitted' };
   };
   const fences = { requestCurrent: requireCurrent, requestSignal: signal,
-    authorizeEpisode: async (_tx, input) => {
-      syntheticFreshness(input);
-      return () => requireCurrent();
-    }, requestFreshness: async input => syntheticFreshness(input),
+    authorizeEpisode: (tx, input) => freshness.get(input.role === 'sender'
+      ? writer.storage : replica.storage).authorizeEpisode(tx, input), requestFreshness,
     readOriginal: async (tx, input) => {
       assert.equal(input.profileId, profile.profileId);
       assert.equal(input.deviceId, writer.local.deviceId);
@@ -855,7 +898,16 @@ async function exerciseLiveOriginalAuthor({ api, writer, replica, root, profile,
     assert.deepEqual(await queueInteractive(writer, peerId, 'sender', 'poll'),
       { status: 'renew-required', pendingEvents: 0, hasMore: false });
     for (const link of [forward.sender, forward.recipient, reverse.sender, reverse.recipient]) link.mailbox.close();
+    const beforeRestart = [writer, replica].map(party => [party, lastAuthorized.get(party.storage)]);
     await restartProtected();
+    for (const [party, scope] of beforeRestart) {
+      const reopened = party.storage;
+      const service = createLifecycleFreshness({ storage: reopened, clock });
+      freshness.set(reopened, service);
+      if (scope) assert.equal(await reopened.transaction(tx => service.authorizeEpisode(tx,
+        { ...scope, nowMs: clock() })), null,
+        'SQLCipher restart must lose positive live challenge state');
+    }
     originals.set(writer, authoredFor(writer.storage));
     progress.set(writer, {});
     progress.set(replica, {});
@@ -942,7 +994,7 @@ async function exerciseLiveOriginalAuthor({ api, writer, replica, root, profile,
         { status: 'renew-required', pendingEvents: 0, hasMore: false });
       assert.deepEqual(await replica.storage.transaction(tx => tx.readIncomingUnread({ profileId: profile.profileId, peerId })),
         { head: 0, readThrough: 0 });
-      console.log('PASS native original poll author job imports through pinned Relay (synthetic freshness)');
+      console.log('PASS native original poll author job imports through pinned Relay with signed protected freshness');
       return;
     }
   }
