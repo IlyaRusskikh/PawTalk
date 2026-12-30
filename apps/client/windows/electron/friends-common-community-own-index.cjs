@@ -4,7 +4,7 @@ const { createHash } = require('node:crypto');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { consentScope, readSharedCommunityConsent } = require('./friends-common-community-consent.cjs');
 
-const namespace = 'friends-shared-community-own-index-v1';
+const namespace = 'dm-community-own-index-v1';
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const invalid = () => new Error('Invalid shared Community local index');
 

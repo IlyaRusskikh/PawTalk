@@ -4,7 +4,7 @@ const { createHash, randomBytes } = require('node:crypto');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
-const namespace = 'friends-shared-community-consent-v1';
+const namespace = 'dm-community-consent-v1';
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const serverId = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;

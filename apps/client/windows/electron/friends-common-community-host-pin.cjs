@@ -4,7 +4,7 @@ const { createHash, createPublicKey } = require('node:crypto');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { validScope } = require('./friends-common-community-host-proof.cjs');
 
-const namespace = 'friends-common-community-host-pin';
+const namespace = 'dm-community-host-pin';
 const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
 const profileID = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const keyID = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);

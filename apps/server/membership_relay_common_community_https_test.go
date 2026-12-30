@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -13,12 +14,16 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +33,14 @@ import (
 )
 
 func TestCommonCommunityTwoMemberHTTPSHostPositive(t *testing.T) {
+	testCommonCommunityTwoMemberHTTPSHost(t, "")
+}
+
+func TestCommonCommunityTwoElectronHTTPSHost(t *testing.T) {
+	testCommonCommunityTwoMemberHTTPSHost(t, nativeRelayElectron(t))
+}
+
+func testCommonCommunityTwoMemberHTTPSHost(t *testing.T, electron string) {
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	ctx := t.Context()
 	store := fixture.runtime.store
@@ -309,6 +322,15 @@ func TestCommonCommunityTwoMemberHTTPSHostPositive(t *testing.T) {
 	server.StartTLS()
 	defer server.Close()
 	pinned := sha256.Sum256(certificate.Certificate[0])
+	if electron != "" {
+		runCommonCommunityTwoElectronHTTPSHost(t, ctx, electron, server.URL,
+			certificate.Certificate[0], hostScope, issuerPublic, current.Draft.Revision,
+			current.Digest, fixture.clock.UnixMilli(), request, friends, communityKeys)
+		if hostHead.Sequence != 4 {
+			t.Fatalf("Electron revoke did not finalize Host sequence 4: %+v", hostHead)
+		}
+		return
+	}
 	clients := [2]*v38HostHTTPDevice{}
 	for i, party := range [2]relayCommunityDisclosureParty{request.First, request.Second} {
 		var signer ed25519.PrivateKey
@@ -391,6 +413,98 @@ func TestCommonCommunityTwoMemberHTTPSHostPositive(t *testing.T) {
 }
 
 func bytesOf(value byte, length int) []byte { return bytes.Repeat([]byte{value}, length) }
+
+func runCommonCommunityTwoElectronHTTPSHost(t *testing.T, ctx context.Context, electron, origin string,
+	certificate []byte, scope relayCommunityAuthorityScope, issuer ed25519.PublicKey,
+	policyRevision int64, policyDigest string, serverNowMs int64, request relayCommonCommunityRequest,
+	friends [2]testMemberSigner, communityKeys [2]ed25519.PrivateKey) {
+	t.Helper()
+	parties := make([]map[string]any, 0, 2)
+	for i, party := range [2]relayCommunityDisclosureParty{request.First, request.Second} {
+		var friend testMemberSigner
+		for _, candidate := range friends {
+			if publicKeyID(candidate.device.Public().(ed25519.PublicKey)) == party.FriendsDeviceID {
+				friend = candidate
+			}
+		}
+		if friend.device == nil {
+			t.Fatal("missing Friends device signer")
+		}
+		rootDER, err := x509.MarshalPKCS8PrivateKey(friend.root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deviceDER, err := x509.MarshalPKCS8PrivateKey(friend.device)
+		if err != nil {
+			t.Fatal(err)
+		}
+		communityDER, err := x509.MarshalPKCS8PrivateKey(communityKeys[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var storageKey [32]byte
+		if _, err := rand.Read(storageKey[:]); err != nil {
+			t.Fatal(err)
+		}
+		parties = append(parties, map[string]any{
+			"friendsProfileId":   party.FriendsProfileID,
+			"friendsDeviceId":    party.FriendsDeviceID,
+			"friendsRosterHead":  party.FriendsRosterHead,
+			"grantId":            party.GrantID,
+			"communityProfileId": party.CommunityProfileID,
+			"communityDeviceId":  party.CommunityDeviceID,
+			"friendsRootKey":     rootDER,
+			"friendsDeviceKey":   deviceDER,
+			"communityDeviceKey": communityDER,
+			"storageKey":         base64.RawURLEncoding.EncodeToString(storageKey[:]),
+		})
+		clear(storageKey[:])
+	}
+	pin := sha256.Sum256(certificate)
+	input, err := json.Marshal(map[string]any{
+		"origin": origin, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate})),
+		"fingerprint": hex.EncodeToString(pin[:]), "scope": scope,
+		"serverNowMs": serverNowMs,
+		"hostPublicKey": base64.RawURLEncoding.EncodeToString(issuer),
+		"policy":        map[string]any{"revision": policyRevision, "digest": policyDigest},
+		"parties":       parties,
+	})
+	for _, party := range parties {
+		for _, field := range []string{"friendsRootKey", "friendsDeviceKey", "communityDeviceKey"} {
+			clear(party[field].([]byte))
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(input)
+	script, err := filepath.Abs(filepath.Join("..", "client", "windows", "tests", "friends-common-community-native.cjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	childCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	command := exec.CommandContext(childCtx, electron, script)
+	command.WaitDelay = 3 * time.Second
+	hideWindow(command)
+	command.Env = append(os.Environ(), "PAWTALK_TEST_COMMON_COMMUNITY_DIRECTORY="+t.TempDir())
+	command.Stdin = bytes.NewReader(input)
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
+	output, err := command.Output()
+	if err != nil {
+		t.Fatalf("two protected Electron clients: %v\n%s\n%s", err, output, stderr.String())
+	}
+	var result struct {
+		Status   string `json:"status"`
+		Profiles int    `json:"profiles"`
+		Revoked  bool   `json:"revoked"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(output), &result); err != nil ||
+		result.Status != "native-v38-host-https" || result.Profiles != 2 || !result.Revoked {
+		t.Fatalf("two protected Electron clients returned %+v: %v\n%s\n%s", result, err, output, stderr.String())
+	}
+}
 
 type v38HostHTTPDevice struct {
 	t          *testing.T
