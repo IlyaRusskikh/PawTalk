@@ -1778,7 +1778,8 @@ function recipientUIRunner({fixture, route, sender, recipient, signal}) {
   };
 }
 async function exercise(fixture, api, native, { afterAccepted } = {}) {
-  const signal = AbortSignal.timeout(qualifyLifecycleFreshness || qualifyPeerClosure ||
+  const signal = AbortSignal.timeout(process.env.PAWTALK_QUALIFY_INTERACTIVE_SIBLING === '1' ? 200_000 :
+    qualifyLifecycleFreshness || qualifyPeerClosure ||
     process.env.PAWTALK_QUALIFY_FIRST_CONTACT_OWN_BOOTSTRAP === '1' ||
     qualifyPaw && process.env.PAWTALK_TEST_CONTACT_AGGREGATE_JOINED === '1' ? 120_000 :
     qualifyPaw || fixture.historyProfile || process.env.PAWTALK_QUALIFY_TEXT_RETRY === '1' ||
@@ -2647,6 +2648,89 @@ async function transferOriginalFriendshipToSibling({ room, roomTLS, api, recipie
   }
 }
 
+async function qualifySiblingInteractiveCategory({ room, roomTLS, api, recipient, sibling,
+  signal, approved, category }) {
+  assert.ok(['poll', 'checklist'].includes(category));
+  const { rooms, membership, current, scopeFor } = approved;
+  const parties = [recipient, sibling];
+  const other = party => party === recipient ? sibling : recipient;
+  const control = party => createNativeTemporaryOwnDeviceConsentControl({ identity: party.identity,
+    devices: party.devices, rosters: party.rosters, membership, storage: party.storage,
+    openTLS: roomTLS, clock });
+  for (const party of parties) {
+    const scope = scopeFor(party);
+    const selected = await readTemporaryOwnDeviceChoice(scope);
+    if (!selected || selected.status === 'closed') continue;
+    const closed = await closeTemporaryOwnDeviceChoice(scope,
+      { expectedRevision: selected.revision, digest: selected.digest });
+    assert.equal(closed?.status, 'closed');
+    const requestId = createHash('sha256').update('pawtalk-temporary-own-device-revoke-v1\0')
+      .update(selected.digest).digest('hex');
+    const revoked = await control(party).revoke({ ...scope, serverId: room.serverId,
+      expected: rooms.get(party), expectedRosterHead: party.expected.rosterHead,
+      digest: selected.digest, requestId }, () => current());
+    assert.equal(revoked?.status, 'revoked');
+    assert.equal((await acknowledgeTemporaryOwnDeviceRevocation(scope,
+      { expectedRevision: closed.revision, digest: selected.digest }))?.revocationPending, false);
+  }
+  for (const party of parties) {
+    const scope = scopeFor(party);
+    const input = { ...scope, serverId: room.serverId, expected: rooms.get(party),
+      expectedRosterHead: party.expected.rosterHead };
+    const provider = control(party);
+    const offer = await provider.prepareOffer(input);
+    assert.ok(offer, `new ${category} offer needs both current room grants`);
+    const prior = await readTemporaryOwnDeviceChoice(scope);
+    let waiting;
+    const result = await provider.confirmPrepared(input, offer, async approval => {
+      waiting = await beginTemporaryOwnDeviceChoice(scope,
+        { expectedRevision: prior.revision, digest: approval.digest, approval });
+      return Boolean(waiting);
+    }, category);
+    assert.ok(waiting && result, `the exact ${category} consent needs a signed local vote`);
+    assert.ok(await settleTemporaryOwnDeviceChoice(scope,
+      { expectedRevision: waiting.revision, result }));
+  }
+  const selections = new Map();
+  for (const party of parties) {
+    const scope = scopeFor(party);
+    let selected = await readTemporaryOwnDeviceChoice(scope);
+    if (selected.status === 'waiting') {
+      const approval = await acquireTemporaryOwnDeviceApproval(scope,
+        { expectedRevision: selected.revision, allowWaiting: true, clock });
+      assert.ok(approval);
+      try {
+        const lease = await acquireNativeTemporaryOwnDeviceRelay({ identity: party.identity,
+          devices: party.devices, rosters: party.rosters, membership, storage: party.storage,
+          profileId: party.local.profileId, deviceId: party.local.deviceId,
+          peerDeviceId: other(party).local.deviceId, serverId: room.serverId,
+          expected: rooms.get(party), expectedRosterHead: party.expected.rosterHead,
+          openTLS: roomTLS, clock, signal, requireCurrent: () => current() && approval.requireCurrent() });
+        assert.ok(lease);
+        try {
+          const localSignalProof = await party.devices.issueSignalIdentityProof({
+            profileId: party.local.profileId, deviceId: party.local.deviceId,
+            rosterProof: room.roster, rosters: party.rosters, storage: party.storage,
+            api, clock, signal });
+          assert.ok(await lease.acquireCapability('sender', { approval, api, localSignalProof, signal }));
+          assert.ok(await lease.acquireCapability('recipient', { approval, api, signal }));
+          assert.equal((await settleTemporaryOwnDeviceChoice(scope, {
+            expectedRevision: selected.revision,
+            result: { status: 'active', digest: selected.digest, approval: selected.approval },
+          }))?.status, 'active');
+        } finally { lease.release(); }
+      } finally { approval.release(); }
+      selected = await readTemporaryOwnDeviceChoice(scope);
+    }
+    assert.equal(selected?.status, 'active');
+    assert.equal(selected.approval.category, category);
+    selections.set(party, selected);
+  }
+  assert.equal(selections.get(recipient).digest, selections.get(sibling).digest,
+    'both exact devices must share one opaque room consent while binding the category locally');
+  return selections;
+}
+
 async function runDirectly() {
   assert.equal(process.platform, 'win32');
   assert.equal(process.arch, 'x64');
@@ -2657,7 +2741,7 @@ async function runDirectly() {
   const api = require(signalPackage);
   const native = require(path.resolve(process.env.PAWTALK_TEST_DM_STORAGE_NATIVE));
   const afterAccepted = process.env.PAWTALK_QUALIFY_FIRST_CONTACT_COMPOSITION === '1'
-    ? async ({ fixture, api, sender, recipient, sibling, route, signal, openTLS, requestId }) => {
+    ? async ({ fixture, api, sender, recipient, sibling, route, signal, openTLS, requestId, exchange }) => {
       for (const [party, peer] of [[sender, recipient], [recipient, sender]]) {
         const pair = await new FriendsPairStore({ storage: party.storage,
           localProfileId: party.local.profileId }).readPair(party.local.profileId, peer.local.profileId);
@@ -2716,6 +2800,42 @@ async function runDirectly() {
           carrierTLS: openTLS, api, recipient, sibling, sender,
           requestId, signal });
         await transferOriginalFriendshipToSibling({ room, roomTLS, api, recipient, sibling, sender, signal, approved });
+        if (process.env.PAWTALK_QUALIFY_INTERACTIVE_SIBLING === '1') {
+          assert.equal(fixture.historyInteractive, true);
+          assert.notEqual(recipient.storage, sibling.storage, 'the two devices need independent protected stores');
+          const pair = await new FriendsPairStore({ storage: sibling.storage,
+            localProfileId: sibling.local.profileId }).readPair(sibling.local.profileId, sender.local.profileId);
+          const original = await new FriendsPairStore({ storage: recipient.storage,
+            localProfileId: recipient.local.profileId }).readPair(recipient.local.profileId, sender.local.profileId);
+          assert.equal(acceptedFriendsEpisode(pair?.pair, sibling.local.profileId, sender.local.profileId),
+            acceptedFriendsEpisode(original?.pair, recipient.local.profileId, sender.local.profileId),
+          'the sibling must verify the exact original signed friendship episode');
+          const timeline = await recipient.storage.transaction(tx => tx.readConversationTimeline({
+            profileId: recipient.local.profileId, peerId: sender.local.profileId, nowMs: clock() }));
+          const ids = new Map(timeline.items.filter(item => [pollTitle, checklistTitle].includes(item.text))
+            .map(item => [item.text, item.messageId]));
+          assert.equal(ids.size, 2, 'the peer must have delivered both original interactive objects');
+          for (const [title, messageId] of ids) {
+            assert.equal(await sibling.storage.transaction(tx => tx.readConversationInteractiveItem({
+              profileId: sibling.local.profileId, peerId: sender.local.profileId,
+              messageId, direction: 'incoming', nowMs: clock() })), null,
+            `${title}: verified friendship alone must not import an original interactive event`);
+          }
+          const selection = await readTemporaryOwnDeviceChoice(approved.scopeFor(sibling));
+          assert.notEqual(selection?.approval?.category, 'poll');
+          assert.notEqual(selection?.approval?.category, 'checklist');
+          const pollChoice = await qualifySiblingInteractiveCategory({ room, roomTLS, api,
+            recipient, sibling, signal, approved, category: 'poll' });
+          const checklistChoice = await qualifySiblingInteractiveCategory({ room, roomTLS, api,
+            recipient, sibling, signal, approved, category: 'checklist' });
+          for (const party of [recipient, sibling]) {
+            assert.notEqual(pollChoice.get(party).digest, checklistChoice.get(party).digest,
+              'checklist must require a distinct signed consent after poll');
+            const currentChoice = await readTemporaryOwnDeviceChoice(approved.scopeFor(party));
+            assert.equal(currentChoice.approval.category, 'checklist');
+          }
+          exchange.interactiveSiblingPreconditions = true;
+        }
       }
     } : undefined;
   const result = await exercise(JSON.parse(readFileSync(0, 'utf8')), api, native, { afterAccepted });

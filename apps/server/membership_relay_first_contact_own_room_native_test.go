@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"pawtalk/server/internal/access"
@@ -53,10 +54,26 @@ func prepareFirstContactOwnTemporaryRoom(t *testing.T, ctx context.Context, writ
 	handler := restrictTemporarySelfhostRelay(protectedStandaloneHTTPHandler(runtime, config{}, nil, relay))
 	trace := newTemporaryOwnDeviceNativeTrace()
 	handler = trace.wrap(handler)
+	var peakSessions atomic.Int64
+	observed := handler
+	handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		observed.ServeHTTP(w, r)
+		relay.mailbox.gate.runtime.mu.Lock()
+		active := int64(len(relay.mailbox.gate.runtime.active))
+		relay.mailbox.gate.runtime.mu.Unlock()
+		for old := peakSessions.Load(); active > old; old = peakSessions.Load() {
+			if peakSessions.CompareAndSwap(old, active) {
+				break
+			}
+		}
+	})
 	t.Cleanup(func() {
 		trace.mu.Lock()
 		defer trace.mu.Unlock()
 		t.Logf("secondary temporary room HTTPS accepted=%v rejected=%v votes=%v", trace.accepted, trace.rejected, trace.votes)
+		if peakSessions.Load() > 0 {
+			t.Logf("secondary temporary room peak active sessions=%d/%d", peakSessions.Load(), relay.mailbox.gate.runtime.limits.MaxActive)
+		}
 	})
 	server := httptest.NewUnstartedServer(handler)
 	address, ok := server.Listener.Addr().(*net.TCPAddr)

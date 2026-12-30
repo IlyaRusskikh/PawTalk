@@ -51,6 +51,9 @@ type relayFirstContactLostReply struct {
 	historyFiles         bool
 	recoverAfterExpiry   bool
 	historyInteractive   bool
+	interactiveSibling   bool
+	sessionRuntime       *relaySessionRuntime
+	peakSessions         int
 	historyProfile       string
 	directory            string
 	mu                   sync.Mutex
@@ -82,6 +85,7 @@ type relayFirstContactLostReply struct {
 	prematureRetry       int
 	prematureACK         int
 	firstInteractiveACKs int
+	busyOperations       []string
 	reservation          relayAttachmentV2HTTPReply
 	attachmentBytes      int64
 	attachmentUploads    int
@@ -94,6 +98,18 @@ type relayFirstContactLostReply struct {
 }
 
 func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if fixture.interactiveSibling {
+		defer func() {
+			fixture.sessionRuntime.mu.Lock()
+			active := len(fixture.sessionRuntime.active)
+			fixture.sessionRuntime.mu.Unlock()
+			fixture.mu.Lock()
+			if active > fixture.peakSessions {
+				fixture.peakSessions = active
+			}
+			fixture.mu.Unlock()
+		}()
+	}
 	if (fixture.historyRecovery || fixture.standbyOutage) && fixture.markerExists("relay-offline") {
 		fixture.mu.Lock()
 		fixture.offlineRequests++
@@ -245,7 +261,17 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 		fixture.mu.Unlock()
 	}
 	if request.op != "submitDeviceFriend" && request.op != "submitFriendResolution" {
-		fixture.next.ServeHTTP(w, r)
+		if fixture.interactiveSibling {
+			reply := &relayFirstContactFixtureResponse{ResponseWriter: w}
+			fixture.next.ServeHTTP(reply, r)
+			if reply.status == http.StatusServiceUnavailable {
+				fixture.mu.Lock()
+				fixture.busyOperations = append(fixture.busyOperations, request.op)
+				fixture.mu.Unlock()
+			}
+		} else {
+			fixture.next.ServeHTTP(w, r)
+		}
 		return
 	}
 	packet, err := decodeRelayMailboxCiphertext(request.ciphertext)
@@ -527,8 +553,9 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	if err != nil {
 		lost.mu.Lock()
 		defer lost.mu.Unlock()
-		t.Fatalf("native first-contact Relay sender failed: %v (confirmations=%v, submits=%v, invalidations=%v, restored=%d, offline=%d)\n%s",
-			err, lost.consentReplies, lost.directSubmits, lost.invalidateStatus, len(lost.recoveryLookups), lost.offlineRequests, diagnostics.String())
+		t.Fatalf("native first-contact Relay sender failed: %v (confirmations=%v, submits=%v, busy=%v, peakSessions=%d/%d, invalidations=%v, restored=%d, offline=%d)\n%s",
+			err, lost.consentReplies, lost.directSubmits, lost.busyOperations, lost.peakSessions,
+			lost.sessionRuntime.limits.MaxActive, lost.invalidateStatus, len(lost.recoveryLookups), lost.offlineRequests, diagnostics.String())
 	}
 	if os.Getenv("PAWTALK_QUALIFY_AUTO_STANDBY_TEXT") == "1" {
 		markers := [][]byte{[]byte("EAR15_TEST_ONLY_SELECTED_B_AFTER_A_DOWN"), []byte("EAR15_TEST_ONLY_STALE_A_RECOVERY_DENIED")}
@@ -564,15 +591,16 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		output = framed
 	}
 	var result struct {
-		RequestID           string                          `json:"requestId"`
-		ReceiptDigest       string                          `json:"receiptDigest"`
-		ResolutionDigest    string                          `json:"resolutionDigest"`
-		DirectDigest        string                          `json:"directDigest"`
-		AttachmentBytes     int64                           `json:"attachmentBytes"`
-		TwoSidedPaw         bool                            `json:"twoSidedPaw"`
-		InteractiveObjects  int                             `json:"interactiveObjects"`
-		InteractiveReceipts []relayNativeInteractiveReceipt `json:"interactiveReceipts"`
-		LifecycleControl    struct {
+		RequestID                       string                          `json:"requestId"`
+		ReceiptDigest                   string                          `json:"receiptDigest"`
+		ResolutionDigest                string                          `json:"resolutionDigest"`
+		DirectDigest                    string                          `json:"directDigest"`
+		AttachmentBytes                 int64                           `json:"attachmentBytes"`
+		TwoSidedPaw                     bool                            `json:"twoSidedPaw"`
+		InteractiveObjects              int                             `json:"interactiveObjects"`
+		InteractiveReceipts             []relayNativeInteractiveReceipt `json:"interactiveReceipts"`
+		InteractiveSiblingPreconditions bool                            `json:"interactiveSiblingPreconditions"`
+		LifecycleControl                struct {
 			SignedGenesis        bool `json:"signedGenesis"`
 			ExactLiveResponse    bool `json:"exactLiveResponse"`
 			RestartDenied        bool `json:"restartDenied"`
@@ -605,6 +633,9 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		}
 		return
 	}
+	if os.Getenv("PAWTALK_QUALIFY_INTERACTIVE_SIBLING") == "1" && !result.InteractiveSiblingPreconditions {
+		t.Fatal("three independent native profiles did not establish the interactive sibling prerequisites")
+	}
 	if os.Getenv("PAWTALK_QUALIFY_TWO_SIDED_PAW") == "1" {
 		if !result.TwoSidedPaw {
 			t.Fatal("joined two-sided Paw scope was not exercised")
@@ -634,7 +665,12 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	confirmedDigest := lost.confirmedDigest
 	recoveryLookups := append([]string(nil), lost.recoveryLookups...)
 	recoveryIssuance, offlineRequests := lost.recoveryIssuance, lost.offlineRequests
+	peakSessions := lost.peakSessions
 	lost.mu.Unlock()
+	if os.Getenv("PAWTALK_QUALIFY_INTERACTIVE_SIBLING") == "1" {
+		t.Logf("first Relay peak active sessions=%d, fixture limit=%d, temporary production limit=64 with 30-second TTL",
+			peakSessions, lost.sessionRuntime.limits.MaxActive)
+	}
 	for _, attempt := range attempts {
 		if attempt.requestID != result.RequestID || attempt.digest != result.ReceiptDigest {
 			t.Fatal("native first-contact retry changed its request ID or ciphertext")
@@ -681,6 +717,11 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		// The authorized sibling handshake commits one packet in each direction.
 		wantPackets += 2
 	}
+	if os.Getenv("PAWTALK_QUALIFY_POST_ACCEPT_CANDIDATE") == "1" {
+		// A separate opaque rendezvous crosses the original carrier before
+		// both exact devices confirm the candidate temporary room.
+		wantPackets++
+	}
 	if lost.historyInteractive {
 		wantPackets += 10
 		if result.InteractiveObjects != 2 || len(consentReplies) < 2 || consentReplies[0] || !consentReplies[len(consentReplies)-1] {
@@ -691,7 +732,17 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		type direction struct{ envelopeID, recipientDeviceID string }
 		unique := make(map[direction]relayNativeHistoryPacket)
 		events := make(map[string]relayNativeHistoryPacket)
+		interactiveIDs := make(map[string]bool, len(result.InteractiveReceipts))
+		for _, receipt := range result.InteractiveReceipts {
+			interactiveIDs[receipt.EnvelopeID] = true
+		}
 		for _, packet := range historyPackets {
+			// This combined scenario also bootstraps the sibling through the
+			// same broker. Only the exact five protected interactive receipts
+			// identify authored E and their reverse device receipts.
+			if !interactiveIDs[packet.envelopeID] {
+				continue
+			}
 			if !validHexID(packet.envelopeID, 64) || packet.routeRevision != 1 ||
 				!((packet.recipientID == sender.ProfileID && packet.recipientDeviceID == sender.DeviceID) ||
 					(packet.recipientID == recipient.ProfileID && packet.recipientDeviceID == recipient.DeviceID)) {

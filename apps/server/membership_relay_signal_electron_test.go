@@ -90,6 +90,15 @@ func TestRelayFriendsInteractiveElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, "", "interactive")
 }
 
+func TestRelayFriendsInteractiveSiblingPreconditionsElectronNativeHTTPS(t *testing.T) {
+	t.Setenv("PAWTALK_QUALIFY_FIRST_CONTACT_OWN_BOOTSTRAP", "1")
+	t.Setenv("PAWTALK_QUALIFY_FIRST_CONTACT_COMPOSITION", "1")
+	t.Setenv("PAWTALK_QUALIFY_POST_ACCEPT_CANDIDATE", "1")
+	t.Setenv("PAWTALK_QUALIFY_POST_ACCEPT_SIBLING", "1")
+	t.Setenv("PAWTALK_QUALIFY_INTERACTIVE_SIBLING", "1")
+	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, "", "interactive-sibling")
+}
+
 func TestRelayFriendsLifecycleElectronNativeHTTPS(t *testing.T) {
 	electron := nativeRelayElectron(t)
 	t.Setenv("PAWTALK_QUALIFY_LIFECYCLE_FRESHNESS", "1")

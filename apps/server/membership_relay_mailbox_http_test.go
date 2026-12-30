@@ -86,12 +86,12 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	revokeConsent := revocationMode != ""
 	typingNative := nativeHistoryMode == "typing"
 	historyDirect := nativeHistoryMode != "" && !typingNative
-	embeddedLive := nativeHistoryMode == "embedded-live"
+	embeddedLive := nativeHistoryMode == "embedded-live" || nativeHistoryMode == "interactive-sibling"
 	ownBootstrap := os.Getenv("PAWTALK_QUALIFY_FIRST_CONTACT_OWN_BOOTSTRAP") == "1"
 	historyRecovery := nativeHistoryMode == "recover"
 	recoverAfterExpiry := nativeHistoryMode == "attachments-recovery"
 	historyFiles := nativeHistoryMode == "attachments" || recoverAfterExpiry
-	historyInteractive := nativeHistoryMode == "interactive"
+	historyInteractive := nativeHistoryMode == "interactive" || nativeHistoryMode == "interactive-sibling"
 	var historyProfile string
 	var candidateRelay map[string]any
 	qualifiedStandby := os.Getenv("PAWTALK_QUALIFY_NORMAL_STANDBY") == "1"
@@ -125,6 +125,9 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	}
 	if ownBootstrap {
 		timeout = 160 * time.Second
+	}
+	if nativeHistoryMode == "interactive-sibling" {
+		timeout = 240 * time.Second
 	}
 	if historyProfile != "" || os.Getenv("PAWTALK_QUALIFY_TEXT_RETRY") == "1" || os.Getenv("PAWTALK_QUALIFY_TEXT_MUTATION") == "1" || os.Getenv("PAWTALK_QUALIFY_SHARED_PINS") == "1" {
 		timeout = 100 * time.Second
@@ -272,6 +275,13 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		// authenticated sessions before their original server TTL elapses.
 		fixture.limits.MaxActive = 32
 	}
+	if nativeHistoryMode == "interactive-sibling" {
+		// The same test process opens the interactive history workers and then
+		// separately bootstraps the sibling. Match the temporary production
+		// Relay's active-session budget and session lifetime.
+		fixture.limits.MaxActive = 64
+		fixture.limits.SessionTTL = 30 * time.Second
+	}
 	runtime, err := newRelaySessionRuntime(fixture.store, scope, fixture.limits, clock, rosterAuthority)
 	if err != nil {
 		t.Fatal(err)
@@ -339,6 +349,12 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			// Five authored events and five reverse receipts remain reserved
 			// while the fixture broker intentionally retains all packets.
 			mailbox.limits.MaxReservations = 12
+			if ownBootstrap {
+				// The same retained mailbox also carries both directions of the
+				// exact sibling Signal bootstrap after the interactive exchange.
+				mailbox.limits.MaxReservations = 16
+				mailbox.limits.MaxReservedBytes = 64 * 1024
+			}
 		}
 		if os.Getenv("PAWTALK_QUALIFY_TEXT_MUTATION") == "1" {
 			// The fixture retains both original copies, two authored changes,
@@ -398,11 +414,15 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			t.Fatal("own-device bootstrap requires native first contact and embedded Relay")
 		}
 		runtime.ownDeviceSync = true
+		permissionExpiry := now.Add(2 * time.Minute)
+		if nativeHistoryMode == "interactive-sibling" {
+			permissionExpiry = now.Add(4 * time.Minute)
+		}
 		forward := relayOwnDevicePermission{ProfileID: recipientRoster.profileID,
 			SenderDevice:    recipientProof.Approval.WriterDevice,
 			RecipientDevice: publicKeyID(sibling.Public().(ed25519.PublicKey)),
 			RosterHead:      recipientRoster.head, GrantID: recipientGrantID,
-			Revision: 1, ExpiresMS: now.Add(2 * time.Minute).UnixMilli()}
+			Revision: 1, ExpiresMS: permissionExpiry.UnixMilli()}
 		reverse := forward
 		reverse.SenderDevice, reverse.RecipientDevice = forward.RecipientDevice, forward.SenderDevice
 		for index, permission := range []relayOwnDevicePermission{forward, reverse} {
@@ -413,6 +433,11 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			}
 		}
 		initialTransitions = len(transitions)
+	}
+	if nativeHistoryMode == "interactive-sibling" {
+		// The first-contact exchange completes before the separate room is
+		// enrolled. Keep A's candidate route valid for both phases.
+		mailbox.directConsent.limits.maxLease = 3 * time.Minute
 	}
 	if historyRecovery {
 		mailbox.friendRequests.maxTTL = 15 * time.Second
@@ -450,6 +475,11 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	if historyFiles {
 		maxInFlight = 8
 	}
+	if nativeHistoryMode == "interactive-sibling" {
+		// Interactive receipts can still be in flight while both exact own
+		// devices bootstrap; the fixture must not manufacture HTTP overload.
+		maxInFlight = 8
+	}
 	handler := newRelayMailboxHTTPHandler(mailbox, maxInFlight)
 	if typingNative {
 		stock := handler.(*relayMailboxHTTPHandler)
@@ -469,7 +499,9 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		lostFirstContact = &relayFirstContactLostReply{next: handler, bilateralConsent: bilateralConsent, revokeConsent: revokeConsent,
 			selectionRevocation: revocationMode == "selection", historyDirect: historyDirect, historyRecovery: historyRecovery,
 			standbyOutage: candidateRelay != nil, historyFiles: historyFiles, recoverAfterExpiry: recoverAfterExpiry, historyInteractive: historyInteractive,
-			historyProfile: historyProfile, directory: directory}
+			interactiveSibling: nativeHistoryMode == "interactive-sibling",
+			sessionRuntime:     runtime,
+			historyProfile:     historyProfile, directory: directory}
 		lostFirstContact.retryResolution = embeddedLive
 		handler = lostFirstContact
 	}
