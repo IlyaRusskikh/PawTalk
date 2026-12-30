@@ -11,8 +11,10 @@ import (
 )
 
 type communityDisclosureLaunchPlan struct {
-	Scope       relayCommunityAuthorityScope `json:"scope"`
-	OperationID *string                      `json:"operationId"`
+	Scope                relayCommunityAuthorityScope `json:"scope"`
+	OperationID          *string                      `json:"operationId"`
+	MigrationOperationID *string                      `json:"migrationOperationId,omitempty"`
+	IssuerPublicKey      string                       `json:"issuerPublicKey,omitempty"`
 }
 
 // openCommunityDisclosureGuard bridges a pre-existing, independently

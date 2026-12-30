@@ -66,14 +66,25 @@ func installCommunityDisclosureMutationTriggers(ctx context.Context, tx *sql.Tx)
 }
 
 func communityDisclosureTriggersPresent(ctx context.Context, tx *sql.Tx) bool {
+	return communityDisclosureTriggersPresentFor(ctx, tx, communityDisclosureExpectedTriggers)
+}
+
+func communityDisclosureTriggersPresentBeforeConsent(ctx context.Context, tx *sql.Tx) bool {
+	// The consent table is the final table in the canonical projection and has
+	// exactly three INSERT/UPDATE/DELETE marker triggers.
+	return communityDisclosureTriggersPresentFor(ctx, tx,
+		communityDisclosureExpectedTriggers[:len(communityDisclosureExpectedTriggers)-3])
+}
+
+func communityDisclosureTriggersPresentFor(ctx context.Context, tx *sql.Tx, definitions []communityDisclosureTrigger) bool {
 	rows, err := tx.QueryContext(ctx, `SELECT name,sql FROM main.sqlite_master
 		WHERE type='trigger' AND name GLOB 'community_disclosure_*'`)
 	if err != nil {
 		return false
 	}
 	defer rows.Close()
-	expected := make(map[string]string, len(communityDisclosureExpectedTriggers))
-	for _, trigger := range communityDisclosureExpectedTriggers {
+	expected := make(map[string]string, len(definitions))
+	for _, trigger := range definitions {
 		expected[trigger.name] = trigger.storedSQL
 	}
 	seen := 0

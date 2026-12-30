@@ -32,23 +32,28 @@ func waitRelayWindowsCapacityBusy(ctx context.Context) {
 }
 
 type relayWindowsOrdinaryAuthoritySession struct {
-	client      *relayWindowsCapacityClient
-	binding     relayHostBinding
-	genesis     string
-	native      bool
-	disclosure  *communityDisclosureLaunchPlan
-	secret      [32]byte
-	policyProof relayDenyPolicyCapability
+	client                         *relayWindowsCapacityClient
+	binding                        relayHostBinding
+	genesis                        string
+	native                         bool
+	disclosure                     *communityDisclosureLaunchPlan
+	disclosureIssuerPublicKey      string
+	disclosureMigrationOperationID string
+	disclosureScope                relayCommunityAuthorityScope
+	secret                         [32]byte
+	policyProof                    relayDenyPolicyCapability
 }
 
 type relayWindowsOrdinaryBootstrap struct {
-	SchemaVersion       string                         `json:"schemaVersion"`
-	RuntimeInstanceID   string                         `json:"runtimeInstanceID"`
-	Binding             relayHostBinding               `json:"binding"`
-	Genesis             string                         `json:"genesis"`
-	Native              bool                           `json:"native,omitempty"`
-	Secret              string                         `json:"secret"`
-	CommunityDisclosure *communityDisclosureLaunchPlan `json:"communityDisclosure,omitempty"`
+	SchemaVersion                           string                         `json:"schemaVersion"`
+	RuntimeInstanceID                       string                         `json:"runtimeInstanceID"`
+	Binding                                 relayHostBinding               `json:"binding"`
+	Genesis                                 string                         `json:"genesis"`
+	Native                                  bool                           `json:"native,omitempty"`
+	Secret                                  string                         `json:"secret"`
+	CommunityDisclosure                     *communityDisclosureLaunchPlan `json:"communityDisclosure,omitempty"`
+	CommunityDisclosureIssuerPublicKey      string                         `json:"communityDisclosureIssuerPublicKey,omitempty"`
+	CommunityDisclosureMigrationOperationID string                         `json:"communityDisclosureMigrationOperationId,omitempty"`
 }
 
 func decodeRelayWindowsOrdinaryBootstrap(reply []byte, runtimeID string) (relayWindowsOrdinaryBootstrap, [32]byte, error) {
@@ -67,8 +72,17 @@ func decodeRelayWindowsOrdinaryBootstrap(reply []byte, runtimeID string) (relayW
 			response.CommunityDisclosure.Scope.Project != response.Binding.Project ||
 			response.CommunityDisclosure.Scope.RelayID != response.Binding.RelayID ||
 			response.CommunityDisclosure.Scope.GenerationID != response.Binding.Generation)) ||
+		(response.CommunityDisclosureIssuerPublicKey != "" && !response.Native) ||
+		(response.CommunityDisclosureMigrationOperationID != "" && (!response.Native ||
+			!validHexID(response.CommunityDisclosureMigrationOperationID, 64) ||
+			response.CommunityDisclosure != nil)) ||
 		!validHexID(response.Secret, 64) {
 		return relayWindowsOrdinaryBootstrap{}, [32]byte{}, errRelayHostObservationDenied
+	}
+	if response.CommunityDisclosureIssuerPublicKey != "" {
+		if _, err := decodeFixed(response.CommunityDisclosureIssuerPublicKey, 32); err != nil {
+			return relayWindowsOrdinaryBootstrap{}, [32]byte{}, errRelayHostObservationDenied
+		}
 	}
 	canonical, err := json.Marshal(response)
 	if err != nil || !bytes.Equal(canonical, reply) {
@@ -121,7 +135,9 @@ func openRelayWindowsOrdinaryAuthoritySession(ctx context.Context, root string) 
 		return nil, errRelayHostObservationDenied
 	}
 	session := &relayWindowsOrdinaryAuthoritySession{client: client, binding: response.Binding, genesis: response.Genesis,
-		native: response.Native, disclosure: response.CommunityDisclosure}
+		native: response.Native, disclosure: response.CommunityDisclosure,
+		disclosureIssuerPublicKey:      response.CommunityDisclosureIssuerPublicKey,
+		disclosureMigrationOperationID: response.CommunityDisclosureMigrationOperationID}
 	session.secret = secret
 	keep = true
 	return session, nil

@@ -90,6 +90,13 @@ func windowsRelayCapacityOwnerFactory(store *membershipStore,
 				// installed Relay remains available under its own Host policy.
 				return handler, release, nil
 			}
+			client := communityDisclosureHostRuntimeClient{scope: session.disclosureScope,
+				runtimeID: session.binding.RuntimeID, secret: session.secret,
+				clock: time.Now, exchange: session.client.exchangeFrame}
+			if err := attachCommonCommunityHostIssuer(handler, client,
+				session.disclosureIssuerPublicKey, relayStockCommonCommunityNativeQualified); err != nil {
+				log.Printf("Community disclosure Host issuer unavailable: %v", err)
+			}
 			return handler, func() {
 				release()
 				if err := closeGuard(context.Background()); err != nil {
@@ -122,8 +129,16 @@ func openWindowsCommunityDisclosureOwnerGuard(ctx context.Context, store *member
 	if err := tx.Rollback(); err != nil {
 		return nil, errCommunityDisclosureHead
 	}
+	session.disclosureScope = scope
 	client := communityDisclosureHostRuntimeClient{scope: scope, runtimeID: session.binding.RuntimeID,
 		secret: session.secret, clock: time.Now, exchange: session.client.exchangeFrame}
+	if session.disclosureMigrationOperationID != "" {
+		if session.disclosure != nil {
+			return nil, errCommunityDisclosureHead
+		}
+		return migrateCommunityDisclosureConsentUnderHost(ctx, store.db, scope,
+			session.disclosureMigrationOperationID, client)
+	}
 	if session.disclosure != nil {
 		if session.disclosure.Scope != scope || session.disclosure.OperationID == nil {
 			return nil, errCommunityDisclosureHead

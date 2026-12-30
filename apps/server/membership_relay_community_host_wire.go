@@ -49,6 +49,10 @@ func (request relayCommunityHostRequest) valid() bool {
 		return false
 	}
 	switch request.Action {
+	case "beginMigration":
+		return request.Head != nil && request.Head.valid() && request.Predecessor == nil &&
+			request.Committed == nil && request.Successor == nil && request.NextSequence == nil &&
+			validHexID(request.OperationID, 64) && request.RequestDigest == "" && request.ProofNonce == ""
 	case "activate", "beginRuntime":
 		return request.Head != nil && request.Head.valid() && request.Predecessor == nil &&
 			request.Committed == nil && request.Successor == nil && request.NextSequence == nil && request.OperationID == "" &&
@@ -96,8 +100,11 @@ func (request relayCommunityHostRequest) mac(secret [32]byte, response bool) ([]
 		fields = append(fields, strconv.FormatInt(head.Sequence, 10), head.OperationID, head.AuthorityDigest)
 	}
 	switch request.Action {
-	case "activate", "beginRuntime", "observe":
+	case "activate", "beginRuntime", "beginMigration", "observe":
 		appendHead(request.Head)
+		if request.Action == "beginMigration" {
+			fields = append(fields, request.OperationID)
+		}
 		if request.Action == "observe" {
 			fields = append(fields, request.RequestDigest, request.ProofNonce)
 		}
@@ -211,6 +218,8 @@ func decodeRelayCommunityHostRequest(raw []byte) (relayCommunityHostRequest, err
 	}
 	fields := append([]string(nil), base...)
 	switch action {
+	case "beginMigration":
+		fields = append(fields, "head", "operationId")
 	case "activate", "beginRuntime":
 		fields = append(fields, "head")
 	case "endRuntime":

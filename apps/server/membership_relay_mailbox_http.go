@@ -108,6 +108,9 @@ type relayMailboxHTTPRequest struct {
 	rosterPublicationAncestors                []json.RawMessage
 	commonCommunityRaw                        json.RawMessage
 	commonCommunity                           relayCommonCommunityRequest
+	commonCommunityStored                     relayCommonCommunityStoredRequest
+	sharedCommunityConsentRaw                 json.RawMessage
+	sharedCommunityConsent                    relaySharedCommunityConsentAction
 }
 
 func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error) {
@@ -127,11 +130,12 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"siblingDeviceId": &request.siblingDeviceID, "replaceDigest": &request.replacesDigest,
 		"rendezvousId": &request.rendezvousID, "peerProfileId": &request.peerProfileID, "peerDeviceId": &request.peerDeviceID,
 		"grantId": &request.grantID, "roster": &request.rosterPublicationProof,
-		"opaqueBearer":    &request.opaqueBearer,
-		"ancestors":       &request.rosterPublicationAncestors,
-		"commonCommunity": &request.commonCommunityRaw,
-		"feature":         &request.capabilityFeature,
-		"objectId":        &request.objectID, "attachmentIds": &request.attachmentIDs,
+		"opaqueBearer":           &request.opaqueBearer,
+		"ancestors":              &request.rosterPublicationAncestors,
+		"commonCommunity":        &request.commonCommunityRaw,
+		"sharedCommunityConsent": &request.sharedCommunityConsentRaw,
+		"feature":                &request.capabilityFeature,
+		"objectId":               &request.objectID, "attachmentIds": &request.attachmentIDs,
 		"ciphertextBytes": &request.ciphertextBytes, "offset": &request.offset,
 	}
 	decoder := json.NewDecoder(body)
@@ -197,6 +201,26 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			return request, errRelaySessionDenied
 		}
 		expected = []string{"commonCommunity"}
+	case "proveCommonCommunityV3":
+		if len(request.commonCommunityRaw) == 0 || len(request.commonCommunityRaw) > 8192 {
+			return request, errRelaySessionDenied
+		}
+		var err error
+		request.commonCommunityStored, err = decodeRelayCommonCommunityStoredRequest(request.commonCommunityRaw)
+		if err != nil {
+			return request, errRelaySessionDenied
+		}
+		expected = []string{"commonCommunity"}
+	case "recordSharedCommunityConsent":
+		if len(request.sharedCommunityConsentRaw) == 0 || len(request.sharedCommunityConsentRaw) > 4096 {
+			return request, errRelaySessionDenied
+		}
+		var err error
+		request.sharedCommunityConsent, err = decodeRelaySharedCommunityConsentAction(request.sharedCommunityConsentRaw)
+		if err != nil {
+			return request, errRelaySessionDenied
+		}
+		expected = []string{"sharedCommunityConsent"}
 	case "submit":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext"}
 	case "submitClosureControl":
@@ -749,6 +773,10 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		return handler.handleOpaqueFriendReceiptHTTP(ctx, controller, request, binding, credential, reply)
 	case "proveCommonCommunity":
 		return mailbox.proveCommonCommunityHTTP(ctx, controller, request.commonCommunity, binding, credential, reply)
+	case "proveCommonCommunityV3":
+		return mailbox.proveCommonCommunityStoredHTTP(ctx, controller, request.commonCommunityStored, binding, credential, reply)
+	case "recordSharedCommunityConsent":
+		return mailbox.recordSharedCommunityConsentHTTP(ctx, controller, request.sharedCommunityConsent, binding, credential, reply)
 	case "prepareTemporaryOwnDeviceConsent", "confirmTemporaryOwnDeviceConsent", "revokeTemporaryOwnDeviceConsent":
 		return handler.handleTemporaryOwnDeviceConsentHTTP(ctx, request, binding, credential, reply)
 	case "publishOwnDeviceSyncPreKey", "claimOwnDeviceSyncPreKey":

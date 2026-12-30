@@ -60,6 +60,18 @@ func verifyCommunityDisclosureScopeSnapshot(ctx context.Context, tx *sql.Tx,
 // The caller still has to pin the live Server process and coordinate its writer
 // fence. This helper alone never enables common-Community disclosure.
 func verifyCommunityDisclosureSnapshot(ctx context.Context, path string, raw []byte) (communityDisclosureVerifyReceipt, error) {
+	return verifyCommunityDisclosureSnapshotVersion(ctx, path, raw, false)
+}
+
+// The legacy verifier is callable only by an independently armed Host
+// migration. It proves the predecessor projection before the consent table is
+// added; the ordinary verifier never accepts that old schema.
+func verifyCommunityDisclosureLegacySnapshot(ctx context.Context, path string, raw []byte) (communityDisclosureVerifyReceipt, error) {
+	return verifyCommunityDisclosureSnapshotVersion(ctx, path, raw, true)
+}
+
+func verifyCommunityDisclosureSnapshotVersion(ctx context.Context, path string, raw []byte,
+	legacy bool) (communityDisclosureVerifyReceipt, error) {
 	var denied communityDisclosureVerifyReceipt
 	if ctx.Err() != nil || len(raw) == 0 || len(raw) > 2048 {
 		return denied, errCommunityDisclosureVerifyWorker
@@ -92,14 +104,46 @@ func verifyCommunityDisclosureSnapshot(ctx context.Context, path string, raw []b
 	if verifyCommunityDisclosureScopeSnapshot(ctx, tx, request.Scope) != nil {
 		return denied, errCommunityDisclosureVerifyWorker
 	}
-	observed, err := readCommunityDisclosureHead(ctx, tx, request.Scope, true)
+	observed, err := readCommunityDisclosureHead(ctx, tx, request.Scope, !legacy)
+	if legacy && err == nil {
+		var present int
+		if tx.QueryRowContext(ctx, `SELECT count(*) FROM main.sqlite_master WHERE type='table'
+			AND name='community_disclosure_consents'`).Scan(&present) != nil || present != 0 ||
+			!communityDisclosureTriggersPresentBeforeConsent(ctx, tx) {
+			err = errCommunityDisclosureVerifyWorker
+		} else {
+			var serial, marker int64
+			serial, marker, err = readCommunityDisclosureSerials(ctx, tx)
+			if err == nil && serial == marker {
+				var digest string
+				digest, err = communityDisclosureAuthorityDigestBeforeConsent(ctx, tx)
+				if err == nil && digest != observed.AuthorityDigest {
+					err = errCommunityDisclosureVerifyWorker
+				}
+			} else {
+				err = errCommunityDisclosureVerifyWorker
+			}
+		}
+	}
 	if err != nil || observed != request.Head || tx.Commit() != nil || ctx.Err() != nil {
 		return denied, errCommunityDisclosureVerifyWorker
 	}
-	return communityDisclosureVerifyReceipt{Schema: 1, Nonce: request.Nonce, Head: observed}, nil
+	schema := 1
+	if legacy {
+		schema = 2
+	}
+	return communityDisclosureVerifyReceipt{Schema: schema, Nonce: request.Nonce, Head: observed}, nil
 }
 
 func runCommunityDisclosureVerifyWorker() error {
+	return runCommunityDisclosureVerifyWorkerVersion(false)
+}
+
+func runCommunityDisclosureLegacyVerifyWorker() error {
+	return runCommunityDisclosureVerifyWorkerVersion(true)
+}
+
+func runCommunityDisclosureVerifyWorkerVersion(legacy bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 2049))
@@ -107,7 +151,7 @@ func runCommunityDisclosureVerifyWorker() error {
 		return errCommunityDisclosureVerifyWorker
 	}
 	path := filepath.Join(stateDir(), membershipDatabaseFile)
-	receipt, err := verifyCommunityDisclosureSnapshot(ctx, path, bytes.TrimSpace(raw))
+	receipt, err := verifyCommunityDisclosureSnapshotVersion(ctx, path, bytes.TrimSpace(raw), legacy)
 	if err != nil {
 		return err
 	}

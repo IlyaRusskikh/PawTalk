@@ -91,7 +91,10 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 	client := communityDisclosureHostRuntimeClient{scope: plan.Scope, runtimeID: binding.RuntimeID,
 		secret: secret, clock: time.Now, exchange: transport.exchangeCommunityDisclosureHost}
 	var closeGuard func(context.Context) error
-	if plan.OperationID == nil {
+	if plan.MigrationOperationID != nil {
+		closeGuard, err = migrateCommunityDisclosureConsentUnderHost(ctx, store.db, plan.Scope,
+			*plan.MigrationOperationID, client)
+	} else if plan.OperationID == nil {
 		closeGuard, err = openCommunityDisclosureGuard(ctx, store.db, plan.Scope, client)
 	} else {
 		closeGuard, err = installCommunityDisclosureGenesisUnderGuard(ctx, store.db, plan.Scope, *plan.OperationID, client)
@@ -100,6 +103,11 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 		// A failed V38 Host operation is an independent quarantine. Ordinary
 		// Relay and Community stay available under their own Host rules.
 		return handler, release, nil
+	}
+	if err := attachCommonCommunityHostIssuer(handler, client, plan.IssuerPublicKey,
+		relayStockCommonCommunityNativeQualified); err != nil {
+		// Invalid issuer data closes only the optional public disclosure lane.
+		log.Printf("Community disclosure Host issuer unavailable: %v", err)
 	}
 	return handler, func() {
 		release()

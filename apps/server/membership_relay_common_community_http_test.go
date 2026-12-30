@@ -76,3 +76,76 @@ func TestCommonCommunityHTTPStockRouteFailsClosedWithoutHostWitness(t *testing.T
 		t.Fatal("legacy policy floor alone opened the public proof path")
 	}
 }
+
+func TestCommonCommunityV3HTTPParsesOnlyExactConsentAndStoredProof(t *testing.T) {
+	party := map[string]any{"friendsProfileId": strings.Repeat("1", 64), "friendsDeviceId": strings.Repeat("2", 64),
+		"friendsRosterHead": strings.Repeat("3", 64), "grantId": "g", "communityProfileId": strings.Repeat("4", 64),
+		"communityDeviceId": strings.Repeat("5", 64), "signature": ""}
+	claim := map[string]any{"serverId": strings.Repeat("6", 32), "cutoverDigest": strings.Repeat("7", 64),
+		"relayId": strings.Repeat("8", 64), "generationId": strings.Repeat("9", 64),
+		"policyRevision": 1, "policyDigest": strings.Repeat("b", 64), "nonce": strings.Repeat("c", 64),
+		"expiresAtMs": 1234, "first": party, "second": party}
+	encode := func(value any) []byte {
+		t.Helper()
+		wire, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wire
+	}
+	proof := map[string]any{"version": 3, "request": claim, "firstRevision": 1, "secondRevision": 1}
+	if got, err := readRelayMailboxHTTPRequest(bytes.NewReader(encode(map[string]any{
+		"op": "proveCommonCommunityV3", "commonCommunity": proof,
+	}))); err != nil || got.commonCommunityStored.Version != 3 {
+		t.Fatalf("valid v3 envelope rejected: %+v, %v", got, err)
+	}
+	party["signature"] = strings.Repeat("a", 86)
+	if _, err := readRelayMailboxHTTPRequest(bytes.NewReader(encode(map[string]any{
+		"op": "proveCommonCommunityV3", "commonCommunity": proof,
+	}))); err == nil {
+		t.Fatal("stored proof accepted inline Community signature")
+	}
+	party["signature"] = ""
+	proof["friendshipEpisode"] = strings.Repeat("d", 64)
+	if _, err := readRelayMailboxHTTPRequest(bytes.NewReader(encode(map[string]any{
+		"op": "proveCommonCommunityV3", "commonCommunity": proof,
+	}))); err == nil {
+		t.Fatal("stored proof exposed friendship episode")
+	}
+	consent := map[string]any{"version": 1, "serverId": strings.Repeat("6", 32),
+		"cutoverDigest": strings.Repeat("7", 64), "relayId": strings.Repeat("8", 64),
+		"generationId": strings.Repeat("9", 64), "ownerFriendsProfileId": strings.Repeat("1", 64),
+		"peerFriendsProfileId": strings.Repeat("a", 64), "friendsDeviceId": strings.Repeat("2", 64),
+		"friendsRosterHead": strings.Repeat("3", 64), "communityProfileId": strings.Repeat("4", 64),
+		"communityDeviceId": strings.Repeat("5", 64), "grantId": "g", "purpose": relaySharedCommunityPurpose,
+		"state": "active", "revision": 1, "issuedAtMs": 1000, "expiresAtMs": 1200,
+		"friendsSignature": strings.Repeat("a", 86), "communitySignature": strings.Repeat("b", 86)}
+	if got, err := readRelayMailboxHTTPRequest(bytes.NewReader(encode(map[string]any{
+		"op": "recordSharedCommunityConsent", "sharedCommunityConsent": consent,
+	}))); err != nil || got.sharedCommunityConsent.State != "active" {
+		t.Fatalf("valid consent envelope rejected: %+v, %v", got, err)
+	}
+	consent["friendshipEpisode"] = strings.Repeat("d", 64)
+	if _, err := readRelayMailboxHTTPRequest(bytes.NewReader(encode(map[string]any{
+		"op": "recordSharedCommunityConsent", "sharedCommunityConsent": consent,
+	}))); err == nil {
+		t.Fatal("consent exposed friendship episode")
+	}
+}
+
+func TestCommonCommunityV3HTTPStockRouteStaysClosedWithoutHostIssuer(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	mailbox := relayDeviceMailbox{gate: fixture.gate, authorize: authorizeStoredRelayDirectRoute}
+	var binding [32]byte
+	binding[0] = 1
+	called := false
+	reply := func(any) error { called = true; return nil }
+	if err := mailbox.proveCommonCommunityStoredHTTP(t.Context(), http.NewResponseController(nil),
+		relayCommonCommunityStoredRequest{}, binding, "invalid", reply); !errors.Is(err, errRelayCommonCommunityDenied) || called {
+		t.Fatalf("stored proof opened without Host: err=%v reply=%v", err, called)
+	}
+	if err := mailbox.recordSharedCommunityConsentHTTP(t.Context(), http.NewResponseController(nil),
+		relaySharedCommunityConsentAction{}, binding, "invalid", reply); !errors.Is(err, errRelayCommonCommunityDenied) || called {
+		t.Fatalf("consent writer opened without Host: err=%v reply=%v", err, called)
+	}
+}

@@ -35,6 +35,34 @@ func decodeRelayCommonCommunityRequest(raw json.RawMessage) (relayCommonCommunit
 	return denied, nil
 }
 
+func decodeRelayCommonCommunityStoredRequest(raw json.RawMessage) (relayCommonCommunityStoredRequest, error) {
+	var denied relayCommonCommunityStoredRequest
+	object, err := decodeRelayDenyPolicyObject(raw, "version", "request", "firstRevision", "secondRevision")
+	if err != nil {
+		return denied, errRelayCommonCommunityDenied
+	}
+	request, err := decodeRelayCommonCommunityRequest(object["request"])
+	if err != nil || json.Unmarshal(raw, &denied) != nil || denied.Version != 3 ||
+		request != denied.Request || denied.Request.First.Signature != "" || denied.Request.Second.Signature != "" {
+		return relayCommonCommunityStoredRequest{}, errRelayCommonCommunityDenied
+	}
+	return denied, nil
+}
+
+func decodeRelaySharedCommunityConsentAction(raw json.RawMessage) (relaySharedCommunityConsentAction, error) {
+	var denied relaySharedCommunityConsentAction
+	_, err := decodeRelayDenyPolicyObject(raw, "version", "serverId", "cutoverDigest", "relayId",
+		"generationId", "ownerFriendsProfileId", "peerFriendsProfileId", "friendsDeviceId",
+		"friendsRosterHead", "communityProfileId", "communityDeviceId", "grantId", "purpose",
+		"state", "revision", "issuedAtMs", "expiresAtMs", "friendsSignature", "communitySignature")
+	if err != nil || json.Unmarshal(raw, &denied) != nil || denied.Version != 1 ||
+		denied.Purpose != relaySharedCommunityPurpose ||
+		(denied.State != "active" && denied.State != "revoked") {
+		return relaySharedCommunityConsentAction{}, errRelayCommonCommunityDenied
+	}
+	return denied, nil
+}
+
 func (mailbox relayDeviceMailbox) proveCommonCommunityHTTP(ctx context.Context,
 	controller *http.ResponseController, request relayCommonCommunityRequest, binding [32]byte,
 	credential string, reply func(any) error) error {

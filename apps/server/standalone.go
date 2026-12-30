@@ -259,6 +259,9 @@ func standaloneWithRelayOwner(args []string, relayOwner standaloneRelayOwner) er
 	if len(args) == 1 && args[0] == "relay-community-disclosure-verify" {
 		return runCommunityDisclosureVerifyWorker()
 	}
+	if len(args) == 1 && args[0] == "relay-community-disclosure-verify-legacy" {
+		return runCommunityDisclosureLegacyVerifyWorker()
+	}
 	if len(args) == 1 && args[0] == "relay-community-disclosure-virgin" {
 		return runCommunityDisclosureVirginWorker()
 	}

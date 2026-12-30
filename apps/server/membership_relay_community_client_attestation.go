@@ -35,6 +35,16 @@ func (artifact relayCommunityClientAttestation) binds(scope relayCommunityAuthor
 		artifact.ExpiresAtMS <= now.Add(5*time.Second).UnixMilli()
 }
 
+func (artifact relayCommunityClientAttestation) bindsStored(scope relayCommunityAuthorityScope,
+	proof relayCommonCommunityStoredProof, now time.Time) bool {
+	return artifact.Schema == 1 && artifact.Scope == scope && artifact.Head == proof.AuthorityHead &&
+		artifact.RequestDigest == proof.RequestDigest && artifact.ProofNonce == proof.Nonce &&
+		validHexID(artifact.RequestDigest, 64) && validHexID(artifact.ProofNonce, 64) &&
+		validHexID(artifact.IssuerKeyID, 64) && len(artifact.Signature) == 86 &&
+		artifact.ExpiresAtMS > now.UnixMilli() && artifact.ExpiresAtMS <= proof.ExpiresAtMS &&
+		artifact.ExpiresAtMS <= now.Add(5*time.Second).UnixMilli()
+}
+
 func (artifact relayCommunityClientAttestation) frame() ([]byte, error) {
 	if artifact.Schema != 1 || !artifact.Scope.valid() || !artifact.Head.valid() ||
 		!validHexID(artifact.RequestDigest, 64) || !validHexID(artifact.ProofNonce, 64) ||

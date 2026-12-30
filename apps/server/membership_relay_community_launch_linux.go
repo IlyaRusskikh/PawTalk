@@ -15,7 +15,19 @@ func configuredCommunityDisclosureLaunchPlan(binding relayHostBinding) (communit
 	if !present {
 		return denied, false, nil
 	}
-	object, err := decodeRelayDenyPolicyObject([]byte(raw), "scope", "operationId")
+	var object map[string]json.RawMessage
+	var err error
+	for _, fields := range [][]string{
+		{"scope", "operationId"},
+		{"scope", "operationId", "issuerPublicKey"},
+		{"scope", "operationId", "migrationOperationId"},
+		{"scope", "operationId", "migrationOperationId", "issuerPublicKey"},
+	} {
+		object, err = decodeRelayDenyPolicyObject([]byte(raw), fields...)
+		if err == nil {
+			break
+		}
+	}
 	if err != nil {
 		return denied, true, errCommunityDisclosureHead
 	}
@@ -26,8 +38,15 @@ func configuredCommunityDisclosureLaunchPlan(binding relayHostBinding) (communit
 	if json.Unmarshal([]byte(raw), &plan) != nil || !plan.Scope.valid() || !binding.valid() ||
 		plan.Scope.Project != binding.Project || plan.Scope.RelayID != binding.RelayID ||
 		plan.Scope.GenerationID != binding.Generation ||
-		(plan.OperationID != nil && !validHexID(*plan.OperationID, 64)) {
+		(plan.OperationID != nil && !validHexID(*plan.OperationID, 64)) ||
+		(plan.MigrationOperationID != nil && !validHexID(*plan.MigrationOperationID, 64)) ||
+		(plan.OperationID != nil && plan.MigrationOperationID != nil) {
 		return denied, true, errCommunityDisclosureHead
+	}
+	if plan.IssuerPublicKey != "" {
+		if _, err := decodeFixed(plan.IssuerPublicKey, 32); err != nil {
+			return denied, true, errCommunityDisclosureHead
+		}
 	}
 	return plan, true, nil
 }

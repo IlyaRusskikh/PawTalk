@@ -25,10 +25,16 @@ func TestCommunityDisclosureHostWireExactActionsAndMAC(t *testing.T) {
 		Nonce: strings.Repeat("a", 64), IssuedAtMS: 1_700_000_000_000, ExpiresAtMS: 1_700_000_005_000}
 	cases := []relayCommunityHostRequest{
 		{Action: "beginRuntime", Head: &prior},
+		{Action: "beginMigration", Head: &prior, OperationID: next.OperationID},
 		{Action: "observe", Head: &prior, RequestDigest: strings.Repeat("b", 64), ProofNonce: strings.Repeat("c", 64)},
 		{Action: "prepare", Predecessor: &prior, NextSequence: &nextSequence, OperationID: next.OperationID},
 		{Action: "finalize", Predecessor: &prior, Successor: &next},
 		{Action: "endRuntime", Committed: &next},
+	}
+	migration := base
+	migration.Action, migration.Head = "beginMigration", &prior
+	if migration.valid() {
+		t.Fatal("migration without operator operation ID accepted")
 	}
 	for _, variant := range cases {
 		request := base

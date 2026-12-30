@@ -50,7 +50,8 @@ func (store *membershipStore) currentSharedCommunityMember(ctx context.Context, 
 // A consent is directional and belongs to a Friends root, not to a Relay
 // credential. The Community device co-signs creation; an authorized current
 // Friends device can revoke it even after Community credentials are lost.
-// This action is intentionally not exposed by the stock HTTP handler yet.
+// The stock HTTP route remains disabled until native Host and Client
+// qualification; its protected writer retains this exact action contract.
 type relaySharedCommunityConsentAction struct {
 	Version               int    `json:"version"`
 	ServerID              string `json:"serverId"`

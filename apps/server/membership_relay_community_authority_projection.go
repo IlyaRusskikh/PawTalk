@@ -131,6 +131,18 @@ func projectCommunityDisclosureTable(ctx context.Context, tx *sql.Tx, output has
 // The separate Host head commits to these bytes; a Server-local digest never
 // proves freshness by itself.
 func communityDisclosureAuthorityDigest(ctx context.Context, tx *sql.Tx) (string, error) {
+	return communityDisclosureAuthorityDigestWithTables(ctx, tx, communityDisclosureAuthorityTables)
+}
+
+// Only the one-use Host-authorized migration may read this historical shape.
+// The old Host head predates community_disclosure_consents; after migration all
+// ordinary readers require the complete current projection.
+func communityDisclosureAuthorityDigestBeforeConsent(ctx context.Context, tx *sql.Tx) (string, error) {
+	return communityDisclosureAuthorityDigestWithTables(ctx, tx,
+		communityDisclosureAuthorityTables[:len(communityDisclosureAuthorityTables)-1])
+}
+
+func communityDisclosureAuthorityDigestWithTables(ctx context.Context, tx *sql.Tx, tables []string) (string, error) {
 	if tx == nil {
 		return "", errCommunityDisclosureProjection
 	}
@@ -173,7 +185,7 @@ func communityDisclosureAuthorityDigest(ctx context.Context, tx *sql.Tx) (string
 	if err := projectionPart(h, canonical); err != nil {
 		return "", err
 	}
-	for _, table := range communityDisclosureAuthorityTables {
+	for _, table := range tables {
 		if err := projectCommunityDisclosureTable(ctx, tx, h, table); err != nil {
 			return "", err
 		}

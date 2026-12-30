@@ -64,6 +64,11 @@ func (client communityDisclosureHostRuntimeClient) begin(ctx context.Context, he
 	return client.call(ctx, "beginRuntime", &head, nil, nil, nil, nil, "")
 }
 
+func (client communityDisclosureHostRuntimeClient) beginMigration(ctx context.Context,
+	head relayCommunityAuthorityHead, operationID string) error {
+	return client.call(ctx, "beginMigration", &head, nil, nil, nil, nil, operationID)
+}
+
 func (client communityDisclosureHostRuntimeClient) activate(ctx context.Context, head relayCommunityAuthorityHead) error {
 	return client.call(ctx, "activate", &head, nil, nil, nil, nil, "")
 }

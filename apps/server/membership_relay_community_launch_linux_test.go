@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -15,12 +16,19 @@ func TestCommunityDisclosureLaunchPlanRequiresExactHostBinding(t *testing.T) {
 	op := strings.Repeat("6", 64)
 	plan.OperationID = &op
 	valid, _ := json.Marshal(plan)
+	issuer := base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("k", 32)))
+	migration := strings.Repeat("e", 64)
+	migrating, _ := json.Marshal(communityDisclosureLaunchPlan{Scope: plan.Scope,
+		MigrationOperationID: &migration, IssuerPublicKey: issuer})
 	for _, candidate := range []struct {
 		name string
 		wire string
 		want bool
 	}{
 		{"armed", string(valid), true},
+		{"operator migration", string(migrating), true},
+		{"migration with genesis", strings.Replace(string(migrating), `"migrationOperationId":`, `"operationId":"`+op+`","migrationOperationId":`, 1), false},
+		{"bad issuer", strings.Replace(string(migrating), issuer, "bad", 1), false},
 		{"active", strings.Replace(string(valid), `"`+op+`"`, `null`, 1), true},
 		{"duplicate", strings.Replace(string(valid), `"operationId":`, `"operationId":null,"operationId":`, 1), false},
 		{"other generation", strings.Replace(string(valid), binding.Generation, strings.Repeat("7", 64), 1), false},
