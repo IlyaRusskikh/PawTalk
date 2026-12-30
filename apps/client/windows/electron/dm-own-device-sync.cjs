@@ -441,7 +441,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       ? referenceFor({ envelopeId: expected.envelopeId, expiresAtMs: value.expiresAtMs }) : null;
   }
 
-  function writer(source, deadline, work, onExpiry) {
+  function writer(source, deadline, work, onExpiry, requireOfferFence = false) {
     if (onExpiry) observeExpiry(clock(), deadline, onExpiry);
     return authority.withCurrent(() => {
       let held;
@@ -459,7 +459,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         current(deadline, onExpiry);
         if (unpin && !unpin.check(held)) throw new ScopeLost();
         if (interactive && interactive.check(held) !== true) throw new ScopeLost();
-        if (offer?.check && offer.check(held) !== true) throw new ScopeLost();
+        if (requireOfferFence && offer.check(held) !== true) throw new ScopeLost();
         if (interactiveCompletion && interactiveCompletion.check(held) !== true) throw new ScopeLost();
       });
     });
@@ -769,7 +769,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         } finally {
           plaintext.fill(0);
         }
-      }, noteExpiry) ?? unavailable;
+      }, noteExpiry, Boolean(offer?.check)) ?? unavailable;
     } catch (error) {
       if (error instanceof ScopeLost) return unavailable;
       if (error instanceof HistoryTooLarge) return { status: 'too-large' };
@@ -1104,7 +1104,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
           started = true;
           start();
           return true;
-        }, onExpiry);
+        }, onExpiry, Boolean(offer?.check));
         if (allowed !== true) throw new ScopeLost();
       } });
       if (!started) throw new ScopeLost();

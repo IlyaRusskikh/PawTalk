@@ -277,7 +277,10 @@ async function httpsMailbox(input, context, connect) {
   }
 }
 
-async function provisionOwnDeviceBundle({ api, replica, clock, exchangePreKey }) {
+async function provisionOwnDeviceBundle({ api, replica, clock, exchangePreKey, slot = 0 }) {
+  const ecId = 21 + slot * 3;
+  const signedId = ecId + 1;
+  const pqId = ecId + 2;
   const local = await replica.storage.transaction(tx => readFriendsSignalIdentity(api, tx, replica.local));
   assert.ok(local?.privateKey);
   const oneTime = api.PrivateKey.generate();
@@ -290,18 +293,19 @@ async function provisionOwnDeviceBundle({ api, replica, clock, exchangePreKey })
   const ecPublic = oneTime.getPublicKey();
   const identity = local.privateKey.getPublicKey();
   await replica.storage.transaction(tx => provisionDMSignalPreKeys(tx, replica.local, {
-    ec: api.PreKeyRecord.new(21, oneTime.getPublicKey(), oneTime),
-    signed: api.SignedPreKeyRecord.new(22, clock(), signedPublic, signed, signedSignature),
-    kyber: api.KyberPreKeyRecord.new(23, clock(), pq, pqSignature),
+    ec: api.PreKeyRecord.new(ecId, oneTime.getPublicKey(), oneTime),
+    signed: api.SignedPreKeyRecord.new(signedId, clock(), signedPublic, signed, signedSignature),
+    kyber: api.KyberPreKeyRecord.new(pqId, clock(), pq, pqSignature),
   }));
   const enc = value => Buffer.from(value).toString('base64url');
   const publication = { registrationId: local.registrationId,
-    signalPublicKey: enc(identity.serialize()), signedPreKeyId: 22, signedPreKeyPublic: enc(signedPublic.serialize()),
-    signedPreKeySignature: enc(signedSignature), ecPreKeyId: 21, ecPreKeyPublic: enc(ecPublic.serialize()),
-    pqPreKeyId: 23, pqPreKeyPublic: enc(pqPublic.serialize()), pqPreKeySignature: enc(pqSignature),
+    signalPublicKey: enc(identity.serialize()), signedPreKeyId: signedId, signedPreKeyPublic: enc(signedPublic.serialize()),
+    signedPreKeySignature: enc(signedSignature), ecPreKeyId: ecId, ecPreKeyPublic: enc(ecPublic.serialize()),
+    pqPreKeyId: pqId, pqPreKeyPublic: enc(pqPublic.serialize()), pqPreKeySignature: enc(pqSignature),
   };
   return exchangePreKey ? exchangePreKey(publication)
-    : api.PreKeyBundle.new(local.registrationId, 1, 21, ecPublic, 22, signedPublic, signedSignature, identity, 23, pqPublic, pqSignature);
+    : api.PreKeyBundle.new(local.registrationId, 1, ecId, ecPublic, signedId, signedPublic, signedSignature, identity,
+      pqId, pqPublic, pqSignature);
 }
 
 async function establish({ api, writer, replica, clock, exchangePreKey, bootstrap }) {
@@ -549,7 +553,7 @@ async function exerciseTemporaryOwnDevice({ api, writer, replica, mainDevice, ow
   const friendRecipient = makeCapability(replica, writer, mainDevice, 'recipient', friendship);
   const friendInitiator = bootstrap(writer, friendSender, friendWriterReceive);
   const friendResponder = bootstrap(replica, friendRecipient, friendReplicaSend);
-  const friendBundle = await provisionOwnDeviceBundle({ api, replica, clock });
+  const friendBundle = await provisionOwnDeviceBundle({ api, replica, clock, slot: 1 });
   const friendForward = mailbox(friendSender.context, friendBundle);
   const friendReverse = mailbox(friendReplicaSend.context, friendBundle);
   assert.deepEqual(await friendInitiator.stage({ transport: friendForward.send, expiresAtMs: nickname.expiresAtMs }), { status: 'staged' });
@@ -559,6 +563,39 @@ async function exerciseTemporaryOwnDevice({ api, writer, replica, mainDevice, ow
   assert.deepEqual(await friendResponder.sendPending({ transport: friendReverse.send }), { status: 'retry' });
   assert.deepEqual(await friendResponder.sendPending({ transport: friendReverse.send }), { status: 'relay-accepted' });
   assert.deepEqual(await friendInitiator.receive({ reference: friendReverse.messages.reference(), transport: friendReverse.receive }), { status: 'confirmed' });
+  const offerForward = mailbox(textSend.context, await provisionOwnDeviceBundle({ api, replica, clock, slot: 2 }));
+  const replicaTextReceive = makeCapability(replica, writer, mainDevice, 'recipient', { category: 'text-history' });
+  const replicaTextSend = makeCapability(replica, writer, mainDevice, 'sender', { category: 'text-history' });
+  const offerReverse = mailbox(replicaTextSend.context);
+  const textInitiator = bootstrap(writer, textSend, textReceive);
+  const textResponder = bootstrap(replica, replicaTextReceive, replicaTextSend);
+  assert.deepEqual(await textInitiator.stage({ transport: offerForward.send, expiresAtMs: nickname.expiresAtMs }), { status: 'staged' });
+  assert.deepEqual(await textInitiator.sendPending({ transport: offerForward.send }), { status: 'retry' });
+  assert.deepEqual(await textInitiator.sendPending({ transport: offerForward.send }), { status: 'relay-accepted' });
+  assert.deepEqual(await textResponder.receive({ reference: offerForward.messages.reference(), transport: offerForward.receive }),
+    { status: 'confirmation-staged' });
+  assert.deepEqual(await textResponder.sendPending({ transport: offerReverse.send }), { status: 'retry' });
+  assert.deepEqual(await textResponder.sendPending({ transport: offerReverse.send }), { status: 'relay-accepted' });
+  assert.deepEqual(await textInitiator.receive({ reference: offerReverse.messages.reference(), transport: offerReverse.receive }),
+    { status: 'confirmed' });
+  const transferOffer = { category: 'text-history', peerId: id(), episodeId: id(),
+    transferId: randomBytes(16).toString('hex'), snapshotDigest: id(), rowCount: 1 };
+  let offerAuthorized = true;
+  const offerHeld = new WeakMap();
+  const offerSender = createDMOwnDeviceSync({ api, storage: writer.storage, capability: textSend, clock,
+    offer: { requireCurrent: () => true, capture: async tx => {
+      offerHeld.set(tx, () => offerAuthorized);
+      return transferOffer;
+    }, check: tx => offerHeld.get(tx)?.() === true } });
+  assert.deepEqual(await offerSender.stageOffer({ operationId: randomBytes(16).toString('hex'), expectedRevision: 0,
+    expiresAtMs: nickname.expiresAtMs }), { status: 'staged', revision: 1 });
+  offerAuthorized = false;
+  assert.equal((await offerSender.sendPending({ transport: offerForward.send })).status, 'unavailable');
+  assert.equal((await offerForward.receive.pending(null)).items.length, 0);
+  offerAuthorized = true;
+  assert.deepEqual(await offerSender.sendPending({ transport: offerForward.send }),
+    { status: 'relay-accepted', revision: 1 });
+  assert.equal((await offerForward.receive.pending(null)).items.length, 1);
   await exerciseTemporaryRelationship({ api, writer, replica, root, profile, clock, sender: friendSender, receiver: friendRecipient,
     send: friendForward.send, receive: friendForward.receive, pending: async () => (await friendForward.receive.pending(null)).items });
   await exerciseTemporaryClosure({ api, writer, replica, profile, clock, sender: friendSender, receiver: friendRecipient, room });
@@ -1134,7 +1171,7 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
       expiresAtMs: historyExpiresAtMs }),
       { status: 'staged', revision: 1 });
     offerFresh = false;
-    assert.equal((await offerSender.sendPending({ transport: textSender.mailbox, signal })).status, 'retry',
+    assert.equal((await offerSender.sendPending({ transport: textSender.mailbox, signal })).status, 'unavailable',
       'a protected offer cannot leave after its author proof is lost');
     assert.equal((await textReceiver.mailbox.pending()).items.length, 0);
     offerFresh = true;
