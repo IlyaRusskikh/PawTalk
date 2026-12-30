@@ -93,6 +93,53 @@ async function readPreparedLocalSharedCommunityAction(tx,
   finally { raw.fill(0); }
 }
 
+// Called only after a fresh signed Host read. A failed/unknown read cannot
+// replace bytes that might already have reached the Relay.
+async function replaceExpiredPreparedLocalSharedCommunityAction(tx, { consent: scopeInput,
+  previousAction, action, episodeId, currentEpisode, hostResult, nowMs }) {
+  if (typeof tx?.getState !== 'function' || typeof tx?.putState !== 'function' ||
+      typeof currentEpisode !== 'function' || !id(episodeId) ||
+      !Number.isSafeInteger(nowMs) || !validSharedCommunityConsentAction(previousAction) ||
+      !validSharedCommunityConsentAction(action) || nowMs < previousAction.expiresAtMs ||
+      action.issuedAtMs <= previousAction.issuedAtMs || action.issuedAtMs > nowMs ||
+      action.expiresAtMs <= nowMs ||
+      action.revision !== previousAction.revision || action.state !== previousAction.state) throw invalid();
+  const scope = consentScope(scopeInput);
+  const key = slot(scope, action);
+  if (slot(scope, previousAction) !== key ||
+      !await matchingIntent(tx, scope, action, episodeId, currentEpisode)) throw invalid();
+  const mutable = new Set(['issuedAtMs', 'expiresAtMs', 'friendsSignature', 'communitySignature']);
+  if (Object.keys(action).some(field => !mutable.has(field) && action[field] !== previousAction[field])) throw invalid();
+  const previous = await tx.getState(pendingNamespace, key);
+  if (!previous) throw invalid();
+  try {
+    if (!previous.equals(Buffer.from(JSON.stringify({ version: 1, episodeId,
+      action: canonicalSharedCommunityConsentAction(previousAction) })))) throw invalid();
+    if (action.state === 'active') {
+      if (action.revision !== 1 || hostResult?.status !== 'absent') throw invalid();
+      const accepted = await tx.getState(namespace, key);
+      try { if (accepted) throw invalid(); } finally { accepted?.fill(0); }
+    } else {
+      const accepted = await tx.getState(namespace, key);
+      try {
+        const prior = accepted && JSON.parse(accepted.toString('utf8'));
+        const { sharedCommunityActionDigest } = require('./friends-common-community-read.cjs');
+        if (hostResult?.status !== 'active' || !prior || prior.version !== 1 ||
+            prior.episodeId !== episodeId || prior.action?.state !== 'active' ||
+            prior.action?.revision + 1 !== action.revision ||
+            sharedCommunityActionDigest(prior.action) !== hostResult.actionDigest ||
+            !accepted.equals(Buffer.from(JSON.stringify({ version: 1, episodeId,
+              action: canonicalSharedCommunityConsentAction(prior.action) })))) throw invalid();
+      } finally { accepted?.fill(0); }
+    }
+    const bytes = Buffer.from(JSON.stringify({ version: 1, episodeId,
+      action: canonicalSharedCommunityConsentAction(action) }));
+    try { await tx.putState(pendingNamespace, key, bytes); }
+    finally { bytes.fill(0); }
+  } finally { previous.fill(0); }
+  return { action, episodeId };
+}
+
 // Store only after the pinned Relay has acknowledged this exact revision.
 // A reply cannot by itself activate the card: the current protected consent
 // and original friendship episode are checked in the same SQLCipher commit.
@@ -139,4 +186,4 @@ async function readAcceptedLocalSharedCommunityAction(tx,
 
 module.exports = { recordAcceptedLocalSharedCommunityAction,
   readAcceptedLocalSharedCommunityAction, prepareLocalSharedCommunityAction,
-  readPreparedLocalSharedCommunityAction };
+  readPreparedLocalSharedCommunityAction, replaceExpiredPreparedLocalSharedCommunityAction };

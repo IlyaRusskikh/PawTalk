@@ -8,6 +8,8 @@ const { sharedCommunityConsentFrame, validSharedCommunityConsentAction } =
   require('./friends-common-community-action.cjs');
 const { readPreparedLocalSharedCommunityAction, recordAcceptedLocalSharedCommunityAction } =
   require('./friends-common-community-local-action.cjs');
+const { replaceExpiredPreparedLocalSharedCommunityAction } =
+  require('./friends-common-community-local-action.cjs');
 
 const purpose = 'shared-community-card-v1';
 const queryFields = ['version', 'serverId', 'cutoverDigest', 'relayId', 'generationId',
@@ -60,8 +62,14 @@ function sharedCommunityReadQueryDigest(query) {
 function sharedCommunityActionDigest(action) {
   const frame = sharedCommunityConsentFrame(action);
   if (!frame || !validSharedCommunityConsentAction(action)) return null;
-  return digest(signatureFrame('pawtalk-shared-community-consent-action-v1',
-    Buffer.from(frame).toString('utf8'), action.friendsSignature, action.communitySignature));
+  const fields = [Buffer.from('pawtalk-shared-community-consent-action-v1'),
+    Buffer.from(frame), Buffer.from(action.friendsSignature), Buffer.from(action.communitySignature)];
+  const encoded = fields.map(bytes => {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(bytes.length);
+    return Buffer.concat([length, bytes]);
+  });
+  return digest(Buffer.concat(encoded));
 }
 
 // The Host signature commits to the complete row result, including absence.
@@ -99,7 +107,7 @@ function verifySharedCommunityReadReply({ query, reply, expectedScope, pinnedHos
 // finalized after an ambiguous write response.
 async function reconcileSharedCommunityConsent({ storage, mailbox, consent, scope,
   localDeviceId, peerProfileId, localProfileId, localRosterHead, pinnedHostKey,
-  currentEpisode, withCurrent, requireCurrent, signal, clock = Date.now }) {
+  currentEpisode, withCurrent, requireCurrent, renewAction, signal, clock = Date.now }) {
   try {
     if (typeof storage?.transaction !== 'function' ||
         typeof mailbox?.readSharedCommunityConsent !== 'function' ||
@@ -125,6 +133,23 @@ async function reconcileSharedCommunityConsent({ storage, mailbox, consent, scop
     const verified = verifySharedCommunityReadReply({ query, reply, expectedScope: scope,
       pinnedHostKey, clock });
     if (!verified || !requireCurrent() || signal?.aborted) return { status: 'unavailable' };
+    if (clock() >= pending.action.expiresAtMs && typeof renewAction === 'function' &&
+        ((pending.action.state === 'active' && pending.action.revision === 1 &&
+          verified.status === 'absent') ||
+         (pending.action.state === 'revoked' && verified.status === 'active' &&
+          verified.revision + 1 === pending.action.revision))) {
+      const freshAction = await renewAction(pending.action);
+      await withCurrent(() => storage.transaction(async tx => {
+        const still = verifySharedCommunityReadReply({ query, reply,
+          expectedScope: scope, pinnedHostKey, clock });
+        if (!still || JSON.stringify(still) !== JSON.stringify(verified) ||
+            !requireCurrent() || signal?.aborted) throw new Error('Community read expired');
+        await replaceExpiredPreparedLocalSharedCommunityAction(tx, { consent,
+          previousAction: pending.action, action: freshAction,
+          episodeId: pending.episodeId, currentEpisode, hostResult: verified, nowMs: clock() });
+      }));
+      return { status: 'renewed', action: freshAction };
+    }
     if (verified.status === 'absent') return { status: 'absent' };
     if (verified.revision !== pending.action.revision ||
         verified.status !== pending.action.state ||

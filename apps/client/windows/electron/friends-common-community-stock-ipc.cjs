@@ -166,7 +166,27 @@ function registerFriendsCommonCommunityStockIPC({ ipcMain, authorized, captureFo
             consent, scope: hostScope, localDeviceId, peerProfileId: peer,
             localProfileId: profileId, localRosterHead: roster.localRosterHead,
             pinnedHostKey: Buffer.from(context.pin.publicKey, 'base64url'),
-            currentEpisode, withCurrent, requireCurrent: current, signal, clock });
+            currentEpisode, withCurrent, requireCurrent: current, signal, clock,
+            renewAction: async old => {
+              const freshAdmission = await storage.transaction(tx =>
+                readCurrentFriendsRelayAdmissionFromTransaction(tx,
+                  { profileId, deviceId: localDeviceId, route, nowMs: clock() }));
+              if (old.state !== 'active' || freshAdmission?.grantId !== old.grantId || !current())
+                throw new Error('Community admission changed');
+              const issuedAtMs = clock();
+              const base = { ...old, issuedAtMs, expiresAtMs: issuedAtMs + 60_000,
+                friendsSignature: '', communitySignature: '' };
+              const friendsSignature = await devices.signSharedCommunityConsent({ action: base,
+                rosters, requireCurrent: current, clock, signal });
+              const communitySignature = friendsSignature && await membership.signSharedCommunityConsent({
+                connection, action: base, requireCurrent: current, clock, signal });
+              if (!friendsSignature || !communitySignature || !current()) throw new Error('Community signer changed');
+              return { ...base, friendsSignature, communitySignature };
+            } });
+          if (retry.status === 'renewed') retry = await recordOwnSharedCommunityConsent({ storage,
+            mailbox: context.lease.mailbox, consent, action: retry.action,
+            episodeId: friendship.episodeId, currentEpisode, withCurrent,
+            requireCurrent: current, signal, clock });
         }
         return ['recorded', 'active'].includes(retry.status) ? { status: 'recorded', action: pending.action, consent,
           episodeId: friendship.episodeId, pairRevision: friendship.pairRevision,
@@ -286,7 +306,24 @@ function registerFriendsCommonCommunityStockIPC({ ipcMain, authorized, captureFo
             localDeviceId, peerProfileId: peer, localProfileId: profileId,
             localRosterHead: roster.localRosterHead,
             pinnedHostKey: Buffer.from(context.pin.publicKey, 'base64url'),
-            currentEpisode, withCurrent, requireCurrent: current, signal, clock });
+            currentEpisode, withCurrent, requireCurrent: current, signal, clock,
+            renewAction: async old => {
+              if (old.state !== 'revoked' || !current()) throw new Error('Community revoke changed');
+              const issuedAtMs = clock();
+              const base = { ...old, issuedAtMs, expiresAtMs: issuedAtMs + 60_000,
+                friendsSignature: '', communitySignature: '' };
+              const friendsSignature = await devices.signSharedCommunityConsent({ action: base,
+                rosters, requireCurrent: current, clock, signal });
+              if (!friendsSignature || !current()) throw new Error('Community signer changed');
+              return { ...base, friendsSignature };
+            } });
+          if (reconciled.status === 'renewed') {
+            const saved = await recordOwnSharedCommunityConsent({ storage,
+              mailbox: context.lease.mailbox, consent, action: reconciled.action,
+              episodeId: friendship.episodeId, currentEpisode, withCurrent,
+              requireCurrent: current, signal, clock });
+            return { status: saved.status === 'recorded' ? 'revoked' : 'local-revoked' };
+          }
           return { status: reconciled.status === 'revoked' ? 'revoked' : 'local-revoked' };
         }
       }

@@ -26,6 +26,50 @@ test('matches Go Host read query and present/absent commitment vectors', () => {
   assert.equal(result(false), '5a0f0bcba0469ab07cd33a7d278175a7986dd7b7ce8caceba306bef1161e5d9f');
 });
 
+test('action digest preserves binary nested frame with a multibyte 128-byte grant', () => {
+  const grantId = 'é'.repeat(64);
+  assert.equal(Buffer.byteLength(grantId), 128);
+  const action = { version: 1, serverId: scope.serverId, cutoverDigest: scope.cutoverDigest,
+    relayId: scope.relayId, generationId: scope.generationId,
+    ownerFriendsProfileId: '5'.repeat(64), peerFriendsProfileId: '6'.repeat(64),
+    friendsDeviceId: '8'.repeat(64), friendsRosterHead: '9'.repeat(64),
+    communityProfileId: '7'.repeat(64), communityDeviceId: 'a'.repeat(64),
+    grantId, purpose: 'shared-community-card-v1', state: 'active', revision: 1,
+    issuedAtMs: nowMs, expiresAtMs: nowMs + 4000,
+    friendsSignature: 'A'.repeat(86), communitySignature: 'B'.repeat(86) };
+  const body = signatureFrame('pawtalk-shared-community-consent-v1', '1',
+    action.serverId, action.cutoverDigest, action.relayId, action.generationId,
+    action.ownerFriendsProfileId, action.peerFriendsProfileId, action.friendsDeviceId,
+    action.friendsRosterHead, action.communityProfileId, action.communityDeviceId,
+    grantId, action.purpose, action.state, '1', String(nowMs), String(nowMs + 4000));
+  const field = bytes => {
+    const data = Buffer.from(bytes), length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    return Buffer.concat([length, data]);
+  };
+  const expected = hash(Buffer.concat([field('pawtalk-shared-community-consent-action-v1'),
+    field(body), field(action.friendsSignature), field(action.communitySignature)]));
+  assert.equal(reader.sharedCommunityActionDigest(action), expected);
+  assert.notEqual(expected, hash(signatureFrame('pawtalk-shared-community-consent-action-v1',
+    Buffer.from(body).toString('utf8'), action.friendsSignature, action.communitySignature)));
+});
+
+test('action digest matches independent Go UTF-8 grant vector', () => {
+  const action = { version: 1, serverId: '1'.repeat(32), cutoverDigest: '2'.repeat(64),
+    relayId: '3'.repeat(64), generationId: '4'.repeat(64),
+    ownerFriendsProfileId: '5'.repeat(64), peerFriendsProfileId: '6'.repeat(64),
+    friendsDeviceId: '7'.repeat(64), friendsRosterHead: '8'.repeat(64),
+    communityProfileId: '9'.repeat(64), communityDeviceId: 'a'.repeat(64),
+    grantId: 'é' + 'g'.repeat(126), purpose: 'shared-community-card-v1',
+    state: 'active', revision: 1, issuedAtMs: 1_800_000_000_000,
+    expiresAtMs: 1_800_000_060_000,
+    friendsSignature: '1XarVzel-sDJ6lSrOXna3779hQHR_OZNI3dRjY691_B3zMnF7M3rEDY3csv7fuOu8HSFV6rgh7wHNT7B0nOvBw',
+    communitySignature: 'PHuv9pRwCpUG5BW8N6i2eYJauhYKEscwgG6KMYBveK5xJ307uuRxzqi-p1pUkBcbzh9i381m2sgypGLhggDnBQ' };
+  assert.equal(Buffer.byteLength(action.grantId), 128);
+  assert.equal(reader.sharedCommunityActionDigest(action),
+    '73a2037eef561f19f0f2dd4a0133133e3233dcc3940c3351013700f9062689e4');
+});
+
 test('accepts only exact fresh Host-signed row and rejects unsigned absence', () => {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const pinnedHostKey = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url');

@@ -4,6 +4,7 @@ import test from 'node:test';
 import consent from '../electron/friends-common-community-consent.cjs';
 import local from '../electron/friends-common-community-local-action.cjs';
 import roots from '../electron/friends-root-public.cjs';
+import reader from '../electron/friends-common-community-read.cjs';
 
 const root = () => generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x;
 const localRoot = root();
@@ -89,4 +90,52 @@ test('an unacknowledged active action cannot be replaced by revoke', async () =>
       communityDeviceId: '', grantId: '', issuedAtMs: 101,
       friendsSignature: 'C'.repeat(86), communitySignature: '' },
       episodeId, currentEpisode }));
+});
+
+test('expired active can be renewed only after verified absence', async () => {
+  const { tx } = store(), currentEpisode = async () => episodeId;
+  await consent.stageSharedCommunityConsent(tx, scope,
+    { state: 'active', episodeId, expectedRevision: 0, nowMs: 100, currentEpisode });
+  await local.prepareLocalSharedCommunityAction(tx,
+    { consent: scope, action, episodeId, currentEpisode });
+  const fresh = { ...action, issuedAtMs: 10001, expiresAtMs: 20001,
+    friendsSignature: 'C'.repeat(86), communitySignature: 'D'.repeat(86) };
+  const replace = (hostResult, nowMs) => local.replaceExpiredPreparedLocalSharedCommunityAction(tx,
+    { consent: scope, previousAction: action, action: fresh, episodeId,
+      currentEpisode, hostResult, nowMs });
+  await assert.rejects(replace({ status: 'absent' }, 9999));
+  await assert.rejects(replace({ status: 'active', revision: 1 }, 10001));
+  await replace({ status: 'absent' }, 10002);
+  assert.equal((await local.readPreparedLocalSharedCommunityAction(tx,
+    { consent: scope, ...route, friendsDeviceId, currentEpisode }))?.action.friendsSignature,
+  fresh.friendsSignature);
+});
+
+test('expired revoke needs exact accepted Host predecessor', async () => {
+  const { tx } = store(), currentEpisode = async () => episodeId;
+  await consent.stageSharedCommunityConsent(tx, scope,
+    { state: 'active', episodeId, expectedRevision: 0, nowMs: 100, currentEpisode });
+  await local.prepareLocalSharedCommunityAction(tx,
+    { consent: scope, action, episodeId, currentEpisode });
+  await local.recordAcceptedLocalSharedCommunityAction(tx,
+    { consent: scope, action, episodeId, relayRevision: 1, currentEpisode });
+  await consent.stageSharedCommunityConsent(tx, scope,
+    { state: 'revoked', episodeId, expectedRevision: 1, nowMs: 101,
+      currentEpisode: async () => null });
+  const revoke = { ...action, state: 'revoked', revision: 2,
+    communityDeviceId: '', grantId: '', issuedAtMs: 101, expiresAtMs: 10000,
+    friendsSignature: 'C'.repeat(86), communitySignature: '' };
+  await local.prepareLocalSharedCommunityAction(tx,
+    { consent: scope, action: revoke, episodeId, currentEpisode });
+  const fresh = { ...revoke, issuedAtMs: 10001, expiresAtMs: 20001,
+    friendsSignature: 'D'.repeat(86) };
+  const replace = hostResult => local.replaceExpiredPreparedLocalSharedCommunityAction(tx,
+    { consent: scope, previousAction: revoke, action: fresh, episodeId,
+      currentEpisode, hostResult, nowMs: 10002 });
+  await assert.rejects(replace({ status: 'active', actionDigest: 'e'.repeat(64) }));
+  await assert.rejects(replace({ status: 'absent' }));
+  await replace({ status: 'active', actionDigest: reader.sharedCommunityActionDigest(action) });
+  assert.equal((await local.readPreparedLocalSharedCommunityAction(tx,
+    { consent: scope, ...route, friendsDeviceId, currentEpisode }))?.action.friendsSignature,
+  fresh.friendsSignature);
 });
