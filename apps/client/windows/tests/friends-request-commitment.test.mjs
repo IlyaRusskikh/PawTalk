@@ -39,6 +39,12 @@ test('signed commitment binds one genuine v2 request to one Relay and recipient 
     signature: sign(null, commitment.frame, root.privateKey).toString('base64url') };
   assert.equal(signed.requestDigest, digestVersionedRequest(signedRequest));
   assert.equal(verifyFriendRequestCommitment(signed, signedRequest), true);
+  const shortened = prepareFriendRequestCommitment({ request: signedRequest,
+    relayId: '4'.repeat(64), generationId: '5'.repeat(64),
+    recipientDeviceId: recipient.deviceId, expiresAtMs: 4500 });
+  assert.ok(shortened);
+  assert.equal(verifyFriendRequestCommitment({ ...shortened.proof,
+    signature: sign(null, shortened.frame, root.privateKey).toString('base64url') }, signedRequest), true);
   for (const changed of [{ relayId: '6'.repeat(64) }, { generationId: '6'.repeat(64) },
     { recipientDeviceId: sender.deviceId }, { requestDigest: '6'.repeat(64) },
     { expiresAtMs: 5001 }, { signature: Buffer.alloc(64).toString('base64url') }]) {
