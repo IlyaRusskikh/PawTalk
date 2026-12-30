@@ -66,7 +66,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: verify-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}-${{ inputs.component || 'all' }}-${{ github.event_name == 'workflow_dispatch' && 'manual' || 'automatic' }}-${{ github.event_name == 'workflow_dispatch' && inputs.ear14_qa && 'ear14' || 'standard' }}-${{ inputs.candidate && github.run_id || 'development' }}
+  group: verify-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}-${{ inputs.component || 'all' }}-${{ github.event_name == 'workflow_dispatch' && 'manual' || 'automatic' }}-${{ github.event_name == 'workflow_dispatch' && inputs.ear14_qa && 'ear14' || 'standard' }}-${{ inputs.friends_stock_qa && 'stock' || 'no-stock' }}-${{ inputs.friends_signal_link_qa && 'source' || 'no-source' }}-${{ inputs.candidate && github.run_id || 'development' }}
   cancel-in-progress: true
 jobs:
   infrastructure:

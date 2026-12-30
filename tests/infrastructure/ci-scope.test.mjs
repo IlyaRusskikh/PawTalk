@@ -405,12 +405,14 @@ test('prepared publisher artifact names and extraction paths match independent u
 });
 
 test('obsolete PR checks cancel without cancelling other components, forks or manual checks', () => {
-  const group = (event, component = 'all', branch = '0.9.0', repository = 'IlyaRusskikh/PawTalk', ear14_qa = false) => {
+  const group = (event, component = 'all', branch = '0.9.0', repository = 'IlyaRusskikh/PawTalk',
+    { ear14_qa = false, friends_stock_qa = false, friends_signal_link_qa = false } = {}) => {
     const github = { repository: 'IlyaRusskikh/PawTalk', ref_name: event === 'pull_request' ? '9/merge' : branch,
       event_name: event, event: { pull_request: { head: { ref: event === 'pull_request' ? branch : '',
         repo: { full_name: event === 'pull_request' ? repository : '' } } } } };
     return check.concurrency.group.replace(/\$\{\{(.*?)\}\}/g, (_, expression) =>
-      Function('github', 'inputs', `return (${expression});`)(github, { component, ear14_qa }));
+      Function('github', 'inputs', `return (${expression});`)(github,
+        { component, ear14_qa, friends_stock_qa, friends_signal_link_qa }));
   };
   assert.equal(check.concurrency['cancel-in-progress'], true);
   assert.equal(check.on.push, undefined);
@@ -418,7 +420,15 @@ test('obsolete PR checks cancel without cancelling other components, forks or ma
   assert.notEqual(group('push', 'server'), group('push', 'manager'));
   assert.notEqual(group('push'), group('workflow_dispatch'));
   assert.notEqual(group('workflow_dispatch', 'client'),
-    group('workflow_dispatch', 'client', '0.9.0', 'IlyaRusskikh/PawTalk', true));
+    group('workflow_dispatch', 'client', '0.9.0', 'IlyaRusskikh/PawTalk', { ear14_qa: true }));
+  assert.notEqual(group('workflow_dispatch', 'client', '0.9.0', 'IlyaRusskikh/PawTalk',
+    { friends_stock_qa: true }), group('workflow_dispatch', 'client', '0.9.0',
+    'IlyaRusskikh/PawTalk', { friends_signal_link_qa: true }));
+  assert.notEqual(group('workflow_dispatch', 'client'), group('workflow_dispatch', 'client',
+    '0.9.0', 'IlyaRusskikh/PawTalk', { friends_stock_qa: true }));
+  assert.equal(group('workflow_dispatch', 'client', '0.9.0', 'IlyaRusskikh/PawTalk',
+    { friends_stock_qa: true }), group('workflow_dispatch', 'client', '0.9.0',
+    'IlyaRusskikh/PawTalk', { friends_stock_qa: true }));
   assert.notEqual(group('push'), group('push', 'all', 'other-branch'));
   assert.notEqual(group('push'), group('pull_request', 'all', '0.9.0', 'someone/fork'));
 });
