@@ -21,7 +21,7 @@ const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 const { DMStorageKeyProvider } = require('../electron/dm-storage-keys.cjs');
 const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
 const { createDMSignalBinding } = require('../electron/dm-signal-binding.cjs');
-const { initializeOriginalIndexEra } = require('../electron/dm-interactive-outgoing.cjs');
+const { createDMInteractiveOutbox, initializeOriginalIndexEra } = require('../electron/dm-interactive-outgoing.cjs');
 const { queueFriendsFileIntent } = require('../electron/dm-outgoing-file-intent.cjs');
 const { listFriendsConsentRevocations, listFriendsDirectRoutesFromTransaction } =
   require('../electron/friends-consent-revocations.cjs');
@@ -2828,6 +2828,15 @@ async function runDirectly() {
           assert.notEqual(selection?.approval?.category, 'checklist');
           const pollChoice = await qualifySiblingInteractiveCategory({ room, roomTLS, api,
             recipient, sibling, signal, approved, category: 'poll' });
+          const originals = createDMInteractiveOutbox({ storage: recipient.storage.delivery(() => ({
+            encryptMessage: async () => Buffer.from([1]) })), profileId: recipient.local.profileId,
+          deviceId: recipient.local.deviceId, now: clock, requireCurrent, limits: interactiveLimits,
+          authorizePeer: () => null, resolveObject: () => null });
+          const authoredPoll = await recipient.storage.transaction(tx =>
+            originals.listLocalAuthoredSourcesFromTransaction(tx, { peerId: sender.local.profileId, category: 'poll' }));
+          assert.ok(authoredPoll.sources.some(({ source }) => source.body.event.type === 'poll.vote'),
+            'the recipient original vote must remain an indexed protected source after peer delivery');
+          await noteStage('poll');
           const checklistChoice = await qualifySiblingInteractiveCategory({ room, roomTLS, api,
             recipient, sibling, signal, approved, category: 'checklist' });
           for (const party of [recipient, sibling]) {
