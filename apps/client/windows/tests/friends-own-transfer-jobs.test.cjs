@@ -208,6 +208,39 @@ test('new original author event queues only with exact category job and current 
     scoped, peerId, episodeId)), { code: 'DM_OWN_INTERACTIVE_JOB_INVALID' });
 });
 
+test('a local vote on an incoming peer root is an exact category job, never a transferred root', async () => {
+  const storage = store();
+  const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+  const currentPair = pair();
+  await pairs.compareAndSetPair(profileId, peerId, null, { peerRoot, peerTrust: 'tofu', pair: currentPair });
+  const scoped = { ...approval, category: 'poll' };
+  const episodeId = acceptedFriendsEpisode(currentPair, profileId, peerId);
+  const scope = { profileId, peerId, objectId: id('a'), rootMessageId: id('b'),
+    rootEventId: id('c'), authorProfileId: peerId };
+  await storage.transaction(tx => enqueueOwnTransferJobFromTransaction(tx,
+    { storage, approval: scoped, role: 'sender', peerId, nowMs: 1500, expiresAtMs: 9000 }));
+  const event = { id: id('d'), type: 'poll.vote', actorProfileId: profileId,
+    parents: [scope.rootEventId], choiceId: id('e') };
+  const body = { objectId: scope.objectId, rootMessageId: scope.rootMessageId,
+    rootEventId: scope.rootEventId, authorProfileId: peerId, writerSequence: 1,
+    previousWriterEventId: null, event };
+  const input = { storage, approval: scoped, scope, body, episodeId, originAuthorization: id('f'),
+    definitionDigest: id('1'), pairRevision: 1, friendSinceMs: 1000, nowMs: 2000,
+    requireConsent: async () => true };
+  const enqueue = candidate => storage.transaction(tx => enqueueOwnInteractiveAuthorJobFromTransaction(tx, candidate));
+  const saved = await enqueue(input);
+  assert.equal(saved.scope.authorProfileId, peerId);
+  assert.equal(saved.body.event.id, event.id);
+  assert.deepEqual(await storage.transaction(tx => listOwnInteractiveAuthorJobsFromTransaction(tx,
+    { profileId, deviceId: scoped.deviceId, nowMs: 2001 })), [saved]);
+  await assert.rejects(enqueue({ ...input, body: { ...body, event: { ...event, id: scope.rootEventId } } }),
+    { code: 'DM_OWN_INTERACTIVE_JOB_INVALID' });
+  await assert.rejects(enqueue({ ...input, body: { ...body, event: { ...event, type: 'poll.close' } } }),
+    { code: 'DM_OWN_INTERACTIVE_JOB_INVALID' });
+  await assert.rejects(enqueue({ ...input, body: { ...body, definition: { title: 'retold root' } } }),
+    { code: 'DM_OWN_INTERACTIVE_JOB_INVALID' });
+});
+
 test('queuing one consent preserves other live category and device-pair jobs', async () => {
   const storage = store();
   const pairs = new FriendsPairStore({ storage, localProfileId: profileId });

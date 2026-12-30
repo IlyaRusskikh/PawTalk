@@ -6,7 +6,8 @@ const { readFriendsClosureImportGuardFromTransaction } = require('./friends-rela
 const { readOwnInteractiveAuthorJob } = require('./friends-own-interactive-author-jobs.cjs');
 const { readOwnTransferApproval } = require('./friends-own-transfer-jobs.cjs');
 const { createFriendsInteractiveJournal } = require('./friends-interactive-journal.cjs');
-const { admitFriendsInteractiveDefinition, resolveAdmittedFriendsInteractiveObject } =
+const { admitFriendsInteractiveDefinition, resolveAdmittedFriendsInteractiveObject,
+  readFriendsLocalInteractiveEventsFromTimeline } =
   require('./friends-interactive-history.cjs');
 const { checkDMInteractiveObject } = require('./dm-interactive-receive.cjs');
 
@@ -20,6 +21,8 @@ const exact = (value, fields) => value !== null && typeof value === 'object' && 
 const invalid = () => Object.assign(new Error('Invalid original-author own-device interactive event'),
   { code: 'DM_OWN_INTERACTIVE_IMPORT_INVALID' });
 const objectKey = scope => `${scope.profileId}.${scope.peerId}.${scope.objectId}`;
+const scopeFields = ['profileId', 'peerId', 'objectId', 'rootMessageId', 'rootEventId', 'authorProfileId'];
+const sameScope = (left, right) => scopeFields.every(field => left?.[field] === right?.[field]);
 
 async function readRecord(tx, namespace, key) {
   const raw = await tx.getState(namespace, key);
@@ -78,8 +81,9 @@ function createOwnInteractiveAuthorImporter({ storage, profileId, limits, requir
         accepted?.job?.role !== 'recipient' || accepted.job.peerId !== job.peerId ||
         accepted.job.episodeId !== episodeId || accepted.job.approval.category !== job.approval.category ||
         !operation(accepted.transferId) || nowMs >= job.expiresAtMs ||
-        scope.profileId !== profileId || scope.authorProfileId !== profileId ||
+        scope.profileId !== profileId || ![profileId, job.peerId].includes(scope.authorProfileId) ||
         scope.peerId !== job.peerId || body.event.actorProfileId !== profileId) throw invalid();
+    const ownRoot = scope.authorProfileId === profileId;
     await tx.readInboxActivityHead({ profileId });
     const snapshot = await pairs.readPairFromTransaction(tx, profileId, job.peerId);
     const pair = snapshot?.pair;
@@ -89,7 +93,7 @@ function createOwnInteractiveAuthorImporter({ storage, profileId, limits, requir
     if (await hasOwnInteractiveWriterFork(tx, scope)) return 'history-conflict';
     if (await tx.hasOwnInteractiveRootTombstone?.({ profileId, peerId: job.peerId,
       messageId: scope.rootMessageId })) return 'deleted';
-    if (body.event.id === scope.rootEventId) {
+    if (ownRoot && body.event.id === scope.rootEventId) {
       if (!body.definition || typeof body.definition.title !== 'string') throw invalid();
       const history = await tx.importOwnInteractiveRootHistory({ profileId, peerId: job.peerId,
         messageId: scope.rootMessageId, title: body.definition.title, sentAtMs: job.createdAtMs,
@@ -97,7 +101,25 @@ function createOwnInteractiveAuthorImporter({ storage, profileId, limits, requir
       if (history === 'deleted') return 'deleted';
       if (history === 'conflict') return 'history-conflict';
     } else if (!await tx.hasConversationInteractiveHistory?.({ profileId, peerId: job.peerId,
-      messageId: scope.rootMessageId, direction: 'outgoing' })) throw invalid();
+      messageId: scope.rootMessageId, direction: ownRoot ? 'outgoing' : 'incoming' })) {
+      // An incoming root must arrive through the original peer's Signal
+      // channel. The sibling's attestation of an action is never proof of
+      // what that peer originally authored.
+      throw invalid();
+    }
+    if (!ownRoot) {
+      if (body.event.id === scope.rootEventId || body.definition !== undefined ||
+          !['poll.vote', 'checklist.mark'].includes(body.event.type)) throw invalid();
+      const row = await tx.readConversationInteractiveItem({ profileId, peerId: job.peerId,
+        messageId: scope.rootMessageId, direction: 'incoming', nowMs });
+      const original = row && await readFriendsLocalInteractiveEventsFromTimeline(tx,
+        { profileId, peerId: job.peerId, row: { ...row, direction: 'incoming' }, limits,
+          requireCurrent: current, allowPeerRoot: true });
+      if (!original || !sameScope(original.scope, scope) ||
+          !original.events.some(event => event.id === scope.rootEventId &&
+            event.actorProfileId === job.peerId &&
+            event.type === (body.event.type === 'poll.vote' ? 'poll.create' : 'checklist.create'))) throw invalid();
+    }
     await admitFriendsInteractiveDefinition(tx, scope, body, () => journal.read(tx, scope));
     const definitionDigest = await checkDMInteractiveObject({ tx, scope, event: body.event,
       resolveObject: query => resolveAdmittedFriendsInteractiveObject(query, resolveObject, journal.read),
@@ -131,7 +153,7 @@ function createOwnInteractiveAuthorImporter({ storage, profileId, limits, requir
       { version: 1, claims: [...prior, claim].sort((a, b) => a.sequence - b.sequence) }, saved === null);
     if (body.event.id !== scope.rootEventId && result.status === 'appended') {
       await tx.markInteractiveHistoryChanged?.({ profileId, peerId: job.peerId,
-        messageId: scope.rootMessageId, direction: 'outgoing' });
+        messageId: scope.rootMessageId, direction: ownRoot ? 'outgoing' : 'incoming' });
     }
     if (current() !== true) throw invalid();
     // Applied means durable authenticated admission. A causal predecessor may

@@ -13,6 +13,7 @@ import history from '../electron/friends-interactive-history.cjs';
 import envelope from '../electron/dm-interactive-envelope.cjs';
 import authorJobs from '../electron/friends-own-interactive-author-jobs.cjs';
 import importerModule from '../electron/friends-own-interactive-author-import.cjs';
+import receiverModule from '../electron/dm-interactive-receive.cjs';
 
 const id = digit => digit.repeat(64);
 const profileId = id('1');
@@ -57,10 +58,11 @@ function connection(rows) {
     remove(key) { pending.delete(key); }, close() {},
     listInbox() { return []; },
     listConversationTimeline() { return []; },
+    countIncomingUnread() { return 0; },
   };
 }
 
-async function fixture(t, native, kind = 'poll') {
+async function fixture(t, native, kind = 'poll', peerAction = false) {
   const directory = native && await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-own-interactive-'));
   const database = directory && path.join(directory, 'import.db');
   const key = Buffer.alloc(32, 63);
@@ -79,24 +81,52 @@ async function fixture(t, native, kind = 'poll') {
     event: { id: scope.rootEventId, parents: [], actorProfileId: profileId, type: 'checklist.create',
       items: [{ itemId, text: 'First task' }] },
     definition: { title: 'Original checklist' } };
-  const originalDefinitionDigest = kind === 'poll' ? definitionDigest :
+  let originalDefinitionDigest = kind === 'poll' ? definitionDigest :
     history.digestDMInteractiveDefinition({ kind: 'checklist', items: original.event.items });
-  const job = { approval: authorApproval, peerId, episodeId, scope, body: original, originAuthorization,
+  let transferScope = scope;
+  let transferBody = original;
+  if (peerAction) {
+    transferScope = { ...scope, authorProfileId: peerId };
+    const peerCreate = { ...original.event, actorProfileId: peerId,
+      ...(kind === 'poll' && { closeDeviceRef: envelope.interactiveDeviceRef(id('a'), id('b')) }) };
+    const peerBody = { ...original, authorProfileId: peerId, event: peerCreate };
+    originalDefinitionDigest = history.digestDMInteractiveDefinition(kind === 'poll'
+      ? { kind, options, closeDeviceRef: peerCreate.closeDeviceRef }
+      : { kind, items: peerCreate.items });
+    const address = { senderProfileId: peerId, senderDeviceId: id('a'),
+      recipientProfileId: profileId, recipientDeviceId: recipientDeviceId, envelopeId: id('c') };
+    const binding = { originAuthorization: id('b'), recipientAuthorization: id('d'), maxPayloadBytes: 4096 };
+    const receiver = receiverModule.createDMInteractiveReceiver({ storage, profileId,
+      limits: { maxPayloadBytes: 4096, maxEnvelopeRecords: 20, maxAdmissionBytes: 8192, journal: limits },
+      requireCurrent: () => true, authorizePeer: () => binding, resolveObject: () => null });
+    const plaintext = envelope.encodeDMInteractiveEnvelope(address, peerBody, binding);
+    try { await storage.transaction(tx => receiver.stage(tx, address, plaintext, id('e'))); }
+    finally { plaintext.fill(0); }
+    transferBody = { ...peerBody, writerSequence: 1, previousWriterEventId: null,
+      event: kind === 'poll'
+        ? { id: id('0'), type: 'poll.vote', actorProfileId: profileId, parents: [scope.rootEventId], choiceId: options[0] }
+        : { id: id('0'), type: 'checklist.mark', actorProfileId: profileId, parents: [scope.rootEventId],
+          itemId, checked: true } };
+    delete transferBody.definition;
+  }
+  const job = { approval: authorApproval, peerId, episodeId, scope: transferScope, body: transferBody, originAuthorization,
     definitionDigest: originalDefinitionDigest,
-    pairRevision: 1, friendSinceMs: 1000, bodyDigest: digest(original),
-    operationId: authorJobs.ownInteractiveAuthorOperationId(authorApproval, peerId, episodeId, root.id),
+    pairRevision: 1, friendSinceMs: 1000, bodyDigest: digest(transferBody),
+    operationId: authorJobs.ownInteractiveAuthorOperationId(authorApproval, peerId, episodeId, transferBody.event.id),
     createdAtMs: 2000, expiresAtMs: 9000 };
   const accepted = { job: { role: 'recipient', peerId, episodeId, approval: receiverApproval },
-    transferId: '1'.repeat(32), eventId: root.id };
+    transferId: '1'.repeat(32), eventId: transferBody.event.id };
   t.after(async () => { await raw.close(); key.fill(0); if (directory) await fs.rm(directory, { recursive: true, force: true }); });
   return { job, accepted, storage, pairs, title: original.definition.title,
     apply: (candidate = job, extras = {}) => storage.transaction(tx => importer.apply(tx,
     candidate, { approval: receiverApproval, accepted, authorDeviceId, nowMs: 3000, current: () => true, ...extras })),
   async reopen() { await raw.close(); raw = open('open'); },
   async history() { return storage.transaction(tx => tx.readConversationInteractiveItem({ profileId, peerId,
-    messageId: scope.rootMessageId, direction: 'outgoing', nowMs: 3000 })); },
+    messageId: scope.rootMessageId, direction: peerAction ? 'incoming' : 'outgoing', nowMs: 3000 })); },
   async deleteRoot() { return storage.transaction(tx => tx.deleteConversationHistory?.({ profileId, peerId,
-    direction: 'outgoing', messageId: scope.rootMessageId })); } };
+    direction: 'outgoing', messageId: scope.rootMessageId })); },
+  async removePeerRoot() { return storage.transaction(tx => tx.removeIncomingHistory({ profileId, peerId,
+    messageId: scope.rootMessageId })); } };
 }
 
 async function verifyImport(t, native, kind = 'poll') {
@@ -135,6 +165,37 @@ test('deleted original remains deleted and a local block rejects a fresh import'
 test('original Signal author import is atomic and idempotent', t => verifyImport(t));
 test('original checklist author import is atomic and idempotent', t => verifyImport(t, null, 'checklist'));
 const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
+for (const kind of ['poll', 'checklist']) {
+  test(`own ${kind} action on an original peer root imports only after that root was received`, async t => {
+    const f = await fixture(t, null, kind, true);
+    assert.equal((await f.history())?.text, f.title);
+    assert.equal(await f.apply(), 'applied');
+    assert.equal(await f.apply(), 'duplicate');
+    await f.reopen();
+    assert.equal(await f.apply(), 'duplicate');
+    assert.equal((await f.history())?.text, f.title);
+    const missing = await fixture(t, null, kind, true);
+    assert.equal(await missing.removePeerRoot(), true);
+    await assert.rejects(missing.apply(), { code: 'DM_OWN_INTERACTIVE_IMPORT_INVALID' });
+    assert.equal(await missing.history(), null);
+    for (const namespace of ['friends-interactive-definition', 'friends-interactive-journal']) {
+      const damaged = await fixture(t, null, kind, true);
+      const key = `${profileId}.${peerId}.${damaged.job.scope.objectId}`;
+      await damaged.storage.transaction(tx => tx.removeState(namespace, key));
+      assert.equal((await damaged.history())?.text, damaged.title,
+        'the visible incoming row alone is insufficient authority for an imported action');
+      await assert.rejects(damaged.apply(), error =>
+        ['DM_OWN_INTERACTIVE_IMPORT_INVALID', 'DM_INTERACTIVE_ADMISSION_INVALID'].includes(error?.code));
+    }
+  });
+  test(`SQLCipher reopens the authenticated ${kind} action on an incoming root`, { skip: !nativePath }, async t => {
+    const f = await fixture(t, createRequire(import.meta.url)(path.resolve(nativePath)), kind, true);
+    assert.equal(await f.apply(), 'applied');
+    await f.reopen();
+    assert.equal(await f.apply(), 'duplicate');
+    assert.equal((await f.history())?.text, f.title);
+  });
+}
 test('SQLCipher reopens the authenticated original author import', { skip: !nativePath },
   t => verifyImport(t, createRequire(import.meta.url)(path.resolve(nativePath))));
 test('SQLCipher reopens the authenticated original checklist import', { skip: !nativePath },

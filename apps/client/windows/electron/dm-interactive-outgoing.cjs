@@ -283,13 +283,31 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
         pair.friendSinceMs !== source.friendSinceMs || pair.revision < source.pairRevision ||
         !exact(expectedScope, ['profileId', 'peerId', 'objectId', 'rootMessageId', 'rootEventId', 'authorProfileId']) ||
         expectedScope.profileId !== profileId || expectedScope.peerId !== peerId || expectedScope.objectId !== objectId ||
-        expectedScope.authorProfileId !== profileId || ![expectedScope.rootMessageId, expectedScope.rootEventId,
+        ![profileId, peerId].includes(expectedScope.authorProfileId) || ![expectedScope.rootMessageId, expectedScope.rootEventId,
           source.originAuthorization, source.definitionDigest].every(isId) || source.deviceId !== deviceId ||
         body?.objectId !== objectId || body.rootMessageId !== expectedScope.rootMessageId ||
-        body.rootEventId !== expectedScope.rootEventId || body.authorProfileId !== profileId ||
+        body.rootEventId !== expectedScope.rootEventId || body.authorProfileId !== expectedScope.authorProfileId ||
         body.event?.id !== eventId || body.event.actorProfileId !== profileId ||
+        (expectedScope.authorProfileId === peerId &&
+          (eventId === expectedScope.rootEventId ||
+            !['poll.vote', 'checklist.mark'].includes(body.event.type) || body.definition !== undefined)) ||
         digest(JSON.stringify(body)) !== source.eventDigest || !author ||
         Object.entries(author).some(([field, value]) => source[field] !== value)) throw invalid();
+    // Peer-root actions require the original incoming row. Legacy local v1
+    // sources may have no admitted visible definition, so keep their existing
+    // source contract and let the bounded backfill apply its visibility gate.
+    if (typeof tx.readConversationInteractiveItem === 'function' &&
+        (expectedScope.authorProfileId === peerId || body.definition !== undefined)) {
+      const direction = expectedScope.authorProfileId === profileId ? 'outgoing' : 'incoming';
+      const root = await tx.readConversationInteractiveItem({ profileId, peerId,
+        messageId: expectedScope.rootMessageId, direction, nowMs: check() });
+      if (root === null) return null;
+      const visible = await readFriendsLocalInteractiveEventsFromTimeline(tx,
+        { profileId, peerId, row: { ...root, direction }, limits: journalLimits, requireCurrent,
+          allowPeerRoot: direction === 'incoming' });
+      if (!visible || visible.scope.objectId !== objectId ||
+          !visible.events.some(event => event.id === eventId)) throw invalid();
+    }
     check();
     return { scope: expectedScope, body, pairRevision: source.pairRevision, friendSinceMs: source.friendSinceMs,
       deviceId, originAuthorization: source.originAuthorization,
@@ -302,6 +320,8 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
         !Number.isSafeInteger(after) || after < 0 ||
         typeof tx.readOutgoingHistory !== 'function') throw invalid();
     const sources = [];
+    const pair = (await pairs.readPairFromTransaction(tx, profileId, peerId))?.pair;
+    if (!pair || pair.blocked) throw invalid();
     const coverage = await readRecord(tx, originalCoverage, `${profileId}.${deviceId}.${peerId}`);
     if (coverage !== null && (coverage.status !== 'complete' ||
         !exact(coverage, ['version', 'status']))) throw unindexed();
@@ -326,12 +346,15 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
       if (entry.peerId !== peerId || entry.category !== category) continue;
       const source = await readLocalAuthoredSource(tx,
         { peerId, objectId: entry.objectId, eventId: entry.eventId });
-      if (!source || source.body.event.type.startsWith(`${category}.`) !== true) throw invalid();
-      const root = await tx.readOutgoingHistory({ profileId, peerId,
-        messageId: source.scope.rootMessageId, nowMs: clock()() });
-      if (root === null) continue; // A local deletion must not be resurrected by the index.
+      if (source === null) continue; // A local deletion must not be resurrected by the index.
+      if (source.body.event.type.startsWith(`${category}.`) !== true) throw invalid();
+      const direction = source.scope.authorProfileId === profileId ? 'outgoing' : 'incoming';
+      const root = await tx.readConversationInteractiveItem({ profileId, peerId,
+        messageId: source.scope.rootMessageId, direction, nowMs: clock()() });
+      if (root === null) continue;
       const visible = await readFriendsLocalInteractiveEventsFromTimeline(tx,
-        { profileId, peerId, row: { ...root, direction: 'outgoing' }, limits: journalLimits, requireCurrent });
+        { profileId, peerId, row: { ...root, direction }, limits: journalLimits, requireCurrent,
+          allowPeerRoot: direction === 'incoming' });
       if (!visible || visible.scope.objectId !== source.scope.objectId ||
           !visible.events.some(event => event.id === entry.eventId)) throw invalid();
       sources.push({ index: cursor, source });

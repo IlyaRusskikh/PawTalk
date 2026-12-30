@@ -157,6 +157,7 @@ async function fixture(t, native) {
   });
   const row = tx => tx.readIncomingHistory({ profileId, peerId, cursor: null, limit: 20 });
   return {
+    storage, outbox,
     append: (envelopeId, body, reportNewInteractive) => receive(incomingAddress(envelopeId),
       encodeDMInteractiveEnvelope(incomingAddress(envelopeId), body, binding), reportNewInteractive),
     saveText: (text, messageId = rootScope.rootMessageId) => receive(incomingAddress(70), encodeDMText(incomingAddress(70), messageId, text)),
@@ -373,6 +374,7 @@ test('only the admitted immutable interim-result policy permits an open tally', 
 
 async function authorPollAction(t, native) {
   const f = await fixture(t, native);
+  await outgoing.initializeOriginalIndexEra(f.storage, profileId);
   await f.append(130, { ...eventBody(poll), definition });
   const { options: view } = await f.snapshot();
   const vote = { kind: 'vote', choiceId: view[0].id };
@@ -407,6 +409,10 @@ async function authorPollAction(t, native) {
   assert.deepEqual((await f.snapshot()).own, { status: 'choice', choiceId: view[0].id });
   assert.equal((await f.queue()).items.length, 2);
   assert.equal(await f.raw(tx => tx.readConversationInteractiveHead({ profileId, peerId })), 1);
+  const originals = () => f.raw(tx => f.outbox.listLocalAuthoredSourcesFromTransaction(tx,
+    { peerId, category: 'poll' }));
+  assert.equal((await originals()).sources[0].source.body.event.id, seals[0].body.event.id,
+    'a locally authored vote on the authenticated incoming root remains an indexed transfer source');
 
   await f.reopen();
   assert.deepEqual(await f.stageAction({ kind: 'vote', choiceId: null }), staged);
@@ -417,6 +423,10 @@ async function authorPollAction(t, native) {
   assert.deepEqual(withdrawal.event.parents, [poll.id, prior].sort());
   assert.deepEqual((await f.snapshot()).own, { status: 'withdrawn' });
   assert.equal(await f.remove(), true);
+  assert.equal((await originals()).sources.length, 0, 'deleting the peer root hides its local vote sources');
+  assert.equal(await f.raw(tx => f.outbox.readLocalAuthoredSource(tx,
+    { peerId, objectId: rootScope.objectId, eventId: prior })), null,
+  'an already queued sibling job loses its source after local deletion');
   assert.deepEqual(await f.stageAction(vote), unavailable);
   assert.equal(f.encryptions(), 5);
 }
@@ -474,6 +484,7 @@ test('the author can vote on the exact outgoing history row until it is deleted'
 
 test('a checklist mark resolves the exact item incarnation and its observed conflict heads', async t => {
   const f = await fixture(t);
+  await outgoing.initializeOriginalIndexEra(f.storage, profileId);
   f.setCapability(true);
   const a = 'item-a';
   const b = 'item-b';
@@ -496,6 +507,10 @@ test('a checklist mark resolves the exact item incarnation and its observed conf
   assert.deepEqual(marked.event.parents, [root.id, ours.id, theirs.id].sort());
   assert.equal(marked.event.itemId, b);
   assert.equal((await f.snapshot()).items[0].mark, 'checked');
+  const saved = await f.raw(tx => f.outbox.listLocalAuthoredSourcesFromTransaction(tx,
+    { peerId, category: 'checklist' }));
+  assert.deepEqual(saved.sources.map(entry => entry.source.body.event.type), ['checklist.mark', 'checklist.mark'],
+    'local marks on the original peer checklist remain exact indexed transfer sources');
 });
 
 async function assertAtomicCreate(t, native) {

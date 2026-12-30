@@ -41,9 +41,13 @@ function readJob(value, profileId, deviceId) {
       approval.category !== categoryOf(body?.event) || value.peerId === profileId ||
       !exact(scope, ['profileId', 'peerId', 'objectId', 'rootMessageId', 'rootEventId', 'authorProfileId']) ||
       ![scope.objectId, scope.rootMessageId, scope.rootEventId].every(id) ||
-      scope.profileId !== profileId || scope.authorProfileId !== profileId || scope.peerId !== value.peerId ||
+      scope.profileId !== profileId || ![profileId, value.peerId].includes(scope.authorProfileId) ||
+      scope.peerId !== value.peerId ||
       body?.objectId !== scope.objectId || body.rootMessageId !== scope.rootMessageId ||
-      body.rootEventId !== scope.rootEventId || body.authorProfileId !== profileId || !id(body.event?.id) ||
+      body.rootEventId !== scope.rootEventId || body.authorProfileId !== scope.authorProfileId || !id(body.event?.id) ||
+      (scope.authorProfileId === value.peerId &&
+        (body.event.id === scope.rootEventId || !['poll.vote', 'checklist.mark'].includes(body.event.type) ||
+          body.definition !== undefined)) ||
       body.event.actorProfileId !== profileId || !time(body.writerSequence) ||
       (body.writerSequence === 1 ? body.previousWriterEventId !== null : !id(body.previousWriterEventId)) ||
       digest(JSON.stringify(body)) !== value.bodyDigest ||

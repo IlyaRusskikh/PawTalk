@@ -191,11 +191,13 @@ async function readVisibleDefinition(tx, { profileId, peerId, row, check }) {
   return record.definition.title === row.text ? record : null;
 }
 
-async function readFriendsLocalInteractiveEventsFromTimeline(tx, { profileId, peerId, row, limits, requireCurrent }) {
+async function readFriendsLocalInteractiveEventsFromTimeline(tx, { profileId, peerId, row, limits, requireCurrent,
+  allowPeerRoot = false }) {
   if (typeof requireCurrent !== 'function') throw invalid();
   const check = () => { if (requireCurrent() !== true) throw invalid(); };
   const record = await readVisibleDefinition(tx, { profileId, peerId, row, check });
-  if (!record || record.scope.authorProfileId !== profileId) return null;
+  if (!record || (record.scope.authorProfileId !== profileId &&
+      !(allowPeerRoot && row.direction === 'incoming' && record.scope.authorProfileId === peerId))) return null;
   const category = record.root.type === 'poll.create' ? 'poll'
     : record.root.type === 'checklist.create' ? 'checklist' : null;
   if (!category) throw invalid();
