@@ -26,7 +26,7 @@ func (handler *relayMailboxHTTPHandler) preacceptEventsHTTPEnabled() bool {
 func (mailbox relayDeviceMailbox) issueOpaqueFriendCapabilityHTTP(ctx context.Context,
 	request relayMailboxHTTPRequest, binding [32]byte, credential string, reply func(any) error) error {
 	if request.op != "issueOpaqueFriendCapability" || !mailbox.qualifiedOpaqueFriendCapacity() ||
-		mailbox.gate == nil || mailbox.gate.authority.protocol != 4 ||
+		mailbox.gate == nil || !relayPreacceptAuthorityProtocol(mailbox.gate.authority.protocol) ||
 		request.expiresAtMS <= 0 || request.expiresAtMS > relayHostSafeInteger || reply == nil {
 		return relaypolicy.ErrOpaqueFriendDenied
 	}

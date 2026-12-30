@@ -19,7 +19,7 @@ func (handler *relayMailboxHTTPHandler) handleOpaqueFriendReceiptHTTP(ctx contex
 	controller *http.ResponseController, request relayMailboxHTTPRequest, binding [32]byte,
 	credential string, reply func(any) error) error {
 	mailbox := handler.mailbox
-	if !mailbox.qualifiedOpaqueFriendCapacity() || mailbox.gate == nil || mailbox.gate.authority.protocol != 4 {
+	if !mailbox.qualifiedOpaqueFriendCapacity() || mailbox.gate == nil || !relayPreacceptAuthorityProtocol(mailbox.gate.authority.protocol) {
 		return relaypolicy.ErrOpaqueFriendDenied
 	}
 	switch request.op {
@@ -93,7 +93,7 @@ type relayPendingOpaqueFriendReceipt struct {
 
 func (mailbox relayDeviceMailbox) submitOpaqueFriendReceipt(ctx context.Context, binding [32]byte,
 	credential string, input relayOpaqueFriendReceiptSubmission) (uint64, error) {
-	if mailbox.gate == nil || mailbox.gate.authority.protocol != 4 || !mailbox.qualifiedOpaqueFriendCapacity() ||
+	if mailbox.gate == nil || !relayPreacceptAuthorityProtocol(mailbox.gate.authority.protocol) || !mailbox.qualifiedOpaqueFriendCapacity() ||
 		mailbox.broker == nil || mailbox.friendRequests == nil || mailbox.signalPreKeys == nil ||
 		binding == [32]byte{} || !validHexID(input.RecipientID, 64) ||
 		!validHexID(input.RecipientDeviceID, 64) || !validHexID(input.EventID, 64) ||
@@ -167,7 +167,7 @@ func (mailbox relayDeviceMailbox) submitOpaqueFriendReceipt(ctx context.Context,
 func (mailbox relayDeviceMailbox) discoverOpaqueFriendReceipts(ctx context.Context, binding [32]byte,
 	credential string, after relaypolicy.OpaqueFriendReceiptCursor,
 	send func(context.Context, []relayPendingOpaqueFriendReceipt, *relaypolicy.OpaqueFriendReceiptCursor) error) error {
-	if mailbox.gate == nil || mailbox.gate.authority.protocol != 4 || !mailbox.qualifiedOpaqueFriendCapacity() ||
+	if mailbox.gate == nil || !relayPreacceptAuthorityProtocol(mailbox.gate.authority.protocol) || !mailbox.qualifiedOpaqueFriendCapacity() ||
 		mailbox.broker == nil || mailbox.signalPreKeys == nil || binding == [32]byte{} || send == nil {
 		return relaypolicy.ErrOpaqueFriendDenied
 	}
@@ -234,7 +234,7 @@ func (mailbox relayDeviceMailbox) discoverOpaqueFriendReceipts(ctx context.Conte
 func (mailbox relayDeviceMailbox) fetchOpaqueFriendReceipt(ctx context.Context, binding [32]byte,
 	credential, senderID, eventID, receiptID string,
 	send func(context.Context, []byte, time.Time) error) error {
-	if mailbox.gate == nil || mailbox.gate.authority.protocol != 4 || !mailbox.qualifiedOpaqueFriendCapacity() ||
+	if mailbox.gate == nil || !relayPreacceptAuthorityProtocol(mailbox.gate.authority.protocol) || !mailbox.qualifiedOpaqueFriendCapacity() ||
 		mailbox.broker == nil || mailbox.signalPreKeys == nil || binding == [32]byte{} ||
 		!validHexID(senderID, 64) || !validHexID(eventID, 64) || !validHexID(receiptID, 64) || send == nil {
 		return relaypolicy.ErrOpaqueFriendDenied
@@ -311,7 +311,7 @@ func (mailbox relayDeviceMailbox) fetchOpaqueFriendReceipt(ctx context.Context, 
 func (mailbox relayDeviceMailbox) acknowledgeOpaqueFriendReceipt(ctx context.Context, binding [32]byte,
 	credential, senderID, eventID, receiptID string, digest [32]byte,
 	send func(context.Context) error) error {
-	if mailbox.gate == nil || mailbox.gate.authority.protocol != 4 || !mailbox.qualifiedOpaqueFriendCapacity() ||
+	if mailbox.gate == nil || !relayPreacceptAuthorityProtocol(mailbox.gate.authority.protocol) || !mailbox.qualifiedOpaqueFriendCapacity() ||
 		mailbox.broker == nil || mailbox.signalPreKeys == nil || binding == [32]byte{} ||
 		!validHexID(senderID, 64) || !validHexID(eventID, 64) || !validHexID(receiptID, 64) ||
 		digest == [32]byte{} || send == nil {

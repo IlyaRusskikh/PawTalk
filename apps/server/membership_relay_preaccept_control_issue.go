@@ -35,7 +35,7 @@ func (mailbox relayDeviceMailbox) qualifiedOpaqueFriendControlCapacity() bool {
 func (mailbox relayDeviceMailbox) issueReverseOpaqueFriendControlCapability(ctx context.Context,
 	binding [32]byte, credential, requesterID, requesterDeviceID, requestID, bearer string,
 	requestedExpiry time.Time) (time.Time, error) {
-	if mailbox.gate == nil || mailbox.gate.authority.protocol != 4 ||
+	if mailbox.gate == nil || !relayPreacceptAuthorityProtocol(mailbox.gate.authority.protocol) ||
 		!mailbox.qualifiedOpaqueFriendControlCapacity() || mailbox.friendRequests == nil ||
 		binding == [32]byte{} || !validHexID(requesterID, 64) ||
 		!validHexID(requesterDeviceID, 64) || !validHexID(requestID, 64) ||

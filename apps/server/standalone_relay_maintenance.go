@@ -89,7 +89,7 @@ func startStandaloneRelayMaintenance(ctx context.Context, mailbox relayDeviceMai
 				return err
 			})
 		}
-		if mailbox.gate != nil && mailbox.gate.authority.protocol == 4 && mailbox.qualifiedOpaqueFriendCapacity() {
+		if mailbox.gate != nil && relayPreacceptAuthorityProtocol(mailbox.gate.authority.protocol) && mailbox.qualifiedOpaqueFriendCapacity() {
 			var opaque relaypolicy.OpaqueFriendCleanupSweep
 			jobs = append(jobs, func(ctx context.Context) error {
 				_, err := mailbox.reconcileOpaqueFriendEvents(ctx, &opaque, relayMaintenanceBatch)

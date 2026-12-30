@@ -37,7 +37,7 @@ func opaqueFriendBearerDigest(bearer string) ([32]byte, error) {
 // it must not expose recipient grant IDs or enable ordinary DM operations.
 func (mailbox relayDeviceMailbox) issueOpaqueFriendCapability(ctx context.Context, binding [32]byte,
 	credential, recipientID, recipientDeviceID, requestID, bearer string, requestedExpiry time.Time) (time.Time, error) {
-	if mailbox.gate == nil || mailbox.gate.authority.protocol != 4 || !mailbox.qualifiedOpaqueFriendCapacity() ||
+	if mailbox.gate == nil || !relayPreacceptAuthorityProtocol(mailbox.gate.authority.protocol) || !mailbox.qualifiedOpaqueFriendCapacity() ||
 		mailbox.friendRequests == nil || binding == [32]byte{} ||
 		!validHexID(recipientID, 64) || !validHexID(recipientDeviceID, 64) || !validHexID(requestID, 64) ||
 		!requestedExpiry.Equal(time.UnixMilli(requestedExpiry.UnixMilli())) {

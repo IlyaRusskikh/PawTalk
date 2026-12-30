@@ -95,3 +95,19 @@ func TestRelayDecisionHeadV5StoppedMigrationAndDowngradeFence(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRelayDecisionHeadV5GenesisHasIndependentDigest(t *testing.T) {
+	scope := relaypolicy.FriendCodeScope{RelayID: strings.Repeat("a", 64), GenerationID: strings.Repeat("b", 64)}
+	operation := strings.Repeat("c", 64)
+	v4, err := planRelayGenesisWithSeedProtocol(t.Context(), scope, operation, nil, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v5, err := planRelayGenesisWithSeedProtocol(t.Context(), scope, operation, nil, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !v5.valid() || v5.Revision != 1 || v5.Operation != operation || v5.Digest == v4.Digest {
+		t.Fatal("v5 genesis reused the old authority domain")
+	}
+}

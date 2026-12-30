@@ -51,6 +51,14 @@ func TestOpaqueFriendControlPagesLiveHostV4HTTPS(t *testing.T) {
 	}
 }
 
+func TestOpaqueFriendControlPagesLiveHostV5HTTPS(t *testing.T) {
+	for _, kind := range []string{"shorten", "withdraw"} {
+		t.Run(kind, func(t *testing.T) {
+			runOpaqueFriendHTTPWorldWithProtocol(t, kind, nil, nil, true, 5, nil)
+		})
+	}
+}
+
 func TestOpaqueFriendControlExpiresWithPublishedRequest(t *testing.T) {
 	runOpaqueFriendHTTPWorldWithHook(t, "shorten", nil, nil, true,
 		func(mailbox relayDeviceMailbox, fixture *relayDirectRouteTestFixture) {
@@ -142,6 +150,11 @@ func runOpaqueFriendHTTPWorldWithControl(t *testing.T, kind string, packet, rece
 
 func runOpaqueFriendHTTPWorldWithHook(t *testing.T, kind string, packet, receipt []byte, control bool,
 	hook func(relayDeviceMailbox, *relayDirectRouteTestFixture)) []int {
+	return runOpaqueFriendHTTPWorldWithProtocol(t, kind, packet, receipt, control, 4, hook)
+}
+
+func runOpaqueFriendHTTPWorldWithProtocol(t *testing.T, kind string, packet, receipt []byte, control bool, protocol int,
+	hook func(relayDeviceMailbox, *relayDirectRouteTestFixture)) []int {
 	t.Helper()
 	ctx := t.Context()
 	scope, budget := testEmbeddedRelayBrokerConfig(t, "b")
@@ -169,6 +182,21 @@ func runOpaqueFriendHTTPWorldWithHook(t *testing.T, kind string, packet, receipt
 	}
 	host.confirmed = planned
 	publisher.gate.authority.protocol = 4
+	if protocol == 5 {
+		tx = fixture.tx(t)
+		decision, err := publisher.gate.authority.planRelayDecisionHeadMigration(ctx, tx, planned, strings.Repeat("f", 64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		if err := publisher.gate.authority.commitPreparedRelayDecisionHeadMigration(ctx, planned, decision); err != nil {
+			t.Fatal(err)
+		}
+		host.confirmed = decision
+		publisher.gate.authority.protocol = 5
+	}
 	sender, recipient := fixture.permission.SenderID, fixture.permission.RecipientID
 	publisher.gate.runtime = fixture.runtime(t, relayRosterSessionAuthority(func(_ context.Context, _ membershipIdentityQuery,
 		asked relaypolicy.FriendCodeScope, claim relaySessionClaim, _ relayRequestScope, at time.Time) (relayRosterSessionWindow, error) {

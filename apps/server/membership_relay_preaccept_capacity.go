@@ -12,7 +12,7 @@ import (
 // Host capacity proof for the same running Relay authority.
 func (mailbox relayDeviceMailbox) qualifiedOpaqueFriendCapacity() bool {
 	if mailbox.opaqueFriendLimits == nil || mailbox.qualifiedCapacity == nil || mailbox.gate == nil ||
-		mailbox.gate.authority.protocol != 4 {
+		!relayPreacceptAuthorityProtocol(mailbox.gate.authority.protocol) {
 		return false
 	}
 	scope := mailbox.gate.authority.scope

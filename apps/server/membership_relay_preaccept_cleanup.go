@@ -13,7 +13,7 @@ import (
 func (mailbox relayDeviceMailbox) reconcileOpaqueFriendEvents(ctx context.Context,
 	sweep *relaypolicy.OpaqueFriendCleanupSweep, batch int) (int, error) {
 	cleaner, ok := mailbox.broker.(relaypolicy.DeviceMailboxCleanupBroker)
-	if !ok || mailbox.gate == nil || mailbox.gate.authority.protocol != 4 ||
+	if !ok || mailbox.gate == nil || !relayPreacceptAuthorityProtocol(mailbox.gate.authority.protocol) ||
 		!mailbox.qualifiedOpaqueFriendCapacity() || sweep == nil {
 		return 0, relaypolicy.ErrOpaqueFriendDenied
 	}
