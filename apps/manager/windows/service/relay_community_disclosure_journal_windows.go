@@ -254,7 +254,8 @@ func (journal *windowsCommunityDisclosureJournal) arm(lease *windowsRelayHostOpe
 
 func (journal *windowsCommunityDisclosureJournal) transition(ctx context.Context,
 	lease *windowsRelayHostOperationLease, request windowsCommunityDisclosureHostRequest,
-	verify func(context.Context, windowsCommunityDisclosureScope, windowsCommunityDisclosureHead) error) error {
+	verify func(context.Context, windowsCommunityDisclosureScope, windowsCommunityDisclosureHead) error,
+	verifyLegacy ...func(context.Context, windowsCommunityDisclosureScope, windowsCommunityDisclosureHead) error) error {
 	if ctx.Err() != nil || journal == nil || verify == nil || request.Action == "observe" {
 		return errWindowsCommunityDisclosureJournal
 	}
@@ -279,9 +280,30 @@ func (journal *windowsCommunityDisclosureJournal) transition(ctx context.Context
 			return errWindowsCommunityDisclosureJournal
 		}
 		next.RuntimeID = request.RuntimeID
+	case "beginMigration":
+		if len(verifyLegacy) != 1 || verifyLegacy[0] == nil || prior.Phase != "clean" ||
+			prior.RuntimeID != "" || !windowsCommunityDisclosureSameHead(prior.Committed, request.Head) {
+			return errWindowsCommunityDisclosureJournal
+		}
+		intent, readErr := windowsCommunityDisclosureReadMigration(journal)
+		if readErr != nil || intent.Scope != prior.Scope || intent.ExpectedHead != *prior.Committed ||
+			intent.OperationID != request.OperationID || verifyLegacy[0](ctx, request.Scope, *request.Head) != nil {
+			return errWindowsCommunityDisclosureJournal
+		}
+		next.RuntimeID = request.RuntimeID
 	case "prepare":
 		if prior.Phase != "clean" || prior.RuntimeID != request.RuntimeID ||
 			!windowsCommunityDisclosureSameHead(prior.Committed, request.Predecessor) {
+			return errWindowsCommunityDisclosureJournal
+		}
+		migrationPath := filepath.Join(journal.root, windowsCommunityDisclosureMigrationFile)
+		if _, statErr := os.Lstat(migrationPath); statErr == nil {
+			intent, readErr := windowsCommunityDisclosureReadMigration(journal)
+			if readErr != nil || intent.Scope != prior.Scope ||
+				(intent.ExpectedHead == *prior.Committed && intent.OperationID != request.OperationID) {
+				return errWindowsCommunityDisclosureJournal
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
 			return errWindowsCommunityDisclosureJournal
 		}
 		next.Phase = "prepared"

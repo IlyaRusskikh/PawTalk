@@ -2796,7 +2796,8 @@ def relay_authority_command(controller, args):
     if args.action == 'provision':
         controller.provision_relay_authority(args.relay_id, args.generation)
         return 0
-    if args.action in ('community-disclosure-key', 'community-disclosure-arm', 'community-disclosure-bundle'):
+    if args.action in ('community-disclosure-key', 'community-disclosure-arm',
+                       'community-disclosure-migrate', 'community-disclosure-bundle'):
         _require_relay_systemd(args)
         if args.action != 'community-disclosure-bundle' and not args.yes:
             raise ValueError('Community disclosure Host activation requires explicit confirmation')
@@ -2822,13 +2823,17 @@ def relay_authority_command(controller, args):
                     identity = provision_host_key(controller.directory)
                 result = {'status': 'provisioned', 'project': installation['project'],
                           'relayId': relay_scope['relayId'], 'generationId': relay_scope['generation'], **identity}
-            elif args.action == 'community-disclosure-arm':
+            elif args.action in ('community-disclosure-arm', 'community-disclosure-migrate'):
                 identity = read_host_key_identity(controller.directory)
                 authority = CommunityDisclosureAuthority(controller.directory, installation['project'],
                     args.server_id, args.cutover_digest, relay_scope['relayId'], relay_scope['generation'])
                 operation = secrets.token_hex(32)
-                authority.arm_initialization(operation)
-                result = {'status': 'armed', 'scope': authority.scope, 'operationId': operation,
+                if args.action == 'community-disclosure-arm':
+                    authority.arm_initialization(operation)
+                else:
+                    authority.arm_migration(operation)
+                result = {'status': 'armed' if args.action == 'community-disclosure-arm' else 'migration-armed',
+                          'scope': authority.scope, 'operationId': operation,
                           'issuerKeyId': identity['issuerKeyId']}
             else:
                 identity = read_host_key_identity(controller.directory)
@@ -3203,6 +3208,11 @@ def arguments(argv):
     disclosure_arm.add_argument('--server-id', required=True)
     disclosure_arm.add_argument('--cutover-digest', required=True)
     disclosure_arm.add_argument('--yes', action='store_true', required=True)
+    disclosure_migrate = relay_action.add_parser('community-disclosure-migrate',
+        help='Arm one Host-verified migration of an existing clean shared Community scope')
+    disclosure_migrate.add_argument('--server-id', required=True)
+    disclosure_migrate.add_argument('--cutover-digest', required=True)
+    disclosure_migrate.add_argument('--yes', action='store_true', required=True)
     relay_action.add_parser('community-disclosure-bundle',
         help='Export a clean activated Host public-key pin directly from Linux Manager')
     relay_reset = relay_action.add_parser('reset')

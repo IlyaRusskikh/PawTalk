@@ -898,7 +898,8 @@ func main() {
 				_, err = fmt.Fprintln(os.Stdout, result)
 			}
 		}
-	} else if len(args) == 2 && args[0] == "relay-community-disclosure-arm-native" {
+	} else if len(args) == 2 && (args[0] == "relay-community-disclosure-arm-native" ||
+		args[0] == "relay-community-disclosure-migrate-native") {
 		var input []byte
 		input, err = io.ReadAll(io.LimitReader(os.Stdin, 1025))
 		if err == nil {

@@ -17,6 +17,7 @@ from .release import _read_relay_record
 
 FILE = 'relay-community-disclosure-authority.json'
 ACTIVATED = 'relay-community-disclosure-activated.json'
+MIGRATION = 'relay-community-disclosure-migration.json'
 _HEX64 = re.compile(r'[a-f0-9]{64}\Z')
 _HEX32 = re.compile(r'[a-f0-9]{32}\Z')
 _PROJECT = re.compile(r'pawtalk-[a-f0-9]{12}\Z')
@@ -156,6 +157,44 @@ class CommunityDisclosureAuthority:
             finally:
                 sync_directory(self.directory)
 
+    def arm_migration(self, operation_id):
+        """One explicit old-projection migration, bound to the independent CLEAN head.
+
+        The Server must verify the old SQLite projection before PREPARE. This
+        Host intent cannot itself make a restored SQLite snapshot current.
+        """
+        if WINDOWS or not _hex(operation_id):
+            raise ValueError('Invalid Community disclosure migration operation')
+        with lock(self.lock_file, timeout=5):
+            record = self._read()
+            if record['phase'] != 'clean' or record['runtimeId'] is not None:
+                raise ValueError('Community disclosure migration needs a clean stopped Host')
+            path = self.directory / MIGRATION
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError('Community disclosure migration intent already exists')
+            save(path, {'schema': 1, 'scope': self.scope, 'operationId': operation_id,
+                        'expectedHead': _head(record['committed'])})
+
+    def migration_operation(self, record):
+        """Return only an unused intent for this exact CLEAN Host predecessor."""
+        intent = _read_relay_record(self.directory / MIGRATION, 2048,
+                                    'Community disclosure migration intent')
+        if intent is None:
+            return None
+        if (type(intent) is not dict or set(intent) !=
+                {'schema', 'scope', 'operationId', 'expectedHead'}
+                or type(intent['schema']) is not int or intent['schema'] != 1
+                or intent['scope'] != self.scope or not _hex(intent['operationId'])):
+            raise ValueError('Invalid Community disclosure migration intent')
+        expected = _head(intent['expectedHead'])
+        if record['phase'] != 'clean' or record['runtimeId'] is not None:
+            return None
+        return intent['operationId'] if record['committed'] == expected else None
+
     def finish_initialization(self, runtime_id, head, verify_projection):
         """Publish a clean Host head only after exact independent verification.
 
@@ -211,6 +250,20 @@ class CommunityDisclosureAuthority:
             save(self.path, record)
             return _head(record['committed'])
 
+    def begin_migration(self, runtime_id, expected_head, operation_id):
+        if not _hex(runtime_id, _HEX32) or not _hex(operation_id):
+            raise ValueError('Invalid Community disclosure migration runtime')
+        expected = _head(expected_head)
+        with lock(self.lock_file, timeout=5):
+            record = self._read()
+            if (record['phase'] != 'clean' or record['runtimeId'] is not None
+                    or record['committed'] != expected
+                    or self.migration_operation(record) != operation_id):
+                raise ValueError('Community disclosure migration needs armed clean Host')
+            record['runtimeId'] = runtime_id
+            save(self.path, record)
+            return _head(record['committed'])
+
     def prepare(self, runtime_id, predecessor, next_sequence, operation_id):
         prior = _head(predecessor)
         if (not _hex(runtime_id, _HEX32) or type(next_sequence) is not int
@@ -222,6 +275,13 @@ class CommunityDisclosureAuthority:
             record = self._read()
             if record['runtimeId'] != runtime_id or record['committed'] != prior:
                 raise ValueError('Community disclosure predecessor is not current')
+            intent = _read_relay_record(self.directory / MIGRATION, 2048,
+                                        'Community disclosure migration intent')
+            if intent is not None and _head(intent.get('expectedHead')) == prior:
+                if (set(intent) != {'schema', 'scope', 'operationId', 'expectedHead'}
+                        or intent.get('schema') != 1 or intent.get('scope') != self.scope
+                        or intent.get('operationId') != operation_id):
+                    raise ValueError('Community disclosure migration operation differs')
             if record['phase'] == 'prepared' and record['pending'] == pending:
                 return
             if record['phase'] != 'clean':
@@ -298,6 +358,14 @@ def read_community_disclosure_launch_plan(directory, binding):
         raise ValueError('Community disclosure launch scope changed')
     authority = CommunityDisclosureAuthority(root, scope['project'], scope['serverId'],
                                              scope['cutoverDigest'], scope['relayId'], scope['generationId'])
+    def with_issuer(plan):
+        from .relay_community_disclosure_attestation import read_host_key_identity
+        try:
+            identity = read_host_key_identity(root)
+        except FileNotFoundError:
+            plan.pop('migrationOperationId', None)
+            return plan
+        return {**plan, 'issuerPublicKey': identity['publicKey']}
     if (type(marker['schema']) is int and marker['schema'] == 2
             and set(marker) == {'schema', 'scope', 'operationId'}):
         if not _hex(marker['operationId']):
@@ -305,12 +373,16 @@ def read_community_disclosure_launch_plan(directory, binding):
         try:
             (root / FILE).lstat()
         except FileNotFoundError:
-            return {'scope': scope, 'operationId': marker['operationId']}
+            return with_issuer({'scope': scope, 'operationId': marker['operationId']})
         raise ValueError('Community disclosure activation was interrupted')
     if (type(marker['schema']) is int and marker['schema'] == 1
             and set(marker) == {'schema', 'scope'}):
         record = authority._read()
         if record['phase'] == 'clean' and record['runtimeId'] is None:
-            return {'scope': scope, 'operationId': None}
+            plan = {'scope': scope, 'operationId': None}
+            migration = authority.migration_operation(record)
+            if migration is not None:
+                plan['migrationOperationId'] = migration
+            return with_issuer(plan)
         return None
     raise ValueError('Invalid Community disclosure activation marker')

@@ -88,6 +88,8 @@ func TestWindowsRelayNativeCommunityBootstrapIdentifiesNativeMode(t *testing.T) 
 	}
 	defer session.clear()
 	session.native = true
+	session.disclosureIssuerKey = strings.Repeat("A", 43)
+	session.disclosureMigrationID = strings.Repeat("4", 64)
 	session.disclosure = &windowsCommunityDisclosureBootPlan{Scope: windowsCommunityDisclosureScope{
 		Project: binding.Project, ServerID: strings.Repeat("1", 32), CutoverDigest: strings.Repeat("2", 64),
 		RelayID: binding.RelayID, GenerationID: binding.Generation}, OperationID: strings.Repeat("3", 64)}
@@ -97,12 +99,16 @@ func TestWindowsRelayNativeCommunityBootstrapIdentifiesNativeMode(t *testing.T) 
 		t.Fatal(err)
 	}
 	var decoded struct {
-		SchemaVersion       string                              `json:"schemaVersion"`
-		Native              bool                                `json:"native"`
-		CommunityDisclosure *windowsCommunityDisclosureBootPlan `json:"communityDisclosure"`
+		SchemaVersion        string                              `json:"schemaVersion"`
+		Native               bool                                `json:"native"`
+		CommunityDisclosure  *windowsCommunityDisclosureBootPlan `json:"communityDisclosure"`
+		IssuerPublicKey      string                              `json:"communityDisclosureIssuerPublicKey"`
+		MigrationOperationID string                              `json:"communityDisclosureMigrationOperationId"`
 	}
 	if json.Unmarshal(reply, &decoded) != nil || decoded.SchemaVersion != "2" || !decoded.Native ||
-		decoded.CommunityDisclosure == nil || *decoded.CommunityDisclosure != *session.disclosure {
+		decoded.CommunityDisclosure == nil || *decoded.CommunityDisclosure != *session.disclosure ||
+		decoded.IssuerPublicKey != session.disclosureIssuerKey ||
+		decoded.MigrationOperationID != session.disclosureMigrationID {
 		t.Fatal("native Host bootstrap did not identify native mode")
 	}
 }

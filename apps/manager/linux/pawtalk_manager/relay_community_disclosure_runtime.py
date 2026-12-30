@@ -18,6 +18,7 @@ from .relay_community_disclosure_attestation import attestation_frame
 _ACTIONS = {
     'activate': ('head',),
     'beginRuntime': ('head',),
+    'beginMigration': ('head', 'operationId'),
     'observe': ('head', 'requestDigest', 'proofNonce'),
     'prepare': ('predecessor', 'nextSequence', 'operationId'),
     'finalize': ('predecessor', 'successor'),
@@ -112,8 +113,12 @@ def _request_fields(request, binding, secret, now_ms):
             or not 1 <= issued <= now_ms < expires <= 2**53 - 1 or expires - issued > 5000):
         raise ValueError('Expired Community disclosure Host request')
     extra = []
-    if action in ('activate', 'beginRuntime', 'observe'):
+    if action in ('activate', 'beginRuntime', 'beginMigration', 'observe'):
         extra.extend(_head_fields(request['head']))
+    if action == 'beginMigration':
+        if not _matches(request['operationId'], _HEX64):
+            raise ValueError('Invalid Community disclosure migration operation')
+        extra.append(request['operationId'])
     if action == 'observe':
         if not _matches(request['requestDigest'], _HEX64) or not _matches(request['proofNonce'], _HEX64):
             raise ValueError('Invalid Community disclosure proof scope')
@@ -170,6 +175,10 @@ def handle_disclosure_runtime(directory, binding, request, secret, now_ms, verif
         if not verified(request['head']):
             raise ValueError('Community disclosure projection unverified')
         authority.begin_runtime(runtime, request['head'])
+    elif action == 'beginMigration':
+        if not verified(request['head']):
+            raise ValueError('Community disclosure legacy projection unverified')
+        authority.begin_migration(runtime, request['head'], request['operationId'])
     elif action == 'observe':
         if authority.current(runtime) != _head(request['head']) or not verified(request['head']):
             raise ValueError('Community disclosure observation unverified')

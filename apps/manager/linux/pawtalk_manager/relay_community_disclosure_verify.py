@@ -28,7 +28,7 @@ def _unique_pairs(pairs):
 def verify_live_projection(runtime, state, config, process, binding, scope, head, action):
     """Return literal True only while the same qualified room process is live."""
     scope, head = _scope(scope), _head(head)
-    if (action not in ('activate', 'beginRuntime', 'observe', 'finalize', 'endRuntime')
+    if (action not in ('activate', 'beginRuntime', 'beginMigration', 'observe', 'finalize', 'endRuntime')
             or type(binding) is not dict or set(binding) !=
             {'project', 'relayId', 'generation', 'runtimeId'}
             or scope['project'] != binding['project'] or scope['relayId'] != binding['relayId']
@@ -63,8 +63,10 @@ def verify_live_projection(runtime, state, config, process, binding, scope, head
     # Docker exec creates a separate process from the verified installed image
     # in the exact pinned container. The worker opens SQLite mode=ro and
     # recomputes the full authority projection; it never accepts a cache value.
+    worker = ('relay-community-disclosure-verify-legacy' if action == 'beginMigration'
+              else 'relay-community-disclosure-verify')
     result = _docker_run('exec', '-i', epoch[0], '/pawtalk', 'serve',
-                         'relay-community-disclosure-verify', input=request, timeout=4)
+                         worker, input=request, timeout=4)
     if len(result) > 1024:
         raise ValueError('Community disclosure verifier response too large')
     response = json.loads(result, object_pairs_hook=_unique_pairs)
@@ -73,7 +75,8 @@ def verify_live_projection(runtime, state, config, process, binding, scope, head
     require_exact_container()
     process.require_live()
     if (type(response) is not dict or set(response) != {'schema', 'nonce', 'head'}
-            or type(response['schema']) is not int or response['schema'] != 1
+            or type(response['schema']) is not int
+            or response['schema'] != (2 if action == 'beginMigration' else 1)
             or response['nonce'] != nonce or response['head'] != head):
         raise ValueError('Community disclosure verifier response changed')
     return True

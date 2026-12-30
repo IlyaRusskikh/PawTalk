@@ -47,6 +47,16 @@ func TestWindowsCommunityDisclosureArmRequiresExactElevatedCommand(t *testing.T)
 	if parsed, ok := parseWindowsCommunityDisclosureArmCommand(string(wire)); !ok || parsed != command {
 		t.Fatal("valid exact arm command rejected")
 	}
+	migration := command
+	migration.Action = "migrate"
+	migrationWire, _ := json.Marshal(migration)
+	if parsed, ok := parseWindowsCommunityDisclosureArmCommand(string(migrationWire)); !ok || parsed != migration {
+		t.Fatal("valid exact migration command rejected")
+	}
+	if _, err := (*windowsRelayResidentOwner)(nil).armCommunityDisclosure(t.Context(),
+		string(migrationWire), func() bool { return true }); err == nil {
+		t.Fatal("migration accepted without resident Host")
+	}
 	for _, candidate := range []string{
 		strings.Replace(string(wire), `"action":"arm"`, `"action":"reset"`, 1),
 		strings.Replace(string(wire), `"action":`, `"action":"arm","action":`, 1),
@@ -60,6 +70,26 @@ func TestWindowsCommunityDisclosureArmRequiresExactElevatedCommand(t *testing.T)
 	}
 	if _, err := (*windowsRelayResidentOwner)(nil).armCommunityDisclosure(t.Context(), string(wire), func() bool { return true }); err == nil {
 		t.Fatal("arm accepted without resident Host")
+	}
+}
+
+func TestWindowsCommunityDisclosureMigrationIntentRejectsRewrites(t *testing.T) {
+	intent := windowsCommunityDisclosureMigrationIntent{Schema: 1,
+		Scope: windowsCommunityDisclosureScope{Project: "pawtalk-012345abcdef", ServerID: strings.Repeat("1", 32),
+			CutoverDigest: strings.Repeat("2", 64), RelayID: strings.Repeat("3", 64), GenerationID: strings.Repeat("4", 64)},
+		OperationID: strings.Repeat("5", 64),
+		ExpectedHead: windowsCommunityDisclosureHead{Sequence: 7, OperationID: strings.Repeat("6", 64),
+			AuthorityDigest: strings.Repeat("7", 64)}}
+	wire, _ := json.Marshal(intent)
+	if parsed, err := decodeWindowsCommunityDisclosureMigration(wire); err != nil || parsed != intent {
+		t.Fatal("exact migration intent rejected")
+	}
+	for _, altered := range [][]byte{append([]byte(" "), wire...),
+		[]byte(strings.Replace(string(wire), `"schema":1`, `"schema":1,"schema":1`, 1)),
+		[]byte(strings.Replace(string(wire), intent.OperationID, strings.Repeat("Z", 64), 1))} {
+		if _, err := decodeWindowsCommunityDisclosureMigration(altered); err == nil {
+			t.Fatal("rewritten migration intent accepted")
+		}
 	}
 }
 

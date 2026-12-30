@@ -140,6 +140,10 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		cutoverExchangeDone: make(chan struct{}), sessionEnded: make(chan struct{})}
 	if plan.native {
 		session.disclosure = owner.armedCommunityDisclosureBootPlan(ctx, active)
+		session.disclosureIssuerKey = owner.communityDisclosureLaunchKey(ctx, active)
+		if session.disclosureIssuerKey != "" {
+			session.disclosureMigrationID = owner.communityDisclosureMigrationForLaunch(ctx, active)
+		}
 	}
 	pinned = active
 	defer close(active.sessionEnded)

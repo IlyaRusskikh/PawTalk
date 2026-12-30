@@ -51,9 +51,11 @@ func (request windowsCommunityDisclosureHostRequest) valid(binding windowsRelayW
 		return false
 	}
 	switch request.Action {
-	case "activate", "beginRuntime", "observe":
+	case "activate", "beginRuntime", "beginMigration", "observe":
 		return validHead(request.Head) && request.Committed == nil && request.Predecessor == nil &&
-			request.Successor == nil && request.NextSequence == nil && request.OperationID == "" &&
+			request.Successor == nil && request.NextSequence == nil &&
+			(request.Action == "beginMigration" && windowsRelayLaunchHex(request.OperationID, 64) ||
+				request.Action != "beginMigration" && request.OperationID == "") &&
 			(request.Action != "observe" && request.RequestDigest == "" && request.ProofNonce == "" ||
 				request.Action == "observe" && windowsRelayLaunchHex(request.RequestDigest, 64) &&
 					windowsRelayLaunchHex(request.ProofNonce, 64))
@@ -89,8 +91,11 @@ func (request windowsCommunityDisclosureHostRequest) mac(secret [32]byte, reply 
 		fields = append(fields, strconv.FormatInt(head.Sequence, 10), head.OperationID, head.AuthorityDigest)
 	}
 	switch request.Action {
-	case "activate", "beginRuntime", "observe":
+	case "activate", "beginRuntime", "beginMigration", "observe":
 		appendHead(request.Head)
+		if request.Action == "beginMigration" {
+			fields = append(fields, request.OperationID)
+		}
 		if request.Action == "observe" {
 			fields = append(fields, request.RequestDigest, request.ProofNonce)
 		}
@@ -214,7 +219,14 @@ func (owner *windowsRelayResidentOwner) handleCommunityDisclosureHost(ctx contex
 				}
 				return nil
 			}
-			if err := journal.transition(call, lease, request, verify); err != nil || !live() {
+			verifyLegacy := func(ctx context.Context, scope windowsCommunityDisclosureScope,
+				head windowsCommunityDisclosureHead) error {
+				if !live() || active.verifyDisclosureProjection(ctx, scope, head, true) != nil || !live() {
+					return errWindowsCommunityDisclosureHost
+				}
+				return nil
+			}
+			if err := journal.transition(call, lease, request, verify, verifyLegacy); err != nil || !live() {
 				return errWindowsCommunityDisclosureHost
 			}
 			return nil

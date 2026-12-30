@@ -27,6 +27,8 @@ type windowsRelayCommunityAuthoritySession struct {
 	genesis               string
 	native                bool
 	disclosure            *windowsCommunityDisclosureBootPlan
+	disclosureIssuerKey   string
+	disclosureMigrationID string
 	secret                [32]byte
 	issued                bool
 	capacityNonce         string
@@ -230,6 +232,8 @@ func (session *windowsRelayCommunityAuthoritySession) clear() {
 		session.mu.Lock()
 		defer session.mu.Unlock()
 		clear(session.secret[:])
+		session.disclosureIssuerKey = ""
+		session.disclosureMigrationID = ""
 		clear(session.capacityObserved)
 		session.capacityObserved = nil
 		session.capacitySnapshot.Store(nil)
@@ -270,15 +274,18 @@ func (session *windowsRelayCommunityAuthoritySession) handle(ctx context.Context
 			version = "2"
 		}
 		reply, err := json.Marshal(struct {
-			SchemaVersion       string                              `json:"schemaVersion"`
-			RuntimeInstanceID   string                              `json:"runtimeInstanceID"`
-			Binding             windowsRelayWorkerBinding           `json:"binding"`
-			Genesis             string                              `json:"genesis"`
-			Native              bool                                `json:"native,omitempty"`
-			Secret              string                              `json:"secret"`
-			CommunityDisclosure *windowsCommunityDisclosureBootPlan `json:"communityDisclosure,omitempty"`
+			SchemaVersion                           string                              `json:"schemaVersion"`
+			RuntimeInstanceID                       string                              `json:"runtimeInstanceID"`
+			Binding                                 windowsRelayWorkerBinding           `json:"binding"`
+			Genesis                                 string                              `json:"genesis"`
+			Native                                  bool                                `json:"native,omitempty"`
+			Secret                                  string                              `json:"secret"`
+			CommunityDisclosure                     *windowsCommunityDisclosureBootPlan `json:"communityDisclosure,omitempty"`
+			CommunityDisclosureIssuerPublicKey      string                              `json:"communityDisclosureIssuerPublicKey,omitempty"`
+			CommunityDisclosureMigrationOperationID string                              `json:"communityDisclosureMigrationOperationId,omitempty"`
 		}{version, session.runtimeID, session.binding, session.genesis, session.native,
-			hex.EncodeToString(session.secret[:]), session.disclosure})
+			hex.EncodeToString(session.secret[:]), session.disclosure,
+			session.disclosureIssuerKey, session.disclosureMigrationID})
 		if err != nil || !live() {
 			return nil, errWindowsRelayCommunityAuthority
 		}

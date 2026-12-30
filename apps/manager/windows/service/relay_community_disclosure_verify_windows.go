@@ -41,13 +41,17 @@ type windowsCommunityDisclosureVerifyReceipt struct {
 	Head   windowsCommunityDisclosureHead `json:"head"`
 }
 
-func windowsCommunityDisclosureReceiptMatches(raw []byte, nonce string, head windowsCommunityDisclosureHead) bool {
+func windowsCommunityDisclosureReceiptMatches(raw []byte, nonce string, head windowsCommunityDisclosureHead, legacy ...bool) bool {
 	if len(raw) == 0 || len(raw) > 1024 || rejectDuplicateJSON(raw) != nil {
 		return false
 	}
 	var receipt windowsCommunityDisclosureVerifyReceipt
 	trimmed := bytes.TrimSpace(raw)
-	if json.Unmarshal(trimmed, &receipt) != nil || receipt.Schema != 1 || receipt.Nonce != nonce || receipt.Head != head {
+	wantSchema := 1
+	if len(legacy) == 1 && legacy[0] {
+		wantSchema = 2
+	}
+	if len(legacy) > 1 || json.Unmarshal(trimmed, &receipt) != nil || receipt.Schema != wantSchema || receipt.Nonce != nonce || receipt.Head != head {
 		return false
 	}
 	canonical, err := json.Marshal(receipt)
@@ -67,7 +71,7 @@ func (output *windowsCommunityDisclosureBoundedOutput) Write(value []byte) (int,
 // and after a read-only worker. This primitive does not authorize public V38:
 // a durable Host anchor and authenticated runtime are still required.
 func (active *windowsRelayPinnedCommunitySession) verifyDisclosureProjection(ctx context.Context,
-	scope windowsCommunityDisclosureScope, head windowsCommunityDisclosureHead) error {
+	scope windowsCommunityDisclosureScope, head windowsCommunityDisclosureHead, legacy ...bool) error {
 	if active == nil || ctx.Err() != nil {
 		return errWindowsCommunityDisclosureVerify
 	}
@@ -103,7 +107,14 @@ func (active *windowsRelayPinnedCommunitySession) verifyDisclosureProjection(ctx
 	}
 	deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	command := exec.CommandContext(deadline, plan.serverImage, "relay-community-disclosure-verify")
+	if len(legacy) > 1 {
+		return errWindowsCommunityDisclosureVerify
+	}
+	worker := "relay-community-disclosure-verify"
+	if len(legacy) == 1 && legacy[0] {
+		worker = "relay-community-disclosure-verify-legacy"
+	}
+	command := exec.CommandContext(deadline, plan.serverImage, worker)
 	command.Dir = plan.workDir
 	command.Env = []string{"PAWTALK_DATA_DIR=" + plan.dataDir, "SystemRoot=" + os.Getenv("SystemRoot")}
 	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
@@ -112,7 +123,7 @@ func (active *windowsRelayPinnedCommunitySession) verifyDisclosureProjection(ctx
 	var output windowsCommunityDisclosureBoundedOutput
 	command.Stdout = &output
 	if command.Run() != nil || deadline.Err() != nil || !process.live() ||
-		!windowsCommunityDisclosureReceiptMatches(output.Bytes(), nonce, head) {
+		!windowsCommunityDisclosureReceiptMatches(output.Bytes(), nonce, head, legacy...) {
 		return errWindowsCommunityDisclosureVerify
 	}
 	return nil

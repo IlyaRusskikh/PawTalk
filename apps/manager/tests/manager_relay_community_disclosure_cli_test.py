@@ -66,6 +66,17 @@ class CommunityDisclosureCLIActivationTests(unittest.TestCase):
                 self.assertEqual(bundle['scope'], armed['scope'])
                 self.assertEqual(bundle['issuerKeyId'], identity['issuerKeyId'])
                 self.assertEqual(encoded, json.dumps(bundle, separators=(',', ':')))
+                with self.assertRaisesRegex(ValueError, 'confirmation'):
+                    invoke('community-disclosure-migrate', server_id='4' * 32,
+                           cutover_digest='5' * 64)
+                migration = json.loads(invoke('community-disclosure-migrate', yes=True,
+                    server_id='4' * 32, cutover_digest='5' * 64))
+                self.assertEqual(migration['status'], 'migration-armed')
+                self.assertEqual(migration['scope'], armed['scope'])
+                self.assertNotEqual(migration['operationId'], armed['operationId'])
+                with self.assertRaisesRegex(ValueError, 'already exists'):
+                    invoke('community-disclosure-migrate', yes=True,
+                           server_id='4' * 32, cutover_digest='5' * 64)
                 (root / 'relay-community-disclosure-key.pem').unlink()
                 with self.assertRaisesRegex(ValueError, 'verified recovery'):
                     invoke('community-disclosure-key', yes=True)

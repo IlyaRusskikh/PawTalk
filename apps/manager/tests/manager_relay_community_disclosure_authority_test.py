@@ -4,11 +4,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager.config import save
 from pawtalk_manager.relay_community_disclosure_authority import (
-    CommunityDisclosureAuthority, FILE, ACTIVATED, read_community_disclosure_launch_plan,
+    CommunityDisclosureAuthority, FILE, ACTIVATED, MIGRATION, read_community_disclosure_launch_plan,
 )
 
 
@@ -158,6 +159,46 @@ class CommunityDisclosureAuthorityTests(unittest.TestCase):
         restarted.close()
         with self.assertRaisesRegex(ValueError, 'not current'):
             restarted.current(self.runtime)
+
+    def test_explicit_migration_intent_binds_old_clean_head_once(self):
+        self.seed()
+        binding = {'project': self.scope[0], 'relayId': self.scope[3],
+                   'generation': self.scope[4], 'runtimeId': self.runtime}
+        operation = 'b' * 64
+        self.anchor.arm_migration(operation)
+        self.assertTrue((self.root / MIGRATION).is_file())
+        self.assertEqual(read_community_disclosure_launch_plan(self.root, binding),
+                         {'scope': self.anchor.scope, 'operationId': None})
+        with patch('pawtalk_manager.relay_community_disclosure_attestation.read_host_key_identity',
+                   return_value={'issuerKeyId': 'a' * 64, 'publicKey': 'A' * 43}):
+            self.assertEqual(read_community_disclosure_launch_plan(self.root, binding),
+                             {'scope': self.anchor.scope, 'operationId': None,
+                              'migrationOperationId': operation, 'issuerPublicKey': 'A' * 43})
+        with self.assertRaisesRegex(ValueError, 'already exists'):
+            self.anchor.arm_migration('c' * 64)
+        self.anchor.begin_runtime(self.runtime, self.prior)
+        with self.assertRaisesRegex(ValueError, 'differs'):
+            self.anchor.prepare(self.runtime, self.prior, 8, 'c' * 64)
+        self.anchor.prepare(self.runtime, self.prior, 8, operation)
+        self.assertIsNone(read_community_disclosure_launch_plan(self.root, binding))
+        successor = {'sequence': 8, 'operationId': operation, 'authorityDigest': 'd' * 64}
+        self.anchor.finalize(self.runtime, self.prior, successor, lambda _: True)
+        self.anchor.end_runtime(self.runtime, successor, lambda _: True)
+        self.assertEqual(read_community_disclosure_launch_plan(self.root, binding),
+                         {'scope': self.anchor.scope, 'operationId': None})
+
+    def test_clean_plan_exports_only_protected_issuer_identity(self):
+        self.seed()
+        binding = {'project': self.scope[0], 'relayId': self.scope[3],
+                   'generation': self.scope[4], 'runtimeId': self.runtime}
+        with patch('pawtalk_manager.relay_community_disclosure_attestation.read_host_key_identity',
+                   return_value={'issuerKeyId': 'a' * 64, 'publicKey': 'A' * 43}):
+            plan = read_community_disclosure_launch_plan(self.root, binding)
+        self.assertEqual(plan['issuerPublicKey'], 'A' * 43)
+        with patch('pawtalk_manager.relay_community_disclosure_attestation.read_host_key_identity',
+                   side_effect=ValueError('corrupt protected key')):
+            with self.assertRaisesRegex(ValueError, 'corrupt'):
+                read_community_disclosure_launch_plan(self.root, binding)
 
 
 if __name__ == '__main__':

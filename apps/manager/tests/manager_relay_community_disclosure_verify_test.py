@@ -60,7 +60,8 @@ class CommunityDisclosureVerifyTests(unittest.TestCase):
         if args[:2] != ('exec', '-i'):
             raise AssertionError('Unexpected Docker operation')
         request = json.loads(options['input'])
-        return json.dumps({'schema': 1, 'nonce': request['nonce'],
+        schema = 2 if args[-1] == 'relay-community-disclosure-verify-legacy' else 1
+        return json.dumps({'schema': schema, 'nonce': request['nonce'],
                            'head': request['head']}).encode('ascii')
 
     def verify(self, **overrides):
@@ -75,6 +76,20 @@ class CommunityDisclosureVerifyTests(unittest.TestCase):
         self.assertEqual(self.process.checks, 4)
         self.assertEqual(self.runtime.volume_checks, 2)
         self.assertEqual(self.calls[1][:5], ('exec', '-i', 'a' * 64, '/pawtalk', 'serve'))
+
+    def test_legacy_worker_is_distinct_and_receipt_schema_is_bound_to_migration(self):
+        self.assertIs(self.verify(action='beginMigration'), True)
+        self.assertEqual(self.calls[-1][-1], 'relay-community-disclosure-verify-legacy')
+        self.calls.clear()
+        def wrong_schema(*args, **options):
+            if args[0] == 'image':
+                return (self.runtime.image + '\n').encode('ascii')
+            request = json.loads(options['input'])
+            return json.dumps({'schema': 1, 'nonce': request['nonce'], 'head': request['head']}).encode('ascii')
+        with patch('pawtalk_manager.relay_community_disclosure_verify._docker_run', wrong_schema):
+            with self.assertRaisesRegex(ValueError, 'response changed'):
+                verify_live_projection(self.runtime, self.state, {}, self.process,
+                                       self.binding, self.scope, self.head, 'beginMigration')
 
     def test_wrong_scope_epoch_image_or_volume_never_reaches_worker(self):
         for changed in ({'scope': {**self.scope, 'generationId': '9' * 64}},

@@ -46,8 +46,10 @@ class CommunityDisclosureRuntimeTests(unittest.TestCase):
         # Use the same length-framed fixture that the Server must reproduce.
         scope_fields = [self.scope[key] for key in ('project', 'serverId', 'cutoverDigest', 'relayId', 'generationId')]
         fields = (*scope_fields, request['runtimeId'], request['nonce'])
-        if action in ('activate', 'beginRuntime', 'observe'):
+        if action in ('activate', 'beginRuntime', 'beginMigration', 'observe'):
             fields += (str(extra['head']['sequence']), extra['head']['operationId'], extra['head']['authorityDigest'])
+        if action == 'beginMigration':
+            fields += (extra['operationId'],)
         if action == 'observe':
             fields += (extra['requestDigest'], extra['proofNonce'])
         if action in ('prepare', 'finalize'):
@@ -96,6 +98,26 @@ class CommunityDisclosureRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not current'):
             self.exchange(self.request('observe', head=self.next,
                                        requestDigest='c' * 64, proofNonce='d' * 64))
+
+    def test_migration_requires_armed_one_use_operation_and_legacy_verifier(self):
+        from pawtalk_manager.relay_community_disclosure_authority import CommunityDisclosureAuthority
+        authority = CommunityDisclosureAuthority(self.root, *self.scope.values())
+        operation = self.next['operationId']
+        begin = self.request('beginMigration', head=self.prior, operationId=operation)
+        with self.assertRaisesRegex(ValueError, 'armed clean'):
+            self.exchange(begin)
+        authority.arm_migration(operation)
+        with self.assertRaisesRegex(ValueError, 'unverified'):
+            self.exchange(begin, lambda *_: False)
+        self.assertEqual(self.exchange(begin)['action'], 'beginMigration')
+        with self.assertRaisesRegex(ValueError, 'armed clean'):
+            self.exchange(begin)
+        self.exchange(self.request('prepare', predecessor=self.prior, nextSequence=8,
+                                   operationId=operation))
+        self.exchange(self.request('finalize', predecessor=self.prior, successor=self.next))
+        self.exchange(self.request('endRuntime', committed=self.next))
+        with self.assertRaisesRegex(ValueError, 'armed clean'):
+            self.exchange(self.request('beginMigration', head=self.next, operationId=operation))
 
     def test_operator_armed_activation_binds_exact_runtime_and_genesis(self):
         (self.root / FILE).unlink()

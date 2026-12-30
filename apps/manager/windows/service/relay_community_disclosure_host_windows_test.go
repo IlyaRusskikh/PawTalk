@@ -35,6 +35,9 @@ func testWindowsDisclosureRequest(t *testing.T, action string, now time.Time) (w
 		request.Predecessor, request.NextSequence, request.OperationID = head, &next, strings.Repeat("7", 64)
 	} else {
 		request.Head = head
+		if action == "beginMigration" {
+			request.OperationID = strings.Repeat("7", 64)
+		}
 	}
 	mac, err := request.mac(secret, false)
 	if err != nil {
@@ -46,6 +49,24 @@ func testWindowsDisclosureRequest(t *testing.T, action string, now time.Time) (w
 		t.Fatal(err)
 	}
 	return request, binding, secret, wire
+}
+
+func TestWindowsCommunityDisclosureMigrationWireIsSeparateAndAuthenticated(t *testing.T) {
+	now := time.Now()
+	request, binding, secret, wire := testWindowsDisclosureRequest(t, "beginMigration", now)
+	if _, err := decodeWindowsCommunityDisclosureHostRequest(wire, binding, secret, now); err != nil {
+		t.Fatal("migration wire rejected", err)
+	}
+	request.OperationID = strings.Repeat("8", 64)
+	changed, _ := json.Marshal(windowsCommunityDisclosureHostEnvelope{Operation: "community-disclosure", Request: request})
+	if _, err := decodeWindowsCommunityDisclosureHostRequest(changed, binding, secret, now); err == nil {
+		t.Fatal("changed migration operation accepted")
+	}
+	request.Action = "beginRuntime"
+	changed, _ = json.Marshal(windowsCommunityDisclosureHostEnvelope{Operation: "community-disclosure", Request: request})
+	if _, err := decodeWindowsCommunityDisclosureHostRequest(changed, binding, secret, now); err == nil {
+		t.Fatal("migration operation accepted as ordinary runtime")
+	}
 }
 
 func TestWindowsCommunityDisclosureObserveSignsExactHostRequest(t *testing.T) {

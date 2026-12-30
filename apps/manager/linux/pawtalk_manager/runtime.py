@@ -1,4 +1,5 @@
 """Compose adapter. Only the recorded PawTalk project/labelled volume is managed."""
+import base64
 import hashlib
 import json
 import logging
@@ -1547,7 +1548,8 @@ class Runtime:
         if community_disclosure_plan is not None:
             from .relay_community_disclosure_attestation import _scope
             plan = community_disclosure_plan
-            if (type(plan) is not dict or set(plan) != {'scope', 'operationId'}
+            if (type(plan) is not dict or not {'scope', 'operationId'} <= set(plan)
+                    or not set(plan) <= {'scope', 'operationId', 'issuerPublicKey', 'migrationOperationId'}
                     or _scope(plan['scope']) != plan['scope']
                     or plan['scope']['project'] != binding['project']
                     or plan['scope']['relayId'] != binding['relayId']
@@ -1555,6 +1557,21 @@ class Runtime:
                     or plan['operationId'] is not None and
                     (type(plan['operationId']) is not str or not re.fullmatch(r'[a-f0-9]{64}', plan['operationId']))):
                 raise ValueError('Community disclosure launch plan is not exact')
+            if 'issuerPublicKey' in plan:
+                public = plan['issuerPublicKey']
+                if type(public) is not str or not re.fullmatch(r'[A-Za-z0-9_-]{43}', public):
+                    raise ValueError('Invalid Community disclosure issuer key')
+                try:
+                    raw = base64.urlsafe_b64decode(public + '=')
+                except (ValueError, base64.binascii.Error):
+                    raise ValueError('Invalid Community disclosure issuer key') from None
+                if len(raw) != 32 or base64.urlsafe_b64encode(raw).rstrip(b'=').decode('ascii') != public:
+                    raise ValueError('Invalid Community disclosure issuer key')
+            if ('migrationOperationId' in plan and
+                    (plan['operationId'] is not None or
+                     type(plan['migrationOperationId']) is not str or
+                     not re.fullmatch(r'[a-f0-9]{64}', plan['migrationOperationId']))):
+                raise ValueError('Invalid Community disclosure migration operation')
         require_compatible_relay_server(self.control, state, windows=False)
         floor = read_relay_recovery_floor(self.control)
         if floor is None or floor['schema'] != 2 or floor['authority'].get('generation') != binding['generation']:
