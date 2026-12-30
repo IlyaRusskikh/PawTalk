@@ -492,3 +492,74 @@ test('reverse poll maps only a protected exact event to its logical operation', 
   assert.deepEqual(result, { status: 'page', processed: 1, nextCursor: null });
   assert.deepEqual(seen, [{ pending, logicalId }]);
 });
+
+test('accepted pair keeps exact reverse receipts discoverable after restart without reopening send', async t => {
+  for (const kind of ['shorten', 'withdraw']) {
+    const home = mkdtempSync(join(tmpdir(), 'pawtalk-preaccept-accepted-'));
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    const file = join(home, 'sender.db');
+    const f = await fixture(profileId => realStore(file, profileId));
+    const device = generateKeyPairSync('ed25519');
+    const deviceKey = device.publicKey.export({ format: 'jwk' }).x;
+    const deviceId = createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex');
+    const logicalId = id('7');
+    const staged = await stagePreacceptEvent({ storage: f.db, scope: f.scope, logicalId,
+      kind, proof: f[kind], requestProof: f.requestProof,
+      recipients: [{ deviceId, opaqueBearer: f.recipients[0].opaqueBearer }],
+      sealPacket: async () => Buffer.concat([Buffer.of(2), Buffer.alloc(2100, 3)]),
+      requireCurrent: () => true, now: () => at });
+    assert.equal(staged.status, 'staged');
+    const packet = staged.packets[0];
+    const before = await f.pairs.readPair(f.scope.localProfileId, f.scope.peerProfileId);
+    assert.equal(await f.pairs.compareAndSetPair(f.scope.localProfileId, f.scope.peerProfileId,
+      before, { ...before, pair: { ...before.pair, revision: before.pair.revision + 1,
+        changedAtMs: at + 1, friendSinceMs: at + 1,
+        requests: before.pair.requests.map(row => ({ ...row, status: 'accepted' })) } }), true);
+    assert.deepEqual(await listStagedPreacceptEvents({ storage: f.db, scope: f.scope,
+      requireCurrent: () => true, now: () => at + 2 }), []);
+    await f.db.close();
+    const reopened = realStore(file, f.scope.localProfileId);
+    try {
+      const receiptId = id('8');
+      const value = { version: 1, requesterProfileId: f.scope.localProfileId,
+        requesterDeviceId: f.scope.localDeviceId, recipientProfileId: f.scope.peerProfileId,
+        recipientDeviceId: deviceId, relayId: f.scope.relayId,
+        generationId: f.scope.generationId, requestId: f.scope.requestId,
+        eventId: packet.envelopeId, receiptId, requestDigest: f[kind].requestDigest,
+        eventDigest: createHash('sha256').update(packet.ciphertext).digest('hex'),
+        outcome: 'accepted', issuedAtMs: at + 2, expiresAtMs: packet.expiresAtMs };
+      const prepared = preparePreacceptReceipt(value);
+      const proof = { ...value, signature: sign(null, prepared.frame, device.privateKey).toString('base64url') };
+      const plaintext = Buffer.alloc(2048, 0x20);
+      Buffer.from(JSON.stringify({ version: 1, type: 'preaccept-receipt', proof })).copy(plaintext);
+      const pending = { senderId: f.scope.peerProfileId, senderDeviceId: deviceId,
+        requestId: packet.envelopeId, envelopeId: receiptId, expiresAtMs: packet.expiresAtMs };
+      let opens = 0, acknowledgements = 0;
+      const mailbox = { supportsPreacceptEvents: true,
+        async pendingOpaqueFriendReceipts(_cursor, guard) {
+          await guard.withSend(() => {});
+          return { items: [pending], nextCursor: null };
+        },
+        async fetchOpaqueFriendReceipt(_request, guard) {
+          await guard.withSend(() => {});
+          return { ciphertext: Buffer.from([2, 9]), expiresAtMs: packet.expiresAtMs };
+        },
+        async ackOpaqueFriendReceipt(_request, guard) {
+          await guard.withSend(() => { acknowledgements++; });
+        },
+        async submitOpaqueFriendEvent() { assert.fail('accepted pair submitted event'); } };
+      const scope = { ...f.scope, peerDeviceId: deviceId };
+      const run = () => pollPreacceptPage({ mailbox, direction: 'receipt', scope,
+        storage: reopened, requireCurrent: () => true, withCurrent: work => work(() => true),
+        now: () => at + 3, receive: ({ pending: item, logicalId: owner }) =>
+          receiveExactPreacceptReceipt({ mailbox, pending: item, storage: reopened,
+            scope: f.scope, logicalId: owner, deviceKey,
+            openPacket: async () => { opens++; return Buffer.from(plaintext); },
+            requireCurrent: () => true, withCurrent: work => work(() => true), now: () => at + 3 }) });
+      assert.deepEqual(await run(), { status: 'page', processed: 1, nextCursor: null });
+      assert.deepEqual(await run(), { status: 'page', processed: 1, nextCursor: null });
+      assert.equal(opens, 1);
+      assert.equal(acknowledgements, 2);
+    } finally { await reopened.close(); }
+  }
+});

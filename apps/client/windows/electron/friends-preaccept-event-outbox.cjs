@@ -292,6 +292,44 @@ async function listStagedPreacceptEvents({ storage, scope, requireCurrent, now =
   });
 }
 
+// Receipt discovery has a narrower purpose than send recovery. An already
+// staged event may receive an accepted report after the pair becomes friends;
+// that transition must never reopen event submission.
+async function listPreacceptReceiptCandidates({ storage, scope, requireCurrent, now = Date.now }) {
+  outboxKey(scope, '0'.repeat(64));
+  if (typeof storage?.transaction !== 'function' || typeof requireCurrent !== 'function') {
+    throw new Error('Invalid preaccept receipt recovery');
+  }
+  if (!requireCurrent()) return [];
+  return storage.transaction(async tx => {
+    if (!requireCurrent()) return [];
+    const index = canonicalIndex(await tx.getState(indexNamespace, indexKey(scope)));
+    const snapshot = await new FriendsPairStore({ storage, localProfileId: scope.localProfileId })
+      .readPairFromTransaction(tx, scope.localProfileId, scope.peerProfileId);
+    if (!snapshot || snapshot.pair.blocked) return [];
+    const rows = [];
+    for (const logicalId of index) {
+      const record = canonicalRecord(await tx.getState(namespace, outboxKey(scope, logicalId)));
+      if (!record || record.logicalId !== logicalId ||
+          eventScopeFields.some(field => record.scope[field] !== scope[field])) {
+        throw new Error('Incomplete protected preaccept receipt audience');
+      }
+      const current = snapshot.pair.requests.find(row => row.requestId === scope.requestId &&
+        row.requestDigest === record.requestDigest && row.senderProfileId === scope.localProfileId &&
+        row.recipientProfileId === scope.peerProfileId);
+      const at = now();
+      const mayReceive = current && (current.status === 'pending' || current.status === 'accepted' ||
+        current.status === 'withdrawn' && record.kind === 'withdraw' &&
+          (current.decisionFloor === 'decision-epoch-v2' ||
+            await localRemotePending(tx, scope, record.requestDigest, record.proofDigest)));
+      if (!mayReceive || !tick(at) || at >= record.expiresAtMs) continue;
+      for (const packet of record.packets) rows.push({ logicalId, eventId: packet.envelopeId,
+        deviceId: packet.recipientDeviceId, expiresAtMs: packet.expiresAtMs });
+    }
+    return rows;
+  });
+}
+
 async function readStagedPreacceptEventFromTransaction(tx, scope, logicalId) {
   if (!tx || typeof tx.getState !== 'function') throw new Error('Invalid protected preaccept event reader');
   const record = canonicalRecord(await tx.getState(namespace, outboxKey(scope, logicalId)));
@@ -301,4 +339,5 @@ async function readStagedPreacceptEventFromTransaction(tx, scope, logicalId) {
 }
 
 module.exports = { createPreacceptSignalSealer, stagePreacceptEvent, listStagedPreacceptEvents,
-  readStagedPreacceptEventFromTransaction, plaintextBytes, maxEventsPerDevice };
+  listPreacceptReceiptCandidates, readStagedPreacceptEventFromTransaction,
+  plaintextBytes, maxEventsPerDevice };

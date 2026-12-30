@@ -1,6 +1,6 @@
 'use strict';
 
-const { listStagedPreacceptEvents } = require('./friends-preaccept-event-outbox.cjs');
+const { listPreacceptReceiptCandidates } = require('./friends-preaccept-event-outbox.cjs');
 
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const maxPageItems = 32;
@@ -32,15 +32,11 @@ async function pollPreacceptPage({ mailbox, direction, cursor = null, scope, sto
   const eventOwner = new Map();
   if (direction === 'receipt') {
     const { peerDeviceId: _peerDeviceId, ...outboxScope } = scope;
-    const staged = await listStagedPreacceptEvents({ storage, scope: outboxScope, requireCurrent, now });
-    try {
-      for (const row of staged) for (const packet of row.packets) {
-        if (eventOwner.has(packet.envelopeId)) throw new Error('Duplicate protected preaccept event');
-        eventOwner.set(packet.envelopeId, { logicalId: row.logicalId,
-          deviceId: packet.recipientDeviceId, expiresAtMs: packet.expiresAtMs });
-      }
-    } finally {
-      for (const row of staged) for (const packet of row.packets) packet.ciphertext.fill(0);
+    const candidates = await listPreacceptReceiptCandidates({ storage, scope: outboxScope, requireCurrent, now });
+    for (const candidate of candidates) {
+      if (eventOwner.has(candidate.eventId)) throw new Error('Duplicate protected preaccept event');
+      eventOwner.set(candidate.eventId, { logicalId: candidate.logicalId,
+        deviceId: candidate.deviceId, expiresAtMs: candidate.expiresAtMs });
     }
   }
   let processed = 0;
