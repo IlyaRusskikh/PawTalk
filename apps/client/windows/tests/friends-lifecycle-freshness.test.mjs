@@ -381,6 +381,62 @@ test('all captured lifecycle authors must answer the exact live challenge; closu
   assert.equal(await authorize(), null);
 });
 
+test('out-of-order answers for two live categories keep both exact fences and prune expired rows', async () => {
+  const root = identity(), author = identity();
+  const peerId = friendsProfileIdForRoot(root.deviceKey), profileId = id('a');
+  const roster = signedRoster(root, [author]), db = storage();
+  const pair = { localProfileId: profileId, peerProfileId: peerId, revision: 1, blocked: false,
+    closedThroughMs: 0, friendSinceMs: 100, changedAtMs: 100,
+    requests: [{ requestId: id('1'), requestDigest: id('2'), senderProfileId: profileId,
+      recipientProfileId: peerId, issuedAtMs: 50, expiresAtMs: 1000, status: 'accepted' }] };
+  assert.equal(await new FriendsPairStore({ storage: db, localProfileId: profileId })
+    .compareAndSetPair(profileId, peerId, null,
+      { peerRoot: root.deviceKey, peerTrust: 'tofu', pair }), true);
+  const scope = { profileId, peerId, episodeId: acceptedFriendsEpisode(pair, profileId, peerId) };
+  assert.equal(await db.transaction(tx => captureLifecycleAuthorsFromTransaction(tx,
+    { ...scope, rosterProof: roster.proof, origin: origin(scope, roster, author),
+      expectedRosterHead: roster.head, nowMs: 200, requireCurrent: () => true })), true);
+  let wall = 200, tick = 0;
+  const create = () => createLifecycleFreshness({ storage: db, clock: () => wall,
+    monotonic: () => tick, maxAgeMs: 1000 });
+  const service = create();
+  const base = { ...scope, senderDeviceId: id('4'), recipientDeviceId: id('5'), role: 'recipient',
+    route: { relayId: id('6'), generationId: id('7') } };
+  const poll = { ...base, category: 'poll', operationId: id('3') };
+  const checklist = { ...base, category: 'checklist', operationId: id('9') };
+  const first = await db.transaction(tx => service.bindRoster(tx,
+    service.start({ ...poll, requireCurrent: () => true }), scope));
+  const second = await db.transaction(tx => service.bindRoster(tx,
+    service.start({ ...checklist, requireCurrent: () => true }), scope));
+  const answer = challenge => {
+    const body = { version: 1, ...scope, deviceId: author.deviceId, rosterHead: roster.head,
+      challengeId: challenge.id, contextDigest: challenge.contextDigest, sequence: 0,
+      state: 'open', stateDigest: id('8') };
+    return { ...body, signature: sign(null, proofFrame(body), author.privateKey).toString('base64url') };
+  };
+  const legacySlot = [scope.profileId, scope.peerId, scope.episodeId, author.deviceId].join('.');
+  await db.transaction(tx => tx.putState('friends-lifecycle-responses-v1', legacySlot,
+    Buffer.from(JSON.stringify(answer(first)))));
+  assert.equal(await db.transaction(tx => service.recordResponse(tx,
+    { response: answer(second), nowMs: wall, requireCurrent: () => true })), true);
+  assert.equal(await db.transaction(tx => service.recordResponse(tx,
+    { response: answer(first), nowMs: wall, requireCurrent: () => true })), true);
+  assert.equal(typeof await db.transaction(tx => service.authorizeEpisode(tx, { ...poll, nowMs: wall })), 'function');
+  assert.equal(typeof await db.transaction(tx => service.authorizeEpisode(tx, { ...checklist, nowMs: wall })), 'function');
+  assert.equal(await db.transaction(tx => tx.getState('friends-lifecycle-responses-v1', legacySlot)), null);
+  assert.equal(await db.transaction(tx => create().authorizeEpisode(tx, { ...poll, nowMs: wall })), null,
+    'a reopened process cannot use persisted positive replies');
+  tick = 1100; wall = 1300;
+  const next = { ...base, category: 'poll', operationId: id('b') };
+  const third = await db.transaction(tx => service.bindRoster(tx,
+    service.start({ ...next, requireCurrent: () => true }), scope));
+  assert.equal(await db.transaction(tx => service.recordResponse(tx,
+    { response: answer(third), nowMs: wall, requireCurrent: () => true })), true);
+  const keys = [...db.rows.keys()].filter(key => key.startsWith('friends-lifecycle-responses-v2.'));
+  assert.equal(keys.length, 1, 'expired challenge replies are removed within the next protected write');
+  assert.ok(keys[0].endsWith(third.id));
+});
+
 test('authenticated control challenge stages an exact signed reply and imports it only for the live nonce', async () => {
   const root = identity();
   const requesterRoot = identity();

@@ -15,7 +15,11 @@ const { verifiedEntry: verifiedClosure, entryDigest: closureDigest,
 // this process and are never restored from SQLCipher after a restart.
 const ledgerSpace = 'friends-lifecycle-authors-v1';
 const watermarkSpace = 'friends-lifecycle-watermarks-v1';
-const responseSpace = 'friends-lifecycle-responses-v1';
+// V1 held only one response per author. Positive challenges are process-local,
+// so its rows cannot authorize a new process and are removed on the next reply.
+const legacyResponseSpace = 'friends-lifecycle-responses-v1';
+const responseSpace = 'friends-lifecycle-responses-v2';
+const responseIndexSpace = 'friends-lifecycle-rsp-index-v2';
 const originSpace = 'friends-lifecycle-origin-v1';
 const controlReceiptSpace = 'friends-lifecycle-control-v1';
 const transitionSpace = 'friends-lifecycle-transitions-v1';
@@ -468,7 +472,43 @@ function readWatermark(value, scope, deviceId) {
   return value;
 }
 
-async function recordLifecycleResponseFromTransaction(tx, { response: input, challenge, nowMs, requireCurrent }) {
+function readResponseIndex(value) {
+  if (!exact(value, ['version', 'entries']) || value.version !== 1 ||
+      !Array.isArray(value.entries) || value.entries.length > maxChallenges) throw invalid();
+  const seen = new Set();
+  for (const entry of value.entries) {
+    if (!exact(entry, ['challengeId', 'contextDigest']) ||
+        !hex(entry.challengeId) || !hex(entry.contextDigest) || seen.has(entry.challengeId)) throw invalid();
+    seen.add(entry.challengeId);
+  }
+  return value;
+}
+
+function responseKey(slot, challengeId) { return `${slot}.${challengeId}`; }
+
+async function saveChallengeResponse(tx, slot, response, activeChallenge) {
+  const index = await load(tx, responseIndexSpace, slot, readResponseIndex);
+  const entries = [];
+  for (const entry of index?.entries ?? []) {
+    const active = activeChallenge(entry.contextDigest);
+    if (active?.id === entry.challengeId && active.current()) entries.push(entry);
+    else await tx.removeState(responseSpace, responseKey(slot, entry.challengeId));
+  }
+  if (response) {
+    if (entries.some(entry => entry.challengeId === response.challengeId &&
+        entry.contextDigest !== response.contextDigest)) throw invalid();
+    if (!entries.some(entry => entry.challengeId === response.challengeId))
+      entries.push({ challengeId: response.challengeId, contextDigest: response.contextDigest });
+    if (entries.length > maxChallenges) throw invalid();
+    await save(tx, responseSpace, responseKey(slot, response.challengeId), response);
+  }
+  if (entries.length) await save(tx, responseIndexSpace, slot, { version: 1, entries });
+  else await tx.removeState(responseIndexSpace, slot);
+  await tx.removeState(legacyResponseSpace, slot);
+}
+
+async function recordLifecycleResponseFromTransaction(tx, { response: input, challenge, nowMs,
+  requireCurrent, activeChallenge }) {
   const response = readResponse(input);
   const scope = readScope(response);
   if (!positive(nowMs) || typeof requireCurrent !== 'function' || requireCurrent() !== true ||
@@ -487,11 +527,12 @@ async function recordLifecycleResponseFromTransaction(tx, { response: input, cha
   if (!terminal && previous && (response.sequence < previous.sequence ||
       response.sequence > previous.sequence + 1 ||
       response.sequence === previous.sequence && response.stateDigest !== previous.stateDigest)) return false;
+  if (!terminal && !author.retired && typeof activeChallenge !== 'function') return false;
   const next = { version: 1, ...scope, deviceId: author.deviceId, sequence: response.sequence,
     stateDigest: response.stateDigest, state: response.state };
   if (terminal || !previous || response.sequence > previous.sequence) await save(tx, watermarkSpace, slot, next);
+  if (!terminal && !author.retired) await saveChallengeResponse(tx, slot, response, activeChallenge);
   if (terminal) invalidateLifecycleFreshness();
-  if (!terminal && !author.retired) await save(tx, responseSpace, slot, response);
   return true;
 }
 
@@ -562,7 +603,8 @@ function createLifecycleFreshness({ storage, clock = Date.now, monotonic = () =>
         if (mark?.state !== 'retired') return null;
         continue;
       }
-      const response = await load(tx, responseSpace, authorKey(scope, author.deviceId), readResponse);
+      const response = await load(tx, responseSpace,
+        responseKey(authorKey(scope, author.deviceId), challenge.id), readResponse);
       if (!response || !verifiedResponse(response, author) || response.contextDigest !== contextDigest ||
           response.rosterHead !== ledger.rosterHead || response.challengeId !== challenge.id ||
           response.state !== 'open' || mark?.sequence !== response.sequence ||
@@ -573,7 +615,8 @@ function createLifecycleFreshness({ storage, clock = Date.now, monotonic = () =>
   return Object.freeze({ start, bindRoster, authorizeEpisode,
     recordResponse: (tx, { response, nowMs, requireCurrent }) => {
       const challenge = challenges.get(response?.contextDigest);
-      return recordLifecycleResponseFromTransaction(tx, { response, challenge, nowMs, requireCurrent });
+      return recordLifecycleResponseFromTransaction(tx, { response, challenge, nowMs, requireCurrent,
+        activeChallenge: digest => challenges.get(digest) });
     } });
 }
 
