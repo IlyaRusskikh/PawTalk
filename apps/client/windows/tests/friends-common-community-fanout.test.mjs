@@ -51,3 +51,13 @@ test('fanout requires exact complete roster provider and active signed action', 
   assert.deepEqual(await fanout.stageSharedCommunityFanout({ ...base, storage,
     withTextRecipients: () => null }), { status: 'unavailable' });
 });
+
+test('sender cannot emit a control packet without a committed exact cohort', async () => {
+  const storage = { transaction: work => work({ getState: async () => null }) };
+  let routes = 0;
+  const result = await fanout.sendSharedCommunityFanout({ ...base, storage,
+    withTextRecipients: (_request, callback) => callback(scope),
+    acquireRoute() { routes++; assert.fail('uncommitted batch opened a Relay route'); } });
+  assert.deepEqual(result, { status: 'unavailable' });
+  assert.equal(routes, 0);
+});

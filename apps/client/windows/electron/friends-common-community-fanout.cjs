@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { createDMSignalBinding, readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
 const { stageOutgoingDMSharedCommunity } = require('./dm-outgoing-text.cjs');
+const { submitStagedRelayDMText } = require('./dm-relay-delivery.cjs');
 const { validSharedCommunityConsentAction, canonicalSharedCommunityConsentAction } =
   require('./friends-common-community-action.cjs');
 const { readAcceptedLocalSharedCommunityAction } = require('./friends-common-community-local-action.cjs');
@@ -55,6 +56,28 @@ function describeTargets(api, scope, action, episodeId, profileId, peerId) {
   const slot = createHash('sha256').update(signatureFrame(namespace,
     profileId, peerId, scope.localDeviceId, episodeId, actionDigest)).digest('hex');
   return { targets, batchDigest, slot };
+}
+
+function addressFor(profileId, peerId, localDeviceId, batchDigest, peerDeviceId) {
+  return { senderProfileId: profileId, senderDeviceId: localDeviceId,
+    recipientProfileId: peerId, recipientDeviceId: peerDeviceId,
+    envelopeId: createHash('sha256').update(signatureFrame(
+      'pawtalk-shared-community-envelope-v1', batchDigest, peerDeviceId)).digest('hex') };
+}
+
+async function currentBatch(tx, { consent, action, episodeId, scope,
+  batchDigest, slot, expiresAtMs, requireCurrent, currentEpisode, clock }) {
+  const now = clock();
+  if (!positive(now) || now >= expiresAtMs || requireCurrent() !== true ||
+      scope.requireCurrent() !== true || await scope.verifyTargets(tx) !== true) return false;
+  const local = await readAcceptedLocalSharedCommunityAction(tx,
+    { consent, relayId: action.relayId, generationId: action.generationId,
+      friendsDeviceId: scope.localDeviceId, currentEpisode });
+  if (local?.episodeId !== episodeId || JSON.stringify(local.action) !== JSON.stringify(action)) return false;
+  const saved = await tx.getState(namespace, slot);
+  return Buffer.isBuffer(saved) && saved.length === 40 &&
+    saved.toString('hex', 0, 32) === batchDigest &&
+    Number(saved.readBigUInt64BE(32)) === expiresAtMs;
 }
 
 async function stageSharedCommunityFanout({ api, storage, withTextRecipients,
@@ -119,10 +142,7 @@ async function stageSharedCommunityFanout({ api, storage, withTextRecipients,
             targets.some(target => expiresAtMs > target.expiresAtMs)) throw lost();
         const proxy = { transaction: work => work(tx) };
         for (const target of targets) {
-          const envelopeId = createHash('sha256').update(signatureFrame(
-            'pawtalk-shared-community-envelope-v1', batchDigest, target.peerDeviceId)).digest('hex');
-          const address = { senderProfileId: profileId, senderDeviceId: scope.localDeviceId,
-            recipientProfileId: peerId, recipientDeviceId: target.peerDeviceId, envelopeId };
+          const address = addressFor(profileId, peerId, scope.localDeviceId, batchDigest, target.peerDeviceId);
           const result = await stageOutgoingDMSharedCommunity({ storage: proxy, address, action: fixedAction,
             episodeId, expiresAtMs, requireCurrent: () => requireCurrent() && scope.requireCurrent(),
             authorize: authorized, now: clock });
@@ -142,4 +162,73 @@ async function stageSharedCommunityFanout({ api, storage, withTextRecipients,
   } catch { return unavailable; }
 }
 
-module.exports = { stageSharedCommunityFanout };
+// Reopen the exact cohort and its stable packet IDs after a lost response or
+// process restart. Each HTTPS submit rechecks current consent and target
+// authority again in the protected writer at the network handoff.
+async function sendSharedCommunityFanout({ api, storage, withTextRecipients, acquireRoute,
+  consent, action, episodeId, profileId, peerId, expectedPairRevision,
+  friendSinceMs, currentEpisode, requireCurrent, signal, clock = Date.now }) {
+  if (typeof api?.PublicKey?.deserialize !== 'function' ||
+      typeof storage?.transaction !== 'function' || typeof withTextRecipients !== 'function' ||
+      typeof acquireRoute !== 'function' || typeof currentEpisode !== 'function' ||
+      typeof requireCurrent !== 'function' || typeof clock !== 'function' ||
+      ![profileId, peerId, episodeId].every(id) || !positive(expectedPairRevision) ||
+      !positive(friendSinceMs) || !validSharedCommunityConsentAction(action) ||
+      action.state !== 'active' || action.ownerFriendsProfileId !== profileId ||
+      action.peerFriendsProfileId !== peerId || signal?.aborted || requireCurrent() !== true) return unavailable;
+  try {
+    const fixedAction = canonicalSharedCommunityConsentAction(action);
+    return await withTextRecipients({ storage, profileId, peerId, expectedPairRevision,
+      friendSinceMs, signal, requireCurrent, reconcileMissing: false, requireMessageTTL: true },
+    async scope => {
+      const { targets, batchDigest, slot } = describeTargets(api, scope, fixedAction,
+        episodeId, profileId, peerId);
+      const saved = await storage.transaction(async tx => {
+        const row = await tx.getState(namespace, slot);
+        if (!Buffer.isBuffer(row) || row.length !== 40 ||
+            row.toString('hex', 0, 32) !== batchDigest) return null;
+        const expiresAtMs = Number(row.readBigUInt64BE(32));
+        return await currentBatch(tx, { consent, action: fixedAction, episodeId, scope,
+          batchDigest, slot, expiresAtMs, requireCurrent, currentEpisode, clock }) ? expiresAtMs : null;
+      });
+      if (!positive(saved)) return unavailable;
+      let accepted = 0;
+      let deferred = 0;
+      for (const target of targets) {
+        if (!requireCurrent() || !scope.requireCurrent()) throw lost();
+        const address = addressFor(profileId, peerId, scope.localDeviceId, batchDigest, target.peerDeviceId);
+        const route = await acquireRoute({ storage, profileId, peerId,
+          localDeviceId: scope.localDeviceId, peerDeviceId: target.peerDeviceId,
+          expectedPairRevision, friendSinceMs, signal, requireCurrent });
+        if (!route) { deferred++; continue; }
+        try {
+          if (route.routeBinding?.digest !== target.routeBinding.digest ||
+              route.routeBinding.sendRevision !== target.routeBinding.sendRevision ||
+              route.routeBinding.receiveRevision !== target.routeBinding.receiveRevision ||
+              route.context?.localProfileId !== profileId ||
+              route.context?.peerProfileId !== peerId ||
+              route.context?.localDeviceId !== scope.localDeviceId ||
+              route.context?.peerDeviceId !== target.peerDeviceId ||
+              route.context?.pairRevision !== expectedPairRevision ||
+              route.context?.friendSinceMs !== friendSinceMs ||
+              typeof route.withCurrent !== 'function' ||
+              typeof route.requireCurrent !== 'function') throw lost();
+          const authorized = tx => currentBatch(tx, { consent, action: fixedAction,
+            episodeId, scope, batchDigest, slot, expiresAtMs: saved,
+            requireCurrent: () => requireCurrent() && route.requireCurrent(), currentEpisode, clock });
+          const result = await submitStagedRelayDMText({ storage, mailbox: route.mailbox,
+            address, withCurrent: callback => route.withCurrent(callback),
+            requireCurrent: () => requireCurrent() && scope.requireCurrent() && route.requireCurrent(),
+            sharedCommunityAuthorize: authorized,
+            checkRouteBinding: authorized, routeRevision: target.routeBinding.sendRevision,
+            signal, now: clock });
+          if (['relay-accepted', 'delivered'].includes(result.status)) accepted++;
+          else deferred++;
+        } finally { await route.release?.(); }
+      }
+      return { status: deferred ? 'waiting' : 'submitted', accepted, deferred };
+    }) ?? unavailable;
+  } catch { return unavailable; }
+}
+
+module.exports = { stageSharedCommunityFanout, sendSharedCommunityFanout };
