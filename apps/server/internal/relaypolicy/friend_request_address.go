@@ -133,6 +133,22 @@ func readFriendRequestAddress(ctx context.Context, tx *sql.Tx, scope FriendCodeS
 	return address, nil
 }
 
+// ReadFriendDecisionRequesterBasis pins the original exact author and grant of an
+// addressed request. A later sibling with the same profile/root cannot take
+// over a pending decision ACK merely by presenting a current session.
+func ReadFriendDecisionRequesterBasis(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	requesterID, requestID, recipientID string) (string, string, error) {
+	if tx == nil || !scope.valid() || !validFriendRequestDeviceID(requesterID) ||
+		!validFriendRequestDeviceID(requestID) || !validFriendRequestDeviceID(recipientID) {
+		return "", "", ErrFriendRequestDeliveryDenied
+	}
+	address, err := readFriendRequestAddress(ctx, tx, scope, requesterID, requestID, recipientID)
+	if err != nil || !address.valid() {
+		return "", "", ErrFriendRequestDeliveryDenied
+	}
+	return address.RequesterDeviceID, address.RequesterGrantID, nil
+}
+
 func insertFriendRequestAddress(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
 	envelope FriendRequestEnvelope, address FriendRequestAddress) error {
 	_, err := tx.ExecContext(ctx, `

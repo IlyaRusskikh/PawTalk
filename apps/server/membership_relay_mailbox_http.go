@@ -110,6 +110,8 @@ type relayMailboxHTTPRequest struct {
 	requestCommitmentRaw                      json.RawMessage
 	decisionGenesisRaw                        json.RawMessage
 	decisionTransferRaw                       json.RawMessage
+	decisionAckRaw                            json.RawMessage
+	decisionConfirmationRaw                   json.RawMessage
 	commonCommunity                           relayCommonCommunityRequest
 	commonCommunityStored                     relayCommonCommunityStoredRequest
 	sharedCommunityConsentRaw                 json.RawMessage
@@ -128,10 +130,12 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"routeRevision": &request.routeRevision,
 		"knownRevision": &request.knownRevision, "knownHead": &request.knownHead,
 		"signalPublicKey": &request.signalPublicKey, "requestId": &request.requestID, "friendCode": &request.friendCode, "codeId": &request.codeID, "proof": &request.preKeyProof,
-		"requestCommitment": &request.requestCommitmentRaw,
-		"decisionGenesis":   &request.decisionGenesisRaw,
-		"decisionTransfer":  &request.decisionTransferRaw,
-		"requesterId":       &request.requesterID, "includeRouteExpiry": &request.includeRouteExpiry,
+		"requestCommitment":    &request.requestCommitmentRaw,
+		"decisionGenesis":      &request.decisionGenesisRaw,
+		"decisionTransfer":     &request.decisionTransferRaw,
+		"decisionAck":          &request.decisionAckRaw,
+		"decisionConfirmation": &request.decisionConfirmationRaw,
+		"requesterId":          &request.requesterID, "includeRouteExpiry": &request.includeRouteExpiry,
 		"anchorDigest": &request.anchorDigest, "attemptId": &request.attemptID, "ticket": &request.ticket,
 		"consentDigest":   &request.consentDigest,
 		"siblingDeviceId": &request.siblingDeviceID, "replaceDigest": &request.replacesDigest,
@@ -322,6 +326,19 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 	case "beginFriendDecisionTransfer":
 		expected = []string{"requesterId", "requestId", "decisionTransfer"}
 		if len(request.decisionTransferRaw) < 2 || len(request.decisionTransferRaw) > 2048 {
+			return request, errRelaySessionDenied
+		}
+	case "ackFriendDecisionTransfer":
+		expected = []string{"requesterId", "requestId", "decisionTransfer", "decisionAck"}
+		if len(request.decisionTransferRaw) < 2 || len(request.decisionTransferRaw) > 2048 ||
+			len(request.decisionAckRaw) < 2 || len(request.decisionAckRaw) > 2048 {
+			return request, errRelaySessionDenied
+		}
+	case "confirmFriendDecisionTransfer":
+		expected = []string{"requesterId", "requestId", "decisionTransfer", "decisionAck", "decisionConfirmation"}
+		if len(request.decisionTransferRaw) < 2 || len(request.decisionTransferRaw) > 2048 ||
+			len(request.decisionAckRaw) < 2 || len(request.decisionAckRaw) > 2048 ||
+			len(request.decisionConfirmationRaw) < 2 || len(request.decisionConfirmationRaw) > 2048 {
 			return request, errRelaySessionDenied
 		}
 	case "acknowledgeFriend":
@@ -1011,6 +1028,21 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	if request.op == "beginFriendDecisionTransfer" {
 		if err := mailbox.beginFriendDecisionTransfer(ctx, binding, credential,
 			request.requesterID, request.requestID, request.decisionTransferRaw); err != nil {
+			return err
+		}
+		return reply(map[string]bool{"ok": true})
+	}
+	if request.op == "ackFriendDecisionTransfer" {
+		if err := mailbox.acknowledgeFriendDecisionTransfer(ctx, binding, credential,
+			request.requesterID, request.requestID, request.decisionTransferRaw, request.decisionAckRaw); err != nil {
+			return err
+		}
+		return reply(map[string]bool{"ok": true})
+	}
+	if request.op == "confirmFriendDecisionTransfer" {
+		if err := mailbox.confirmFriendDecisionTransfer(ctx, binding, credential,
+			request.requesterID, request.requestID, request.decisionTransferRaw,
+			request.decisionAckRaw, request.decisionConfirmationRaw); err != nil {
 			return err
 		}
 		return reply(map[string]bool{"ok": true})

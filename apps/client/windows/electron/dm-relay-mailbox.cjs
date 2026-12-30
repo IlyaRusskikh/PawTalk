@@ -1656,6 +1656,39 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         return true;
       }, 128, beforeSend, operationSignal, withSend);
     },
+    async ackFriendDecisionTransfer(input, { signal: operationSignal, beforeSend, withSend } = {}) {
+      if (!supportsDecisionHead || !(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
+      if (!isShape(input, ['requesterId', 'requestId', 'decisionTransfer', 'decisionAck']) ||
+          input.requesterId !== selected.profileId || !hex(input.requestId) ||
+          !isShape(input.decisionTransfer?.scope, ['localProfileId', 'peerProfileId', 'requestId', 'requestDigest']) ||
+          input.decisionTransfer.scope.peerProfileId !== selected.profileId ||
+          input.decisionTransfer.scope.requestId !== input.requestId ||
+          !isShape(input.decisionAck, ['version', 'kind', 'requestId', 'requestDigest', 'intentDigest',
+            'fromEpoch', 'toEpoch', 'fromDeviceId', 'toDeviceId', 'predecessor', 'issuedAtMs', 'signature']) ||
+          input.decisionAck.requestId !== input.requestId ||
+          !validSendGuards(beforeSend, withSend)) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'ackFriendDecisionTransfer', ...input }), reply => {
+        if (!isShape(reply, ['ok']) || reply.ok !== true) throw mailboxError('PROTOCOL');
+        return true;
+      }, 128, beforeSend, operationSignal, withSend);
+    },
+    async confirmFriendDecisionTransfer(input, { signal: operationSignal, beforeSend, withSend } = {}) {
+      if (!supportsDecisionHead || !(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
+      if (!isShape(input, ['requesterId', 'requestId', 'decisionTransfer', 'decisionAck', 'decisionConfirmation']) ||
+          !hex(input.requesterId) || input.requesterId === selected.profileId || !hex(input.requestId) ||
+          !isShape(input.decisionTransfer?.scope, ['localProfileId', 'peerProfileId', 'requestId', 'requestDigest']) ||
+          input.decisionTransfer.scope.localProfileId !== selected.profileId ||
+          input.decisionTransfer.scope.peerProfileId !== input.requesterId ||
+          input.decisionTransfer.scope.requestId !== input.requestId ||
+          !isShape(input.decisionConfirmation, ['version', 'scope', 'transferDigest',
+            'requesterAckDigest', 'deviceId', 'issuedAtMs', 'signature']) ||
+          input.decisionConfirmation.deviceId !== selected.deviceId ||
+          !validSendGuards(beforeSend, withSend)) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'confirmFriendDecisionTransfer', ...input }), reply => {
+        if (!isShape(reply, ['ok']) || reply.ok !== true) throw mailboxError('PROTOCOL');
+        return true;
+      }, 128, beforeSend, operationSignal, withSend);
+    },
     async fetchFriendRequestRosterChain(input, { signal: operationSignal, beforeSend, withSend } = {}) {
       if (!supportsFriendRosterChain || !(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
       if (!isShape(input, ['senderId', 'requestId', 'knownRevision', 'knownHead', 'rosterHead'])) throw mailboxError('INVALID');

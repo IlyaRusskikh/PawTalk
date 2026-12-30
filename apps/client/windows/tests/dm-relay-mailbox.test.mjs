@@ -2184,7 +2184,7 @@ test('decision genesis uses only the qualified exact recipient mailbox', async t
 
 test('decision transfer can only be submitted by the qualified current holder mailbox', async t => {
   const relay = await fixture(t, (input, response, reply) => {
-    if (input.op !== 'beginFriendDecisionTransfer') return false;
+    if (!['beginFriendDecisionTransfer', 'confirmFriendDecisionTransfer'].includes(input.op)) return false;
     reply(response, 200, { ok: true });
     return true;
   }, undefined, { scopes: 2, relayStorageHeader: 'persistent', preacceptEventsHeader: '1',
@@ -2201,10 +2201,38 @@ test('decision transfer can only be submitted by the qualified current holder ma
     decisionTransfer: intent };
   assert.equal(await mailbox.beginFriendDecisionTransfer(input), true);
   assert.deepEqual(relay.seen.at(-1), { op: 'beginFriendDecisionTransfer', ...input });
+  const confirmation = { version: 1, scope: intent.scope, transferDigest: hexId('d'),
+    requesterAckDigest: hexId('e'), deviceId: relay.expected.deviceId,
+    issuedAtMs: 1100, signature: Buffer.alloc(64, 3).toString('base64url') };
+  const ack = { version: 1, kind: 'handoff-ack', requestId: input.requestId,
+    requestDigest: intent.scope.requestDigest, intentDigest: hexId('d'), fromEpoch: 1, toEpoch: 2,
+    fromDeviceId: intent.fromDeviceId, toDeviceId: intent.toDeviceId,
+    predecessor: intent.predecessor, issuedAtMs: 1050,
+    signature: Buffer.alloc(64, 4).toString('base64url') };
+  const confirmInput = { ...input, decisionAck: ack, decisionConfirmation: confirmation };
+  assert.equal(await mailbox.confirmFriendDecisionTransfer(confirmInput), true);
+  assert.deepEqual(relay.seen.at(-1), { op: 'confirmFriendDecisionTransfer', ...confirmInput });
+  await assert.rejects(mailbox.confirmFriendDecisionTransfer({ ...confirmInput,
+    decisionConfirmation: { ...confirmation, deviceId: hexId('f') } }), invalid);
   await assert.rejects(mailbox.beginFriendDecisionTransfer({ ...input,
     decisionTransfer: { ...intent, fromDeviceId: hexId('f') } }), invalid);
   const legacyRelay = await fixture(t, undefined, undefined, { scopes: 2 });
   await assert.rejects((await legacyRelay.open()).beginFriendDecisionTransfer(input), denied);
+  await assert.rejects((await legacyRelay.open()).confirmFriendDecisionTransfer(confirmInput), denied);
+  const requester = await fixture(t, (sent, response, reply) => {
+    if (sent.op !== 'ackFriendDecisionTransfer') return false;
+    reply(response, 200, { ok: true });
+    return true;
+  }, undefined, { scopes: 1, relayStorageHeader: 'persistent', preacceptEventsHeader: '1',
+    preacceptControlHeader: '1', decisionHeadHeader: '1' });
+  const requesterMailbox = await requester.open();
+  const requesterIntent = { ...intent, scope: { ...intent.scope, peerProfileId: requester.expected.profileId } };
+  const requesterInput = { requesterId: requester.expected.profileId, requestId: input.requestId,
+    decisionTransfer: requesterIntent, decisionAck: ack };
+  assert.equal(await requesterMailbox.ackFriendDecisionTransfer(requesterInput), true);
+  assert.deepEqual(requester.seen.at(-1), { op: 'ackFriendDecisionTransfer', ...requesterInput });
+  await assert.rejects(requesterMailbox.ackFriendDecisionTransfer({ ...requesterInput,
+    requesterId: hexId('f') }), invalid);
 });
 
 test('addressed friend request rejects invalid device proofs and scope before traffic', async t => {
