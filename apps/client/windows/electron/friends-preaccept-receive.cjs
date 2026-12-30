@@ -14,6 +14,7 @@ const { verifyDeadlineRevision, applyDeadlineEvent } = require('./friends-preacc
 const { verifyPreacceptWithdrawalV2 } = require('./friends-preaccept-withdraw-v2.cjs');
 const { applyVerifiedPreacceptWithdrawalV2FromTransaction } = require('./friends-preaccept-withdraw-v2-state.cjs');
 const { preparePreacceptReceipt, verifyPreacceptReceipt } = require('./friends-preaccept-receipt.cjs');
+const { eventBinding, eventPlaintextBytes } = require('./friends-preaccept-event-frame.cjs');
 
 const receivedNamespace = 'friends-preaccept-received-v1';
 const receivedIndexNamespace = 'friends-preaccept-recv-index-v1';
@@ -26,8 +27,7 @@ const exact = (value, fields) => value && typeof value === 'object' && !Array.is
   Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 const scopeFields = ['localProfileId', 'localDeviceId', 'peerProfileId', 'peerDeviceId',
   'relayId', 'generationId', 'requestId'];
-const eventFields = ['version', 'type', 'relayId', 'generationId', 'senderId', 'senderDeviceId',
-  'recipientId', 'recipientDeviceId', 'requestId', 'envelopeId', 'proof'];
+const eventFields = ['version', 'type', 'binding', 'proof'];
 const outcomeFields = ['version', 'eventDigest', 'eventId', 'kind', 'packetDigest', 'packet', 'proof'];
 const packetFields = ['recipientId', 'recipientDeviceId', 'requestId', 'envelopeId', 'expiresAtMs', 'ciphertext'];
 const withdrawalFields = ['kind', 'actorProfileId', 'actorRoot', 'requestId', 'requestDigest', 'issuedAtMs', 'signature'];
@@ -163,16 +163,16 @@ async function readPreacceptDeadlineFromTransaction(tx, scope, request) {
 }
 
 function decodePaddedEvent(plaintext, scope, eventId) {
-  if (!Buffer.isBuffer(plaintext) || plaintext.length !== plaintextBytes) return null;
+  if (!Buffer.isBuffer(plaintext) || plaintext.length !== eventPlaintextBytes) return null;
   try {
     const value = JSON.parse(utf8.decode(plaintext));
-    if (!exact(value, eventFields) || value.version !== 1 || value.type !== 'preaccept-event' ||
-        value.relayId !== scope.relayId || value.generationId !== scope.generationId ||
-        value.senderId !== scope.peerProfileId || value.senderDeviceId !== scope.peerDeviceId ||
-        value.recipientId !== scope.localProfileId || value.recipientDeviceId !== scope.localDeviceId ||
-        value.requestId !== scope.requestId || value.envelopeId !== eventId) return null;
+    if (!exact(value, eventFields) || value.version !== 2 || value.type !== 'preaccept-event' ||
+        value.binding !== eventBinding({ relayId: scope.relayId, generationId: scope.generationId,
+          senderId: scope.peerProfileId, senderDeviceId: scope.peerDeviceId,
+          recipientId: scope.localProfileId, recipientDeviceId: scope.localDeviceId,
+          requestId: scope.requestId, eventId })) return null;
     const encoded = Buffer.from(JSON.stringify(value));
-    if (encoded.length > plaintextBytes || !plaintext.subarray(0, encoded.length).equals(encoded) ||
+    if (encoded.length > eventPlaintextBytes || !plaintext.subarray(0, encoded.length).equals(encoded) ||
         plaintext.subarray(encoded.length).some(byte => byte !== 0x20)) return null;
     return value;
   } catch { return null; }
@@ -188,14 +188,16 @@ function paddedReceipt(proof) {
   } finally { raw.fill(0); }
 }
 
-// Qualified active Signal session only. PreKey fallback and archived sessions
-// are explicitly rejected for both directions of this shared session.
+// Qualified active Signal session only. PreKey continuation is accepted only
+// when the original request has already established the same current session;
+// the binding forbids claiming or consuming a new prekey in this path.
 function createPreacceptSignalReceiver({ api, local, peer }) {
   const bind = createDMSignalBinding({ api, local, peer, continueExistingSession: true });
   return async ({ tx, scope, eventId, receiptId, ciphertext, plaintext }) => {
     const signal = bind(tx);
-    if (!await signal.hasCurrentSession() || ciphertext[0] !== api.CiphertextMessageType.Whisper) {
-      throw new Error('Preaccept receive requires an active Whisper session');
+    if (!await signal.hasCurrentSession() || ![api.CiphertextMessageType.PreKey,
+      api.CiphertextMessageType.Whisper].includes(ciphertext[0])) {
+      throw new Error('Preaccept receive requires an active Signal continuation');
     }
     const opened = await signal.decryptMessage({ senderProfileId: scope.peerProfileId,
       senderDeviceId: scope.peerDeviceId, recipientProfileId: scope.localProfileId,

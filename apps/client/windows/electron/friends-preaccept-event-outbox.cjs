@@ -9,6 +9,7 @@ const { verifyPrivateFriendResolution } = require('./friends-request-proof.cjs')
 const { verifyVersionedRequest } = require('./friends-request-versioned.cjs');
 const { verifyPreacceptWithdrawalV2 } = require('./friends-preaccept-withdraw-v2.cjs');
 const { verifyDeadlineRevision } = require('./friends-preaccept-deadline-prototype.cjs');
+const { encodeEvent, eventPlaintextBytes } = require('./friends-preaccept-event-frame.cjs');
 
 // DMTransactionalState limits namespaces to 32 chars and keys to 400 chars.
 // No stock Client has written these gated records under the earlier names.
@@ -17,7 +18,7 @@ const budgetNamespace = 'friends-preaccept-budget-v1';
 const indexNamespace = 'friends-preaccept-index-v1';
 const maxRecipients = 16;
 const maxEventsPerDevice = 8;
-const plaintextBytes = 2048;
+const plaintextBytes = eventPlaintextBytes;
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const tick = value => Number.isSafeInteger(value) && value > 0;
 const exact = (value, fields) => value && typeof value === 'object' && !Array.isArray(value) &&
@@ -93,23 +94,10 @@ function canonicalRecord(raw) {
   finally { raw.fill(0); }
 }
 
-function paddedPlaintext(scope, target, envelopeId, proof) {
-  const raw = Buffer.from(JSON.stringify({ version: 1, type: 'preaccept-event',
-    relayId: scope.relayId, generationId: scope.generationId,
-    senderId: scope.localProfileId, senderDeviceId: scope.localDeviceId,
-    recipientId: scope.peerProfileId, recipientDeviceId: target.deviceId,
-    requestId: scope.requestId, envelopeId, proof }));
-  try {
-    if (raw.length > plaintextBytes) throw new Error('Preaccept event exceeds fixed plaintext size');
-    const padded = Buffer.alloc(plaintextBytes, 0x20);
-    raw.copy(padded);
-    return padded;
-  } finally { raw.fill(0); }
-}
-
 // The peer public key must come from an already verified device identity. A
 // first-contact request establishes this ordinary Signal session; this method
-// never claims a new prekey or accepts an archived session.
+// never claims a new prekey or accepts an archived session. Until the peer
+// replies, libsignal may continue the same session in PreKey framing.
 function createPreacceptSignalSealer({ api, local, peer }) {
   const bind = createDMSignalBinding({ api, local, peer, continueExistingSession: true });
   return async ({ tx, scope, target, envelopeId, plaintext }) => {
@@ -118,9 +106,10 @@ function createPreacceptSignalSealer({ api, local, peer }) {
     const ciphertext = await signal.encryptMessage({
       senderProfileId: scope.localProfileId, senderDeviceId: scope.localDeviceId,
       recipientProfileId: scope.peerProfileId, recipientDeviceId: target.deviceId, envelopeId,
-    }, plaintext, { requireWhisper: true });
-    if (!Buffer.isBuffer(ciphertext) || ciphertext[0] !== api.CiphertextMessageType.Whisper) {
-      throw new Error('Preaccept event requires an active Whisper session');
+    }, plaintext);
+    if (!Buffer.isBuffer(ciphertext) || ![api.CiphertextMessageType.PreKey,
+      api.CiphertextMessageType.Whisper].includes(ciphertext[0])) {
+      throw new Error('Preaccept event requires an active Signal continuation');
     }
     return ciphertext;
   };
@@ -229,7 +218,7 @@ async function stagePreacceptEvent({ storage, scope, logicalId, kind, proof, req
       const envelopeId = newId();
       if (!hex(envelopeId) || envelopeIds.has(envelopeId)) throw new Error('Invalid preaccept event ID');
       envelopeIds.add(envelopeId);
-      const plaintext = paddedPlaintext(scope, target, envelopeId, proof);
+      const plaintext = encodeEvent({ scope, targetDeviceId: target.deviceId, eventId: envelopeId, proof });
       let ciphertext;
       try { ciphertext = await sealPacket({ tx, scope, target, envelopeId, plaintext }); }
       finally { plaintext.fill(0); }

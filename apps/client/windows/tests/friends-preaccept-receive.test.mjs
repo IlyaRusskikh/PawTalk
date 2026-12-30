@@ -17,6 +17,7 @@ import decision from '../electron/friends-preaccept-decision-authority-prototype
 import decisionAck from '../electron/friends-preaccept-decision-ack.cjs';
 import withdrawalV2 from '../electron/friends-preaccept-withdraw-v2.cjs';
 import checkpointModule from '../electron/friends-preaccept-decision-checkpoint.cjs';
+import eventFrame from '../electron/friends-preaccept-event-frame.cjs';
 
 const { commitPreacceptEventAndReceipt, commitPreacceptHandoffAckAndReceipt,
   readPreacceptDeadlineFromTransaction, plaintextBytes } = receiver;
@@ -28,6 +29,7 @@ const { saveFriendsRelationshipRequestFromTransaction } = relationship;
 const { DMTransactionalState } = transactional;
 const { FriendsDeviceIdentity, friendsDeviceCredentialSlot, encodeFriendsDeviceCredential } = deviceIdentity;
 const { receiveExactPreacceptEvent } = stockReceive;
+const { encodeEvent } = eventFrame;
 const at = 1_800_000_000_000;
 const id = character => character.repeat(64);
 
@@ -92,15 +94,10 @@ async function fixture() {
   const withdraw = { ...preparedWithdraw.proof,
     signature: sign(null, preparedWithdraw.frame, sender.privateKey).toString('base64url') };
   const makeEvent = (proof, eventId) => {
-    const raw = Buffer.from(JSON.stringify({ version: 1, type: 'preaccept-event',
-      relayId: scope.relayId, generationId: scope.generationId,
-      senderId: scope.peerProfileId, senderDeviceId: scope.peerDeviceId,
-      recipientId: scope.localProfileId, recipientDeviceId: scope.localDeviceId,
-      requestId: scope.requestId, envelopeId: eventId, proof }));
-    assert.ok(raw.length < plaintextBytes);
-    const padded = Buffer.alloc(plaintextBytes, 0x20);
-    raw.copy(padded);
-    return padded;
+    return encodeEvent({ scope: { localProfileId: scope.peerProfileId,
+      localDeviceId: scope.peerDeviceId, peerProfileId: scope.localProfileId,
+      relayId: scope.relayId, generationId: scope.generationId, requestId: scope.requestId },
+    targetDeviceId: scope.localDeviceId, eventId, proof });
   };
   return { db, store, scope, original: original.request, localRoot, senderRoot, localDeviceKey, device,
     shorten, withdraw, makeEvent };
@@ -196,15 +193,10 @@ async function handoffFixture() {
     requesterAckDigest: createHash('sha256').update(JSON.stringify(ack)).digest('hex'),
     deviceId: deviceId(successorKey), issuedAtMs: at + 4 }, successor);
   const makeEvent = (proof, eventId) => {
-    const raw = Buffer.from(JSON.stringify({ version: 1, type: 'preaccept-event',
-      relayId: scope.relayId, generationId: scope.generationId,
-      senderId: scope.peerProfileId, senderDeviceId: scope.peerDeviceId,
-      recipientId: scope.localProfileId, recipientDeviceId: scope.localDeviceId,
-      requestId: scope.requestId, envelopeId: eventId, proof }));
-    assert.ok(raw.length < plaintextBytes);
-    const padded = Buffer.alloc(plaintextBytes, 0x20);
-    raw.copy(padded);
-    return padded;
+    return encodeEvent({ scope: { localProfileId: scope.peerProfileId,
+      localDeviceId: scope.peerDeviceId, peerProfileId: scope.localProfileId,
+      relayId: scope.relayId, generationId: scope.generationId, requestId: scope.requestId },
+    targetDeviceId: scope.localDeviceId, eventId, proof });
   };
   return { storage, scope, request, decisionScope, confirmation, ack, makeEvent,
     checkpoint, checkpointFault,
