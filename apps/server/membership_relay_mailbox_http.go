@@ -307,6 +307,9 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 	case "submitDeviceFriend":
 		expected = []string{"recipientId", "recipientDeviceId", "requestId", "friendCode",
 			"expiresAtMs", "ciphertext", "rosterHead", "signalPublicKey", "signature"}
+		if seen["requestCommitment"] {
+			expected = append(expected, "requestCommitment")
+		}
 	case "acknowledgeFriend":
 		expected = []string{"senderId", "requestId", "digest"}
 	case "submitFriendResolution":
