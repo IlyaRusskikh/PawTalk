@@ -123,10 +123,10 @@ MESSAGES = {
                            'Manager will stop the Relay authority service. This does not stop the shared Server; Relay must close when Host contact is lost. Check Community and Relay availability separately. Continue?'),
  'tui_relay_action_changed':('Условия изменились. Проверьте обновлённое состояние перед действием.',
                              'Conditions changed. Review the updated status before acting.'),
- 'tui_relay_reset-generation':('Создать новое поколение Relay','Start a new Relay generation'),
- 'tui_relay_resume-generation':('Продолжить сброс поколения Relay','Resume Relay generation reset'),
- 'tui_relay_reset-generation_confirm':('Заменить поколение Relay {generation}? Старая очередь и вложения будут изолированы. Доступ нужно будет выдать заново. Если Community работает, текущие звонки прервутся.',
-                                       'Replace Relay generation {generation}? The old queue and attachments will be isolated. Access must be granted again. If Community is running, active calls will disconnect.'),
+ 'tui_relay_reset-generation':('Восстановить Relay…','Recover Relay…'),
+ 'tui_relay_resume-generation':('Продолжить восстановление Relay…','Resume Relay recovery…'),
+ 'tui_relay_reset-generation_confirm':('Восстановить Relay, создав новое поколение вместо {generation}? Старая очередь, вложения и допуски будут изолированы. Клиентам потребуется повторная авторизация; локальная история сообщений сохранится. Если Community работает, текущие звонки прервутся.',
+                                       'Recover Relay by creating a new generation in place of {generation}? The old queue, attachments and grants will be isolated. Clients must reauthorize; local message history will remain. If Community is running, active calls will disconnect.'),
  'tui_relay_resume-generation_confirm':('Продолжить ранее подтверждённый сброс поколения Relay {generation}? Старая очередь останется изолированной. Если Community работает, текущие звонки прервутся.',
                                         'Resume the previously confirmed reset of Relay generation {generation}? The old queue will remain isolated. If Community is running, active calls will disconnect.'),
  'tui_relay_reset_finished':('Сброс поколения записан. Для доставки нужен новый допуск.','Generation reset recorded. Delivery requires new authorization.'),
@@ -360,14 +360,15 @@ MESSAGES = {
  'tui_restore_confirm':('Восстановить {name}? Сервер вернётся к состоянию копии. Изменения после её создания исчезнут из активного сервера, текущие звонки прервутся.',
                          'Restore {name}? The server will return to the state in the backup. Later changes will disappear from the active server and active calls will disconnect.'),
  'tui_no_backups':('Резервных копий нет.','No backups available.'),
- 'tui_section_keys':('↑↓ / PgUp PgDn Выбрать   Enter Открыть   Esc Назад','↑↓ / PgUp PgDn Select   Enter Open   Esc Back'),
+ 'tui_section_keys':('↑↓ / Home End / 1–9 Выбрать   ←→ Сведения   Enter Открыть   Esc Назад','↑↓ / Home End / 1–9 Select   ←→ Details   Enter Open   Esc Back'),
+ 'tui_status_pages':('Сведения {page}/{pages} · ←→ другие строки','Details {page}/{pages} · ←→ other lines'),
  'tui_exit':('Выход','Exit'),
  'tui_choose':('Номер действия: ','Action number: '),
  'tui_invalid':('Выберите номер из меню.','Choose a number from the menu.'),
  'tui_return':('Enter — вернуться в меню','Enter to return to the menu'),
  'tui_empty':('Нет записей.','No entries.'),
  'tui_cancelled':('Отменено.','Cancelled.'),
- 'tui_keys':('↑↓ Выбрать   Enter Открыть   Esc Выход','↑↓ Select   Enter Open   Esc Exit'),
+ 'tui_keys':('↑↓ / Home End / 1–9 Выбрать   ←→ Сведения   Enter Открыть   Esc Выход','↑↓ / Home End / 1–9 Select   ←→ Details   Enter Open   Esc Exit'),
  'tui_mouse':(' · Щелчок мышью',' · Mouse click'),
  'tui_scroll':('↑↓ / PgUp PgDn Прокрутка','↑↓ / PgUp PgDn Scroll'),
  'tui_back':('Назад','Back'),
@@ -1944,42 +1945,59 @@ def tui_relay_overview(execute, ui, warning_preferences=None):
             refresh = True
         elif choice == capacity_index:
             if warning_preferences is None:
-                current = observation if _tui_relay_observation_fresh(observation) else None
-                ui.show(capacity, _tui_relay_capacity_reference(current, lang))
+                _, current_observation, _ = _tui_relay_supervisor_read(execute)
+                ui.show(capacity, _tui_relay_capacity_reference(current_observation, lang))
+                refresh = True
                 continue
-            resources = [text('tui_relay_resource_reference', lang), text('tui_relay_warning_settings', lang)]
-            plan_action = ('stage' if service == 'inactive' else 'first' if service == 'active' else None) if not WINDOWS else None
-            if plan_action == 'stage':
-                resources.append(text('tui_relay_plan_guided', lang))
-            elif plan_action == 'first':
-                resources.append(text('tui_relay_first_guided', lang))
-            if plan_action is not None:
-                resources.append(text('tui_relay_plan_' + plan_action, lang))
-            resource_status = [text('tui_relay_warning_settings_scope', lang)]
-            if not WINDOWS and plan_action is None:
-                resource_status.append(text('tui_relay_plan_unavailable', lang))
-            while (action := ui.choose(capacity, resources, status=tuple(resource_status))) is not None:
+            resource_snapshot = snapshot
+            resource_focus = None
+            while True:
+                resource_state, resource_service = resource_snapshot[:2]
+                resources = [text('tui_relay_resource_reference', lang), text('tui_relay_warning_settings', lang)]
+                plan_action = ('stage' if resource_service == 'inactive' else
+                               'first' if resource_service == 'active' else None) if not WINDOWS else None
+                if plan_action is not None:
+                    resources.extend((text('tui_relay_plan_guided' if plan_action == 'stage' else
+                                           'tui_relay_first_guided', lang),
+                                      text('tui_relay_plan_' + plan_action, lang)))
+                resource_status = (text('tui_relay_warning_settings_scope', lang),
+                    text('tui_relay_host', lang).format(status=text('tui_relay_' + resource_state.replace('-', '_'), lang)))
+                if not WINDOWS and plan_action is None:
+                    resource_status += (text('tui_relay_plan_unavailable', lang),)
+                resource_selected = resources.index(resource_focus) if resource_focus in resources else 0
+                if choose_timed is None:
+                    action = ui.choose(capacity, resources, status=resource_status, selected=resource_selected)
+                else:
+                    action = choose_timed(capacity, resources, status=resource_status,
+                                          selected=resource_selected, interval=10)
+                if isinstance(action, tuple):
+                    resource_focus = resources[action[0]] if 0 <= action[0] < len(resources) else None
+                    resource_snapshot, _, _ = _tui_relay_supervisor_read(execute)
+                    continue
+                if action is None:
+                    break
+                resource_focus = resources[action]
                 if action == 0:
-                    current = observation if _tui_relay_observation_fresh(observation) else None
-                    ui.show(resources[0], _tui_relay_capacity_reference(current, lang))
+                    resource_snapshot, current_observation, _ = _tui_relay_supervisor_read(execute)
+                    ui.show(resources[0], _tui_relay_capacity_reference(current_observation, lang))
                 elif action == 1:
                     _tui_relay_edit_warnings(ui, warning_preferences, thresholds)
                     try:
                         thresholds = warning_preferences()
                     except (OSError, ValueError):
                         thresholds = None
-                elif action == 2 and plan_action == 'stage':
-                    _tui_relay_guided_stage(execute, ui)
-                    refresh = True
+                else:
+                    current_snapshot, _, _ = _tui_relay_supervisor_read(execute)
+                    if current_snapshot != resource_snapshot:
+                        ui.show(resource_focus, text('tui_relay_action_changed', lang))
+                    elif action == 2 and plan_action == 'stage':
+                        _tui_relay_guided_stage(execute, ui)
+                    elif action == 2 and plan_action == 'first':
+                        _tui_relay_guided_first(execute, ui)
+                    elif action == 3 and plan_action is not None:
+                        _tui_relay_plan_action(execute, ui, plan_action == 'first')
                     break
-                elif action == 2 and plan_action == 'first':
-                    _tui_relay_guided_first(execute, ui)
-                    refresh = True
-                    break
-                elif action == 3 and plan_action is not None:
-                    _tui_relay_plan_action(execute, ui, plan_action == 'first')
-                    refresh = True
-                    break
+            refresh = True
         elif choice < base_items:
             tui_relay_progress_screen(execute,ui)
             refresh = True
@@ -2167,9 +2185,13 @@ class CursesConsole:
                 _,x,y,_,state = curses.getmouse()
                 if state & curses.BUTTON1_PRESSED:
                     return 'click',x,y
+        if ord('1') <= key <= ord('9'):
+            return 'digit',key-ord('1'),-1
         names = {-1:'back',9:'tab',10:'enter',13:'enter',27:'back',ord('q'):'back',
                  curses.KEY_ENTER:'enter',curses.KEY_UP:'up',curses.KEY_DOWN:'down',
-                 curses.KEY_PPAGE:'page_up',curses.KEY_NPAGE:'page_down'}
+                 curses.KEY_PPAGE:'page_up',curses.KEY_NPAGE:'page_down',
+                 curses.KEY_HOME:'home',curses.KEY_END:'end',
+                 curses.KEY_LEFT:'left',curses.KEY_RIGHT:'right'}
         return names.get(key),-1,-1
 
     @contextlib.contextmanager
@@ -2228,18 +2250,33 @@ def tui_panel(screen,lang,heading,body,buttons=()):
 
 def tui_select(screen,lang,heading,status,items,hint,selected=0,deadline=None):
     first = 0
+    status_page = 0
     while True:
         height,width = screen.dimensions()
-        status_lines = (status,) if isinstance(status,str) else tuple(
-            part for line in status for part in (textwrap.wrap(line,max(1,width-2)) or ['']))
-        item_row = 3 + len(status_lines)
+        status_lines = tuple(part for line in ((status,) if isinstance(status,str) else status)
+                             for segment in line.split('\n')
+                             for part in (textwrap.wrap(segment,max(1,width-2)) or ['']))
+        # Keep at least a few menu actions visible on compact terminals. The
+        # remaining status is reachable without changing the selected action.
+        capacity = max(0,height-8)
+        if len(status_lines) > capacity and capacity > 0:
+            page_size = max(1,capacity-1)
+            pages = (len(status_lines)+page_size-1)//page_size
+            status_page = min(status_page,pages-1)
+            visible_status = (*status_lines[status_page*page_size:(status_page+1)*page_size],
+                text('tui_status_pages',lang).format(page=status_page+1,pages=pages))
+        else:
+            pages = 1
+            status_page = 0
+            visible_status = status_lines[:capacity]
+        item_row = 3 + len(visible_status)
         visible = max(0,height-item_row-1)
         if visible:
             first = max(0,min(first,len(items)-visible))
             first = min(selected,max(first,selected-visible+1))
         screen.clear()
         tui_line(screen,0,heading,'bold')
-        for row,line in enumerate(status_lines,2):
+        for row,line in enumerate(visible_status,2):
             tui_line(screen,row,line)
         for index,label in enumerate(items[first:first+visible],first):
             caption = ('› ' if index == selected else '  ')+label
@@ -2251,6 +2288,21 @@ def tui_select(screen,lang,heading,status,items,hint,selected=0,deadline=None):
             return (selected,)
         if key == 'back':
             return None
+        if key == 'left':
+            status_page = max(0,status_page-1)
+            continue
+        if key == 'right':
+            status_page = min(pages-1,status_page+1)
+            continue
+        if key == 'home':
+            selected = 0
+            continue
+        if key == 'end':
+            selected = len(items)-1
+            continue
+        if key == 'digit' and x < len(items):
+            selected = x
+            continue
         if key in ('up','down'):
             selected = (selected+(-1 if key == 'up' else 1)) % len(items)
             continue

@@ -274,6 +274,46 @@ class TerminalMenuTests(unittest.TestCase):
         self.assertEqual(cli.tui_select(screen, 'en', 'Relay', '', ['Refresh', 'Pause'], '', deadline=deadline), (1,))
         self.assertEqual(deadlines, [deadline, deadline])
 
+    def test_compact_menu_keeps_actions_visible_and_pages_long_status(self):
+        for lang in ('ru', 'en'):
+            with self.subTest(lang=lang):
+                frames = []
+                keys = iter([('right', -1, -1), ('digit', 2, -1), ('enter', -1, -1)])
+                screen = SimpleNamespace(dimensions=lambda: (24, 80), clear=lambda: frames.append({}),
+                    draw=lambda row, _column, line, _style: frames[-1].__setitem__(row, line),
+                    refresh=lambda: None, read=lambda: next(keys))
+                status = [f'fact {index}' for index in range(40)]
+                self.assertEqual(cli.tui_select(screen, lang, 'Relay', status,
+                    ['Refresh', 'Guide', 'Resources', 'Back'], ''), 2)
+                self.assertTrue(any('Refresh' in line for line in frames[0].values()))
+                self.assertTrue(any('Resources' in line for line in frames[0].values()))
+                self.assertIn(cli.text('tui_status_pages', lang).format(page=1, pages=3),
+                    frames[0].values())
+                self.assertIn(cli.text('tui_status_pages', lang).format(page=2, pages=3),
+                    frames[1].values())
+                self.assertTrue(any('Resources' in line for line in frames[-1].values()))
+
+    def test_home_and_end_select_without_activating(self):
+        for key, expected in (('end', 2), ('home', 0)):
+            with self.subTest(key=key):
+                inputs = iter([(key, -1, -1), ('enter', -1, -1)])
+                screen = SimpleNamespace(dimensions=lambda: (12, 80), clear=lambda: None,
+                    draw=lambda *_: None, refresh=lambda: None, read=lambda: next(inputs))
+                self.assertEqual(cli.tui_select(screen, 'en', 'Relay', '', ['A', 'B', 'C'], '', selected=1), expected)
+
+    def test_curses_key_mapping_selects_number_without_running_it(self):
+        codes = [ord('3'), 1001, 1002, 1003, 1004]
+        curses = SimpleNamespace(error=Exception, BUTTON1_PRESSED=1, curs_set=lambda *_: None,
+            mousemask=lambda *_: (0, 0), KEY_MOUSE=1000, KEY_HOME=1001, KEY_END=1002,
+            KEY_LEFT=1003, KEY_RIGHT=1004, KEY_ENTER=1005, KEY_UP=1006,
+            KEY_DOWN=1007, KEY_PPAGE=1008, KEY_NPAGE=1009)
+        screen = SimpleNamespace(getch=lambda: codes.pop(0), getmaxyx=lambda: (24, 80),
+            erase=lambda: None, refresh=lambda: None)
+        console = cli.CursesConsole(screen, curses)
+        self.assertEqual([console.read() for _ in range(5)], [
+            ('digit', 2, -1), ('home', -1, -1), ('end', -1, -1),
+            ('left', -1, -1), ('right', -1, -1)])
+
     def test_relay_intake_accepts_only_a_confirmed_current_runtime(self):
         runtime = 'a' * 32
         head = 'b' * 64
@@ -1056,6 +1096,63 @@ raise SystemExit(fullscreen_tui('en',execute))
                 cli.tui_relay_overview(lambda *_: (1, ''), ui, preferences)
             self.assertEqual(preferences()['profilePercent'], 80)
 
+    def test_resource_menu_withdraws_stale_plan_when_relay_state_changes(self):
+        lang = 'en'
+        active = ('checkpoint', 'active', False, False)
+        changed = ('quarantined', 'failed', False, False)
+        reads = iter([(active, None, None), (changed, None, None), (changed, None, None)])
+        menus = []
+
+        def choose(title, items, *, status, selected, interval):
+            menus.append((title, tuple(items), selected, tuple(status)))
+            if len(menus) == 1:
+                return items.index(cli.text('tui_relay_capacity_reference', lang))
+            if len(menus) == 2:
+                self.assertIn(cli.text('tui_relay_first_guided', lang), items)
+                return (items.index(cli.text('tui_relay_first_guided', lang)),)
+            if len(menus) == 3:
+                self.assertNotIn(cli.text('tui_relay_first_guided', lang), items)
+                self.assertEqual(selected, 0)
+            return None
+
+        ui = SimpleNamespace(lang=lang, choose_timed=choose, run=lambda *_: self.fail('stale action ran'),
+                             show=lambda *_: self.fail('stale action offered'))
+        with (patch.object(cli, 'WINDOWS', False),
+              patch.object(cli, '_tui_relay_supervisor_read', side_effect=lambda *_: next(reads)),
+              patch.object(cli, 'tui_status', return_value='Community working'),
+              patch.object(cli, 'tui_relay_archive_actions', return_value={}),
+              patch.object(cli, 'tui_relay_reset_action', return_value=None)):
+            cli.tui_relay_overview(lambda *_: (1, ''), ui, lambda: {})
+        self.assertIn(cli.text('tui_relay_quarantined', lang), menus[2][3][1])
+
+    def test_resource_plan_rechecks_host_before_opening_guided_action(self):
+        lang = 'en'
+        active = ('checkpoint', 'active', False, False)
+        changed = ('quarantined', 'failed', False, False)
+        reads = iter([(active, None, None), (changed, None, None), (changed, None, None)])
+        chosen = []
+        displayed = []
+
+        def choose(title, items, *, status, selected, interval):
+            chosen.append(title)
+            if len(chosen) == 1:
+                return items.index(cli.text('tui_relay_capacity_reference', lang))
+            if len(chosen) == 2:
+                return items.index(cli.text('tui_relay_first_guided', lang))
+            return None
+
+        ui = SimpleNamespace(lang=lang, choose_timed=choose, run=lambda *_: self.fail('stale action ran'),
+                             show=lambda title, message: displayed.append((title, message)))
+        with (patch.object(cli, 'WINDOWS', False),
+              patch.object(cli, '_tui_relay_supervisor_read', side_effect=lambda *_: next(reads)),
+              patch.object(cli, 'tui_status', return_value='Community working'),
+              patch.object(cli, 'tui_relay_archive_actions', return_value={}),
+              patch.object(cli, 'tui_relay_reset_action', return_value=None),
+              patch.object(cli, '_tui_relay_guided_first', side_effect=AssertionError('stale first plan opened'))):
+            cli.tui_relay_overview(lambda *_: (1, ''), ui, lambda: {})
+        self.assertEqual(displayed, [(cli.text('tui_relay_first_guided', lang),
+                                      cli.text('tui_relay_action_changed', lang))])
+
     def test_relay_modes_expire_and_do_not_grant_supervisor_actions(self):
         now = 1796000000000
         for windows in (False, True):
@@ -1139,7 +1236,9 @@ raise SystemExit(fullscreen_tui('en',execute))
                     cli.tui_relay_overview(execute, ui)
 
                 self.assertEqual(focus, [0, 5])
-                self.assertEqual(calls, [('relay-authority', 'status'), ('status',), ('relay-authority', 'archive-status')])
+                self.assertGreaterEqual(calls.count(('relay-authority', 'status')), 2)
+                self.assertTrue(all(call in (('relay-authority', 'status'), ('status',),
+                    ('relay-authority', 'archive-status')) for call in calls))
                 self.assertEqual(len(displayed), 1)
                 self.assertEqual(displayed[0][0], resources)
                 body = displayed[0][1]
