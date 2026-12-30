@@ -16,6 +16,7 @@ import receive from '../electron/friends-preaccept-receive.cjs';
 import opaquePage from '../electron/friends-first-contact-opaque-page.cjs';
 import pairs from '../electron/friends-pair-store.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
+import eventFrame from '../electron/friends-preaccept-event-frame.cjs';
 
 const id = digit => String(digit).padStart(64, '0');
 const nowMs = 1_700_000_000_000;
@@ -88,12 +89,11 @@ async function fixture(kind) {
   const senderCard = { ...card.card,
     signature: sign(null, card.frame, sender.privateKey).toString('base64url') };
   const request = Buffer.from(JSON.stringify({ version: 2, kind: 'friend-request', proof: requestProof, senderCard }));
-  const raw = Buffer.from(JSON.stringify({ version: 1, type: 'preaccept-event',
-    relayId, generationId, senderId: sender.profileId, senderDeviceId: senderDevice.deviceId,
-    recipientId: local.profileId, recipientDeviceId: localDevice.deviceId,
-    requestId, envelopeId: eventId, proof: eventProof }));
-  const event = Buffer.alloc(2048, 0x20);
-  raw.copy(event);
+  const makeEvent = proof => eventFrame.encodeEvent({ scope: {
+    localProfileId: sender.profileId, localDeviceId: senderDevice.deviceId,
+    peerProfileId: local.profileId, relayId, generationId, requestId },
+  targetDeviceId: localDevice.deviceId, eventId, proof });
+  const event = makeEvent(eventProof);
   const input = { localProfileId: local.profileId, localRoot: local.publicKeyString,
     localDeviceId: localDevice.deviceId, senderProfileId: sender.profileId,
     senderRoot: sender.publicKeyString, senderDeviceId: senderDevice.deviceId,
@@ -105,7 +105,7 @@ async function fixture(kind) {
   const verifyRecipientDevice = () => ({ authoritative: true,
     deviceId: localDevice.deviceId, deviceKey: localDevice.publicKeyString });
   return { sender, local, senderDevice, localDevice, input,
-    request, event, requestProof, verifySenderDevice, verifyRecipientDevice };
+    request, event, eventProof, makeEvent, requestProof, verifySenderDevice, verifyRecipientDevice };
 }
 
 for (const kind of ['shorten', 'shorten-expired', 'withdraw']) test(`early generic ${kind} and signed reverse receipt commit in one protected writer`, async t => {
@@ -151,10 +151,8 @@ for (const kind of ['shorten', 'shorten-expired', 'withdraw']) test(`early gener
         }),
     });
     const validEvent = Buffer.from(f.event);
-    const forged = JSON.parse(f.event.toString('utf8'));
-    forged.proof.signature = 'A'.repeat(86);
-    f.event.fill(0x20);
-    Buffer.from(JSON.stringify(forged)).copy(f.event);
+    const forged = f.makeEvent({ ...f.eventProof, signature: 'A'.repeat(86) });
+    forged.copy(f.event);
     await assert.rejects(commit(), /Invalid paired/);
     assert.equal(await storage.transaction(tx => tx.getState('fixture-signal', 'chain')), null);
     assert.notEqual(await storage.transaction(tx => tx.getState('friends-first-contact-v2-stage',

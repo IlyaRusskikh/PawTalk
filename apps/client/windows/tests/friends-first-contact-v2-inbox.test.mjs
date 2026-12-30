@@ -15,6 +15,7 @@ import proofService from '../electron/friends-proof-service.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 import requestV2 from '../electron/friends-request-v2.cjs';
 import withdrawalV2 from '../electron/friends-preaccept-withdraw-v2.cjs';
+import eventFrame from '../electron/friends-preaccept-event-frame.cjs';
 
 const { stageOpaqueWithdrawal, commitOpaqueWithdrawalPair, commitOpaqueWithdrawalAfterRequest } = v2;
 const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = requests;
@@ -141,14 +142,12 @@ test('v2 opaque event arriving first closes the exact signed request after paire
   const card = JSON.parse(f.request).senderCard;
   f.request = Buffer.from(JSON.stringify({ version: 2, kind: 'friend-request', proof: requestProof,
     senderCard: card }));
-  const raw = Buffer.from(JSON.stringify({ version: 1, type: 'preaccept-event',
-    relayId: f.input.relayId, generationId: f.input.generationId,
-    senderId: f.sender.profileId, senderDeviceId: f.input.senderDeviceId,
-    recipientId: f.local.profileId, recipientDeviceId: f.input.localDeviceId,
-    requestId: f.requestEventId, envelopeId: f.input.eventId, proof: withdrawalProof }));
-  assert.ok(raw.length < 2048);
-  f.withdrawal = Buffer.alloc(2048, 0x20);
-  raw.copy(f.withdrawal);
+  const makeEvent = proof => eventFrame.encodeEvent({ scope: {
+    localProfileId: f.sender.profileId, localDeviceId: f.input.senderDeviceId,
+    peerProfileId: f.local.profileId, relayId: f.input.relayId,
+    generationId: f.input.generationId, requestId: f.requestEventId },
+  targetDeviceId: f.input.localDeviceId, eventId: f.input.eventId, proof });
+  f.withdrawal = makeEvent(withdrawalProof);
   const home = mkdtempSync(join(tmpdir(), 'pawtalk-opaque-v2-device-'));
   const file = join(home, 'protected.db');
   let store = openStore(file, f.local.profileId);
@@ -172,10 +171,21 @@ test('v2 opaque event arriving first closes the exact signed request after paire
       openPacket() { assert.fail('staged control must fence request visibility'); },
     }), { status: 'opaque-stage-pending' });
     const validControl = Buffer.from(f.withdrawal);
-    const damaged = JSON.parse(f.withdrawal.toString('utf8'));
-    damaged.proof.signature = 'A'.repeat(86);
-    f.withdrawal.fill(0x20);
-    Buffer.from(JSON.stringify(damaged)).copy(f.withdrawal);
+    const legacy = Buffer.alloc(2048, 0x20);
+    Buffer.from(JSON.stringify({ version: 1, type: 'preaccept-event',
+      relayId: f.input.relayId, generationId: f.input.generationId,
+      senderId: f.sender.profileId, senderDeviceId: f.input.senderDeviceId,
+      recipientId: f.local.profileId, recipientDeviceId: f.input.localDeviceId,
+      requestId: f.requestEventId, envelopeId: f.input.eventId,
+      proof: withdrawalProof })).copy(legacy);
+    f.withdrawal = legacy;
+    await assert.rejects(commitOpaqueWithdrawalPair({ ...f.input, storage: store,
+      requestEventId: f.requestEventId, requestCiphertext: Buffer.from([1, 7]),
+      openPacket: mockOpen(f).openPacket }), /Invalid opaque v2 withdrawal envelope/);
+    await store.transaction(async tx => assert.equal(await tx.getState('fixture-signal', 'session'), null));
+    f.withdrawal = Buffer.from(validControl);
+    const damaged = makeEvent({ ...withdrawalProof, signature: 'A'.repeat(86) });
+    damaged.copy(f.withdrawal);
     await assert.rejects(commitOpaqueWithdrawalPair({ ...f.input, storage: store,
       requestEventId: f.requestEventId, requestCiphertext: Buffer.from([1, 7]),
       openPacket: mockOpen(f).openPacket }), /Invalid opaque v2 withdrawal proof/);
