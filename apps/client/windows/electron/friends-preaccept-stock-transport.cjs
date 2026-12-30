@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { readStagedPreacceptEventFromTransaction,
   listStagedPreacceptEvents } = require('./friends-preaccept-event-outbox.cjs');
+const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { createPreacceptReceiptSignalOpener,
   commitPreacceptApplicationReceipt } = require('./friends-preaccept-outcome.cjs');
 
@@ -10,6 +11,20 @@ const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const exact = (value, fields) => value && typeof value === 'object' && !Array.isArray(value) &&
   Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 const receiptFields = ['senderId', 'senderDeviceId', 'requestId', 'envelopeId', 'expiresAtMs'];
+
+async function currentProtectedAudience(tx, storage, scope, saved, allowAccepted = false) {
+  if (!saved) return false;
+  const snapshot = await new FriendsPairStore({ storage, localProfileId: scope.localProfileId })
+    .readPairFromTransaction(tx, scope.localProfileId, scope.peerProfileId);
+  if (!snapshot || snapshot.pair.blocked) return false;
+  const request = snapshot.pair.requests.find(item => item.requestId === scope.requestId &&
+    item.requestDigest === saved.requestDigest && item.senderProfileId === scope.localProfileId &&
+    item.recipientProfileId === scope.peerProfileId);
+  return Boolean(request && (request.status === 'pending' ||
+    (allowAccepted && request.status === 'accepted') ||
+    (saved.kind === 'withdraw' && request.status === 'withdrawn' &&
+      request.decisionFloor === 'decision-epoch-v2')));
+}
 
 async function handoff({ withCurrent, requireCurrent, storage, check, now, expiresAtMs }, start) {
   const result = await withCurrent(async current => {
@@ -48,7 +63,8 @@ async function sendStagedPreacceptEvent({ mailbox, storage, scope, logicalId, re
           check: async tx => {
             const saved = await readStagedPreacceptEventFromTransaction(tx, scope, logicalId);
             const found = saved?.packets.find(item => item.envelopeId === packet.envelopeId);
-            return found && found.recipientId === packet.recipientId &&
+            return await currentProtectedAudience(tx, storage, scope, saved) && found &&
+              found.recipientId === packet.recipientId &&
               found.recipientDeviceId === packet.recipientDeviceId && found.requestId === packet.requestId &&
               found.opaqueBearer === packet.opaqueBearer && found.expiresAtMs === packet.expiresAtMs &&
               found.ciphertext === packet.ciphertext.toString('base64url');
@@ -82,7 +98,8 @@ async function receiveExactPreacceptReceipt({ mailbox, pending, storage, scope, 
   if (typeof opener !== 'function') return { status: 'unavailable' };
   const check = async tx => {
     const saved = await readStagedPreacceptEventFromTransaction(tx, scope, logicalId);
-    return saved?.expiresAtMs === pending.expiresAtMs && saved.packets.some(packet =>
+    return await currentProtectedAudience(tx, storage, scope, saved, true) &&
+      saved.expiresAtMs === pending.expiresAtMs && saved.packets.some(packet =>
       packet.envelopeId === pending.requestId && packet.recipientDeviceId === pending.senderDeviceId);
   };
   const guard = start => handoff({ withCurrent, requireCurrent, storage, check,

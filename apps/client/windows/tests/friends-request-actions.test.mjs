@@ -58,6 +58,10 @@ test('preaccept stock entry remains closed without its qualified device signer',
   const f = await fixture(t);
   assert.deepEqual(await f.actions.receivePreacceptEvent({ ...f.input, pending: {} }),
     { status: 'unavailable' });
+  assert.deepEqual(await f.actions.submitStagedPreacceptEvent({ ...f.input, logicalId: 'invalid' }),
+    { status: 'invalid-request' });
+  assert.deepEqual(await f.actions.receivePreacceptReceipt({ ...f.input, logicalId: 'invalid', pending: {} }),
+    { status: 'invalid-request' });
   assert.equal(f.acquireRoute.mock.callCount(), 0);
 });
 

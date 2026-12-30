@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { signatureFrame } from '../../../../shared/framing.mjs';
+import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
 import outbox from '../electron/friends-preaccept-event-outbox.cjs';
 import requestProofs from '../electron/friends-request-proof.cjs';
 import deadline from '../electron/friends-preaccept-deadline-prototype.cjs';
@@ -435,4 +436,31 @@ test('stock reverse receipt checks protected audience before fetch and ACK', asy
   await assert.rejects(receiveExactPreacceptReceipt({ ...args,
     pending: { ...pending, requestId: id('0') } }), /authority changed/);
   assert.equal(fetches, 2);
+});
+
+test('stock preaccept send rejects a block installed after recovery and before HTTP handoff', async () => {
+  const f = await fixture();
+  const logicalId = id('9');
+  assert.equal((await stagePreacceptEvent({ storage: f.db, scope: f.scope, logicalId,
+    kind: 'shorten', proof: f.shorten, requestProof: f.requestProof,
+    recipients: [f.recipients[0]], sealPacket: async () => Buffer.alloc(2101, 2),
+    requireCurrent: () => true, now: () => at })).status, 'staged');
+  let handedOff = false;
+  const mailbox = { supportsPreacceptEvents: true,
+    async submitOpaqueFriendEvent(_packet, guard) {
+      const previous = await f.pairs.readPair(f.scope.localProfileId, f.scope.peerProfileId);
+      const transition = applyFriendshipEvent({ localProfileId: f.scope.localProfileId,
+        peerProfileId: f.scope.peerProfileId, previous: previous.pair,
+        event: { kind: 'block', actorProfileId: f.scope.localProfileId,
+          expectedRevision: previous.pair.revision }, nowMs: at + 1,
+        policy: 'community-members', maximumRequests: 16 });
+      assert.equal(transition.decision, 'blocked');
+      assert.equal(await f.pairs.compareAndSetPair(f.scope.localProfileId, f.scope.peerProfileId,
+        previous, { ...previous, pair: transition.nextState }), true);
+      await guard.withSend(() => { handedOff = true; });
+    } };
+  await assert.rejects(sendStagedPreacceptEvent({ mailbox, storage: f.db, scope: f.scope,
+    logicalId, requireCurrent: () => true, withCurrent: work => work(() => true), now: () => at + 1 }),
+  /authority changed/);
+  assert.equal(handedOff, false);
 });

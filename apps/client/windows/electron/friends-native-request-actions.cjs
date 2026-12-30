@@ -148,6 +148,8 @@ function createNativeFriendsRequestActions({ identity, devices, rosters, members
     submitResolution: input => actions(input).submitResolution(input),
     receiveResolution: input => actions(input).receiveResolution(input),
     receivePreacceptEvent: input => actions(input).receivePreacceptEvent(input),
+    submitStagedPreacceptEvent: input => actions(input).submitStagedPreacceptEvent(input),
+    receivePreacceptReceipt: input => actions(input).receivePreacceptReceipt(input),
     listPendingResolutions: input => actions(input).listPendingResolutions(input),
     async listIncomingResolutions(input) {
       const local = await readLocal(input);
