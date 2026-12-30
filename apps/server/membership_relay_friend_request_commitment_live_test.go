@@ -225,6 +225,55 @@ func TestFriendRequestCommitmentLivePinnedHostV5HTTPS(t *testing.T) {
 				head.HeadDigest != hex.EncodeToString(genesisDigest[:]) {
 				t.Fatalf("signed genesis did not become Host-pinned holder: %+v %v %v", head, err, marshalErr)
 			}
+			successor := newTestMemberSigner(73)
+			transfer := relayFriendDecisionTransfer{Version: 1, Scope: genesis.Scope,
+				FromEpoch: 1, ToEpoch: 2, FromDeviceID: commitment.RecipientDeviceID,
+				ToDeviceID:  fixture.sibling,
+				ToDeviceKey: base64.RawURLEncoding.EncodeToString(successor.device.Public().(ed25519.PublicKey)),
+				RosterHead:  recipientRoster.head, Predecessor: head.HeadDigest,
+				IssuedAtMS: fixture.now.UnixMilli(), ExpiresAtMS: deadline}
+			signTransfer := func(proof relayFriendDecisionTransfer) relayFriendDecisionTransfer {
+				t.Helper()
+				frame, err := signatureFrame("pawtalk-friends-preaccept-decision-v1", "transfer",
+					string(scopeBytes), strconv.Itoa(proof.FromEpoch), strconv.Itoa(proof.ToEpoch),
+					proof.FromDeviceID, proof.ToDeviceID, proof.ToDeviceKey, proof.RosterHead,
+					proof.Predecessor, strconv.FormatInt(proof.IssuedAtMS, 10), strconv.FormatInt(proof.ExpiresAtMS, 10))
+				if err != nil {
+					t.Fatal(err)
+				}
+				proof.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(fixture.recipientSigner.device, frame))
+				return proof
+			}
+			transfer = signTransfer(transfer)
+			transferBody := map[string]any{"op": "beginFriendDecisionTransfer",
+				"requesterId": commitment.RequesterID, "requestId": requestID, "decisionTransfer": transfer}
+			badTransfer := map[string]any{"op": "beginFriendDecisionTransfer",
+				"requesterId": commitment.RequesterID, "requestId": requestID,
+				"decisionTransfer": func() relayFriendDecisionTransfer {
+					wrong := transfer
+					wrong.ToDeviceID = strings.Repeat("f", 64)
+					return signTransfer(wrong)
+				}()}
+			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, badTransfer), http.StatusForbidden, nil)
+			wrongHead := transfer
+			wrongHead.Predecessor = strings.Repeat("d", 64)
+			badTransfer["decisionTransfer"] = signTransfer(wrongHead)
+			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, badTransfer), http.StatusForbidden, nil)
+			readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, transferBody), http.StatusForbidden, nil)
+			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, transferBody), http.StatusOK, nil)
+			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, transferBody), http.StatusOK, nil)
+			pinned, err = fixture.store.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			head, _, err = relaypolicy.ReadFriendDecisionCommitment(ctx, pinned, scope, commitment.RequesterID, requestID)
+			_ = pinned.Rollback()
+			transferRaw, marshalErr := json.Marshal(transfer)
+			transferDigest := sha256.Sum256(transferRaw)
+			if err != nil || marshalErr != nil || head.Phase != "TRANSFERRING" || head.Epoch != 1 ||
+				head.PendingDigest != hex.EncodeToString(transferDigest[:]) || head.CurrentDeviceID != transfer.FromDeviceID {
+				t.Fatalf("signed transfer did not pin intent: %+v %v %v", head, err, marshalErr)
+			}
 			if _, err := mailbox.gate.change(ctx, strings.Repeat("b", 64), func(ctx context.Context, tx *sql.Tx) error {
 				_, err := relaypolicy.RevokeGrantLineage(ctx, tx, fixture.now, fixture.permission.RecipientGrantID)
 				return err
@@ -232,5 +281,6 @@ func TestFriendRequestCommitmentLivePinnedHostV5HTTPS(t *testing.T) {
 				t.Fatal(err)
 			}
 			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, genesisBody), http.StatusForbidden, nil)
+			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, transferBody), http.StatusForbidden, nil)
 		})
 }

@@ -109,6 +109,7 @@ type relayMailboxHTTPRequest struct {
 	commonCommunityRaw                        json.RawMessage
 	requestCommitmentRaw                      json.RawMessage
 	decisionGenesisRaw                        json.RawMessage
+	decisionTransferRaw                       json.RawMessage
 	commonCommunity                           relayCommonCommunityRequest
 	commonCommunityStored                     relayCommonCommunityStoredRequest
 	sharedCommunityConsentRaw                 json.RawMessage
@@ -129,6 +130,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"signalPublicKey": &request.signalPublicKey, "requestId": &request.requestID, "friendCode": &request.friendCode, "codeId": &request.codeID, "proof": &request.preKeyProof,
 		"requestCommitment": &request.requestCommitmentRaw,
 		"decisionGenesis":   &request.decisionGenesisRaw,
+		"decisionTransfer":  &request.decisionTransferRaw,
 		"requesterId":       &request.requesterID, "includeRouteExpiry": &request.includeRouteExpiry,
 		"anchorDigest": &request.anchorDigest, "attemptId": &request.attemptID, "ticket": &request.ticket,
 		"consentDigest":   &request.consentDigest,
@@ -315,6 +317,11 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 	case "confirmFriendDecisionGenesis":
 		expected = []string{"requesterId", "requestId", "decisionGenesis"}
 		if len(request.decisionGenesisRaw) < 2 || len(request.decisionGenesisRaw) > 2048 {
+			return request, errRelaySessionDenied
+		}
+	case "beginFriendDecisionTransfer":
+		expected = []string{"requesterId", "requestId", "decisionTransfer"}
+		if len(request.decisionTransferRaw) < 2 || len(request.decisionTransferRaw) > 2048 {
 			return request, errRelaySessionDenied
 		}
 	case "acknowledgeFriend":
@@ -997,6 +1004,13 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	if request.op == "confirmFriendDecisionGenesis" {
 		if err := mailbox.confirmFriendDecisionGenesis(ctx, binding, credential,
 			request.requesterID, request.requestID, request.decisionGenesisRaw); err != nil {
+			return err
+		}
+		return reply(map[string]bool{"ok": true})
+	}
+	if request.op == "beginFriendDecisionTransfer" {
+		if err := mailbox.beginFriendDecisionTransfer(ctx, binding, credential,
+			request.requesterID, request.requestID, request.decisionTransferRaw); err != nil {
 			return err
 		}
 		return reply(map[string]bool{"ok": true})
