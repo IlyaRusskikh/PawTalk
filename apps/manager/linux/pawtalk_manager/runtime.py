@@ -1075,19 +1075,64 @@ class Runtime:
         return self._run_relay_preaccept_worker(state, request, image, commit=True)
 
     def _run_relay_preaccept_worker(self, state, request, image, *, commit):
+        return self._run_relay_migration_worker(state, request, image, commit=commit, lane='preaccept')
+
+    def run_relay_decision_plan_worker(self, state, request):
+        from .release import RELAY_DECISION_PROTOCOL, RELAY_RECOVERY_ARTIFACTS, has_relay_preaccept_evidence
+
+        image, floor = self._relay_reset_image(state)
+        binding, head = request.get('binding'), request.get('head')
+        authority = floor['authority']
+        protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image.split('@', 1)[1], 0)
+        pending = authority.get('pending')
+        if (floor['minimumProtocol'] != 4 or protocol < RELAY_DECISION_PROTOCOL
+                or not has_relay_preaccept_evidence(self.directory)
+                or type(binding) is not dict or type(head) is not dict
+                or binding.get('project') != state['project'] or binding.get('relayId') != authority.get('relayId')
+                or binding.get('generation') != authority.get('generation')
+                or authority.get('committed') != head
+                or pending is not None and (type(pending) is not dict
+                                            or pending.get('operation') != request.get('operation'))
+                or authority.get('quarantined') is True or 'reset' in authority or 'genesisAvailable' in authority):
+            raise ValueError('Relay decision-head plan requires a clean v4 Host and exact v5 Server')
+        return self._run_relay_migration_worker(state, request, image, commit=False, lane='decision')
+
+    def run_relay_decision_commit_worker(self, state, request):
+        from .release import (RELAY_DECISION_PROTOCOL, RELAY_RECOVERY_ARTIFACTS,
+                              has_relay_decision_evidence, has_relay_preaccept_evidence)
+
+        image, floor = self._relay_reset_image(state)
+        binding, head, successor = (request.get(key) for key in ('binding', 'head', 'successor'))
+        authority = floor['authority']
+        protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image.split('@', 1)[1], 0)
+        if (floor['minimumProtocol'] != 4 or protocol < RELAY_DECISION_PROTOCOL
+                or not has_relay_preaccept_evidence(self.directory)
+                or not has_relay_decision_evidence(self.directory)
+                or type(binding) is not dict or type(head) is not dict or type(successor) is not dict
+                or binding.get('project') != state['project'] or binding.get('relayId') != authority.get('relayId')
+                or binding.get('generation') != authority.get('generation')
+                or authority.get('committed') != head or authority.get('pending') != successor
+                or authority.get('quarantined') is True or 'reset' in authority or 'genesisAvailable' in authority):
+            raise ValueError('Relay decision-head commit requires exact prepared Host authority')
+        return self._run_relay_migration_worker(state, request, image, commit=True, lane='decision')
+
+    def _run_relay_migration_worker(self, state, request, image, *, commit, lane):
         from .relay_preaccept_plan import FRAME_LIMIT
+
+        if lane not in ('preaccept', 'decision'):
+            raise ValueError('Invalid Relay migration worker lane')
 
         with self.relay_reset_daemon():
             self.assert_no_reset_worker(state)
             self._require_relay_reset_volume_offline(state, None)
             mode = 'commit' if commit else 'plan'
-            name = state['project'] + '-relay-preaccept-' + mode
+            name = state['project'] + '-relay-' + lane + '-' + mode
             mount = 'type=volume,source=' + state['volume'] + ',target=/data,volume-nocopy'
             if not commit:
                 mount += ',readonly'
             args = ['create', '--name', name, '-i', *self._relay_reset_container_options(),
                     '--label', 'io.pawtalk.project=' + state['project'], '--mount', mount,
-                    image, 'serve', 'relay-preaccept-' + mode + '-worker']
+                    image, 'serve', 'relay-' + lane + '-' + mode + '-worker']
             try:
                 container_id = _docker_run(*args, timeout=_RELAY_RESET_DOCKER_TIMEOUT).decode('ascii').strip()
             except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError):
