@@ -103,9 +103,11 @@ async function verifyPrivateFriendAcceptanceV2({ request, proof, pinnedActorRoot
       return { status: 'invalid-device-signature' };
     }
   } catch { return { status: 'invalid-device-signature' }; }
-  return { status: 'verified', event: Object.freeze({ kind: 'accept',
+  const { sealVerifiedV2FriendAcceptance } = await import('../../../../shared/dm-friendship.mjs');
+  return { status: 'verified', event: sealVerifiedV2FriendAcceptance({ kind: 'accept',
     requestId: proof.requestId, requestDigest: proof.requestDigest,
-    actorProfileId: proof.actorProfileId }) };
+    actorProfileId: proof.actorProfileId, decisionEpoch: proof.decisionEpoch,
+    decisionDeviceId: proof.decisionDeviceId, decisionHead: proof.decisionHead }) };
 }
 module.exports = { preparePrivateFriendAcceptanceDeviceV2,
   preparePrivateFriendAcceptanceV2, verifyPrivateFriendAcceptanceV2 };

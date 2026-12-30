@@ -1,6 +1,7 @@
 'use strict';
 
 const { verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
+const { verifyPrivateFriendAcceptanceV2 } = require('./friends-request-decision-v2.cjs');
 const { verifyVersionedRequest } = require('./friends-request-versioned.cjs');
 const { verifyPrivateContactCard } = require('./friends-contact-card.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
@@ -17,6 +18,7 @@ async function planPrivateFriendProof({
   store, localProfileId, localRoot, peerProfileId, peerCard, maxCardLifetimeMs, actorProfileId,
   nowMs, policy, maximumRequests, admission, authorizePending, type, proof, historicalIdentityCard = false,
   verifyRecipientDevice, verifySenderDevice,
+  verifyDecisionAuthority, readVerifiedV2Request,
 }) {
   if (localProfileId === peerProfileId
     || (actorProfileId !== localProfileId && actorProfileId !== peerProfileId)) {
@@ -83,9 +85,33 @@ async function planPrivateFriendProof({
     const request = Array.isArray(previous?.requests)
       ? previous.requests.find(row => row?.requestId === proof?.requestId) : undefined;
     if (!request) return { status: 'request-unavailable' };
-    if (request.decisionFloor === 'decision-epoch-v2') return { status: 'decision-authority-unverified' };
     if (proof.actorProfileId !== actorProfileId) return { status: 'identity-mismatch' };
-    const result = await verifyPrivateFriendResolution({ request, proof, pinnedActorRoot: actorRoot, nowMs });
+    // The v2 floor can never fall back to a root-only v1 resolution. A caller
+    // must supply a trusted, current decision-epoch verifier; without it the
+    // pending request remains unresolved. Renderer and Relay data are not
+    // eligible authority providers.
+    if (request.decisionFloor === 'decision-epoch-v2' &&
+        (proof.kind !== 'accept' || typeof verifyDecisionAuthority !== 'function' ||
+          typeof readVerifiedV2Request !== 'function')) {
+      return { status: 'decision-authority-unverified' };
+    }
+    const qualified = request.decisionFloor === 'decision-epoch-v2'
+      ? await readVerifiedV2Request({ row: request, nowMs }) : null;
+    const fullRequest = qualified?.authoritative === true && qualified?.bound === true &&
+      qualified.request?.version === 2 && qualified.request?.decisionFloor === 'decision-epoch-v2' &&
+      qualified.request.senderRoot === (request.senderProfileId === localProfileId ? localRoot : peerRoot) &&
+      ['requestId', 'requestDigest', 'senderProfileId', 'recipientProfileId', 'issuedAtMs',
+        'recipientDeviceId', 'senderDeviceId', 'senderRosterHead'].every(
+        field => qualified.request[field] === request[field]) &&
+      qualified.request.expiresAtMs >= request.expiresAtMs && nowMs < request.expiresAtMs
+      ? qualified.request : null;
+    if (request.decisionFloor === 'decision-epoch-v2' && !fullRequest) {
+      return { status: 'decision-authority-unverified' };
+    }
+    const result = fullRequest
+      ? await verifyPrivateFriendAcceptanceV2({ request: fullRequest, proof, pinnedActorRoot: actorRoot,
+        nowMs, verifyDecisionAuthority })
+      : await verifyPrivateFriendResolution({ request, proof, pinnedActorRoot: actorRoot, nowMs });
     if (result.status !== 'verified') return { status: result.status };
     event = result.event;
   } else {

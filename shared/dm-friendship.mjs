@@ -135,10 +135,32 @@ function receiveRequest(state, event, now, policy, maximumRequests) {
   });
 }
 
+// Only the trusted v2 cryptographic verifier may seal an in-process decision.
+// JSON from Relay or renderer cannot carry this WeakSet membership across the
+// transport boundary. The verifier still needs independent current authority.
+const verifiedV2Acceptances = new WeakSet();
+export function sealVerifiedV2FriendAcceptance(event) {
+  if (event?.kind !== 'accept' || !identifier(event.requestId) ||
+      !identifier(event.requestDigest) || !identifier(event.actorProfileId) ||
+      !Number.isSafeInteger(event.decisionEpoch) || event.decisionEpoch < 1 ||
+      !identifier(event.decisionDeviceId) || !identifier(event.decisionHead)) {
+    throw new TypeError('Invalid verified v2 acceptance');
+  }
+  const sealed = Object.freeze({ kind: 'accept', requestId: event.requestId,
+    requestDigest: event.requestDigest, actorProfileId: event.actorProfileId,
+    decisionEpoch: event.decisionEpoch, decisionDeviceId: event.decisionDeviceId,
+    decisionHead: event.decisionHead });
+  verifiedV2Acceptances.add(sealed);
+  return sealed;
+}
+
 function resolveRequest(state, event, now) {
   if (!identifier(event.requestId) || !identifier(event.requestDigest)) return { decision: 'invalid-request' };
   const row = state.requests.find(request => request.requestId === event.requestId);
-  if (row?.decisionFloor === 'decision-epoch-v2') return { decision: 'decision-authority-unverified' };
+  if (row?.decisionFloor === 'decision-epoch-v2' &&
+      (event.kind !== 'accept' || !verifiedV2Acceptances.has(event))) {
+    return { decision: 'decision-authority-unverified' };
+  }
   if (row?.requestDigest !== event.requestDigest) return { decision: 'request-unavailable' };
   const actor = event.kind === 'withdraw' ? row.senderProfileId : row.recipientProfileId;
   if (event.actorProfileId !== actor) return { decision: 'wrong-actor' };
