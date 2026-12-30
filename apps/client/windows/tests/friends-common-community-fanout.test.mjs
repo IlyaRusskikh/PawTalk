@@ -20,8 +20,9 @@ const action = { version: 1, serverId: '1'.repeat(32), cutoverDigest: id('2'),
   friendsSignature: 'A'.repeat(86), communitySignature: 'B'.repeat(86) };
 const target = { peerDeviceId: id('b'), pin,
   routeBinding: { digest: id('c'), sendRevision: 1, receiveRevision: 2 },
-  expiresAtMs: 9000, messageDeadlineMs: 8000 };
-const scope = { localDeviceId: action.friendsDeviceId, rosterHead: action.friendsRosterHead,
+  expiresAtMs: 8000 };
+const scope = { localDeviceId: action.friendsDeviceId, rosterHead: id('e'),
+  localRosterHead: action.friendsRosterHead,
   route: { relayId: action.relayId, generationId: action.generationId },
   targets: [target], requireCurrent: () => true, verifyTargets: async () => true };
 const base = { api, consent: {}, action, episodeId: id('d'),
@@ -37,7 +38,7 @@ test('fanout refuses partial or bootstrap targets before touching Signal storage
   assert.deepEqual(await work({ ...scope, targets: [] }), { status: 'unavailable' });
   assert.deepEqual(await work({ ...scope, targets: [{ ...target, bootstrapRole: 'initiator' }] }),
     { status: 'unavailable' });
-  assert.deepEqual(await work({ ...scope, rosterHead: id('f') }), { status: 'unavailable' });
+  assert.deepEqual(await work({ ...scope, localRosterHead: id('f') }), { status: 'unavailable' });
   assert.equal(touched, 0);
   assert.deepEqual(await work(scope), { status: 'unavailable' });
   assert.equal(touched, 1);

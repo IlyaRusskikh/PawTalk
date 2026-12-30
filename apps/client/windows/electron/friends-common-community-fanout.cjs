@@ -27,23 +27,23 @@ function readPin(api, encoded) {
 }
 
 function describeTargets(api, scope, action, episodeId, profileId, peerId) {
-  if (!id(scope?.localDeviceId) || !id(scope?.rosterHead) ||
+  if (!id(scope?.localDeviceId) || !id(scope?.localRosterHead) || !id(scope?.rosterHead) ||
       scope.localDeviceId !== action.friendsDeviceId ||
-      scope.rosterHead !== action.friendsRosterHead ||
+      scope.localRosterHead !== action.friendsRosterHead ||
       scope.route?.relayId !== action.relayId ||
       scope.route?.generationId !== action.generationId ||
       !Array.isArray(scope.targets) || !scope.targets.length ||
       scope.targets.length > maxRecipients || typeof scope.requireCurrent !== 'function' ||
       typeof scope.verifyTargets !== 'function') throw lost();
   const targets = scope.targets.map(value => {
-    const { peerDeviceId, pin, routeBinding, expiresAtMs, messageDeadlineMs } = value;
+    const { peerDeviceId, pin, routeBinding, expiresAtMs } = value;
     const key = readPin(api, pin);
     if (!id(peerDeviceId) || !key || !id(routeBinding?.digest) ||
         !positive(routeBinding.sendRevision) || !positive(routeBinding.receiveRevision) ||
-        !positive(expiresAtMs) || !positive(messageDeadlineMs) ||
+        !positive(expiresAtMs) ||
         value.bootstrapRole !== undefined || value.bootstrapOriginDigest !== undefined ||
         value.temporaryRoom !== undefined || value.siblingRole !== undefined) throw lost();
-    return { peerDeviceId, key, pin, routeBinding, expiresAtMs: Math.min(expiresAtMs, messageDeadlineMs) };
+    return { peerDeviceId, key, pin, routeBinding, expiresAtMs };
   }).sort((a, b) => a.peerDeviceId < b.peerDeviceId ? -1 : 1);
   if (new Set(targets.map(target => target.peerDeviceId)).size !== targets.length ||
       targets.some(target => target.peerDeviceId === scope.localDeviceId)) throw lost();
@@ -201,7 +201,7 @@ async function sendSharedCommunityFanout({ api, storage, withTextRecipients, acq
         const address = addressFor(profileId, peerId, scope.localDeviceId, batchDigest, target.peerDeviceId);
         const route = await acquireRoute({ storage, profileId, peerId,
           localDeviceId: scope.localDeviceId, peerDeviceId: target.peerDeviceId,
-          expectedPairRevision, friendSinceMs, signal, requireCurrent });
+          route: scope.route, expectedPairRevision, friendSinceMs, signal, requireCurrent });
         if (!route) { deferred++; continue; }
         try {
           if (route.routeBinding?.digest !== target.routeBinding.digest ||
@@ -211,6 +211,8 @@ async function sendSharedCommunityFanout({ api, storage, withTextRecipients, acq
               route.context?.peerProfileId !== peerId ||
               route.context?.localDeviceId !== scope.localDeviceId ||
               route.context?.peerDeviceId !== target.peerDeviceId ||
+              route.context?.route?.relayId !== action.relayId ||
+              route.context?.route?.generationId !== action.generationId ||
               route.context?.pairRevision !== expectedPairRevision ||
               route.context?.friendSinceMs !== friendSinceMs ||
               typeof route.withCurrent !== 'function' ||
