@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -28,7 +29,7 @@ func TestOpaqueFriendEventAndReceiptLiveHTTPShape(t *testing.T) {
 	var first []int
 	for _, kind := range []string{"shorten", "withdraw"} {
 		t.Run(kind, func(t *testing.T) {
-			shape := runOpaqueFriendHTTPWorld(t, kind)
+			shape := runOpaqueFriendHTTPWorld(t, kind, nil, nil)
 			t.Logf("opaque HTTPS request/response shape: %v", shape)
 			if first == nil {
 				first = shape
@@ -39,7 +40,56 @@ func TestOpaqueFriendEventAndReceiptLiveHTTPShape(t *testing.T) {
 	}
 }
 
-func runOpaqueFriendHTTPWorld(t *testing.T, kind string) []int {
+// Set PAWTALK_DM10_NATIVE_PACKETS_JSON to the opt-in encrypted packet export
+// from friends-preaccept-continuation-native.cjs. It transports the exact
+// native Signal bytes through the real Go route; the local native fixture
+// separately opens them. The Go test devices are not those native identities,
+// so this does not prove a single end-to-end application transcript.
+func TestOpaqueFriendNativePacketsLiveHTTPShape(t *testing.T) {
+	path := os.Getenv("PAWTALK_DM10_NATIVE_PACKETS_JSON")
+	if path == "" {
+		t.Skip("set PAWTALK_DM10_NATIVE_PACKETS_JSON to opt in to native packet transport")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var artifacts struct {
+		Shorten  struct{ EventCiphertext, ReceiptCiphertext string } `json:"shorten"`
+		Withdraw struct{ EventCiphertext, ReceiptCiphertext string } `json:"withdraw"`
+	}
+	if err := json.Unmarshal(data, &artifacts); err != nil {
+		t.Fatal(err)
+	}
+	var first []int
+	for _, entry := range []struct{ kind, event, receipt string }{
+		{"shorten", artifacts.Shorten.EventCiphertext, artifacts.Shorten.ReceiptCiphertext},
+		{"withdraw", artifacts.Withdraw.EventCiphertext, artifacts.Withdraw.ReceiptCiphertext},
+	} {
+		t.Run(entry.kind, func(t *testing.T) {
+			event, err := base64.StdEncoding.Strict().DecodeString(entry.event)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt, err := base64.StdEncoding.Strict().DecodeString(entry.receipt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(event) != 2961 || len(receipt) != 2122 {
+				t.Fatal("unexpected native Signal packet sizes")
+			}
+			shape := runOpaqueFriendHTTPWorld(t, entry.kind, event, receipt)
+			t.Logf("native Signal bytes carried by Relay: %v", shape)
+			if first == nil {
+				first = shape
+			} else if !slices.Equal(first, shape) {
+				t.Fatalf("native packet HTTP shapes differ: %v, %v", first, shape)
+			}
+		})
+	}
+}
+
+func runOpaqueFriendHTTPWorld(t *testing.T, kind string, packet, receipt []byte) []int {
 	t.Helper()
 	ctx := t.Context()
 	scope, budget := testEmbeddedRelayBrokerConfig(t, "b")
@@ -168,7 +218,9 @@ func runOpaqueFriendHTTPWorld(t *testing.T, kind string) []int {
 	}
 	// Identical outer shape, but different opaque bytes standing in for the two
 	// independently qualified equal-length native Signal packets.
-	packet := bytes.Repeat([]byte{byte(kind[0])}, 512)
+	if packet == nil {
+		packet = bytes.Repeat([]byte{byte(kind[0])}, 512)
+	}
 	postEvent := map[string]any{"op": "submitOpaqueFriendEvent", "recipientId": recipient,
 		"recipientDeviceId": fixture.permission.RecipientDeviceID, "requestId": requestID,
 		"envelopeId": eventID, "opaqueBearer": bearer, "expiresAtMs": expires,
@@ -213,7 +265,9 @@ func runOpaqueFriendHTTPWorld(t *testing.T, kind string) []int {
 		"op": "ackOpaqueFriendEvent", "senderId": sender, "envelopeId": eventID,
 		"digest": hex.EncodeToString(digest[:]),
 	}), http.StatusOK, nil)
-	receipt := bytes.Repeat([]byte{byte(kind[0]) + 1}, 512)
+	if receipt == nil {
+		receipt = bytes.Repeat([]byte{byte(kind[0]) + 1}, 512)
+	}
 	receiptPost := map[string]any{
 		"op": "submitOpaqueFriendReceipt", "recipientId": sender,
 		"recipientDeviceId": fixture.permission.SenderDeviceID, "requestId": eventID,

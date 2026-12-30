@@ -257,7 +257,11 @@ async function worker(home, kind, version) {
     process.stdout.write(JSON.stringify({ kind, version, eventType: eventPacket.ciphertext[0],
       eventBytes: eventPacket.ciphertext.length, receiptType: result.packet.ciphertext[0],
       receiptBytes: result.packet.ciphertext.length, eventRequestBytes,
-      receiptRequestBytes }) + '\n', () => app.exit(0));
+      receiptRequestBytes,
+      ...(process.env.PAWTALK_DM10_NATIVE_PACKET_EXPORT === '1' && version === '2' && {
+        eventCiphertext: eventPacket.ciphertext.toString('base64'),
+        receiptCiphertext: result.packet.ciphertext.toString('base64'),
+      }) }) + '\n', () => app.exit(0));
   } finally {
     storageKeys.forEach(key => key.fill(0));
     await Promise.allSettled([receiving.close(), sending.close()]);
@@ -298,6 +302,10 @@ async function parent() {
   }
   // This compares actual libsignal wire classes and sizes. A live Go Relay
   // transcript gate must still compare the complete HTTPS-visible episode.
+  if (process.env.PAWTALK_DM10_NATIVE_PACKET_EXPORT === '1') {
+    process.stdout.write(JSON.stringify({ shorten: results[2], withdraw: results[3] }) + '\n');
+    return;
+  }
   process.stdout.write(`DM10_NATIVE_CONTINUATION_PASS event=${results[0].eventBytes}` +
     ` receipt=${results[0].receiptBytes} event_request=${results[0].eventRequestBytes}` +
     ` receipt_request=${results[0].receiptRequestBytes}\n`);
