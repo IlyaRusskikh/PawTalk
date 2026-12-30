@@ -51,3 +51,36 @@ func TestSharedCommunityConsentWireVectors(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedCommunityConsentBinaryFrameVector(t *testing.T) {
+	friend := ed25519.NewKeyFromSeed([]byte(strings.Repeat("\x11", 32)))
+	community := ed25519.NewKeyFromSeed([]byte(strings.Repeat("\x22", 32)))
+	action := relaySharedCommunityConsentAction{Version: 1,
+		ServerID: strings.Repeat("1", 32), CutoverDigest: strings.Repeat("2", 64),
+		RelayID: strings.Repeat("3", 64), GenerationID: strings.Repeat("4", 64),
+		OwnerFriendsProfileID: strings.Repeat("5", 64), PeerFriendsProfileID: strings.Repeat("6", 64),
+		FriendsDeviceID: strings.Repeat("7", 64), FriendsRosterHead: strings.Repeat("8", 64),
+		CommunityProfileID: strings.Repeat("9", 64), Purpose: relaySharedCommunityPurpose,
+		State: "active", Revision: 1, IssuedAtMS: 1800000000000, ExpiresAtMS: 1800000060000,
+		CommunityDeviceID: strings.Repeat("a", 64), GrantID: "é" + strings.Repeat("g", 126)}
+	if len(action.GrantID) != 128 {
+		t.Fatal("vector must exercise a 128-byte non-ASCII grant ID")
+	}
+	frame, err := action.frame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	action.FriendsSignature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(friend, frame))
+	action.CommunitySignature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(community, frame))
+	digest, err := action.digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	frameHash := sha256.Sum256(frame)
+	if got := hex.EncodeToString(frameHash[:]); got != "f6982cd27d24164e91e91a905759e43eaef3650429fb6a7e96c0173c35440473" {
+		t.Fatalf("binary grant frame drift: %s", got)
+	}
+	if digest != "73a2037eef561f19f0f2dd4a0133133e3233dcc3940c3351013700f9062689e4" {
+		t.Fatalf("binary grant action digest drift: %s", digest)
+	}
+}
