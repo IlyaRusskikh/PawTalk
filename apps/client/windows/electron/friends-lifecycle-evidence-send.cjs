@@ -87,7 +87,9 @@ function createLifecycleEvidenceSender({ api, clock = Date.now }) {
         if (previous?.evidenceDigest === evidenceDigest && previous.expiresAtMs > now) return previous;
         if (previous && !previous.accepted && previous.expiresAtMs > now) return null;
         if (!await locallyVerified(tx, scope, evidence, now, live)) return null;
-        const expiresAtMs = Math.min(now + 5 * 60_000, lease.expiresAtMs);
+        const messageDeadlineMs = Number.isSafeInteger(lease.messageDeadlineMs)
+          ? lease.messageDeadlineMs : now + 60_000;
+        const expiresAtMs = Math.min(now + 5 * 60_000, lease.expiresAtMs, messageDeadlineMs);
         if (expiresAtMs <= now) return null;
         const address = { envelopeId: randomBytes(32).toString('hex'), senderProfileId: profileId,
           senderDeviceId: deviceId, recipientProfileId: peerId, recipientDeviceId: peerDeviceId };

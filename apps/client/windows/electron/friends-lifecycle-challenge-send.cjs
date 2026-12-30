@@ -60,7 +60,9 @@ function createLifecycleChallengeSender({ api, clock = Date.now }) {
       const publicKey = readPinnedSignalKey(api, lease.pin);
       if (!publicKey) return unavailable;
       const now = clock();
-      const expiresAtMs = Math.min(challenge.startedAtMs + 60_000, lease.expiresAtMs);
+      const messageDeadlineMs = Number.isSafeInteger(lease.messageDeadlineMs)
+        ? lease.messageDeadlineMs : now + 60_000;
+      const expiresAtMs = Math.min(challenge.startedAtMs + 60_000, lease.expiresAtMs, messageDeadlineMs);
       if (!positive(now) || now < challenge.startedAtMs || !positive(expiresAtMs) || expiresAtMs <= now) return unavailable;
       let prepared = await lease.withCurrent(() => storage.transaction(async tx => {
         if (!live() || await lease.verifyPair(tx) !== true) return null;

@@ -88,7 +88,12 @@ function createLifecycleOriginSender({ api, clock = Date.now }) {
       if (previous?.episodeId === episodeId && previous.expiresAtMs > now) {
         if (previous.accepted) return { status: 'submitted' };
       } else {
-        const expiresAtMs = Math.min(now + ttlMs, lease.expiresAtMs);
+        // The Relay may retain ordinary DM ciphertext for less time than the
+        // friendship route itself. Keep this exact packet inside its advertised
+        // message window; older Relays get a conservative one-minute ceiling.
+        const messageDeadlineMs = Number.isSafeInteger(lease.messageDeadlineMs)
+          ? lease.messageDeadlineMs : now + 60_000;
+        const expiresAtMs = Math.min(now + ttlMs, lease.expiresAtMs, messageDeadlineMs);
         if (expiresAtMs <= now) return unavailable;
         const address = { envelopeId: randomBytes(32).toString('hex'), senderProfileId: profileId,
           senderDeviceId: deviceId, recipientProfileId: peerId, recipientDeviceId: peerDeviceId };
