@@ -1,0 +1,114 @@
+//go:build linux || windows
+
+package main
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+func TestFriendDecisionVerifyWorkerRequiresPinnedV5ProjectionAndExactRequest(t *testing.T) {
+	ctx := t.Context()
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	authority := fixture.gate.authority
+	tx, err := authority.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4, err := authority.planRelayPreacceptMigration(ctx, tx, fixture.initial, strings.Repeat("d", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = tx.Rollback()
+	if err := authority.commitPreparedRelayPreacceptMigration(ctx, fixture.initial, v4); err != nil {
+		t.Fatal(err)
+	}
+	authority.protocol = 4
+	tx, err = authority.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v5, err := authority.planRelayDecisionHeadMigration(ctx, tx, v4, strings.Repeat("e", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = tx.Rollback()
+	if err := authority.commitPreparedRelayDecisionHeadMigration(ctx, v4, v5); err != nil {
+		t.Fatal(err)
+	}
+	authority.protocol = 5
+	requester := strings.Repeat("1", 64)
+	requestID := strings.Repeat("2", 64)
+	requestDigest := strings.Repeat("3", 64)
+	decision := relaypolicy.FriendDecisionHead{RequesterID: requester, RequestID: requestID,
+		RequestDigest: requestDigest, RecipientID: strings.Repeat("4", 64),
+		CurrentDeviceID: strings.Repeat("5", 64), HeadDigest: strings.Repeat("6", 64), Phase: "PENDING"}
+	tx, err = authority.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := relaypolicy.InsertFriendDecisionPending(ctx, tx, fixture.scope, decision, `{}`); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := authority.authorityDigest(ctx, tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := relayHostAuthorityHead{Revision: v5.Revision + 1, Operation: strings.Repeat("7", 64), Digest: digest}
+	if _, err := tx.ExecContext(ctx, `UPDATE main.relay_server_authority SET revision=?,operation=?,digest=? WHERE id=1`,
+		current.Revision, current.Operation, current.Digest); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var databaseSeq int
+	var databaseName, path string
+	if err := authority.db.QueryRowContext(ctx, `PRAGMA database_list`).Scan(&databaseSeq, &databaseName, &path); err != nil {
+		t.Fatal(err)
+	}
+	request := friendDecisionVerifyRequest{Scope: relayCommunityAuthorityScope{Project: fixture.gate.project,
+		ServerID: fixture.runtime.serverID, CutoverDigest: fixture.runtime.cutoverDigest,
+		RelayID: fixture.scope.RelayID, GenerationID: fixture.scope.GenerationID}, Head: current,
+		RequesterID: requester, RequestID: requestID, FriendRequestDigest: requestDigest,
+		ClientNonce: strings.Repeat("8", 64), Nonce: strings.Repeat("9", 64)}
+	verify := func(want bool) {
+		t.Helper()
+		raw, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, err := verifyFriendDecisionSnapshot(ctx, path, raw)
+		if want && (err != nil || receipt.Schema != 1 || receipt.Head != current ||
+			receipt.Decision.FriendRequestDigest != requestDigest || receipt.Decision.Phase != "PENDING" ||
+			receipt.Nonce != request.Nonce || receipt.ClientNonce != request.ClientNonce) {
+			t.Fatalf("verified decision rejected: %+v %v", receipt, err)
+		}
+		if !want && err == nil {
+			t.Fatal("unverified decision accepted")
+		}
+	}
+	verify(true)
+	request.Head = v5
+	verify(false)
+	request.Head = current
+	request.FriendRequestDigest = strings.Repeat("a", 64)
+	verify(false)
+	request.FriendRequestDigest = requestDigest
+	request.Scope.GenerationID = strings.Repeat("0", 64)
+	verify(false)
+	request.Scope.GenerationID = fixture.scope.GenerationID
+	raw, _ := json.Marshal(request)
+	duplicate := strings.Replace(string(raw), `"nonce":"`+request.Nonce+`"`, `"nonce":"`+request.Nonce+`","nonce":"`+request.Nonce+`"`, 1)
+	if _, err := verifyFriendDecisionSnapshot(ctx, path, []byte(duplicate)); err == nil {
+		t.Fatal("duplicate field accepted")
+	}
+	if _, err := authority.db.ExecContext(ctx, `UPDATE main.relay_friend_decision_heads SET current_device_id=? WHERE requester_id=? AND request_id=?`,
+		strings.Repeat("c", 64), requester, requestID); err != nil {
+		t.Fatal(err)
+	}
+	verify(false)
+}
