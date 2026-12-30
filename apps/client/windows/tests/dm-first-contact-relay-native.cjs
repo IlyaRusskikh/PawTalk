@@ -2841,6 +2841,15 @@ async function runDirectly() {
             route, consent: persistent, signal, openTLS, clock, interactiveLimits });
           assert.deepEqual(deliveredRoots.map(source => source.scope.rootMessageId).sort(),
             [...ids.values()].sort(), 'B2 must receive exactly A\'s original poll and checklist');
+          await sibling.storage.close();
+          sibling.storage = sibling.open('open');
+          for (const [title, messageId] of ids) {
+            const restored = await sibling.storage.transaction(tx => tx.readConversationInteractiveItem({
+              profileId: sibling.local.profileId, peerId: sender.local.profileId,
+              messageId, direction: 'incoming', nowMs: clock() }));
+            assert.equal(restored?.text, title,
+              'B2 must retain the independently admitted original after SQLCipher reopen');
+          }
           const selection = await readTemporaryOwnDeviceChoice(approved.scopeFor(sibling));
           assert.notEqual(selection?.approval?.category, 'poll');
           assert.notEqual(selection?.approval?.category, 'checklist');
