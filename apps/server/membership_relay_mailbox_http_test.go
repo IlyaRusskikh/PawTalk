@@ -334,6 +334,8 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		}
 	}
 	broker := &relayFriendRequestTestBroker{}
+	var interactiveSiblingConsent relayFanoutConsent
+	var interactiveSiblingTransitionOffset int
 	mailbox := relayDeviceMailbox{gate: gate, broker: broker, maxTTL: time.Minute,
 		limits:    relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 2},
 		authorize: authorizeStoredRelayDirectRoute,
@@ -350,9 +352,13 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			// while the fixture broker intentionally retains all packets.
 			mailbox.limits.MaxReservations = 12
 			if ownBootstrap {
-				// The same retained mailbox also carries both directions of the
-				// exact sibling Signal bootstrap after the interactive exchange.
+				// The retained mailbox carries the first two-device exchange and,
+				// in the three-client scenario, two original A→B2 roots and their
+				// independent B2→A device receipts.
 				mailbox.limits.MaxReservations = 16
+				if nativeHistoryMode == "interactive-sibling" {
+					mailbox.limits.MaxReservations = 20
+				}
 				mailbox.limits.MaxReservedBytes = 64 * 1024
 			}
 		}
@@ -373,7 +379,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			issuance: &relaypolicy.FriendCodeLimits{MaxStoredCodes: 8, MaxUsesPerCode: 1, MaxLifetime: 7 * 24 * time.Hour},
 		}
 		broker.beforePut = func() error {
-			if len(transitions) != 8 || transitions[7] != relayHostFinalize {
+			if len(transitions) != 8+interactiveSiblingTransitionOffset || transitions[len(transitions)-1] != relayHostFinalize {
 				return errors.New("request reached broker before Manager finalize")
 			}
 			var uses, reservations int
@@ -401,12 +407,20 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			mailbox.directConsent.signalIdentity = true
 		}
 	}
+	if nativeHistoryMode == "interactive-sibling" {
+		mailbox.directConsent.limits.maxLease = 3 * time.Minute
+		publisher := relayDirectConsentPublisher{gate: gate, limits: mailbox.directConsent.limits}
+		a := (relayFanoutRoster{sender, senderProof, senderGrantID}).participant(t, sender.device)
+		b2 := (relayFanoutRoster{recipient, recipientProof, recipientGrantID}).participant(t, sibling)
+		interactiveSiblingConsent = seedRelayFanoutConsent(t, ctx, publisher, a, b2, 1)
+		interactiveSiblingTransitionOffset = len(transitions)
+	}
 	initialTransitions := len(transitions)
 	if embeddedLive {
 		nativeBroker = prepareNativeCombinedFirstContactBroker(t, ctx, &mailbox)
 		initialTransitions = len(transitions)
-		if initialTransitions != 2 || prepared != (relayHostAuthorityHead{}) {
-			t.Fatal("native fixture did not finalize the combined broker budget before HTTPS startup")
+		if initialTransitions != 2+interactiveSiblingTransitionOffset || prepared != (relayHostAuthorityHead{}) {
+			t.Fatalf("native fixture did not finalize the combined broker budget before HTTPS startup: transitions=%d offset=%d prepared=%+v", initialTransitions, interactiveSiblingTransitionOffset, prepared)
 		}
 	}
 	if ownBootstrap {
@@ -551,6 +565,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			"origin": testServer.URL, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
 			"sender": device(senderRoster, sender.device, senderScopes), "recipient": device(recipientRoster, recipient.device, recipientScopes),
 			"sibling":          ownSibling,
+			"peerSiblingConsent": interactiveSiblingConsent,
 			"temporaryOwnRoom": ownTemporaryRoom,
 			"senderAuthority": relayFriendCodeClientAuthority{
 				GrantID: senderGrantID, GrantExpiresAtMS: now.Add(time.Hour).UnixMilli(), Roster: senderProof, RootKey: senderRootKey,
@@ -576,6 +591,9 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		wantTransitions, wantRoutes := 10, 0
 		if bilateralConsent {
 			wantTransitions, wantRoutes = 16, 2
+		}
+		if nativeHistoryMode == "interactive-sibling" {
+			wantRoutes += 2 // The additional exact A↔B2 direct consent is Host-sealed before startup.
 		}
 		wantRevoked := 0
 		if revokeConsent {

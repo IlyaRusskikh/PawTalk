@@ -444,7 +444,7 @@ async function sendInteractiveThroughHistory({ sender, recipient, senderHistory,
   const to = { peerId: recipient.local.profileId };
   const from = { peerId: sender.local.profileId };
   async function waitFor(history, input, ready, step = 'interactive history') {
-    const deadline = Date.now() + 9_000;
+    const deadline = Date.now() + (process.env.PAWTALK_QUALIFY_INTERACTIVE_SIBLING === '1' ? 25_000 : 9_000);
     for (;;) {
       signal.throwIfAborted();
       const page = await history.conversation(input);
@@ -2823,6 +2823,16 @@ async function runDirectly() {
               messageId, direction: 'incoming', nowMs: clock() })), null,
             `${title}: verified friendship alone must not import an original interactive event`);
           }
+          const { activatePersistentSiblingConsent, deliverOriginalInteractiveRootsToSibling } =
+            require('./dm-friends-fanout-relay-native.cjs');
+          const persistent = await activatePersistentSiblingConsent({ api, fixture, sender, sibling,
+            route, signal, openTLS, clock });
+          assert.equal(persistent.get(sender)?.digest, fixture.peerSiblingConsent.digest);
+          assert.equal(persistent.get(sibling)?.digest, fixture.peerSiblingConsent.digest);
+          const deliveredRoots = await deliverOriginalInteractiveRootsToSibling({ api, sender, sibling,
+            route, consent: persistent, signal, openTLS, clock, interactiveLimits });
+          assert.deepEqual(deliveredRoots.map(source => source.scope.rootMessageId).sort(),
+            [...ids.values()].sort(), 'B2 must receive exactly A\'s original poll and checklist');
           const selection = await readTemporaryOwnDeviceChoice(approved.scopeFor(sibling));
           assert.notEqual(selection?.approval?.category, 'poll');
           assert.notEqual(selection?.approval?.category, 'checklist');

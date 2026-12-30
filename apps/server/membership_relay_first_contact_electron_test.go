@@ -724,6 +724,11 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	}
 	if lost.historyInteractive {
 		wantPackets += 10
+		if lost.interactiveSibling {
+			// The exact A→B2 consent adds two original Signal roots and two
+			// B2→A device receipts in the same persistent mailbox.
+			wantPackets += 4
+		}
 		if result.InteractiveObjects != 2 || len(consentReplies) < 2 || consentReplies[0] || !consentReplies[len(consentReplies)-1] {
 			t.Fatal("native interactive objects were not confirmed across both current devices")
 		}

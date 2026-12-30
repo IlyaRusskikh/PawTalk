@@ -4,7 +4,11 @@ const assert = require('node:assert/strict');
 const { createHash, createPrivateKey, randomBytes } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
-const { createDMSignalBinding, provisionDMSignalPreKeys } = require('../electron/dm-signal-binding.cjs');
+const { createDMSignalBinding, provisionDMSignalPreKeys, readDMLocalSignalRegistration } = require('../electron/dm-signal-binding.cjs');
+const { createDMInteractiveOutbox } = require('../electron/dm-interactive-outgoing.cjs');
+const { nativeInteractiveScope } = require('../electron/friends-native-interactive-scope.cjs');
+const { processRelayInteractiveOutboxPage } = require('../electron/dm-relay-interactive-outbox-worker.cjs');
+const { processRelayInboxPage } = require('../electron/dm-relay-delivery.cjs');
 const { listStagedOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
 const { createFriendsNativeConsentProvider } = require('../electron/friends-native-consent-provider.cjs');
 const { createFriendsRelayDiagnostics } = require('../electron/friends-relay-diagnostics.cjs');
@@ -126,7 +130,8 @@ function lookupFixtureConsent(mailbox, commitment, signal) {
   } });
 }
 
-async function seedConsent({ party, peer, peerPin, mailbox, consent, friendSinceMs, route, clock, signal, observed }) {
+async function seedConsent({ party, peer, peerPin, mailbox, consent, friendSinceMs, route, clock, signal, observed,
+  revision = pairRevision }) {
   const { profileId: localProfileId, deviceId: localDeviceId } = party.local;
   const { profileId: peerProfileId, deviceId: peerDeviceId } = peer.local;
   const reply = observed ?? await lookupFixtureConsent(mailbox, consent.digest, signal);
@@ -137,7 +142,7 @@ async function seedConsent({ party, peer, peerPin, mailbox, consent, friendSince
   assert.ok(grant.result);
   const job = { peerProfileId, localDeviceId, peerDeviceId, requestId: consent.requestId,
     requestDigest: newId(), acceptanceDigest: newId(), returnBinding: newId(),
-    pairRevision, friendSinceMs, expiresAtMs: reply.expiresAtMs, direction: 'outgoing', route, selectionRevision: 1 };
+    pairRevision: revision, friendSinceMs, expiresAtMs: reply.expiresAtMs, direction: 'outgoing', route, selectionRevision: 1 };
   const context = { localProfileId, ...job };
   const binding = acceptedConsentBinding(localProfileId, job);
   const active = { sendRevision: reply.sendRevision, receiveRevision: reply.receiveRevision,
@@ -151,6 +156,133 @@ async function seedConsent({ party, peer, peerPin, mailbox, consent, friendSince
     assert.equal(await noteFriendsDirectRouteFromTransaction(tx, { localProfileId, digest: consent.digest, binding, ...active }), true);
   });
   return { digest: consent.digest, binding, context, ...active };
+}
+
+async function activatePersistentSiblingConsent({ api, fixture, sender, sibling, route, signal, openTLS, clock }) {
+  const consent = fixture.peerSiblingConsent;
+  const [canonicalRoute] = readPrivateContactCardRoutes([route]);
+  assert.ok(canonicalRoute);
+  assert.equal(consent?.deviceId, sibling.local.deviceId);
+  const parties = [sender, sibling];
+  const mailboxes = [];
+  const proofs = new Map();
+  try {
+    for (const [party, name] of [[sender, 'sender'], [sibling, 'sibling']]) {
+      const peer = party === sender ? sibling : sender;
+      const selection = new FriendsRelaySelections({ storage: party.storage,
+        localProfileId: party.local.profileId, clock });
+      const slot = { localDeviceId: party.local.deviceId, peerProfileId: peer.local.profileId };
+      const chosen = await selection.read(slot);
+      if (!chosen?.route) {
+        assert.equal((await selection.select({ ...slot, route: canonicalRoute, expectedRevision: chosen?.revision ?? 0,
+          requireCurrent })).status, 'selected');
+      }
+      const raw = Buffer.from(fixture[name].deviceKey, 'base64');
+      try {
+        const key = createPrivateKey({ key: raw, type: 'pkcs8', format: 'der' });
+        proofs.set(party, signFriendsSignalIdentityProof({ ...party.local,
+          rosterHead: party.expected.rosterHead, signalPublicKey: party.signal.signalPublicKey,
+          devicePrivateKey: key }));
+      } finally { raw.fill(0); }
+      const mailbox = await openRelayMailbox({ origin: canonicalRoute.origin, expected: party.expected,
+        signal, openTLS, signChallenge: challenge => party.devices.signRelayChallenge({ ...challenge, clock }) });
+      mailboxes.push(mailbox);
+      await mailbox.publishSignalIdentity(proofs.get(party));
+    }
+    const snapshots = new Map();
+    for (const [index, party] of parties.entries()) {
+      const peer = party === sender ? sibling : sender;
+      const pair = (await new FriendsPairStore({ storage: party.storage,
+        localProfileId: party.local.profileId }).readPair(party.local.profileId, peer.local.profileId))?.pair;
+      assert.equal(pair?.blocked, false);
+      const pin = await fixturePin(api, party, peer, proofs.get(peer), clock);
+      snapshots.set(party, await seedConsent({ party, peer, peerPin: pin, mailbox: mailboxes[index], consent,
+        friendSinceMs: pair.friendSinceMs, revision: pair.revision, route: canonicalRoute, clock, signal }));
+    }
+    await exchangeFixturePreKeys({ api, sender, recipient: sibling,
+      senderPin: await fixturePin(api, sibling, sender, proofs.get(sender), clock),
+      recipientPin: await fixturePin(api, sender, sibling, proofs.get(sibling), clock), clock });
+    return snapshots;
+  } finally { for (const mailbox of mailboxes) mailbox.close(); }
+}
+
+async function deliverOriginalInteractiveRootsToSibling({ api, sender, sibling, route, consent, signal,
+  openTLS, clock, interactiveLimits }) {
+  const senderSnapshot = consent.get(sender), siblingSnapshot = consent.get(sibling);
+  assert.ok(senderSnapshot && siblingSnapshot);
+  const senderPolicy = permission => permission.localDeviceId === sender.local.deviceId &&
+    permission.peerDeviceId === sibling.local.deviceId && permission.consentDigest === senderSnapshot.digest &&
+    permission.route.relayId === route.relayId && permission.route.generationId === route.generationId;
+  const siblingPolicy = permission => permission.localDeviceId === sibling.local.deviceId &&
+      permission.peerDeviceId === sender.local.deviceId && permission.consentDigest === siblingSnapshot.digest &&
+      permission.route.relayId === route.relayId && permission.route.generationId === route.generationId;
+  const direct = (party, supportsPeer) => createNativeFriendsDirectMessaging({ api, devices: party.devices,
+    consent: createFriendsNativeConsentProvider({ credentials: party.credentials, friendsIdentity: party.identity,
+      now: clock, openTLS, trackRevocations: true }), clock, textTTL: 30_000,
+    interactive: { ttl: 30_000, pageLimit: 8, limits: interactiveLimits, supportsPeer } });
+  const sending = direct(sender, senderPolicy), receiving = direct(sibling, siblingPolicy);
+  for (const [party, messaging] of [[sender, sending], [sibling, receiving]]) {
+    await messaging.acceptedConsent.onActiveSnapshot({ snapshot: consent.get(party), storage: party.storage,
+      leaseSignal: signal, requireCurrent });
+  }
+  const discovery = createDMInteractiveOutbox({ storage: sender.storage,
+    profileId: sender.local.profileId, deviceId: sender.local.deviceId, now: clock,
+    requireCurrent, limits: interactiveLimits, authorizePeer: () => null, resolveObject: () => null });
+  const roots = [];
+  for (const category of ['poll', 'checklist']) {
+    const page = await sender.storage.transaction(tx => discovery.listLocalAuthoredSourcesFromTransaction(tx,
+      { peerId: sibling.local.profileId, category }));
+    const root = page.sources.find(item => item.source.body.event.type === `${category}.create`)?.source;
+    assert.ok(root, `A must retain its original ${category} event`);
+    roots.push(root);
+  }
+  const snap = senderSnapshot;
+  const scope = nativeInteractiveScope({ context: snap.context,
+    routeBinding: { digest: snap.digest, sendRevision: snap.sendRevision, receiveRevision: snap.receiveRevision } }, true);
+  assert.ok(scope?.originAuthorization && scope.recipientAuthorization);
+  const registrationId = await sender.storage.transaction(tx => readDMLocalSignalRegistration(tx, sender.local));
+  const protectedRoute = (await listFriendsDirectRoutes({ storage: sender.storage,
+    localProfileId: sender.local.profileId, nowMs: clock() }))
+    .find(item => item.digest === senderSnapshot.digest && item.peerDeviceId === sibling.local.deviceId);
+  assert.ok(protectedRoute?.direct?.pin);
+  const publicKey = api.PublicKey.deserialize(Buffer.from(protectedRoute.direct.pin, 'base64url'));
+  const delivery = sender.storage.delivery(createDMSignalBinding({ api, local: { ...sender.local, registrationId },
+    peer: { ...sibling.local, publicKey } }));
+  const outbox = createDMInteractiveOutbox({ storage: delivery, profileId: sender.local.profileId,
+    deviceId: sender.local.deviceId, now: clock, requireCurrent, limits: interactiveLimits,
+    authorizePeer: ({ address }) => address.recipientDeviceId === sibling.local.deviceId
+      ? { originAuthorization: scope.originAuthorization, recipientAuthorization: scope.recipientAuthorization,
+        allowDefinitionV2: true } : null, resolveObject: () => null });
+  for (const source of roots) {
+    assert.equal(source.originAuthorization, scope.originAuthorization);
+    const address = addressOf(sender, sibling);
+    assert.equal((await outbox.stage({ address, body: source.body, expiresAtMs: clock() + 25_000 })).status, 'staged');
+  }
+  const published = await processRelayInteractiveOutboxPage({ storage: sender.storage,
+    outbox: sending.interactiveOutbox.openOutbox({ storage: sender.storage, ...sender.local,
+      signal, requireCurrent }), local: sender.local, pageLimit: 8, signal, mayProceed: requireCurrent,
+    shouldAttempt: address => address.recipientDeviceId === sibling.local.deviceId, now: clock,
+    resolveRoute: (address, operationSignal) => sending.interactiveOutbox.resolveRoute(address, operationSignal,
+      { storage: sender.storage, requireCurrent }) });
+  assert.equal(published.accepted, 2, 'both original A roots must cross the persistent pinned Relay');
+  const mailbox = await openRelayMailbox({ origin: route.origin, expected: sibling.expected, signal, openTLS,
+    signChallenge: challenge => sibling.devices.signRelayChallenge({ ...challenge, clock }) });
+  try {
+    const received = await processRelayInboxPage({ inbox: mailbox, local: sibling.local, signal,
+      mayProceed: requireCurrent, now: clock,
+      resolvePeer: (address, operationSignal, fetchSignalIdentity, selected, envelopeId) =>
+        receiving.inbox.resolvePeer({ address, envelopeId, route: { ...route, ...selected }, store: sibling.storage,
+          signal: operationSignal, requireCurrent, fetchSignalIdentity }) });
+    assert.equal(received.failed, 0);
+    assert.equal(received.processed, 2, 'B2 must independently verify both original A Signal roots');
+  } finally { mailbox.close(); }
+  for (const source of roots) {
+    const row = await sibling.storage.transaction(tx => tx.readConversationInteractiveItem({
+      profileId: sibling.local.profileId, peerId: sender.local.profileId,
+      messageId: source.scope.rootMessageId, direction: 'incoming', nowMs: clock() }));
+    assert.equal(row?.text, source.body.definition.title);
+  }
+  return roots;
 }
 
 async function runNativeTextFanout({ api, fixture, sender, recipients, route: inputRoute, signal, openTLS, openNativeHistory, clock,
@@ -1136,4 +1268,5 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
   }
 }
 
-module.exports = { runNativeTextFanout, exchangeFixturePreKeys };
+module.exports = { runNativeTextFanout, exchangeFixturePreKeys, activatePersistentSiblingConsent,
+  deliverOriginalInteractiveRootsToSibling };
