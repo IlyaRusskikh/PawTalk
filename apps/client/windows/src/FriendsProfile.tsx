@@ -91,6 +91,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     previewFriendsFirstContact, queueFriendsFirstContact,
     previewFriendsRelayChoices, previewFriendsRelayRevocation, applyFriendsRelayChoice, listFriendsRelaySelections, probeFriendsRelaySelection,
     readFriendsCommonCommunityHostPin, installFriendsCommonCommunityHostPin,
+    activateFriendsCommonCommunity, revokeFriendsCommonCommunity, readFriendsCommonCommunityCard,
     listFriendsRelayCandidates, checkFriendsRelayCandidate, confirmFriendsRelayCandidate, offerFriendsRelayCandidate,
     readFriendsRelayDenylist, changeFriendsRelayDenylist, setFriendsRelayAutoAdd, copyFriendsRelayReport,
     friendsRelayEnrollmentPreview, friendsRelayEnrollmentApply, friendsRelayInvitationPreview, friendsRelayInvitationApply,
@@ -154,7 +155,10 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
             ? { preview: friendsRelayEnrollmentPreview, apply: friendsRelayEnrollmentApply } : undefined } : undefined,
       relayNodes: onFriendsHistoryCleared ? listFriendsRelaySelections : undefined,
       communityHostPin: onFriendsHistoryCleared && readFriendsCommonCommunityHostPin && installFriendsCommonCommunityHostPin
-        ? { read: readFriendsCommonCommunityHostPin, install: installFriendsCommonCommunityHostPin } : undefined,
+        ? { read: readFriendsCommonCommunityHostPin, install: installFriendsCommonCommunityHostPin,
+          ...(import.meta.env.DEV && activateFriendsCommonCommunity && revokeFriendsCommonCommunity && readFriendsCommonCommunityCard && {
+            activate: activateFriendsCommonCommunity, revoke: revokeFriendsCommonCommunity,
+            card: readFriendsCommonCommunityCard }) } : undefined,
       probeRelayNode: onFriendsHistoryCleared ? probeFriendsRelaySelection : undefined,
       relayDenylist: readFriendsRelayDenylist && changeFriendsRelayDenylist && onFriendsHistoryCleared
         ? { read: readFriendsRelayDenylist, change: changeFriendsRelayDenylist, setAutoAdd: setFriendsRelayAutoAdd } : undefined,

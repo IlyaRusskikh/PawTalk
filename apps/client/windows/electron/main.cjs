@@ -22,6 +22,7 @@ const { FriendsIdentity } = require('./friends-identity.cjs');
 const { FriendsDeviceIdentity } = require('./friends-device-identity.cjs');
 const { registerFriendsRelaySelectionIPC } = require('./friends-relay-selection-ipc.cjs');
 const { registerFriendsCommonCommunityHostPinIPC } = require('./friends-common-community-host-pin-ipc.cjs');
+const { registerFriendsCommonCommunityStockIPC } = require('./friends-common-community-stock-ipc.cjs');
 const { registerFriendsRelayEnrollmentIPC } = require('./friends-relay-enrollment-ipc.cjs');
 const { registerFriendsRelayInvitationIPC } = require('./friends-relay-invitation-ipc.cjs');
 const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
@@ -1194,6 +1195,23 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   });
   registerFriendsCommonCommunityHostPinIPC({ ipcMain, authorized, captureForeground,
     captureDocument: captureCurrentDocument, withSelectionAccess: withRelaySelection, membership: membershipClient });
+  // Qualification only. The installed stock capability remains closed until
+  // two independent native Clients and the exact Host proof path pass review.
+  if (!app.isPackaged && sharedCommunity && direct?.sharedCommunityRoutes) {
+    registerFriendsCommonCommunityStockIPC({ ipcMain, authorized, captureForeground,
+      captureDocument: captureCurrentDocument, withSelectionAccess: withRelaySelection,
+      identity, devices: relayDevice, rosters: rosterReader, membership: membershipClient,
+      direct, async confirm({ peerId, scope, state }) {
+        const action = state === 'revoked' ? t('Отозвать показ общих Community') : t('Показывать подтверждённые общие Community');
+        const result = await dialog.showMessageBox(win, { type: 'question', title: action,
+          message: action, detail: [t('ID профиля') + ' ' + peerId,
+            t('ID сервера') + ' ' + scope.serverId,
+            t('ID Relay') + ' ' + scope.relayId].join('\n'),
+          buttons: [t('Отмена'), action], cancelId: 0, defaultId: 0, noLink: true });
+        await new Promise(resolve => setImmediate(resolve));
+        return result.response === 1;
+      } });
+  }
   let enrollmentForeground;
   let relayInvitationForeground;
   clearRelayInvitationPreview = registerFriendsRelayInvitationIPC({

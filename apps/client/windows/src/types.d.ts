@@ -404,6 +404,12 @@ interface Window {
       { status: 'ready'; issuerKeyId: string | null } | { status: 'unavailable' }>;
     installFriendsCommonCommunityHostPin?(peerId: string, bundle: string, fingerprint: string): Promise<
       { status: 'ready'; issuerKeyId: string } | { status: 'unavailable' }>;
+    activateFriendsCommonCommunity?(peerId: string, bundle: string): Promise<
+      { status: 'waiting-peer' | 'waiting' | 'unavailable' }>;
+    revokeFriendsCommonCommunity?(peerId: string, bundle: string): Promise<
+      { status: 'revoked' | 'local-revoked' | 'unavailable' }>;
+    readFriendsCommonCommunityCard?(peerId: string, bundle: string): Promise<
+      { status: 'ready'; serverId: string; expiresAtMs: number } | { status: 'unavailable' }>;
     listFriendsRelayCandidates?(peerId: string): Promise<FriendsRelayCandidateList>;
     offerFriendsRelayCandidate?(peerId: string, token: string): Promise<{ status: 'queued' | 'submitted' } | FriendsRelayCandidateError>;
     checkFriendsRelayCandidate?(peerId: string, token: string): Promise<FriendsRelayCandidateCheck>;

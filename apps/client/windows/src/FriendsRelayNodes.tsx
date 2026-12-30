@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { FriendsContactCardVerifier, sameRelayRoute, type FriendsRelayChoiceAccess } from './FriendsContactCardDialog';
 import { Toggle } from './Controls';
 import { t } from './i18n';
@@ -16,6 +16,9 @@ export type FriendsRelayDenylistAccess = { read: NonNullable<Desktop['readFriend
 export type FriendsCommunityHostPinAccess = {
   read: NonNullable<Desktop['readFriendsCommonCommunityHostPin']>;
   install: NonNullable<Desktop['installFriendsCommonCommunityHostPin']>;
+  activate?: NonNullable<Desktop['activateFriendsCommonCommunity']>;
+  revoke?: NonNullable<Desktop['revokeFriendsCommonCommunity']>;
+  card?: NonNullable<Desktop['readFriendsCommonCommunityCard']>;
 };
 type Ready = Extract<FriendsRelaySelectionPage, { status: 'ready' }>;
 type Probe = { row: FriendsRelaySelectionRow; result: FriendsRelaySelectionProbeResult; expiresAt: number; retryAtExpiry: boolean };
@@ -418,6 +421,18 @@ function CommunityHostPinDialog({ row, access, onClose }: {
   const [fingerprint, setFingerprint] = useState('');
   const [status, setStatus] = useState<'idle' | 'working' | 'installed' | 'unavailable'>('idle');
   const [pinned, setPinned] = useState<string | null>();
+  const [disclosure, setDisclosure] = useState<'idle' | 'working' | 'waiting' | 'unavailable'>('idle');
+  const [card, setCard] = useState<{ serverId: string; expiresAtMs: number }>();
+  const [revoked, setRevoked] = useState(false);
+  useEffect(() => {
+    if (!card) return;
+    const clear = () => setCard(undefined);
+    const timer = window.setTimeout(clear, Math.max(0, card.expiresAtMs - Date.now()));
+    window.addEventListener('blur', clear);
+    document.addEventListener('visibilitychange', clear);
+    return () => { window.clearTimeout(timer); window.removeEventListener('blur', clear);
+      document.removeEventListener('visibilitychange', clear); };
+  }, [card]);
   async function inspect() {
     if (!bundle.trim() || !document.hasFocus() || document.hidden) return;
     setStatus('working');
@@ -435,6 +450,38 @@ function CommunityHostPinDialog({ row, access, onClose }: {
     setPinned(result.status === 'ready' ? result.issuerKeyId : undefined);
     setStatus(result.status === 'ready' ? 'installed' : 'unavailable');
   }
+  async function activate() {
+    if (!access.activate || !pinned || !bundle.trim() || disclosure === 'working' ||
+        !document.hasFocus() || document.hidden) return;
+    setCard(undefined);
+    setRevoked(false);
+    setDisclosure('working');
+    const result = await access.activate(row.peerProfileId, bundle).catch(() => ({ status: 'unavailable' as const }));
+    if (document.hidden || !document.hasFocus()) { setDisclosure('idle'); return; }
+    setDisclosure(result.status === 'waiting-peer' || result.status === 'waiting' ? 'waiting' : 'unavailable');
+  }
+  async function inspectCard() {
+    if (!access.card || !pinned || !bundle.trim() || disclosure === 'working' ||
+        !document.hasFocus() || document.hidden) return;
+    setCard(undefined);
+    setDisclosure('working');
+    const result = await access.card(row.peerProfileId, bundle).catch(() => ({ status: 'unavailable' as const }));
+    if (document.hidden || !document.hasFocus()) { setDisclosure('idle'); return; }
+    if (result.status === 'ready' && result.expiresAtMs > Date.now()) {
+      setCard({ serverId: result.serverId, expiresAtMs: result.expiresAtMs });
+      setDisclosure('idle');
+    } else setDisclosure('waiting');
+  }
+  async function revoke() {
+    if (!access.revoke || !pinned || !bundle.trim() || disclosure === 'working' ||
+        !document.hasFocus() || document.hidden) return;
+    setCard(undefined);
+    setDisclosure('working');
+    const result = await access.revoke(row.peerProfileId, bundle).catch(() => ({ status: 'unavailable' as const }));
+    if (document.hidden || !document.hasFocus()) { setDisclosure('idle'); return; }
+    setRevoked(['revoked', 'local-revoked'].includes(result.status));
+    setDisclosure(result.status === 'revoked' ? 'idle' : result.status === 'local-revoked' ? 'waiting' : 'unavailable');
+  }
   return <Modal title={t('Ключ Host для общих Community')} onClose={onClose}
     error={status === 'unavailable' ? t('Не удалось подтвердить ключ. Проверьте маршрут и отпечаток у оператора.') : undefined}>
     <p>{t('Получите пакет ключа и его отпечаток у оператора Manager по независимому каналу. Введите отпечаток вручную.')}</p>
@@ -442,7 +489,8 @@ function CommunityHostPinDialog({ row, access, onClose }: {
     <div className="form-fields">
       <label>{t('Пакет публичного ключа Manager')}
         <textarea autoFocus rows={5} maxLength={8192} value={bundle} disabled={status === 'working' || status === 'installed'}
-          onChange={event => { setBundle(event.currentTarget.value); setPinned(undefined); setStatus('idle'); }}/>
+          onChange={event => { setBundle(event.currentTarget.value); setPinned(undefined); setCard(undefined); setRevoked(false);
+            setDisclosure('idle'); setStatus('idle'); }}/>
       </label>
       <label>{t('Отпечаток ключа, подтверждённый у оператора')}
         <input type="text" autoComplete="off" spellCheck={false} maxLength={64} value={fingerprint}
@@ -452,11 +500,24 @@ function CommunityHostPinDialog({ row, access, onClose }: {
     </div>
     {pinned && <p role="status">{t('Сохранённый отпечаток')}: <bdi>{pinned}</bdi></p>}
     {status === 'installed' && <p role="status">{t('Ключ подтверждён на этом устройстве.')}</p>}
+    {access.activate && access.card && pinned && <>
+      <p>{t('Показ общих Community требует отдельного согласия каждого участника и свежего подтверждения сервера.')}</p>
+      {disclosure === 'waiting' && <p role="status">{t('Ожидаем подтверждения другого устройства или проверки сервера.')}</p>}
+      {disclosure === 'unavailable' && <p role="status">{t('Не удалось подтвердить общую Community. Проверьте согласия и маршрут.')}</p>}
+      {revoked && <p role="status">{t('Показ общих Community отключён на этом устройстве. Серверный отзыв может ожидать подключения.')}</p>}
+      {card && <p role="status">{t('Подтверждена общая Community')}: <bdi>{card.serverId}</bdi></p>}
+    </>}
     <div className="modal-actions">
       <Button type="button" onClick={onClose}>{t('Закрыть')}</Button>
       <Button type="button" disabled={!bundle.trim() || status === 'working'} onClick={() => void inspect()}>{t('Проверить сохранённый ключ')}</Button>
       <Button type="button" variant="primary" disabled={!bundle.trim() || !fingerprint.trim() || status === 'working' || status === 'installed'}
         onClick={() => void install()}>{t('Подтвердить ключ')}</Button>
+      {access.activate && pinned && <Button type="button" disabled={disclosure === 'working'}
+        onClick={() => void activate()}>{t('Разрешить показ общих Community')}</Button>}
+      {access.revoke && pinned && <Button type="button" disabled={disclosure === 'working'}
+        onClick={() => void revoke()}>{t('Отозвать показ общих Community')}</Button>}
+      {access.card && pinned && <Button type="button" disabled={disclosure === 'working'}
+        onClick={() => void inspectCard()}>{t('Проверить общую Community')}</Button>}
     </div>
   </Modal>;
 }
