@@ -1,5 +1,11 @@
 # DM-10: disabled narrow scope for the common E2EE mailbox
 
+## Live Relay HTTPS lane (31 December 2026)
+
+Go Server now announces `PawTalk-Preaccept-Events: 1` only after a successful authenticated `finish` on a persistent broker with exact Host v4 policy, capacity, and request/prekey handlers. A TLS test confirms that protocol v3 does not receive the header and a new session is denied after the Host head diverges. Stock Server still leaves the preaccept limits unset, so the feature remains off.
+
+A focused Go test over TLS and embedded JetStream passed three runs for both opaque event variants. It covers the published addressed request, exact bearer issuance, event submission and retry, list/fetch/ACK, and reverse receipt submission, retry, list/fetch/ACK. With 512-byte synthetic ciphertexts, request sizes were 1148/1089 bytes and publication replies 16/16 bytes in both variants. This verifies server transport shape with **synthetic bytes**; it does not prove Signal delivery or indistinguishability of the full transcript. Real native packets, background polling, acceptance races, Host recovery, and closure of every historically capable device remain required gates.
+
 ## Native Signal packet boundary (31 December 2026)
 
 The early paired-inbox QA fixtures now encode genuine compact v2 events. The former 2048-byte JSON fixtures predated this gated format; stock Host capacity has remained off, so no published Client could accumulate that v2 preaccept backlog. A negative regression confirms the old JSON is rejected before any protected Signal or relationship commit, while a forged signature inside a valid compact envelope reaches proof verification and rolls back the same transaction.
