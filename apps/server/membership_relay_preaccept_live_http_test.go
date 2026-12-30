@@ -245,6 +245,11 @@ func runOpaqueFriendHTTPWorld(t *testing.T, kind string, packet, receipt []byte)
 	if repeated.Sequence != published.Sequence {
 		t.Fatal("exact event retry changed broker sequence")
 	}
+	// The recipient was offline while the event was published. A new
+	// authenticated HTTPS connection must see the same durable queue item.
+	receiver.connection.Close()
+	receiver = open(recipient, fixture.permission.RecipientDeviceID, fixture.recipientSigner.device, relayRequestReceive)
+	defer receiver.connection.Close()
 	var pending struct {
 		Items []relayPendingOpaqueFriendEvent `json:"items"`
 	}
@@ -265,6 +270,15 @@ func runOpaqueFriendHTTPWorld(t *testing.T, kind string, packet, receipt []byte)
 		"op": "ackOpaqueFriendEvent", "senderId": sender, "envelopeId": eventID,
 		"digest": hex.EncodeToString(digest[:]),
 	}), http.StatusOK, nil)
+	var laterEvents struct {
+		Items []relayPendingOpaqueFriendEvent `json:"items"`
+	}
+	readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, map[string]any{
+		"op": "pendingOpaqueFriendEvent", "cursor": nil,
+	}), http.StatusOK, &laterEvents)
+	if len(laterEvents.Items) != 0 {
+		t.Fatalf("event remained pending after transport ACK: %+v", laterEvents)
+	}
 	if receipt == nil {
 		receipt = bytes.Repeat([]byte{byte(kind[0]) + 1}, 512)
 	}
@@ -291,6 +305,11 @@ func runOpaqueFriendHTTPWorld(t *testing.T, kind string, packet, receipt []byte)
 	if receiptPublished.Sequence == "" || receiptRetried.Sequence != receiptPublished.Sequence {
 		t.Fatal("exact receipt retry changed broker sequence")
 	}
+	// The sender likewise reconnects after the receiver publishes its E2EE
+	// receipt. Reauthentication must not change its pending/fetch/ACK path.
+	requester.connection.Close()
+	requester = open(sender, fixture.permission.SenderDeviceID, fixture.senderSigner.device, relayRequestSubmit)
+	defer requester.connection.Close()
 	var pendingReceipts struct {
 		Items []relayPendingOpaqueFriendReceipt `json:"items"`
 	}
@@ -312,6 +331,15 @@ func runOpaqueFriendHTTPWorld(t *testing.T, kind string, packet, receipt []byte)
 		"op": "ackOpaqueFriendReceipt", "senderId": recipient,
 		"requestId": eventID, "envelopeId": receiptID, "digest": hex.EncodeToString(receiptDigest[:]),
 	}), http.StatusOK, nil)
+	var laterReceipts struct {
+		Items []relayPendingOpaqueFriendReceipt `json:"items"`
+	}
+	readRelayAttachmentHTTPTestResponse(t, requester.post(t, ctx, map[string]any{
+		"op": "pendingOpaqueFriendReceipt", "cursor": nil,
+	}), http.StatusOK, &laterReceipts)
+	if len(laterReceipts.Items) != 0 {
+		t.Fatalf("receipt remained pending after transport ACK: %+v", laterReceipts)
+	}
 	return []int{len(packet), len(receipt), len(eventWire), len(receiptWire),
 		int(eventResponseBytes), int(receiptResponseBytes), len(published.Sequence),
 		len(pending.Items), len(pendingReceipts.Items)}
