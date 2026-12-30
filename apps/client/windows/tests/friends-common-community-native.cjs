@@ -16,8 +16,8 @@ const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const relationship = require('../electron/friends-relationship-proof.cjs');
 const requestProof = require('../electron/friends-request-proof.cjs');
-const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
-const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
+const { FriendsRelaySelections, readFriendsRelaySelectionFromTransaction } = require('../electron/friends-relay-selections.cjs');
+const { FriendsRelayAdmissions, readCurrentFriendsRelayAdmissionFromTransaction } = require('../electron/friends-relay-admissions.cjs');
 const { installManuallyConfirmedCommonCommunityHostPin,
   readCommonCommunityHostPin } = require('../electron/friends-common-community-host-pin.cjs');
 const { readOwnSharedCommunityIndex } = require('../electron/friends-common-community-own-index.cjs');
@@ -216,24 +216,43 @@ async function exercise(fixture, api, native) {
       local.mailbox = await openRelayMailbox({ origin: routeOrigin, expected, signal, openTLS,
         signChallenge: fields => signRelayDeviceChallenge({ ...fields,
           deviceKey: local.friendsDevice, clock }) });
+      local.leaseActive = true;
+      const current = () => local.leaseActive && !signal.aborted;
+      const verifyProtectedRoute = async tx => {
+        if (!current()) return false;
+        const friendship = await readCurrentSharedCommunityFriendship(tx,
+          { storage: local.storage, localProfileId: profileId, peerProfileId: peerId,
+            localRoot: local.friendsRootPublic, nowMs: clock() });
+        const selected = await readFriendsRelaySelectionFromTransaction(tx,
+          { localProfileId: profileId, localDeviceId: local.source.friendsDeviceId,
+            peerProfileId: peerId });
+        const admission = await readCurrentFriendsRelayAdmissionFromTransaction(tx,
+          { profileId, deviceId: local.source.friendsDeviceId, route, nowMs: clock() });
+        return current() && friendship?.episodeId === local.episodeId &&
+          friendship.pairRevision === pair.revision &&
+          selected?.route?.relayId === route.relayId &&
+          selected.route.generationId === route.generationId &&
+          admission?.grantId === local.source.grantId;
+      };
       const roster = { localDeviceId: local.source.friendsDeviceId,
         localRosterHead: local.source.friendsRosterHead,
         rosterHead: peer.source.friendsRosterHead, route,
         targets: [{ peerDeviceId: peer.source.friendsDeviceId,
           pin: peer.signalPublicKey, expiresAtMs: nowMs + 60_000,
           routeBinding: { digest: randomBytes(32).toString('hex'), sendRevision: 1, receiveRevision: 1 } }],
-        requireCurrent: () => true, verifyTargets: async () => true };
+        requireCurrent: current, verifyTargets: verifyProtectedRoute };
       local.roster = roster;
       const lease = { context: { localProfileId: profileId,
         localDeviceId: local.source.friendsDeviceId, peerProfileId: peerId,
         peerDeviceId: peer.source.friendsDeviceId, pairRevision: 1,
         friendSinceMs: pair.friendSinceMs, route }, localRosterHead: roster.localRosterHead,
         routeBinding: roster.targets[0].routeBinding,
-        requireCurrent: () => true, withCurrent: work => work(), mailbox: local.mailbox };
+        requireCurrent: current, withCurrent: work => current() ? work() : null,
+        mailbox: local.mailbox };
       const connection = { serverId: scope.serverId, cutoverDigest: scope.cutoverDigest,
         profileId: local.source.communityProfileId, deviceId: local.source.communityDeviceId };
       const selection = { storage: local.storage, profileId,
-        localDeviceId: local.source.friendsDeviceId, signal, requireCurrent: () => true };
+        localDeviceId: local.source.friendsDeviceId, signal, requireCurrent: current };
       registerFriendsCommonCommunityStockIPC({
         ipcMain: { handle(name, work) { local.handlers.set(name, work); } },
         authorized() {}, captureForeground: () => () => true,
