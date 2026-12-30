@@ -25,6 +25,7 @@ const { readStandbyPacketDigest, bindStandbyPacket, validStandbyDigest } = requi
 const { temporaryTextWireDigest, outgoingTextBindingNamespace: bindingNamespace, outgoingTextBindingKey: bindingKey,
   temporaryBindingType, directRouteBindingBytes: routeBindingBytes, decodeOutgoingTemporaryTextBinding } = require('./dm-temporary-text-packet.cjs');
 const { temporarySiblingSignalState } = require('./friends-temporary-sibling-signal.cjs');
+const { stageSharedCommunityFanout, sendSharedCommunityFanout } = require('./friends-common-community-fanout.cjs');
 
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -114,7 +115,7 @@ async function stageBoundPacket(tx, { address, routeBinding, temporaryRoom, reco
 
 function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTextRecipients, withTextRecipients,
   preflightTextRecipients, textTTL, supportsFileRecovery,
-  textMutations, sharedPins, ownSharedUnpins,
+  textMutations, sharedPins, sharedCommunity, ownSharedUnpins,
   requireCompleteTextRoster = false, withPendingTextRoster, withAlternateSendTarget, enableStandbyText = false, temporaryRoute = false,
   prepareTemporarySiblingBootstrap, enableTemporaryPendingText = false, clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || typeof devices?.get !== 'function' ||
@@ -125,6 +126,8 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       (preflightTextRecipients !== undefined && typeof preflightTextRecipients !== 'function') ||
       (textMutations !== undefined && (typeof textMutations?.supportsPeer !== 'function' || !requireCompleteTextRoster || !withTextRecipients)) ||
       (sharedPins !== undefined && (typeof sharedPins?.supportsPeer !== 'function' || !requireCompleteTextRoster || !withTextRecipients)) ||
+      (sharedCommunity !== undefined && (typeof sharedCommunity?.supportsPeer !== 'function' ||
+        !requireCompleteTextRoster || !withTextRecipients || temporaryRoute)) ||
       (ownSharedUnpins !== undefined && (!sharedPins || typeof ownSharedUnpins?.readApproval !== 'function')) ||
       (withPendingTextRoster !== undefined && (!requireCompleteTextRoster ||
         typeof withPendingTextRoster !== 'function' || typeof withTextRecipients !== 'function')) ||
@@ -757,6 +760,31 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     }
   }
 
+  function withSharedCommunityRecipients(input, work) {
+    return withTextRecipients(input, scope => {
+      if (!Array.isArray(scope?.targets) || !scope.targets.length ||
+          !scope.targets.every(target => {
+            const permission = nativeInteractiveScope({ routeBinding: target.routeBinding,
+              context: { localProfileId: input.profileId, localDeviceId: scope.localDeviceId,
+                peerProfileId: input.peerId, peerDeviceId: target.peerDeviceId, route: scope.route } }, true)?.permission;
+            return permission && sharedCommunity.supportsPeer(permission) === true;
+          })) return null;
+      return work(scope);
+    });
+  }
+
+  async function stageSharedCommunity({ store, ...input }) {
+    if (!sharedCommunity || !store) return unavailable;
+    return stageSharedCommunityFanout({ ...input, storage: store, api,
+      packetTTL: textTTL, clock, withTextRecipients: withSharedCommunityRecipients });
+  }
+
+  async function submitSharedCommunity({ store, ...input }) {
+    if (!sharedCommunity || !store) return unavailable;
+    return sendSharedCommunityFanout({ ...input, storage: store, api, clock,
+      withTextRecipients: withSharedCommunityRecipients, acquireRoute });
+  }
+
   async function stage({ store, profileId, peerId, friendSinceMs, expectedPairRevision, messageId, text, replyTo, signal,
     requireCurrent, onAlternateAnchor, temporaryRoom: requestedRoom, verifyTemporaryRoom } = {}) {
     const temporaryRoom = temporaryRoute && requestedRoom !== undefined ? readTemporaryIncomingRoom(requestedRoom) : undefined;
@@ -998,6 +1026,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     ...(!temporaryRoute && requireCompleteTextRoster && withTextRecipients && { retryExpiredText }),
     ...(textMutations && { stageTextMutation }),
     ...(sharedPins && { stageSharedPin }),
+    ...(sharedCommunity && { stageSharedCommunity, submitSharedCommunity }),
     ...(supportsFileRecovery && { stageFileRecovery }), ...((withPendingTextRoster || enableTemporaryPendingText) && { processPendingText }) });
 }
 

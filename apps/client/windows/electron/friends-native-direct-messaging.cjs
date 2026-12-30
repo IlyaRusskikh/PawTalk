@@ -1277,6 +1277,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     preflightTextRecipients,
     ...(textMutations && { textMutations }),
     ...(sharedPins && { sharedPins }),
+    ...(sharedCommunity && { sharedCommunity }),
     ...(ownSharedUnpins && { ownSharedUnpins }),
     ...(typeof attachments?.supportsRecoveryPeer === 'function' && { supportsFileRecovery: attachments.supportsRecoveryPeer }),
     ...(enablePendingText && { withPendingTextRoster: consent.withTextRoster }),

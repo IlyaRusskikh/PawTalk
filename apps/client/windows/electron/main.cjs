@@ -221,6 +221,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   const nativeInteractive = nativeSignal?.interactive;
   const textMutations = nativeSignal?.textMutations;
   const sharedPins = nativeSignal?.sharedPins;
+  const sharedCommunity = nativeSignal?.sharedCommunity;
   const profileExchange = nativeSignal?.profileExchange;
   const routeDisclosure = nativeSignal?.routeDisclosure;
   const standbyText = nativeSignal?.standbyText;
@@ -265,6 +266,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     ...(nativeInteractive && { interactive: nativeInteractive }),
     ...(textMutations && { textMutations }),
     ...(sharedPins && { sharedPins }),
+    ...(sharedCommunity && { sharedCommunity }),
     ...(profileExchange && { profileExchange: { ...profileExchange,
       ...(profileExchange.contactPresence && { contactPresence: {
         ...profileExchange.contactPresence,
@@ -1584,6 +1586,7 @@ module.exports = Object.freeze({
     const interactive = nativeSignal?.interactive;
     const textMutations = nativeSignal?.textMutations;
     const sharedPins = nativeSignal?.sharedPins;
+    const sharedCommunity = nativeSignal?.sharedCommunity;
     const profileExchange = nativeSignal?.profileExchange;
     const routeDisclosure = nativeSignal?.routeDisclosure;
     const standbyText = nativeSignal?.standbyText;
@@ -1617,6 +1620,10 @@ module.exports = Object.freeze({
     if (sharedPins !== undefined && (directTextTTL === undefined || requireCompleteTextRoster !== true || inbox !== undefined ||
         typeof sharedPins?.supportsPeer !== 'function')) {
       throw new Error('Development Friends shared pin transport cannot be configured');
+    }
+    if (sharedCommunity !== undefined && (directTextTTL === undefined || requireCompleteTextRoster !== true ||
+        inbox !== undefined || typeof sharedCommunity?.supportsPeer !== 'function')) {
+      throw new Error('Development Friends shared Community transport cannot be configured');
     }
     if (ownSharedPins !== undefined && (!sharedPins || typeof ownSharedPins?.readApproved !== 'function' ||
         (ownSharedPins.onResult !== undefined && typeof ownSharedPins.onResult !== 'function'))) {
@@ -1747,6 +1754,7 @@ module.exports = Object.freeze({
           interactive: nativeInteractive,
           textMutations: textMutations && Object.freeze({ supportsPeer: textMutations.supportsPeer.bind(textMutations) }),
           sharedPins: sharedPins && Object.freeze({ supportsPeer: sharedPins.supportsPeer.bind(sharedPins) }),
+          sharedCommunity: sharedCommunity && Object.freeze({ supportsPeer: sharedCommunity.supportsPeer.bind(sharedCommunity) }),
           profileExchange: nativeProfileExchange,
           standbyText: standbyText && Object.freeze({ supportsPeer: standbyText.supportsPeer.bind(standbyText) }),
           ...(nativeSignal.autoStandbyTextQualification === true && { autoStandbyTextQualification: true }),
