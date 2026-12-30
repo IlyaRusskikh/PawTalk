@@ -219,6 +219,16 @@ async function worker(home, kind, version) {
     assert.equal(result.status, 'committed');
     assert.equal(result.outcome, kind === 'withdraw' ? 'closed' : 'shortened');
     assert.equal(result.packet.ciphertext[0], api.CiphertextMessageType.Whisper);
+    const eventRequestBytes = Buffer.byteLength(JSON.stringify({ op: 'submitOpaqueFriendEvent',
+      ...Object.fromEntries(Object.entries(eventPacket).filter(([field]) => field !== 'ciphertext')),
+      ciphertext: eventPacket.ciphertext.toString('base64') }));
+    const receiptRequestBytes = Buffer.byteLength(JSON.stringify({ op: 'submitOpaqueFriendReceipt',
+      ...Object.fromEntries(Object.entries(result.packet).filter(([field]) => field !== 'ciphertext')),
+      ciphertext: result.packet.ciphertext.toString('base64') }));
+    // The Go HTTP reader currently allows 6,144 bytes per ordinary mailbox
+    // request. These are the exact JSON shapes produced by the Client adapter.
+    assert.ok(eventRequestBytes <= 6144);
+    assert.ok(receiptRequestBytes <= 6144);
     await receiving.close();
     receiving = open(0, 'open');
     const outcome = await commitPreacceptApplicationReceipt({ storage: sending, scope: senderScope,
@@ -246,7 +256,8 @@ async function worker(home, kind, version) {
     });
     process.stdout.write(JSON.stringify({ kind, version, eventType: eventPacket.ciphertext[0],
       eventBytes: eventPacket.ciphertext.length, receiptType: result.packet.ciphertext[0],
-      receiptBytes: result.packet.ciphertext.length }) + '\n', () => app.exit(0));
+      receiptBytes: result.packet.ciphertext.length, eventRequestBytes,
+      receiptRequestBytes }) + '\n', () => app.exit(0));
   } finally {
     storageKeys.forEach(key => key.fill(0));
     await Promise.allSettled([receiving.close(), sending.close()]);
@@ -282,11 +293,14 @@ async function parent() {
     assert.equal(results[index].receiptType, results[index + 1].receiptType);
     assert.equal(results[index].eventBytes, results[index + 1].eventBytes);
     assert.equal(results[index].receiptBytes, results[index + 1].receiptBytes);
+    assert.equal(results[index].eventRequestBytes, results[index + 1].eventRequestBytes);
+    assert.equal(results[index].receiptRequestBytes, results[index + 1].receiptRequestBytes);
   }
   // This compares actual libsignal wire classes and sizes. A live Go Relay
   // transcript gate must still compare the complete HTTPS-visible episode.
   process.stdout.write(`DM10_NATIVE_CONTINUATION_PASS event=${results[0].eventBytes}` +
-    ` receipt=${results[0].receiptBytes}\n`);
+    ` receipt=${results[0].receiptBytes} event_request=${results[0].eventRequestBytes}` +
+    ` receipt_request=${results[0].receiptRequestBytes}\n`);
 }
 
 if (process.versions.electron) worker(process.argv[2], process.argv[3], process.argv[4]).catch(error => {
