@@ -786,6 +786,28 @@ async function exerciseIndependent(fixture, api, native) {
     assert.equal((await card()).status, 'ready');
     publish(`observed-restore-${role}`, true);
     await wait(`observed-restore-${1-role}`);
+    if (role === 1) {
+      assert.equal((await rosters.observe({ localProfileId: source.friendsProfileId,
+        pinnedRoot: localRootPublic, proof: fixture.nextLocalRoster,
+        headProof: fixture.localRoster,
+        nowMs: serverNowMs })).decision, 'accepted');
+      assert.equal((await card()).status, 'unavailable',
+        'a newer signed local roster invalidates the previously consented V38 route');
+    }
+    if (role === 1) {
+      const closed = { ...pair, revision: pair.revision + 1, changedAtMs: serverNowMs,
+        closedThroughMs: serverNowMs, friendSinceMs: null,
+        requests: pair.requests.map(request => ({ ...request, status: 'closed' })) };
+      assert.equal(await pairs.compareAndSetPair(source.friendsProfileId,
+        peer.friendsProfileId, { peerRoot: peer.friendsRootPublic, peerTrust: 'tofu', pair },
+        { peerRoot: peer.friendsRootPublic, peerTrust: 'tofu', pair: closed }), true);
+      assert.equal(await storage.transaction(tx => readCurrentSharedCommunityFriendship(tx,
+        { storage, localProfileId: source.friendsProfileId, peerProfileId: peer.friendsProfileId,
+          localRoot: localRootPublic, nowMs: clock() })), null,
+      'closing the accepted episode must make the V38 friendship proof unavailable');
+    }
+    publish(`observed-episode-close-${role}`, true);
+    await wait(`observed-episode-close-${1-role}`);
     if (role === 0) {
       const revoked = await handlers.get('friends-common-community-revoke')({}, peer.friendsProfileId, hostBundle);
       assert.equal(revoked.status, 'revoked');

@@ -597,6 +597,12 @@ func runCommonCommunityTwoElectronHTTPSHost(t *testing.T, ctx context.Context, e
 					peerRoster = proof
 				}
 			}
+			var nextLocalRoster *relayRosterProof
+			if i == 1 {
+				next := signTestRelayRoster(t, friends[i].root, friends[i].device,
+					verifiedTestRelayRoster(t, localRoster), time.UnixMilli(serverNowMs))
+				nextLocalRoster = &next
+			}
 			independentInputs[i], err = json.Marshal(map[string]any{
 				"origin": origin, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate})),
 				"fingerprint": hex.EncodeToString(pin[:]), "scope": scope,
@@ -604,6 +610,7 @@ func runCommonCommunityTwoElectronHTTPSHost(t *testing.T, ctx context.Context, e
 				"directConsent": directConsent,
 				"policy":        map[string]any{"revision": policyRevision, "digest": policyDigest},
 				"role":          i, "local": parties[i], "localRoster": localRoster, "peerRoster": peerRoster,
+				"nextLocalRoster": nextLocalRoster,
 				"peer": map[string]any{
 					"friendsProfileId": peer["friendsProfileId"], "friendsDeviceId": peer["friendsDeviceId"],
 					"friendsRosterHead":  peer["friendsRosterHead"],
