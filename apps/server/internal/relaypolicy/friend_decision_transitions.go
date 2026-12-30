@@ -1,0 +1,144 @@
+package relaypolicy
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+)
+
+var ErrFriendDecisionHeadDenied = errors.New("friend decision head transition denied")
+
+type FriendDecisionHead struct {
+	RequesterID, RequestID, RequestDigest string
+	RecipientID, CurrentDeviceID          string
+	Epoch                                 int
+	HeadDigest                            string
+	Phase                                 string
+	PendingDigest, AckDigest              string
+	ClosedAtMS                            int64
+}
+
+func validDecisionHex(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			if value[i] < 'a' || value[i] > 'f' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validDecisionScope(scope FriendCodeScope, head FriendDecisionHead) bool {
+	return validDecisionHex(scope.RelayID) && validDecisionHex(scope.GenerationID) &&
+		validDecisionHex(head.RequesterID) && validDecisionHex(head.RequestID) &&
+		validDecisionHex(head.RequestDigest) && validDecisionHex(head.RecipientID) &&
+		validDecisionHex(head.CurrentDeviceID) && validDecisionHex(head.HeadDigest) &&
+		head.RequesterID != head.RecipientID && head.Epoch >= 1 && head.Epoch <= 17
+}
+
+func friendDecisionAffected(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return ErrFriendDecisionHeadDenied
+	}
+	return nil
+}
+
+// Every caller must wrap the exact transition in authority.plan and
+// authority.commitPrepared. A signed Client proof and current roster/grant
+// must be verified before reaching this ledger; this package grants nothing.
+func InsertFriendDecisionGenesis(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, head FriendDecisionHead) error {
+	if tx == nil || !validDecisionScope(scope, head) || head.Epoch != 1 ||
+		head.Phase != "ACTIVE" || head.PendingDigest != "" || head.AckDigest != "" || head.ClosedAtMS != 0 {
+		return ErrFriendDecisionHeadDenied
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO main.relay_friend_decision_heads
+		(relay_id,generation_id,requester_id,request_id,request_digest,recipient_id,
+		 current_device_id,epoch,head_digest,phase)
+		VALUES (?,?,?,?,?,?,?,?,?,'ACTIVE')`, scope.RelayID, scope.GenerationID,
+		head.RequesterID, head.RequestID, head.RequestDigest, head.RecipientID,
+		head.CurrentDeviceID, head.Epoch, head.HeadDigest)
+	return friendDecisionAffected(result, err)
+}
+
+func BeginFriendDecisionTransfer(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	current FriendDecisionHead, intentDigest string) error {
+	if tx == nil || !validDecisionScope(scope, current) || current.Phase != "ACTIVE" ||
+		current.PendingDigest != "" || current.AckDigest != "" || current.ClosedAtMS != 0 ||
+		current.Epoch >= 17 || !validDecisionHex(intentDigest) {
+		return ErrFriendDecisionHeadDenied
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE main.relay_friend_decision_heads
+		SET phase='TRANSFERRING',pending_digest=?
+		WHERE relay_id=? AND generation_id=? AND requester_id=? AND request_id=?
+		AND request_digest=? AND recipient_id=? AND current_device_id=? AND epoch=?
+		AND head_digest=? AND phase='ACTIVE' AND pending_digest='' AND ack_digest='' AND closed_at_ms=0`,
+		intentDigest, scope.RelayID, scope.GenerationID, current.RequesterID, current.RequestID,
+		current.RequestDigest, current.RecipientID, current.CurrentDeviceID, current.Epoch, current.HeadDigest)
+	return friendDecisionAffected(result, err)
+}
+
+func RecordFriendDecisionAck(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	current FriendDecisionHead, ackDigest string) error {
+	if tx == nil || !validDecisionScope(scope, current) || current.Phase != "TRANSFERRING" ||
+		!validDecisionHex(current.PendingDigest) || current.AckDigest != "" || current.ClosedAtMS != 0 ||
+		!validDecisionHex(ackDigest) {
+		return ErrFriendDecisionHeadDenied
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE main.relay_friend_decision_heads SET ack_digest=?
+		WHERE relay_id=? AND generation_id=? AND requester_id=? AND request_id=?
+		AND request_digest=? AND recipient_id=? AND current_device_id=? AND epoch=?
+		AND head_digest=? AND phase='TRANSFERRING' AND pending_digest=? AND ack_digest='' AND closed_at_ms=0`,
+		ackDigest, scope.RelayID, scope.GenerationID, current.RequesterID, current.RequestID,
+		current.RequestDigest, current.RecipientID, current.CurrentDeviceID, current.Epoch,
+		current.HeadDigest, current.PendingDigest)
+	return friendDecisionAffected(result, err)
+}
+
+func ConfirmFriendDecisionTransfer(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	current FriendDecisionHead, successorDeviceID, confirmationDigest string) error {
+	if tx == nil || !validDecisionScope(scope, current) || current.Phase != "TRANSFERRING" ||
+		!validDecisionHex(current.PendingDigest) || !validDecisionHex(current.AckDigest) ||
+		current.ClosedAtMS != 0 || current.Epoch >= 17 ||
+		!validDecisionHex(successorDeviceID) || successorDeviceID == current.CurrentDeviceID ||
+		!validDecisionHex(confirmationDigest) {
+		return ErrFriendDecisionHeadDenied
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE main.relay_friend_decision_heads
+		SET current_device_id=?,epoch=?,head_digest=?,phase='ACTIVE',pending_digest='',ack_digest=''
+		WHERE relay_id=? AND generation_id=? AND requester_id=? AND request_id=?
+		AND request_digest=? AND recipient_id=? AND current_device_id=? AND epoch=?
+		AND head_digest=? AND phase='TRANSFERRING' AND pending_digest=? AND ack_digest=? AND closed_at_ms=0`,
+		successorDeviceID, current.Epoch+1, confirmationDigest, scope.RelayID, scope.GenerationID,
+		current.RequesterID, current.RequestID, current.RequestDigest, current.RecipientID,
+		current.CurrentDeviceID, current.Epoch, current.HeadDigest, current.PendingDigest, current.AckDigest)
+	return friendDecisionAffected(result, err)
+}
+
+func CloseFriendDecisionHead(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	current FriendDecisionHead, closureDigest string, closedAtMS int64) error {
+	if tx == nil || !validDecisionScope(scope, current) || current.Phase != "ACTIVE" ||
+		current.PendingDigest != "" || current.AckDigest != "" || current.ClosedAtMS != 0 ||
+		!validDecisionHex(closureDigest) || closedAtMS <= 0 {
+		return ErrFriendDecisionHeadDenied
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE main.relay_friend_decision_heads
+		SET phase='CLOSED',head_digest=?,closed_at_ms=?
+		WHERE relay_id=? AND generation_id=? AND requester_id=? AND request_id=?
+		AND request_digest=? AND recipient_id=? AND current_device_id=? AND epoch=?
+		AND head_digest=? AND phase='ACTIVE' AND pending_digest='' AND ack_digest='' AND closed_at_ms=0`,
+		closureDigest, closedAtMS, scope.RelayID, scope.GenerationID, current.RequesterID,
+		current.RequestID, current.RequestDigest, current.RecipientID, current.CurrentDeviceID,
+		current.Epoch, current.HeadDigest)
+	return friendDecisionAffected(result, err)
+}
