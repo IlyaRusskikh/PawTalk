@@ -53,6 +53,22 @@ func ensureCommunityDisclosureHeadSchema(ctx context.Context, tx *sql.Tx) error 
 		sequence INTEGER NOT NULL CHECK(sequence>0), operation_id TEXT NOT NULL,
 		authority_digest TEXT NOT NULL,
 		mutation_serial INTEGER NOT NULL CHECK(mutation_serial BETWEEN 0 AND 9007199254740991)
+	) STRICT;
+	CREATE TABLE main.community_disclosure_consents (
+		owner_friends_profile_id TEXT NOT NULL,
+		peer_friends_profile_id TEXT NOT NULL,
+		community_profile_id TEXT NOT NULL,
+		purpose TEXT NOT NULL CHECK(purpose='shared-community-card-v1'),
+		revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 9007199254740991),
+		state TEXT NOT NULL CHECK(state IN ('active','revoked')),
+		friends_device_id TEXT NOT NULL,
+		friends_roster_head TEXT NOT NULL,
+		grant_id TEXT NOT NULL,
+		community_device_id TEXT NOT NULL,
+		action_digest TEXT NOT NULL,
+		updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms>0),
+		PRIMARY KEY(owner_friends_profile_id,peer_friends_profile_id,community_profile_id,purpose),
+		CHECK(owner_friends_profile_id<>peer_friends_profile_id)
 	) STRICT`); err != nil {
 		return err
 	}

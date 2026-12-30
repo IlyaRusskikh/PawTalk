@@ -2,7 +2,10 @@
 
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestCommunityDisclosureMarkerSeparatesAuthorityFromOrdinaryWrites(t *testing.T) {
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
@@ -75,6 +78,31 @@ func TestCommunityDisclosureMarkerSeparatesAuthorityFromOrdinaryWrites(t *testin
 			t.Fatal(err)
 		}
 	}
+	owner, peer, community := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO community_disclosure_consents
+		(owner_friends_profile_id,peer_friends_profile_id,community_profile_id,purpose,revision,state,
+		friends_device_id,friends_roster_head,grant_id,community_device_id,action_digest,updated_at_ms)
+		VALUES(?,?,?,?,1,'active',?,?,?,?,?,?)`, owner, peer, community, relaySharedCommunityPurpose,
+		strings.Repeat("d", 64), strings.Repeat("e", 64), "grant", strings.Repeat("f", 64),
+		strings.Repeat("1", 64), fixture.clock.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if serial() != 4 {
+		t.Fatal("consent creation escaped Host mutation marker")
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE community_disclosure_consents SET revision=2,state='revoked'
+		WHERE owner_friends_profile_id=?`, owner); err != nil {
+		t.Fatal(err)
+	}
+	if serial() != 5 {
+		t.Fatal("consent revocation escaped Host mutation marker")
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM community_disclosure_consents WHERE owner_friends_profile_id=?`, owner); err != nil {
+		t.Fatal(err)
+	}
+	if serial() != 6 {
+		t.Fatal("consent deletion escaped Host mutation marker")
+	}
 	var triggerCount int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'community_disclosure_%'`).Scan(&triggerCount); err != nil {
 		t.Fatal(err)
@@ -100,5 +128,42 @@ func TestCommunityDisclosureMarkerSeparatesAuthorityFromOrdinaryWrites(t *testin
 	}
 	if triggerCount != (len(communityDisclosureAuthorityTables)+1)*3 || communityDisclosureTriggersPresent(ctx, tx) {
 		t.Fatal("altered authority trigger accepted with unchanged count")
+	}
+}
+
+func TestCommunityDisclosureProjectionIncludesConsentAndRevoke(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	ctx := t.Context()
+	tx, err := fixture.runtime.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := ensureCommunityDisclosureHeadSchema(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	before, err := communityDisclosureAuthorityDigest(ctx, tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO community_disclosure_consents
+		(owner_friends_profile_id,peer_friends_profile_id,community_profile_id,purpose,revision,state,
+		friends_device_id,friends_roster_head,grant_id,community_device_id,action_digest,updated_at_ms)
+		VALUES(?,?,?,?,1,'active',?,?,?,?,?,?)`, strings.Repeat("a", 64), strings.Repeat("b", 64),
+		strings.Repeat("c", 64), relaySharedCommunityPurpose, strings.Repeat("d", 64),
+		strings.Repeat("e", 64), "grant", strings.Repeat("f", 64), strings.Repeat("1", 64),
+		fixture.clock.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	active, err := communityDisclosureAuthorityDigest(ctx, tx)
+	if err != nil || active == before {
+		t.Fatalf("Host projection missed consent creation: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE community_disclosure_consents SET revision=2,state='revoked'`); err != nil {
+		t.Fatal(err)
+	}
+	revoked, err := communityDisclosureAuthorityDigest(ctx, tx)
+	if err != nil || revoked == active {
+		t.Fatalf("Host projection missed consent revocation: %v", err)
 	}
 }

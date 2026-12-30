@@ -16,7 +16,12 @@ type testDisclosureGuard struct {
 	finalError  error
 }
 
-func (g *testDisclosureGuard) AtBegin(context.Context, *sql.Tx) error { return nil }
+func (g *testDisclosureGuard) AtBegin(context.Context, *sql.Tx) error {
+	if g.unobserved != 0 {
+		return errors.New("Host continuity lost")
+	}
+	return nil
+}
 
 func (g *testDisclosureGuard) BeforeCommit(ctx context.Context, tx *sql.Tx) (func(context.Context, bool) error, error) {
 	g.beforeCalls++
@@ -82,6 +87,18 @@ func TestDisclosureCommitGuardPreservesCommunity(t *testing.T) {
 			}
 			if guard.beforeCalls != 1 {
 				t.Fatalf("before calls=%d", guard.beforeCalls)
+			}
+			check, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fresh := VerifyDisclosureGuarded(ctx, db, check)
+			_ = check.Rollback()
+			if (scenario.beforeError != nil || scenario.finalError != nil) && fresh == nil {
+				t.Fatal("Host failure accepted after SQLite commit")
+			}
+			if scenario.beforeError == nil && scenario.finalError == nil && fresh != nil {
+				t.Fatalf("finalized Host guard rejected: %v", fresh)
 			}
 			if scenario.beforeError != nil || scenario.finalError != nil {
 				if guard.unobserved != 1 {

@@ -166,6 +166,43 @@ func TestCommunityDisclosureGuardTracksProtectedAndMembershipWriters(t *testing.
 			if prepares != 3 || finalizes != 3 || guard.expectedSerial <= 0 || guard.dirty {
 				t.Fatal("marker-only commit incorrectly requested Host transition")
 			}
+			// A durable consent and its later revocation each require an
+			// independent Host PREPARE/FINALIZE before a card can use them.
+			consentTx, err := store.begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			owner, peer, community := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
+			if _, err := consentTx.ExecContext(ctx, `INSERT INTO community_disclosure_consents
+				(owner_friends_profile_id,peer_friends_profile_id,community_profile_id,purpose,revision,state,
+				friends_device_id,friends_roster_head,grant_id,community_device_id,action_digest,updated_at_ms)
+				VALUES(?,?,?,?,1,'active',?,?,?,?,?,?)`, owner, peer, community, relaySharedCommunityPurpose,
+				strings.Repeat("d", 64), strings.Repeat("e", 64), "grant", strings.Repeat("f", 64),
+				strings.Repeat("1", 64), fixture.clock.UnixMilli()); err != nil {
+				_ = consentTx.Rollback()
+				t.Fatal(err)
+			}
+			if err := store.commit(ctx, consentTx); err != nil {
+				t.Fatal(err)
+			}
+			if prepares != 4 || finalizes != 4 || guard.expected.Sequence != 5 || guard.dirty {
+				t.Fatal("consent creation escaped Host transition")
+			}
+			revokeTx, err := store.begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := revokeTx.ExecContext(ctx, `UPDATE community_disclosure_consents SET revision=2,state='revoked'
+				WHERE owner_friends_profile_id=?`, owner); err != nil {
+				_ = revokeTx.Rollback()
+				t.Fatal(err)
+			}
+			if err := store.commit(ctx, revokeTx); err != nil {
+				t.Fatal(err)
+			}
+			if prepares != 5 || finalizes != 5 || guard.expected.Sequence != 6 || guard.dirty {
+				t.Fatal("consent revocation escaped Host transition")
+			}
 			// Simulate a missed direct writer and a later normal writer that
 			// restores the same bytes. The earlier unobserved transition must
 			// never be laundered into a fresh Host head.
@@ -183,7 +220,7 @@ func TestCommunityDisclosureGuardTracksProtectedAndMembershipWriters(t *testing.
 			if err := store.commit(ctx, followup); err != nil {
 				t.Fatalf("ordinary Community write after an unobserved transition: %v", err)
 			}
-			if prepares != 3 || finalizes != 3 || !guard.dirty {
+			if prepares != 5 || finalizes != 5 || !guard.dirty {
 				t.Fatalf("unobserved transition was laundered: prepares=%d finalizes=%d dirty=%v",
 					prepares, finalizes, guard.dirty)
 			}

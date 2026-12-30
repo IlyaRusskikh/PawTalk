@@ -26,6 +26,7 @@ var communityDisclosureAuthorityTables = []string{
 	"profile_bindings", "profile_controls", "ban_actions", "ban_subjects",
 	"relay_admission_grants", "relay_community_memberships", "relay_membership_revocations",
 	"relay_session_rosters", "relay_admission_profile_bans", "relay_direct_route_permissions",
+	"community_disclosure_consents",
 }
 
 // Profile presentation edits and device labels do not change who may disclose

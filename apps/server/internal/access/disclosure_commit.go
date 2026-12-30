@@ -58,6 +58,30 @@ func InvalidateDisclosureGuard(db *sql.DB, reason error) {
 	}
 }
 
+// VerifyDisclosureGuarded is for optional disclosure operations that must
+// fail closed when Host PREPARE/FINALIZE is unavailable. Ordinary Community
+// writers intentionally keep their separate availability policy. Call once
+// before the disclosure mutation and again in a fresh transaction after its
+// commit, while holding the caller's runtime fence; a successful ordinary
+// SQLite commit alone is not confirmation of Host freshness.
+func VerifyDisclosureGuarded(ctx context.Context, db *sql.DB, tx *sql.Tx) error {
+	if db == nil || tx == nil || ctx.Err() != nil {
+		return errors.New("Community disclosure guard unavailable")
+	}
+	value, registered := disclosureCommitGuards.Load(db)
+	if !registered {
+		return errors.New("Community disclosure guard unavailable")
+	}
+	if err := value.(DisclosureCommitGuard).AtBegin(ctx, tx); err != nil {
+		return errors.Join(errors.New("Community disclosure guard unavailable"), err)
+	}
+	current, stillRegistered := disclosureCommitGuards.Load(db)
+	if !stillRegistered || current != value {
+		return errors.New("Community disclosure guard unavailable")
+	}
+	return nil
+}
+
 func (s *Store) begin(ctx context.Context) (*sql.Tx, error) {
 	return BeginDisclosureGuarded(ctx, s.db)
 }

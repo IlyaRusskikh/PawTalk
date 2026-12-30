@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
@@ -18,6 +19,19 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	ctx := t.Context()
 	store := fixture.runtime.store
+	// Production installs this table under guarded Host genesis. The projection
+	// fixture needs that schema before measuring authority-bearing changes.
+	schemaTx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureCommunityDisclosureHeadSchema(ctx, schemaTx); err != nil {
+		_ = schemaTx.Rollback()
+		t.Fatal(err)
+	}
+	if err := schemaTx.Commit(); err != nil {
+		t.Fatal(err)
+	}
 	owner := fixture.member
 	guestKey := newTestMemberSigner(72)
 	capability := newTestMemberSigner(73).device
@@ -175,6 +189,125 @@ func TestCommonCommunityTwoCurrentMembersAndRevocation(t *testing.T) {
 	proof, err := verify(request, floor)
 	if err != nil || !proof.matchesRequest(request) || proof.First.Signature != "" || proof.Second.Signature != "" {
 		t.Fatalf("two current members: %+v, %v", proof, err)
+	}
+	// Persist both directional consents. Only their original actions require
+	// the other Community device online; opening the card below does not.
+	friendDevice := func(deviceID string) ed25519.PrivateKey {
+		for _, signer := range friends {
+			if publicKeyID(signer.device.Public().(ed25519.PublicKey)) == deviceID {
+				return signer.device
+			}
+		}
+		t.Fatal("missing Friends device signer")
+		return nil
+	}
+	var activeActions [2]relaySharedCommunityConsentAction
+	for i, party := range [2]relayCommunityDisclosureParty{request.First, request.Second} {
+		peer := request.Second
+		if i == 1 {
+			peer = request.First
+		}
+		action := relaySharedCommunityConsentAction{Version: 1, ServerID: request.ServerID,
+			CutoverDigest: request.CutoverDigest, RelayID: request.RelayID,
+			GenerationID: request.GenerationID, OwnerFriendsProfileID: party.FriendsProfileID,
+			PeerFriendsProfileID: peer.FriendsProfileID, FriendsDeviceID: party.FriendsDeviceID,
+			FriendsRosterHead: party.FriendsRosterHead, CommunityProfileID: party.CommunityProfileID,
+			CommunityDeviceID: party.CommunityDeviceID, GrantID: party.GrantID,
+			Purpose: relaySharedCommunityPurpose, State: "active", Revision: 1,
+			IssuedAtMS: fixture.clock.UnixMilli(), ExpiresAtMS: fixture.clock.Add(time.Minute).UnixMilli()}
+		frame, err := action.frame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		action.FriendsSignature = b64.EncodeToString(ed25519.Sign(friendDevice(party.FriendsDeviceID), frame))
+		action.CommunitySignature = b64.EncodeToString(ed25519.Sign(communityKeys[i], frame))
+		activeActions[i] = action
+		wrongPeer := action
+		wrongPeer.PeerFriendsProfileID = strings.Repeat("f", 64)
+		if _, err := store.applyPreparedSharedCommunityConsent(ctx, tx, fixture.scope, fixture.clock, wrongPeer); !errors.Is(err, errRelayCommonCommunityDenied) {
+			t.Fatalf("consent signature accepted for another friend: %v", err)
+		}
+		if revision, err := store.applyPreparedSharedCommunityConsent(ctx, tx, fixture.scope, fixture.clock, action); err != nil || revision != 1 {
+			t.Fatalf("store directional consent %d: %d, %v", i, revision, err)
+		}
+		if revision, err := store.applyPreparedSharedCommunityConsent(ctx, tx, fixture.scope, fixture.clock, action); err != nil || revision != 1 {
+			t.Fatalf("exact consent retry %d: %d, %v", i, revision, err)
+		}
+	}
+	hostScope := relayCommunityAuthorityScope{Project: "pawtalk-012345abcdef", ServerID: request.ServerID,
+		CutoverDigest: request.CutoverDigest, RelayID: request.RelayID, GenerationID: request.GenerationID}
+	var serial int64
+	if err := tx.QueryRowContext(ctx, `SELECT serial FROM community_disclosure_mutation_marker WHERE id=1`).Scan(&serial); err != nil {
+		t.Fatal(err)
+	}
+	hostHead := relayCommunityAuthorityHead{Sequence: 1, OperationID: strings.Repeat("2", 64)}
+	hostHead.AuthorityDigest, err = communityDisclosureAuthorityDigest(ctx, tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO community_disclosure_authority
+		(id,project,server_id,cutover_digest,relay_id,generation_id,sequence,operation_id,authority_digest,mutation_serial)
+		VALUES(1,?,?,?,?,?,?,?,?,?)`, hostScope.Project, hostScope.ServerID, hostScope.CutoverDigest,
+		hostScope.RelayID, hostScope.GenerationID, hostHead.Sequence, hostHead.OperationID,
+		hostHead.AuthorityDigest, serial); err != nil {
+		t.Fatal(err)
+	}
+	stored := relayCommonCommunityStoredRequest{Version: 3, Request: request, FirstRevision: 1, SecondRevision: 1}
+	stored.Request.First.Signature, stored.Request.Second.Signature = "", ""
+	allowedRoute := func(context.Context, *sql.Tx, relayCommonCommunityRequest) error { return nil }
+	readStored := func(head relayCommunityAuthorityHead) (relayCommonCommunityStoredProof, error) {
+		return store.verifyStoredCommonCommunity(ctx, tx, fixture.scope, hostScope, fixture.clock,
+			floor, head, allowedRoute, stored)
+	}
+	offline, err := readStored(hostHead)
+	if err != nil || !offline.matchesRequest(stored) || offline.FirstRevision != 1 || offline.SecondRevision != 1 {
+		t.Fatalf("offline peer disclosure: %+v, %v", offline, err)
+	}
+	wrongHost := hostHead
+	wrongHost.Sequence++
+	if got, err := readStored(wrongHost); got != (relayCommonCommunityStoredProof{}) ||
+		!errors.Is(err, errRelayCommonCommunityDenied) {
+		t.Fatalf("stale Host head accepted: %+v, %v", got, err)
+	}
+	revoke := relaySharedCommunityConsentAction{Version: 1, ServerID: request.ServerID,
+		CutoverDigest: request.CutoverDigest, RelayID: request.RelayID,
+		GenerationID: request.GenerationID, OwnerFriendsProfileID: request.Second.FriendsProfileID,
+		PeerFriendsProfileID: request.First.FriendsProfileID, FriendsDeviceID: request.Second.FriendsDeviceID,
+		FriendsRosterHead:  request.Second.FriendsRosterHead,
+		CommunityProfileID: request.Second.CommunityProfileID, Purpose: relaySharedCommunityPurpose,
+		State: "revoked", Revision: 2, IssuedAtMS: fixture.clock.UnixMilli(),
+		ExpiresAtMS: fixture.clock.Add(time.Minute).UnixMilli()}
+	frame, err = revoke.frame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoke.FriendsSignature = b64.EncodeToString(ed25519.Sign(friendDevice(request.Second.FriendsDeviceID), frame))
+	if revision, err := store.applyPreparedSharedCommunityConsent(ctx, tx, fixture.scope, fixture.clock, revoke); err != nil || revision != 2 {
+		t.Fatalf("Friends-only revoke without Community credentials: %d, %v", revision, err)
+	}
+	if _, err := store.applyPreparedSharedCommunityConsent(ctx, tx, fixture.scope, fixture.clock, activeActions[1]); !errors.Is(err, errRelayCommonCommunityDenied) {
+		t.Fatalf("old active consent replay over revoke: %v", err)
+	}
+	if got, err := readStored(hostHead); got != (relayCommonCommunityStoredProof{}) ||
+		!errors.Is(err, errRelayCommonCommunityDenied) {
+		t.Fatalf("unfinalized Host transition accepted: %+v, %v", got, err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT serial FROM community_disclosure_mutation_marker WHERE id=1`).Scan(&serial); err != nil {
+		t.Fatal(err)
+	}
+	hostHead.Sequence, hostHead.OperationID = 2, strings.Repeat("3", 64)
+	hostHead.AuthorityDigest, err = communityDisclosureAuthorityDigest(ctx, tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE community_disclosure_authority
+		SET sequence=?,operation_id=?,authority_digest=?,mutation_serial=? WHERE id=1`, hostHead.Sequence,
+		hostHead.OperationID, hostHead.AuthorityDigest, serial); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readStored(hostHead); got != (relayCommonCommunityStoredProof{}) ||
+		!errors.Is(err, errRelayCommonCommunityDenied) {
+		t.Fatalf("revoked consent accepted after Host finalize: %+v, %v", got, err)
 	}
 	deny := func(label string, value relayCommonCommunityRequest, pinned relayCommunityPolicyFloor) {
 		t.Helper()
