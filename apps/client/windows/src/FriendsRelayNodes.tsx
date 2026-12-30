@@ -206,6 +206,11 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
   }, [autoAdd, candidateDialog, candidates, page]);
 
   useLayoutEffect(() => {
+    if (hostPinDialog && (!hostPin || !page?.items.some(row => row.peerProfileId === hostPinDialog.row.peerProfileId &&
+        !row.blocked && sameRelayRoute(row.route, hostPinDialog.row.route)))) setHostPinDialog(undefined);
+  }, [hostPinDialog, hostPin, page]);
+
+  useLayoutEffect(() => {
     if (showInvitation || !restoreInviteFocus.current) return;
     restoreInviteFocus.current = false;
     if (!document.hidden && document.hasFocus()) inviteTrigger.current?.focus();

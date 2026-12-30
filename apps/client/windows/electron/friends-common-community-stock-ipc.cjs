@@ -142,6 +142,10 @@ function registerFriendsCommonCommunityStockIPC({ ipcMain, authorized, captureFo
         { profileId, deviceId: localDeviceId, route, nowMs: clock() }));
       if (!admission?.grantId || !current()) return unavailable;
       const previous = await storage.transaction(tx => readSharedCommunityConsent(tx, consent));
+      // A local revoke cannot be reversed until its exact Host-ledger outcome
+      // has been reconciled. Re-signing a later revision here would turn an
+      // ambiguous offline revoke back into a positive local intent.
+      if (previous?.state === 'revoked') return unavailable;
       if (previous?.state === 'active' && previous.episodeId === friendship.episodeId) {
         const actionScope = { consent, relayId: route.relayId,
           generationId: route.generationId, friendsDeviceId: localDeviceId, currentEpisode };
