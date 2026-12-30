@@ -78,6 +78,14 @@ func TestFriendRequestCommitmentLivePinnedHostV5HTTPS(t *testing.T) {
 				{sender, fixture.permission.SenderID, fixture.permission.SenderDeviceID, fixture.senderSigner.device, relayRequestSubmit},
 				{receiver, fixture.permission.RecipientID, fixture.permission.RecipientDeviceID, fixture.recipientSigner.device, relayRequestReceive},
 			} {
+				if party.scopes == relayRequestReceive {
+					// The durable genesis must remain retryable after this receive
+					// credential rotates. Its validity is bounded by the request,
+					// current roster and grant, not the credential used first.
+					mailbox.gate.runtime.mu.Lock()
+					mailbox.gate.runtime.limits.SessionTTL = 10 * time.Second
+					mailbox.gate.runtime.mu.Unlock()
+				}
 				headers := signInRelayAttachmentHTTPTestPeer(t, ctx, party.peer, base,
 					party.profile, party.device, party.scopes, party.key, "")
 				if headers.Get("PawTalk-Decision-Head") != "1" {

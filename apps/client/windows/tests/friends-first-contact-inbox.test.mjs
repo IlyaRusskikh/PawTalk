@@ -14,6 +14,7 @@ import service from '../electron/friends-proof-service.cjs';
 import requests from '../electron/friends-request-proof.cjs';
 import requestV2 from '../electron/friends-request-v2.cjs';
 import requestCommitments from '../electron/friends-request-commitment.cjs';
+import decisionGenesis from '../electron/friends-first-contact-decision-genesis.cjs';
 import returnState from '../electron/friends-first-contact-return.cjs';
 import { readFriendsRelationshipRequestFromTransaction } from '../electron/friends-relationship-proof.cjs';
 import withdrawalState from '../electron/friends-request-withdraw-pending.cjs';
@@ -186,8 +187,23 @@ test('v2 first contact pins the exact recipient device and retains the decision 
   assert.deepEqual(await commitFirstContactPacket({ ...guarded,
     requestCommitment: { ...requestCommitment, requestDigest: 'f'.repeat(64) } }),
   { status: 'decision-head-unverified' });
-  const result = await commitFirstContactPacket({ ...guarded, requestCommitment });
+  await assert.rejects(commitFirstContactPacket({ ...guarded, requestCommitment,
+    decisionGenesisSigner: { localDeviceKey: deviceKey, signReceipt() { throw new Error('device signing failed'); } },
+    decisionGenesisRosterHead: id(39), decisionGenesisExpiresAtMs: input.expiresAtMs }),
+  /device signing failed/);
+  assert.equal(await new FriendsPairStore({ storage, localProfileId: input.localProfileId })
+    .readPair(input.localProfileId, input.senderProfileId), null);
+  const result = await commitFirstContactPacket({ ...guarded, requestCommitment,
+    decisionGenesisSigner: { localDeviceKey: deviceKey,
+      signReceipt: frame => sign(null, frame, keys.privateKey).toString('base64url') },
+    decisionGenesisRosterHead: id(39), decisionGenesisExpiresAtMs: input.expiresAtMs });
   assert.deepEqual(result, { status: 'committed', decision: 'pending' });
+  const durable = await storage.transaction(tx => decisionGenesis.readDecisionGenesisFromTransaction(tx, {
+    localProfileId: input.localProfileId, localDeviceId,
+    peerProfileId: input.senderProfileId, requestId: input.requestId,
+  }, requestCommitment.requestDigest));
+  assert.equal(durable.scope.requestDigest, requestCommitment.requestDigest);
+  assert.equal(durable.holderDeviceId, localDeviceId);
   const pair = await new FriendsPairStore({ storage, localProfileId: input.localProfileId })
     .readPair(input.localProfileId, input.senderProfileId);
   assert.equal(pair.pair.requests[0].decisionFloor, 'decision-epoch-v2');

@@ -11,6 +11,7 @@ const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { commitFirstContactPacket, loadFirstContactReceipt,
   readFirstContactReceiptFromTransaction, readTemporaryIncomingRoom } = require('./friends-first-contact-inbox.cjs');
 const { commitStagedGenericPreacceptFromTransaction, readStage } = require('./friends-first-contact-v2-inbox.cjs');
+const { readDecisionGenesisFromTransaction } = require('./friends-first-contact-decision-genesis.cjs');
 
 const id = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const time = value => Number.isSafeInteger(value) && value > 0;
@@ -106,6 +107,38 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
   const receiptInput = ({ senderId, requestId }) => ({ localProfileId: receiver.profileId, localDeviceId: receiver.deviceId,
     senderProfileId: senderId, requestId, ...(temporaryRoom && { temporaryRoom }) });
 
+  async function confirmStoredGenesis(address, deadline) {
+    if (!mailbox.supportsDecisionHead) return true;
+    if (typeof mailbox.confirmFriendDecisionGenesis !== 'function') return false;
+    const stored = await storage.transaction(async tx => {
+      const receipt = await readFirstContactReceiptFromTransaction(tx, receiptInput(address));
+      if (!receipt) return null;
+      return readDecisionGenesisFromTransaction(tx, {
+        localProfileId: receiver.profileId, localDeviceId: receiver.deviceId,
+        peerProfileId: address.senderId, requestId: address.requestId,
+      });
+    });
+    if (!stored || !live(deadline)) return false;
+    const withSend = start => handoff(work => underLocal(deadline, requireAuthority => storage.transaction(async tx => {
+      const receipt = await readFirstContactReceiptFromTransaction(tx, receiptInput(address));
+      const current = receipt && await readDecisionGenesisFromTransaction(tx, {
+        localProfileId: receiver.profileId, localDeviceId: receiver.deviceId,
+        peerProfileId: address.senderId, requestId: address.requestId,
+      });
+      if (!receipt || !current || JSON.stringify(current) !== JSON.stringify(stored) || !requireAuthority()) return false;
+      return work(requireAuthority);
+    })), start);
+    try {
+      await mailbox.confirmFriendDecisionGenesis({ requesterId: address.senderId,
+        requestId: address.requestId, decisionGenesis: stored }, { signal, withSend });
+      return true;
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error?.code === 'FRIENDS_FIRST_CONTACT_STALE') throw error;
+      return false;
+    }
+  }
+
   async function processItem(item) {
     const { senderId, requestId, expiresAtMs } = item ?? {};
     if (!id(senderId) || !id(requestId) || senderId === receiver.profileId || !time(expiresAtMs)) return 'rejected';
@@ -113,7 +146,10 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
 
     const address = { senderId, requestId };
     const receipt = await loadFirstContactReceipt({ storage, ...receiptInput(address) });
-    if (receipt) return settle(address, receipt.digest, expiresAtMs, 'duplicate');
+    if (receipt) {
+      if (!await confirmStoredGenesis(address, expiresAtMs)) return 'deferred';
+      return settle(address, receipt.digest, expiresAtMs, 'duplicate');
+    }
 
     const metadata = await mailbox.fetchFriendRequestSender(address, metadataGuard(expiresAtMs));
     if (!live(expiresAtMs)) return 'deferred';
@@ -194,7 +230,8 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
         [receiver.profileId, receiver.deviceId, senderId].join('.'));
       return raw === null ? null : readStage(raw);
     });
-    if (staged && (staged.senderDeviceId !== senderDeviceId || staged.requestId !== requestId ||
+    const needsSigner = Boolean(staged || mailbox.supportsDecisionHead);
+    if (needsSigner && ((staged && (staged.senderDeviceId !== senderDeviceId || staged.requestId !== requestId)) ||
         !returnRoute || !localDevice || localDevice.rosterHead !== localRosterHead ||
         typeof devices?.usePreacceptReceiptSigner !== 'function')) {
       staged.ciphertext.fill(0);
@@ -209,6 +246,10 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
       senderRoot, requestId, expiresAtMs, ciphertext,
       requestCommitment: metadata.requestCommitment,
       requireDecisionHead: mailbox.supportsDecisionHead === true,
+      ...(mailbox.supportsDecisionHead && {
+        decisionGenesisSigner: signer, decisionGenesisRosterHead: localRosterHead,
+        decisionGenesisExpiresAtMs: localDevice.expiresAtMs,
+      }),
       now: readTime, requireCurrent: requireAuthority, policy, maximumRequests, authorizePending,
       ...(routeBinding && { ...routeBinding, peerSignalPublicKey: Buffer.from(peer.publicKey.serialize()).toString('base64url') }),
       establishedPacket: ciphertext[0] === api.CiphertextMessageType.Whisper,
@@ -243,12 +284,13 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
     }));
     let result;
     try {
-      result = staged ? await devices.usePreacceptReceiptSigner({
+      result = needsSigner ? await devices.usePreacceptReceiptSigner({
         profileId: receiver.profileId, deviceId: receiver.deviceId,
         signal, requireCurrent: () => live(deadline), work: commit,
       }) : await commit(null);
     } finally { staged?.ciphertext?.fill(0); }
     if (result?.status === 'committed' || result?.status === 'duplicate') {
+      if (!await confirmStoredGenesis(address, expiresAtMs)) return 'deferred';
       if (result.status === 'committed' && !['withdrawn', 'expired'].includes(result.decision) && onCommitted) {
         try { await onCommitted(); } catch { /* A failed notice cannot undo a durable commit. */ }
       }

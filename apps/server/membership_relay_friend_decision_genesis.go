@@ -161,7 +161,10 @@ func (mailbox relayDeviceMailbox) confirmFriendDecisionGenesis(ctx context.Conte
 		if err != nil {
 			return err
 		}
-		until := min(requestUntil.UnixMilli(), candidate.ExpiresAtMS, session.ExpiresMS,
+		// The exact signed proof is durable and may be retried under a fresh
+		// authenticated receive session after a lost response. The current
+		// session is checked above; its expiry is not a bound on the proof.
+		until := min(requestUntil.UnixMilli(), candidate.ExpiresAtMS,
 			roster.proof.Record.ExpiresMS, grantUntil)
 		genesisDigest, err := verifyRelayFriendDecisionGenesis(raw, pending, roster, now, until)
 		if err != nil {

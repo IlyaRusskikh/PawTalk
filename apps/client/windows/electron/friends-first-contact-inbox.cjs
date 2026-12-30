@@ -12,6 +12,7 @@ const { readCrossedRequestDeadline } = require('./friends-crossed-request-author
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { snapshotVersionedRequestProof } = require('./friends-request-versioned.cjs');
 const { verifyFriendRequestCommitment } = require('./friends-request-commitment.cjs');
+const { stageDecisionGenesisFromTransaction } = require('./friends-first-contact-decision-genesis.cjs');
 
 const namespace = 'friends-first-contact-inbox';
 const maxCiphertextBytes = 256 * 1024;
@@ -97,6 +98,7 @@ async function commitFirstContactPacket({
   pairedPreaccept,
   recordLifecycleOrigin,
   requestCommitment, requireDecisionHead = false,
+  decisionGenesisSigner, decisionGenesisRosterHead, decisionGenesisExpiresAtMs,
 }) {
   const temporaryRoom = readTemporaryIncomingRoom(requestedRoom);
   const temporaryScope = temporaryRoom ? firstContactReturnBinding(temporaryRoom) : undefined;
@@ -249,6 +251,21 @@ async function commitFirstContactPacket({
       if (!request || (status === 'friends' && !priorConsent)) throw new Error('Invalid first-contact transition');
       commitDeadline = Math.min(commitDeadline, request.expiresAtMs, priorConsent?.expiresAtMs ?? expiresAtMs);
       requireLive();
+      if (requireDecisionHead) {
+        if (!decisionGenesisSigner || !isId(decisionGenesisRosterHead) ||
+            !isTime(decisionGenesisExpiresAtMs) || request.requestDigest !== requestCommitment.requestDigest ||
+            decisionGenesisSigner.localDeviceKey !== localDeviceKey) {
+          throw new RejectedFirstContactPacket({ status: 'decision-head-unverified' });
+        }
+        await stageDecisionGenesisFromTransaction(tx, {
+          address: { localProfileId, localDeviceId, peerProfileId: senderProfileId, requestId },
+          requestDigest: request.requestDigest, holderDeviceKey: localDeviceKey,
+          rosterHead: decisionGenesisRosterHead, issuedAtMs: requireLive(),
+          expiresAtMs: Math.min(decisionGenesisExpiresAtMs, requestCommitment.expiresAtMs,
+            request.expiresAtMs), signFrame: decisionGenesisSigner.signReceipt,
+        });
+        requireLive();
+      }
       if (!await pairs.compareAndSetPairFromTransaction(tx, localProfileId, senderProfileId,
         transition.previous, transition.next)) {
         throw new RejectedFirstContactPacket({ status: 'storage-conflict' });

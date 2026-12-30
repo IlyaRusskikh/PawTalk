@@ -9,6 +9,7 @@ import { friendsRosterRecordFrame, friendsRosterWriterFrame } from '../../../../
 import cardProtocol from '../electron/friends-contact-card.cjs';
 import checkpoints from '../electron/dm-roster-checkpoint-store.cjs';
 import firstContact from '../electron/friends-first-contact-receive.cjs';
+import decisionGenesis from '../electron/friends-first-contact-decision-genesis.cjs';
 import inbox from '../electron/friends-first-contact-inbox.cjs';
 import signalBinding from '../electron/dm-signal-binding.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
@@ -92,7 +93,7 @@ function example({ initialExpiry = at + 400_000, renewedExpiry = at + 400_000 } 
     senderCard: signed(card.card, card.frame, sender).value,
   }));
   const cipher = Buffer.from([3, 52, 22, 18]);
-  return { local, localRoot: recipient.root, sender, senderDevice, signalPublicKey, reference,
+  return { local, localRoot: recipient.root, localSigner: recipient, sender, senderDevice, signalPublicKey, reference,
     initial, renewed, newest, competing, updated, conflicting, plaintext, cipher,
     metadata: { proof: senderIdentity, roster: initial.proof } };
 }
@@ -145,6 +146,9 @@ function receiver(setup, guarded = false, supportsPreacceptEvents) {
   let localLive = true;
   let retireBefore;
   let beforeAck;
+  let decisionHeadEnabled = false;
+  let loseNextGenesisReply = false;
+  const genesisCalls = [];
   const notices = [];
   class FixturePublicKey {
     static deserialize(bytes) { return new FixturePublicKey(bytes); }
@@ -208,6 +212,16 @@ function receiver(setup, guarded = false, supportsPreacceptEvents) {
   async function process(storage, temporaryRoom) {
     const expectedTarget = { senderId: sender.profileId, requestId: reference.requestId };
     const mailbox = {
+      get supportsDecisionHead() { return decisionHeadEnabled; },
+      async confirmFriendDecisionGenesis(input, { withSend }) {
+        await withSend(() => { relayCalls.push('genesis'); });
+        genesisCalls.push(JSON.stringify(input));
+        if (loseNextGenesisReply) {
+          loseNextGenesisReply = false;
+          throw Object.assign(new Error('Lost genesis response'), { code: 'DM_RELAY_MAILBOX_CLOSED' });
+        }
+        return true;
+      },
       ...(supportsPreacceptEvents !== undefined && { supportsPreacceptEvents }),
       async pendingFriendRequests(cursor, guard) {
         assert.equal(cursor, null);
@@ -304,6 +318,8 @@ function receiver(setup, guarded = false, supportsPreacceptEvents) {
     });
   }
   return { process, relayCalls, notices, badReference, returnedCursor, openCount: () => opens, checkpointCount: () => rosterSlots.size,
+    genesisCalls, enableDecisionHead: () => { decisionHeadEnabled = true; },
+    loseGenesisReply: () => { loseNextGenesisReply = true; },
     failFirstOpen: error => { firstOpenError = error; },
     failLaterOpen(error) { firstOpenError = error; failAfterValid = true; },
     retire() { localLive = false; },
@@ -412,6 +428,41 @@ test('first contact authenticates sender and exact recipient, commits once, and 
       Buffer.from('session + prekey consumption'));
     assert.deepEqual(await new FriendsPairStore({ storage, localProfileId: setup.local.profileId })
       .readPair(setup.local.profileId, setup.sender.profileId), saved);
+  } finally {
+    await storage.close();
+    unlinkSync(path);
+    rmdirSync(directory);
+  }
+});
+
+test('a protected decision genesis retries identical signed bytes after a lost response and restart before request ACK', async () => {
+  const setup = example();
+  const fixture = receiver(setup);
+  const directory = mkdtempSync(join(tmpdir(), 'pawtalk-decision-genesis-retry-'));
+  const path = join(directory, 'recv.sqlite');
+  let storage = openStorage(setup.local.profileId, path);
+  try {
+    fixture.loseAcknowledgement();
+    assert.deepEqual(await fixture.process(storage), counts({ committed: 1, ackDeferred: 1 }));
+    fixture.enableDecisionHead();
+    assert.deepEqual(await fixture.process(storage), counts({ deferred: 1 }));
+    assert.equal(fixture.genesisCalls.length, 0);
+    await storage.transaction(tx => decisionGenesis.stageDecisionGenesisFromTransaction(tx, {
+      address: { localProfileId: setup.local.profileId, localDeviceId: setup.local.deviceId,
+        peerProfileId: setup.sender.profileId, requestId: setup.reference.requestId },
+      requestDigest: keyId(43), holderDeviceKey: setup.localSigner.root,
+      rosterHead: keyId(44), issuedAtMs: now, expiresAtMs: setup.reference.expiresAtMs,
+      signFrame: frame => sign(null, frame, setup.localSigner.keys.privateKey).toString('base64url'),
+    }));
+    fixture.loseGenesisReply();
+    assert.deepEqual(await fixture.process(storage), counts({ deferred: 1 }));
+    assert.equal(fixture.relayCalls.filter(call => call === 'acknowledge').length, 1);
+    await storage.close();
+    storage = openStorage(setup.local.profileId, path);
+    assert.deepEqual(await fixture.process(storage), counts({ duplicate: 1, settled: 1 }));
+    assert.equal(fixture.genesisCalls.length, 2);
+    assert.equal(fixture.genesisCalls[0], fixture.genesisCalls[1]);
+    assert.equal(fixture.relayCalls.filter(call => call === 'acknowledge').length, 2);
   } finally {
     await storage.close();
     unlinkSync(path);
