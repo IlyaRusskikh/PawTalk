@@ -230,7 +230,7 @@ async function worker(home, kind, version) {
         peer: { ...recipient, publicKey: identities[0].getPublicKey() } }),
       requireCurrent: () => true, now: () => at + 3 });
     assert.equal(outcome.status, 'committed');
-    assert.equal(outcome.addressed, kind === 'withdraw' ? 'all-addressed-closed' : 'all-addressed-shortened');
+    assert.equal(outcome.addressed, kind === 'withdraw' ? 'addressed-closed-unverified' : 'addressed-shortened-unverified');
     const same = await commitPreacceptApplicationReceipt({ storage: sending, scope: senderScope,
       logicalId: id(6), eventId: eventPacket.envelopeId,
       receiptId: result.packet.envelopeId, senderDeviceId: recipient.deviceId,

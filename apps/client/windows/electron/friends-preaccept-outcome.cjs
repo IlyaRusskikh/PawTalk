@@ -65,10 +65,10 @@ function addressedStatus(outbox, record) {
   if (record.entries.some(entry => entry.proof.outcome === 'accepted')) return 'accepted-reported';
   if (record.entries.length !== outbox.packets.length) return 'unconfirmed';
   if (outbox.kind === 'withdraw' && record.entries.every(entry => entry.proof.outcome === 'closed')) {
-    return 'all-addressed-closed';
+    return 'addressed-closed-unverified';
   }
   if (outbox.kind === 'shorten' && record.entries.every(entry => entry.proof.outcome === 'shortened')) {
-    return 'all-addressed-shortened';
+    return 'addressed-shortened-unverified';
   }
   return 'unconfirmed';
 }

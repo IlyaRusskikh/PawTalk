@@ -264,7 +264,7 @@ test('real protected writer records two signed device reports without claiming g
         }, requireCurrent: () => true, now: () => at + 2 };
       const result = await commitPreacceptApplicationReceipt(input);
       assert.equal(result.status, 'committed');
-      assert.equal(result.addressed, index === 0 ? 'unconfirmed' : 'all-addressed-shortened');
+      assert.equal(result.addressed, index === 0 ? 'unconfirmed' : 'addressed-shortened-unverified');
       assert.deepEqual(await commitPreacceptApplicationReceipt({ ...input,
         openPacket() { assert.fail('exact receipt retry entered Signal'); } }),
       { status: 'already-committed', addressed: result.addressed });
@@ -428,10 +428,10 @@ test('stock reverse receipt checks protected audience before fetch and ACK', asy
     deviceKey, openPacket: async () => { opens++; return Buffer.from(plaintext); },
     requireCurrent: () => true, withCurrent: work => work(() => true), now: () => at + 2 };
   assert.deepEqual(await receiveExactPreacceptReceipt(args),
-    { status: 'committed', addressed: 'all-addressed-shortened', transportAcknowledged: true });
+    { status: 'committed', addressed: 'addressed-shortened-unverified', transportAcknowledged: true });
   assert.deepEqual(await receiveExactPreacceptReceipt({ ...args,
     openPacket: () => assert.fail('receipt retry entered Signal') }),
-  { status: 'already-committed', addressed: 'all-addressed-shortened', transportAcknowledged: true });
+  { status: 'already-committed', addressed: 'addressed-shortened-unverified', transportAcknowledged: true });
   assert.equal(opens, 1);
   assert.equal(fetches, 2);
   assert.equal(acknowledgements, 2);
