@@ -61,4 +61,32 @@ test('only exact acknowledged action follows current protected consent and accep
   assert.equal(await read(), null);
   assert.equal(await local.readPreparedLocalSharedCommunityAction(tx,
     { consent: scope, ...route, friendsDeviceId, currentEpisode }), null);
+  const revoke = { ...action, state: 'revoked', revision: 2,
+    communityDeviceId: '', grantId: '', issuedAtMs: 101,
+    friendsSignature: 'C'.repeat(86), communitySignature: '' };
+  await local.prepareLocalSharedCommunityAction(tx,
+    { consent: scope, action: revoke, episodeId, currentEpisode });
+  assert.deepEqual(await local.readPreparedLocalSharedCommunityAction(tx,
+    { consent: scope, ...route, friendsDeviceId, currentEpisode }),
+  { action: revoke, episodeId });
+  await assert.rejects(local.prepareLocalSharedCommunityAction(tx,
+    { consent: scope, action: { ...revoke, friendsSignature: 'D'.repeat(86) },
+      episodeId, currentEpisode }));
+});
+
+test('an unacknowledged active action cannot be replaced by revoke', async () => {
+  const { tx } = store();
+  const currentEpisode = async () => episodeId;
+  await consent.stageSharedCommunityConsent(tx, scope,
+    { state: 'active', episodeId, expectedRevision: 0, nowMs: 100, currentEpisode });
+  await local.prepareLocalSharedCommunityAction(tx,
+    { consent: scope, action, episodeId, currentEpisode });
+  await consent.stageSharedCommunityConsent(tx, scope,
+    { state: 'revoked', episodeId, expectedRevision: 1, nowMs: 101,
+      currentEpisode: async () => null });
+  await assert.rejects(local.prepareLocalSharedCommunityAction(tx,
+    { consent: scope, action: { ...action, state: 'revoked', revision: 2,
+      communityDeviceId: '', grantId: '', issuedAtMs: 101,
+      friendsSignature: 'C'.repeat(86), communitySignature: '' },
+      episodeId, currentEpisode }));
 });

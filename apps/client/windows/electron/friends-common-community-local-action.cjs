@@ -40,6 +40,7 @@ async function matchingIntent(tx, scope, action, episodeId, currentEpisode) {
 async function prepareLocalSharedCommunityAction(tx,
   { consent: scopeInput, action, episodeId, currentEpisode }) {
   if (typeof tx?.getState !== 'function' || typeof tx?.insertState !== 'function' ||
+      typeof tx?.putState !== 'function' ||
       typeof currentEpisode !== 'function' || !id(episodeId)) throw invalid();
   const scope = consentScope(scopeInput);
   const key = slot(scope, action);
@@ -49,7 +50,23 @@ async function prepareLocalSharedCommunityAction(tx,
   try {
     const previous = await tx.getState(pendingNamespace, key);
     if (previous !== null) {
-      try { if (!previous.equals(bytes)) throw invalid(); }
+      try {
+        if (!previous.equals(bytes)) {
+          // The only replaceable predecessor is the exact active revision
+          // already acknowledged by the Relay. An uncertain active write
+          // cannot be overwritten by a later revoke.
+          const old = JSON.parse(previous.toString('utf8'));
+          const acceptedRaw = await tx.getState(namespace, key);
+          try {
+            if (action.state !== 'revoked' || old?.version !== 1 ||
+                old.episodeId !== episodeId || old.action?.state !== 'active' ||
+                old.action?.revision + 1 !== action.revision ||
+                !acceptedRaw || !acceptedRaw.equals(previous) ||
+                slot(scope, old.action) !== key) throw invalid();
+          } finally { acceptedRaw?.fill(0); }
+          await tx.putState(pendingNamespace, key, bytes);
+        }
+      }
       finally { previous.fill(0); }
     } else await tx.insertState(pendingNamespace, key, bytes);
   } finally { bytes.fill(0); }
