@@ -60,7 +60,7 @@ test('corrupt protected consent and stale revision fail closed', async () => {
   const { tx, records } = store();
   await stageSharedCommunityConsent(tx, scope, { state: 'active', episodeId: episode,
     expectedRevision: 0, nowMs: 100, currentEpisode: async () => episode });
-  const key = `friends-shared-community-consent-v1.${consentSlot(scope)}`;
+  const key = `dm-community-consent-v1.${consentSlot(scope)}`;
   const original = records.get(key);
   records.set(key, Buffer.from(original.toString().replace('"revision":1', '"revision":2')));
   assert.equal((await readSharedCommunityConsent(tx, scope)).revision, 2);
