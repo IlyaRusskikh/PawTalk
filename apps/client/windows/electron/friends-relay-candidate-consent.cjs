@@ -49,7 +49,8 @@ async function readState(tx, key) {
     }
     const state = { binding, observedAtMs,
       offer: offer && { digest: offer.digest, challengeExpiresAtMs: offer.challengeExpiresAtMs, routeExpiresAtMs: offer.routeExpiresAtMs },
-      active: active && { sendRevision: active.sendRevision, receiveRevision: active.receiveRevision, expiresAtMs: active.expiresAtMs },
+      active: active && { sendRevision: active.sendRevision, receiveRevision: active.receiveRevision, expiresAtMs: active.expiresAtMs,
+        ...(positive(active.messageDeadlineMs) && { messageDeadlineMs: active.messageDeadlineMs }) },
       retired, ...(anchor && { anchor }) };
     canonical = Buffer.from(JSON.stringify(state));
     if (!raw.equals(canonical)) throw new Error('Invalid candidate confirmation state');
@@ -227,6 +228,8 @@ function createFriendsRelayCandidateConsent({ acquireCandidate, acquireDurable, 
         // use rechecks the exact stored authority, including retirement.
         if (held) { running.delete(key); held = false; }
         return use(Object.freeze({ route, routeBinding, mailbox, carrier: scope.carrier, expiresAtMs: transportExpiresAtMs,
+          messageDeadlineMs: active.messageDeadlineMs ?? (active.version === 2
+            ? Math.min(active.expiresAtMs, active.observedAtMs + active.maxMessageTTLms - 1000) : undefined),
           signal: lifetime, requireCurrent: live,
           withAuthority: work => scope.withAuthority ? scope.withAuthority(() => live() ? work() : null) : live() ? work() : null,
           async verify(tx) {
@@ -271,7 +274,9 @@ function createFriendsRelayCandidateConsent({ acquireCandidate, acquireDurable, 
             withSend: start => withSend(() => { if (clockFloor < challengeExpiresAtMs) start(); }) });
           if (!current()) return unavailable;
         }
-        const active = await mailbox.lookupDirectConsent({ digest }, guard);
+        const active = mailbox.supportsDirectConsentTTL === true
+          ? await mailbox.lookupDirectConsentV2({ digest }, guard)
+          : await mailbox.lookupDirectConsent({ digest }, guard);
         const result = await withState(async (tx, saved) => {
           if (!saved || saved.retired || saved.offer?.digest !== digest) return unavailable;
           if (active?.active === false) {
@@ -284,7 +289,9 @@ function createFriendsRelayCandidateConsent({ acquireCandidate, acquireDurable, 
           if ((mode === 'transport' || durable) && (active.sendRevision !== state.active.sendRevision ||
               active.receiveRevision !== state.active.receiveRevision)) return unavailable;
           const confirmed = { ...saved, observedAtMs: clockFloor,
-            active: { sendRevision: active.sendRevision, receiveRevision: active.receiveRevision, expiresAtMs: active.expiresAtMs },
+            active: { sendRevision: active.sendRevision, receiveRevision: active.receiveRevision, expiresAtMs: active.expiresAtMs,
+              ...(active.version === 2 && { messageDeadlineMs: Math.min(active.expiresAtMs,
+                active.observedAtMs + active.maxMessageTTLms - 1000) }) },
             ...(scope.anchor && { anchor: scope.anchor }) };
           await writeState(tx, key, confirmed);
           if (confirmed.anchor) await noteAnchor(tx, key, clockFloor);

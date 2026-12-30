@@ -80,10 +80,10 @@ function createFriendsRelayStandbyText({ candidateConsent, api, devices, textTTL
     const { localProfileId, localDeviceId, peerProfileId, peerDeviceId, friendSinceMs, pairRevision } = lease.context;
     if ((input.friendSinceMs !== undefined && input.friendSinceMs !== friendSinceMs) ||
         (input.expectedPairRevision !== undefined && input.expectedPairRevision !== pairRevision)) return unavailable;
-    const { pin, routeBinding, expiresAtMs, requireCurrent, verify } = lease;
+    const { pin, routeBinding, expiresAtMs, messageDeadlineMs, requireCurrent, verify } = lease;
     return lease.withAuthority(() => outbox(lease).stageStandby({ store: input.storage, profileId: localProfileId, peerId: peerProfileId,
       messageId: input.messageId, text: input.text, friendSinceMs }, { localDeviceId, rosterHead: lease.peerDevice.rosterHead,
-      route: lease.route, targets: [{ peerDeviceId, pin, routeBinding, expiresAtMs }], requireCurrent, verifyTargets: verify }));
+      route: lease.route, targets: [{ peerDeviceId, pin, routeBinding, expiresAtMs, messageDeadlineMs }], requireCurrent, verifyTargets: verify }));
   }
 
   async function listSendTarget(input, verifyPrimary) {

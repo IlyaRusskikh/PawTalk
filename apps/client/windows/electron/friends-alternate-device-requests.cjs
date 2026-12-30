@@ -320,7 +320,8 @@ function createFriendsAlternateDeviceRequests({ consent, api, clock = Date.now, 
           if (sent !== true) throw new AlternateAuthorityLost();
         } };
       }
-      const lookup = () => mailbox.lookupDirectConsent({ digest }, guard());
+      const lookup = () => mailbox.supportsDirectConsentTTL === true
+        ? mailbox.lookupDirectConsentV2({ digest }, guard()) : mailbox.lookupDirectConsent({ digest }, guard());
       let status = attempt.dispatchedAtMs ? await lookup() : null;
       if (!status?.active) {
         if (now() >= challengeExpiresAtMs) return noProgress;
@@ -367,7 +368,11 @@ function createFriendsAlternateDeviceRequests({ consent, api, clock = Date.now, 
           nowMs: observedAtMs, direct: { context, binding, pin, authority: expectedAuthority, bootstrapRole: 'initiator' } }) ||
             !await saveSiblingBootstrap(tx, profileId, { digest, expiresAtMs: deadline, identityProof, preKeyProof, peerDevice }) ||
             !await noteFriendsDirectRouteFromTransaction(tx, { localProfileId: profileId, digest, binding, sendRevision: status.sendRevision,
-              receiveRevision: status.receiveRevision, expiresAtMs: status.expiresAtMs, observedAtMs })) throw new AlternateAuthorityLost();
+              receiveRevision: status.receiveRevision, expiresAtMs: status.expiresAtMs, observedAtMs,
+              ...(status.version === 2 && { messageDeadlineMs: Math.min(status.expiresAtMs,
+                status.observedAtMs + status.maxMessageTTLms - 1000),
+              attachmentDeadlineMs: status.maxAttachmentTTLms > 0 ? Math.min(status.expiresAtMs,
+                status.observedAtMs + status.maxAttachmentTTLms - 1000) : 0 }) })) throw new AlternateAuthorityLost();
         if (enableReauthPredecessorCapture === true) await captureFriendsReauthPredecessorFromTransaction(tx,
           { localProfileId: profileId, digest, nowMs: observedAtMs,
             pairStore: new FriendsPairStore({ storage, localProfileId: profileId }) });
@@ -418,6 +423,7 @@ function createFriendsAlternateDeviceRequests({ consent, api, clock = Date.now, 
       return await authority.withCurrent(() => work(Object.freeze({
         selection, localDeviceId: context.localDeviceId, rosterHead: peerRosterHead, route: context.route, requireCurrent: checked,
         targets: Object.freeze([Object.freeze({ peerDeviceId: targetDeviceId, pin, bootstrapRole, expiresAtMs,
+          messageDeadlineMs: record.active.messageDeadlineMs,
           routeBinding: Object.freeze({ digest: record.digest, sendRevision: 1, receiveRevision: 1 }) })]),
         async verifyTargets(tx) {
           if (!checked() || !await authority.verifyPair(tx) ||

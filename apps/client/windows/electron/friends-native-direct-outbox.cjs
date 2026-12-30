@@ -193,7 +193,8 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
   }
 
   async function stageRecipientSet({ store, profileId, peerId, messageId, text, pending, friendSinceMs, expectedPairRevision, onAlternateAnchor,
-    mutation, sharedPin, addressed = false, retryExpired = false, standbyDigest, temporaryRoom: requestedRoom,
+    mutation, sharedPin, addressed = false, retryExpired = false, standbyDigest, requireMessageTTL = false,
+    temporaryRoom: requestedRoom,
     verifyTemporaryRoom, markAuthorizationRequired = false, onStandbyStaged }, scope, onMissingBootstrap) {
     const { localDeviceId, rosterHead, requireCurrent: rosterCurrent, verifyTargets } = scope;
     if (!isId(localDeviceId) || !isId(rosterHead) || !Array.isArray(scope.targets) || !scope.targets.length ||
@@ -201,9 +202,12 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         typeof verifyTargets !== 'function' || !rosterCurrent()) return unavailable;
 
     const local = { profileId, deviceId: localDeviceId };
-    const targets = scope.targets.map(({ peerDeviceId, pin, routeBinding, expiresAtMs, bootstrapRole, bootstrapOriginDigest, temporaryRoom,
+    const targets = scope.targets.map(({ peerDeviceId, pin, routeBinding, expiresAtMs, messageDeadlineMs,
+      bootstrapRole, bootstrapOriginDigest, temporaryRoom,
       continueExistingSession, siblingRole }) => ({
-      peerDeviceId, pin, publicKey: readPin(api, pin), routeBinding: readRouteBinding(routeBinding), expiresAtMs, bootstrapRole, bootstrapOriginDigest,
+      peerDeviceId, pin, publicKey: readPin(api, pin), routeBinding: readRouteBinding(routeBinding),
+      expiresAtMs: requireMessageTTL ? Math.min(expiresAtMs, messageDeadlineMs ?? 0) : expiresAtMs,
+      bootstrapRole, bootstrapOriginDigest,
       siblingRole,
       temporaryRoom: temporaryRoute ? readTemporaryIncomingRoom(temporaryRoom) : undefined,
       continueExistingSession: !temporaryRoute && continueExistingSession === true && !addressed && !standbyDigest && !mutation && !sharedPin &&
@@ -706,8 +710,10 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         !isTime(expectedPairRevision) || !isTime(friendSinceMs) || !signal || typeof requireCurrent !== 'function' ||
         typeof store?.delivery !== 'function' || typeof store?.transaction !== 'function') return unavailable;
     try {
+      if (!await preflightTextRecipients?.({ storage: store, profileId, peerId, expectedPairRevision,
+        friendSinceMs, signal, requireCurrent })) return unavailable;
       return await withTextRecipients({ storage: store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent,
-        reconcileMissing: false }, scope => stageRecipientSet({ store, profileId, peerId, messageId, friendSinceMs,
+        reconcileMissing: false, requireMessageTTL: true }, scope => stageRecipientSet({ store, profileId, peerId, messageId, friendSinceMs,
         retryExpired: true }, scope)) ?? unavailable;
     } catch (error) {
       if (error instanceof DirectOutboxAuthorityLost) return unavailable;
@@ -722,8 +728,10 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         typeof store?.delivery !== 'function' || typeof store?.transaction !== 'function') return unavailable;
     try {
       const mutation = readTextChange({ action, text, revision: 1 });
+      if (!await preflightTextRecipients?.({ storage: store, profileId, peerId, expectedPairRevision,
+        friendSinceMs, signal, requireCurrent })) return unavailable;
       return await withTextRecipients({ storage: store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent,
-        reconcileMissing: false }, scope => stageRecipientSet({ store, profileId, peerId, messageId, friendSinceMs, mutation }, scope)) ?? unavailable;
+        reconcileMissing: false, requireMessageTTL: true }, scope => stageRecipientSet({ store, profileId, peerId, messageId, friendSinceMs, mutation }, scope)) ?? unavailable;
     } catch (error) {
       if (error instanceof DirectOutboxAuthorityLost || error?.code === 'DM_TEXT_MUTATION_INVALID') return unavailable;
       throw error;
@@ -738,8 +746,10 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         typeof store?.delivery !== 'function' || typeof store?.transaction !== 'function') return unavailable;
     try {
       const reference = readSharedPinReference({ messageId, authorProfileId: direction === 'outgoing' ? profileId : peerId }, [profileId, peerId]);
+      if (!await preflightTextRecipients?.({ storage: store, profileId, peerId, expectedPairRevision,
+        friendSinceMs, signal, requireCurrent })) return unavailable;
       return await withTextRecipients({ storage: store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent,
-        reconcileMissing: false }, scope => stageRecipientSet({ store, profileId, peerId, messageId, friendSinceMs, expectedPairRevision,
+        reconcileMissing: false, requireMessageTTL: true }, scope => stageRecipientSet({ store, profileId, peerId, messageId, friendSinceMs, expectedPairRevision,
         sharedPin: { reference, pinned } }, scope)) ?? unavailable;
     } catch (error) {
       if (error instanceof DirectOutboxAuthorityLost || ['DM_SHARED_PIN_INVALID', 'DM_SHARED_PIN_CAPACITY'].includes(error?.code)) return unavailable;
@@ -853,7 +863,8 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     try {
       return await withAlternateSendTarget({ storage: store, profileId, peerId, friendSinceMs,
         pairRevision: expectedPairRevision, signal, requireCurrent, target }, scope =>
-        stageRecipientSet({ store, profileId, peerId, messageId, text, addressed: true }, scope)) ?? unavailable;
+        stageRecipientSet({ store, profileId, peerId, messageId, text, addressed: true,
+          requireMessageTTL: true }, scope)) ?? unavailable;
     } catch (error) {
       if (error instanceof DirectOutboxAuthorityLost) return unavailable;
       throw error;
@@ -867,7 +878,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         typeof store?.transaction !== 'function' || typeof store.delivery !== 'function') return unavailable;
     try {
       return await stageRecipientSet({ store, profileId, peerId, messageId, text, friendSinceMs, addressed: true,
-        standbyDigest, onStandbyStaged }, scope);
+        standbyDigest, onStandbyStaged, requireMessageTTL: true }, scope);
     } catch (error) {
       if (error instanceof DirectOutboxAuthorityLost) return unavailable;
       throw error;
@@ -884,6 +895,18 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     const { messageId, manifestDigest } = source;
     const local = { profileId, deviceId: original.recipientDeviceId };
     const peerDeviceId = original.senderDeviceId;
+    // A recovery request is a new Signal packet. Verify the exact Relay TTL
+    // before reserving the request or changing its session state.
+    let preflight;
+    try {
+      preflight = await acquireRoute({ storage: store, profileId, peerId, peerDeviceId,
+        expectedPairRevision, friendSinceMs, signal, requireCurrent, localOnly: false });
+      if (!preflight?.messageDeadlineMs || preflight.messageDeadlineMs <= clock()) return unavailable;
+    } catch {
+      return unavailable;
+    } finally {
+      await preflight?.release?.();
+    }
     const route = await acquire({ storage: store, profileId, peerId, localDeviceId: local.deviceId, peerDeviceId,
       expectedPairRevision, friendSinceMs, signal, requireCurrent, localOnly: true });
     if (!route) return unavailable;
@@ -899,7 +922,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         let commitBefore = 0;
         return delivery.transaction(async tx => {
           const nowMs = clock();
-          const expiresAtMs = Math.min(route.expiresAtMs, nowMs + textTTL);
+          const expiresAtMs = Math.min(route.expiresAtMs, route.messageDeadlineMs ?? 0, nowMs + textTTL);
           const pair = (await pairs.readPairFromTransaction(tx, profileId, peerId))?.pair;
           if (!pair || pair.blocked || pair.revision !== expectedPairRevision || pair.friendSinceMs !== friendSinceMs ||
               pair.changedAtMs > nowMs || !isTime(expiresAtMs) || expiresAtMs <= nowMs || !current()) throw new DirectOutboxAuthorityLost();

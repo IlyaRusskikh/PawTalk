@@ -226,11 +226,30 @@ test('one-pair standby writer binds B digest under the already held roster gate'
   const f = await fixture(t, { standby: true });
   const { stageStandby } = createNativeFriendsDirectOutbox({ ...f.deps, enableStandbyText: true });
   const result = await f.guarded({}, scope => stageStandby({ store: f.store, profileId, peerId, messageId,
-    friendSinceMs, text: 'обычный текст' }, { ...scope, route: relayRoute, targets: [scope.targets[0]] }));
+    friendSinceMs, text: 'обычный текст' }, { ...scope, route: relayRoute,
+    targets: [{ ...scope.targets[0], messageDeadlineMs: scope.targets[0].expiresAtMs }] }));
   assert.equal(result.status, 'staged');
   assert.equal(f.encryptions(), 1);
   assert(await f.read());
   assert.equal(await f.db.transaction(tx => readStandbyPacketDigest(tx, address)), f.state.routeBinding.digest);
+});
+
+test('standby first encryption uses its own 12-minute ceiling and legacy B stays closed', async t => {
+  const deadline = baseTime + 12 * 60_000 - 1000;
+  const f = await fixture(t, { standby: true, expiresAtMs: baseTime + 15 * 60_000 });
+  const { stageStandby } = createNativeFriendsDirectOutbox({ ...f.deps,
+    textTTL: 30 * 24 * 60 * 60_000, enableStandbyText: true });
+  const request = { store: f.store, profileId, peerId, messageId, friendSinceMs, text: 'обычный текст' };
+  const legacy = await f.guarded({}, scope => stageStandby(request, { ...scope, route: relayRoute,
+    targets: [scope.targets[0]] }));
+  assert.equal(legacy.status, 'unavailable');
+  assert.equal(f.encryptions(), 0);
+  const result = await f.guarded({}, scope => stageStandby(request, { ...scope, route: relayRoute,
+    targets: [{ ...scope.targets[0], messageDeadlineMs: deadline }] }));
+  assert.equal(result.status, 'staged');
+  const rows = await listStagedOutgoingDMText({ storage: f.db, senderProfileId: profileId,
+    senderDeviceId: localDeviceId, nowMs: baseTime });
+  assert.equal(rows.items[0].expiresAtMs, deadline);
 });
 
 test('effective-route record commits with B packet and rejection rolls back packet and Signal state', async t => {
@@ -244,7 +263,8 @@ test('effective-route record commits with B packet and rejection rolls back pack
           if (!allow) return false;
           await tx.putState('fixture-effective-route', messageId, Buffer.from('B'));
           return true;
-        } }, { ...scope, route: relayRoute, targets: [scope.targets[0]] }));
+        } }, { ...scope, route: relayRoute,
+        targets: [{ ...scope.targets[0], messageDeadlineMs: scope.targets[0].expiresAtMs }] }));
       assert.equal(result.status, allow ? 'staged' : 'unavailable');
       assert.equal(Boolean(await f.read()), allow);
       assert.deepEqual(await f.readSession(), Buffer.of(allow ? 8 : 7));
@@ -293,7 +313,9 @@ async function stageExactRecovery(t, native) {
   assert.deepEqual(await stageFileRecovery({ ...input, source: { ...recoverySource,
     address: { ...original, recipientDeviceId: siblingId } } }), { status: 'unavailable' });
   assert.equal(f.encryptions(), 1);
-  assert.ok(f.acquireRoute.mock.calls.every(call => call.arguments[0].peerDeviceId === peerDeviceId && call.arguments[0].localOnly));
+  assert.ok(f.acquireRoute.mock.calls.every(call => call.arguments[0].peerDeviceId === peerDeviceId));
+  assert.ok(f.acquireRoute.mock.calls.some(call => call.arguments[0].localOnly === false));
+  assert.ok(f.acquireRoute.mock.calls.some(call => call.arguments[0].localOnly === true));
   const list = () => listStagedOutgoingDMText({ storage: f.db, senderProfileId: profileId, senderDeviceId: localDeviceId, nowMs: f.state.time });
   const { items } = await list();
   assert.equal(items.length, 1);
@@ -323,6 +345,14 @@ async function stageExactRecovery(t, native) {
 }
 
 test('file recovery stages one exact Whisper envelope offline without adding message history', t => stageExactRecovery(t));
+test('file recovery does not reserve or encrypt on a legacy Relay without a TTL', async t => {
+  const f = await fixture(t, { fileRecovery: true, messageDeadlineMs: null });
+  await announceRecoveryFixture(f);
+  const { stageFileRecovery } = createNativeFriendsDirectOutbox({ ...f.deps, supportsFileRecovery: () => true });
+  assert.deepEqual(await stageFileRecovery(recoveryInput(f)), { status: 'unavailable' });
+  assert.equal(f.encryptions(), 0);
+  assert.deepEqual(await f.readSession(), Buffer.of(7));
+});
 test('native SQLCipher reopens the exact recovery packet and blocks handoff after deletion', { skip: !nativePath }, t =>
   stageExactRecovery(t, createRequire(import.meta.url)(path.resolve(nativePath))));
 
