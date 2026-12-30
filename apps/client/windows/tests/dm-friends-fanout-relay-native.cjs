@@ -27,6 +27,9 @@ const { acceptedConsentBinding, listFriendsDirectRoutes, noteFriendsDirectRouteF
   queueFriendsConsentRevocationsFromTransaction, trackFriendsConsentFromTransaction } =
   require('../electron/friends-consent-revocations.cjs');
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
+const { acceptedFriendsEpisode } = require('../electron/friends-accepted-episode.cjs');
+const { readLifecycleAuthorsFromTransaction, readLifecycleOriginFromTransaction } =
+  require('../electron/friends-lifecycle-freshness.cjs');
 const { readPrivateContactCardRoutes } = require('../electron/friends-contact-card.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
@@ -282,6 +285,35 @@ async function deliverOriginalInteractiveRootsToSibling({ api, sender, sibling, 
       messageId: source.scope.rootMessageId, direction: 'incoming', nowMs: clock() }));
     assert.equal(row?.text, source.body.definition.title);
   }
+  const pair = await new FriendsPairStore({ storage: sibling.storage,
+    localProfileId: sibling.local.profileId }).readPair(sibling.local.profileId, sender.local.profileId);
+  const episodeId = acceptedFriendsEpisode(pair?.pair, sibling.local.profileId, sender.local.profileId);
+  assert.ok(episodeId);
+  const authorScope = { profileId: sibling.local.profileId, peerId: sender.local.profileId, episodeId };
+  assert.equal(await sibling.storage.transaction(tx => readLifecycleAuthorsFromTransaction(tx, authorScope)), null,
+    'two original interactive roots cannot synthesize A lifecycle authority');
+  assert.ok(await sender.storage.transaction(tx => readLifecycleOriginFromTransaction(tx,
+    { profileId: sibling.local.profileId, peerId: sender.local.profileId, episodeId })),
+  'A must retain its own original signed lifecycle origin');
+  const deadline = clock() + 12_000;
+  let authors;
+  do {
+    await sending.acceptedConsent.refreshActiveRoutes({ storage: sender.storage,
+      profileId: sender.local.profileId, leaseSignal: signal, signal, requireCurrent });
+    const inbox = await openRelayMailbox({ origin: route.origin, expected: sibling.expected, signal, openTLS,
+      signChallenge: challenge => sibling.devices.signRelayChallenge({ ...challenge, clock }) });
+    try {
+      await processRelayInboxPage({ inbox, local: sibling.local, signal, mayProceed: requireCurrent, now: clock,
+        resolvePeer: (address, operationSignal, fetchSignalIdentity, selected, envelopeId) =>
+          receiving.inbox.resolvePeer({ address, envelopeId, route: { ...route, ...selected }, store: sibling.storage,
+            signal: operationSignal, requireCurrent, fetchSignalIdentity }) });
+    } finally { inbox.close(); }
+    authors = await sibling.storage.transaction(tx => readLifecycleAuthorsFromTransaction(tx, authorScope));
+    if (authors) break;
+    await delay(50, undefined, { signal });
+  } while (clock() < deadline);
+  assert.ok(authors?.authors?.some(author => author.deviceId === sender.local.deviceId),
+    'A signed origin must cross the ordinary pinned Signal Relay before B2 imports B-authored events');
   return roots;
 }
 
