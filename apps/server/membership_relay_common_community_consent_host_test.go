@@ -113,3 +113,74 @@ func TestSharedCommunityConsentClosesAfterSQLiteCommitBeforeHostFinalize(t *test
 		t.Fatalf("Community was blocked by optional disclosure Host: %v", err)
 	}
 }
+
+func TestDisclosureStrictRejectsRolledBackHeadBeforeHostPrepare(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	ctx := t.Context()
+	store := fixture.runtime.store
+	scope := relayCommunityAuthorityScope{Project: "pawtalk-012345abcdef",
+		ServerID: fixture.runtime.serverID, CutoverDigest: fixture.runtime.cutoverDigest,
+		RelayID: fixture.scope.RelayID, GenerationID: fixture.scope.GenerationID}
+	genesis, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureCommunityDisclosureHeadSchema(ctx, genesis); err != nil {
+		t.Fatal(err)
+	}
+	head := relayCommunityAuthorityHead{Sequence: 2, OperationID: strings.Repeat("1", 64)}
+	head.AuthorityDigest, err = communityDisclosureAuthorityDigest(ctx, genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := genesis.ExecContext(ctx, `INSERT INTO community_disclosure_authority
+		(id,project,server_id,cutover_digest,relay_id,generation_id,sequence,operation_id,authority_digest,mutation_serial)
+		VALUES(1,?,?,?,?,?,?,?,?,0)`, scope.Project, scope.ServerID, scope.CutoverDigest,
+		scope.RelayID, scope.GenerationID, head.Sequence, head.OperationID, head.AuthorityDigest); err != nil {
+		t.Fatal(err)
+	}
+	if err := genesis.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	prepares := 0
+	guard, err := newCommunityDisclosureLedgerGuard(scope, head, 0,
+		func(context.Context, relayCommunityAuthorityHead, int64, string) error { prepares++; return nil },
+		func(context.Context, relayCommunityAuthorityHead, relayCommunityAuthorityHead) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	unregister, err := access.RegisterDisclosureCommitGuard(store.db, guard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unregister()
+	writer, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit, err := access.VerifyDisclosureStrict(ctx, store.db, writer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.ExecContext(ctx, `UPDATE community_disclosure_authority SET sequence=1 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := access.CommitDisclosureStrict(ctx, store.db, writer, permit); err == nil {
+		t.Fatal("rolled-back head passed strict Host commit")
+	}
+	if prepares != 0 || !guard.dirty {
+		t.Fatalf("stale head reached Host PREPARE or stayed open: prepares=%d dirty=%v", prepares, guard.dirty)
+	}
+	check, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer check.Rollback()
+	current, err := readCommunityDisclosureHead(ctx, check, scope, true)
+	if err != nil || current != head {
+		t.Fatalf("failed strict commit changed durable head: %+v %v", current, err)
+	}
+	if err := access.VerifyDisclosureGuarded(ctx, store.db, check); err == nil {
+		t.Fatal("dirty Host guard reopened disclosure")
+	}
+}

@@ -138,10 +138,14 @@ func TestDisclosureStrictConsentCommit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			permit, err := VerifyDisclosureStrict(ctx, db, tx)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO consent(value) VALUES ('active')`); err != nil {
 				t.Fatal(err)
 			}
-			err = CommitDisclosureStrict(ctx, db, tx)
+			err = CommitDisclosureStrict(ctx, db, tx, permit)
 			if (err != nil) != (scenario.beforeError != nil || scenario.finalError != nil) {
 				t.Fatalf("unexpected strict result: %v", err)
 			}
@@ -159,5 +163,69 @@ func TestDisclosureStrictConsentCommit(t *testing.T) {
 				t.Fatalf("Host failure accepted: %v", fresh)
 			}
 		})
+	}
+}
+
+func TestDisclosureStrictRequiresExactPreMutationPermit(t *testing.T) {
+	db, _ := openTestPolicy(t, filepath.Join(t.TempDir(), "policy.db"))
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE consent(value TEXT); CREATE TABLE disclosure_marker(value TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	guard := &testDisclosureGuard{}
+	unregister, err := RegisterDisclosureCommitGuard(db, guard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unregister()
+	write := func() *sql.Tx {
+		t.Helper()
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO consent(value) VALUES ('active')`); err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+	if err := CommitDisclosureStrict(ctx, db, write(), nil); err == nil {
+		t.Fatal("strict writer committed without a pre-mutation Host check")
+	}
+	checked, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit, err := VerifyDisclosureStrict(ctx, db, checked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checked.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	other, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CommitDisclosureStrict(ctx, db, other, permit); err == nil {
+		t.Fatal("strict writer accepted another transaction's permit")
+	}
+	checked, err = db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit, err = VerifyDisclosureStrict(ctx, db, checked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checked.ExecContext(ctx, `INSERT INTO consent(value) VALUES ('active')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := CommitDisclosureStrict(ctx, db, checked, permit); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM consent`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("strict permit persisted %d rows: %v", rows, err)
 	}
 }

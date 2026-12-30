@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -64,22 +65,48 @@ func InvalidateDisclosureGuard(db *sql.DB, reason error) {
 // before the disclosure mutation and again in a fresh transaction after its
 // commit, while holding the caller's runtime fence; a successful ordinary
 // SQLite commit alone is not confirmation of Host freshness.
-func VerifyDisclosureGuarded(ctx context.Context, db *sql.DB, tx *sql.Tx) error {
+func verifiedDisclosureGuard(ctx context.Context, db *sql.DB, tx *sql.Tx) (DisclosureCommitGuard, error) {
 	if db == nil || tx == nil || ctx.Err() != nil {
-		return errors.New("Community disclosure guard unavailable")
+		return nil, errors.New("Community disclosure guard unavailable")
 	}
 	value, registered := disclosureCommitGuards.Load(db)
 	if !registered {
-		return errors.New("Community disclosure guard unavailable")
+		return nil, errors.New("Community disclosure guard unavailable")
 	}
 	if err := value.(DisclosureCommitGuard).AtBegin(ctx, tx); err != nil {
-		return errors.Join(errors.New("Community disclosure guard unavailable"), err)
+		return nil, errors.Join(errors.New("Community disclosure guard unavailable"), err)
 	}
 	current, stillRegistered := disclosureCommitGuards.Load(db)
 	if !stillRegistered || current != value {
-		return errors.New("Community disclosure guard unavailable")
+		return nil, errors.New("Community disclosure guard unavailable")
 	}
-	return nil
+	return value.(DisclosureCommitGuard), nil
+}
+
+func VerifyDisclosureGuarded(ctx context.Context, db *sql.DB, tx *sql.Tx) error {
+	_, err := verifiedDisclosureGuard(ctx, db, tx)
+	return err
+}
+
+// DisclosureStrictPermit proves that this exact transaction was checked
+// against the current Host guard before its first authority-bearing write.
+// A permit cannot be reused or transferred to another transaction.
+type DisclosureStrictPermit struct {
+	db    *sql.DB
+	tx    *sql.Tx
+	guard DisclosureCommitGuard
+	used  atomic.Bool
+}
+
+// VerifyDisclosureStrict must run on the clean, Host-verified snapshot before
+// mutating any disclosure authority row in tx. Pass its permit to the strict
+// commit of the same transaction; an ordinary post-mutation recheck is invalid.
+func VerifyDisclosureStrict(ctx context.Context, db *sql.DB, tx *sql.Tx) (*DisclosureStrictPermit, error) {
+	guard, err := verifiedDisclosureGuard(ctx, db, tx)
+	if err != nil {
+		return nil, err
+	}
+	return &DisclosureStrictPermit{db: db, tx: tx, guard: guard}, nil
 }
 
 func (s *Store) begin(ctx context.Context) (*sql.Tx, error) {
@@ -145,14 +172,21 @@ func CommitDisclosureGuarded(ctx context.Context, db *sql.DB, tx *sql.Tx) error 
 // stored disclosure consent. Unlike ordinary Community writes, a failed Host
 // PREPARE must roll back the entire SQLite transaction, including the consent.
 // A failed FINALIZE after SQLite commit is necessarily ambiguous: report it and
-// leave the guard dirty. The caller must not return a successful consent.
-func CommitDisclosureStrict(ctx context.Context, db *sql.DB, tx *sql.Tx) error {
-	if err := VerifyDisclosureGuarded(ctx, db, tx); err != nil {
-		_ = tx.Rollback()
-		return err
+// leave the guard dirty. The caller must pass the permit obtained before the
+// first mutation and must not return a successful consent on either failure.
+func CommitDisclosureStrict(ctx context.Context, db *sql.DB, tx *sql.Tx, permit *DisclosureStrictPermit) error {
+	// Repeating AtBegin here would reject this transaction's own mutation
+	// marker. The one-use permit binds the earlier clean-snapshot check to
+	// this transaction and this exact registered Host guard.
+	if db == nil || tx == nil || ctx.Err() != nil || permit == nil ||
+		permit.db != db || permit.tx != tx || !permit.used.CompareAndSwap(false, true) {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+		return errors.New("Community disclosure guard unavailable")
 	}
 	value, registered := disclosureCommitGuards.Load(db)
-	if !registered {
+	if !registered || value != permit.guard {
 		_ = tx.Rollback()
 		return errors.New("Community disclosure guard unavailable")
 	}

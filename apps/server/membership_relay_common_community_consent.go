@@ -257,7 +257,8 @@ func (gate *relayAuthorityGate) recordSharedCommunityConsent(ctx context.Context
 		return deny()
 	}
 	defer tx.Rollback()
-	if access.VerifyDisclosureGuarded(held, gate.authority.db, tx) != nil ||
+	permit, err := access.VerifyDisclosureStrict(held, gate.authority.db, tx)
+	if err != nil ||
 		gate.authority.verifyHost(held, tx, gate.runtime, gate.project, observation) != nil ||
 		authorize(held, tx, action) != nil {
 		return deny()
@@ -270,7 +271,7 @@ func (gate *relayAuthorityGate) recordSharedCommunityConsent(ctx context.Context
 	if err != nil || held.Err() != nil {
 		return deny()
 	}
-	if err := access.CommitDisclosureStrict(held, gate.authority.db, tx); err != nil {
+	if err := access.CommitDisclosureStrict(held, gate.authority.db, tx, permit); err != nil {
 		return deny()
 	}
 	confirmed, err := gate.authority.db.BeginTx(held, nil)

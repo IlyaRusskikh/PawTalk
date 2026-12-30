@@ -1,0 +1,500 @@
+//go:build linux || windows
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"pawtalk/server/internal/access"
+	"pawtalk/server/internal/relaypolicy"
+)
+
+func TestCommonCommunityTwoMemberHTTPSHostPositive(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	ctx := t.Context()
+	store := fixture.runtime.store
+	// Production installs this table under guarded Host genesis. The projection
+	// fixture needs that schema before measuring authority-bearing changes.
+	schemaTx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureCommunityDisclosureHeadSchema(ctx, schemaTx); err != nil {
+		_ = schemaTx.Rollback()
+		t.Fatal(err)
+	}
+	if err := schemaTx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	owner := fixture.member
+	guestKey := newTestMemberSigner(72)
+	capability := newTestMemberSigner(73).device
+	policy, err := access.ReadPolicyHead(ctx, store.db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projection := func() string {
+		t.Helper()
+		tx, err := store.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		digest, err := communityDisclosureAuthorityDigest(ctx, tx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return digest
+	}
+	beforeAdmission := projection()
+	invite := access.InviteCreate{ID: strings.Repeat("a", 32), TokenHash: publicKeyID(capability.Public().(ed25519.PublicKey)), PolicyDigest: policy.Digest}
+	actor := access.Principal{ProfileID: owner.ProfileID, DeviceID: owner.DeviceID}
+	inviteFrame, err := protectedInvitationFrame(fixture.runtime.serverID, actor, invite, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invite.Signature = ed25519.Sign(fixture.communityKey.device, inviteFrame)
+	community := access.NewStoreWithClock(store.db, store.now)
+	if _, err := community.CreateInvite(ctx, store.protectedSession(owner.Token), verifyProtectedInvitation, invite); err != nil {
+		t.Fatal(err)
+	}
+	afterInvite := projection()
+	if afterInvite == beforeAdmission {
+		t.Fatal("full Community disclosure projection missed an invite change")
+	}
+	claim := access.InviteRedeem{InviteID: invite.ID, OperationID: strings.Repeat("b", 32), Nickname: "Guest",
+		InvitePublicKey:  b64.EncodeToString(capability.Public().(ed25519.PublicKey)),
+		ProfilePublicKey: b64.EncodeToString(guestKey.root.Public().(ed25519.PublicKey)),
+		DevicePublicKey:  b64.EncodeToString(guestKey.device.Public().(ed25519.PublicKey)),
+		AgreementKey:     testRecipientKey(t, 72)}
+	claimFrame, err := protectedInviteRedemptionFrame(fixture.runtime.serverID, fixture.runtime.cutoverDigest, claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim.InviteSignature = b64.EncodeToString(ed25519.Sign(capability, claimFrame))
+	claim.ProfileSignature = b64.EncodeToString(ed25519.Sign(guestKey.root, claimFrame))
+	claim.DeviceSignature = b64.EncodeToString(ed25519.Sign(guestKey.device, claimFrame))
+	guest, err := community.RedeemInvite(ctx, claim, fixture.runtime.verifyInviteApplicant,
+		verifyProtectedInvitationSignature, verifyProtectedPolicyDraft, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := access.ReadPolicyHead(ctx, store.db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An admitted guest can become eligible for disclosure without a new
+	// protected policy head. A Host floor over that head alone cannot prove
+	// freshness of Community membership after a database restore.
+	if current.Draft.Revision != policy.Draft.Revision || current.Digest != policy.Digest {
+		t.Fatal("invite admission unexpectedly changed the protected policy head")
+	}
+	if afterAdmission := projection(); afterAdmission == afterInvite {
+		t.Fatal("full Community disclosure projection missed an admission under an unchanged policy head")
+	}
+	friends := [2]testMemberSigner{newTestMemberSigner(74), newTestMemberSigner(75)}
+	communityKeys := [2]ed25519.PrivateKey{fixture.communityKey.device, guestKey.device}
+	profiles := [2]string{owner.ProfileID, guest.ProfileID}
+	devices := [2]string{owner.DeviceID, guest.DeviceID}
+	var request relayCommonCommunityRequest
+	request.ServerID, request.CutoverDigest = fixture.runtime.serverID, fixture.runtime.cutoverDigest
+	request.RelayID, request.GenerationID = fixture.scope.RelayID, fixture.scope.GenerationID
+	request.PolicyRevision, request.PolicyDigest = current.Draft.Revision, current.Digest
+	request.Nonce, request.ExpiresAtMS = strings.Repeat("c", 64), fixture.clock.Add(time.Minute).UnixMilli()
+	parties := [2]*relayCommunityDisclosureParty{&request.First, &request.Second}
+	// Seed the two authenticated Community members, grants and routes before
+	// arming either Host ledger. Subsequent consent writes use both guards.
+	seedNow := fixture.clock
+	rosterProofs := [2]relayRosterProof{
+		signTestRelayRoster(t, friends[0].root, friends[0].device, verifiedRelayRoster{}, seedNow),
+		signTestRelayRoster(t, friends[1].root, friends[1].device, verifiedRelayRoster{}, seedNow),
+	}
+	_, err = fixture.gate.change(ctx, strings.Repeat("d", 64), func(ctx context.Context, tx *sql.Tx) error {
+		for i, party := range parties {
+			proof := rosterProofs[i]
+			verified := verifiedTestRelayRoster(t, proof)
+			decision, err := observeRelayRoster(ctx, tx, fixture.scope, verified.profileID, seedNow,
+				15*time.Minute, 4, proof, func(context.Context, membershipIdentityQuery,
+					relaypolicy.FriendCodeScope, string, time.Time) error {
+					return nil
+				})
+			if err != nil || decision != relayRosterAccepted {
+				return fmt.Errorf("roster %d: %s: %w", i, decision, err)
+			}
+			*party = relayCommunityDisclosureParty{FriendsProfileID: verified.profileID,
+				FriendsDeviceID: proof.Approval.WriterDevice, FriendsRosterHead: verified.head,
+				GrantID:            "common-community-" + string(rune('a'+i)),
+				CommunityProfileID: profiles[i], CommunityDeviceID: devices[i]}
+			if err := relaypolicy.IssueCommunityGrant(ctx, tx, seedNow,
+				testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4, ReservedMembers: 2}), 3,
+				party.CommunityProfileID, relaypolicy.GrantRequest{ID: party.GrantID,
+					ProfileID: party.FriendsProfileID, Source: relaypolicy.MembershipGrant,
+					MembershipIncarnation: party.GrantID, ExpiresAt: seedNow.Add(time.Hour)}); err != nil {
+				return fmt.Errorf("community grant %d: %w", i, err)
+			}
+		}
+		for _, pair := range [2][2]relayCommunityDisclosureParty{{request.First, request.Second},
+			{request.Second, request.First}} {
+			route := relayDirectRoutePermission{SenderID: pair[0].FriendsProfileID,
+				SenderDeviceID: pair[0].FriendsDeviceID, SenderGrantID: pair[0].GrantID,
+				RecipientID: pair[1].FriendsProfileID, RecipientDeviceID: pair[1].FriendsDeviceID,
+				RecipientGrantID: pair[1].GrantID, Revision: 1,
+				ExpiresAtMS: seedNow.Add(time.Hour).UnixMilli()}
+			if err := storeRelayDirectRoute(ctx, tx, fixture.scope, seedNow, 0, route); err != nil {
+				return fmt.Errorf("direct route: %w", err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if request.First.FriendsProfileID > request.Second.FriendsProfileID {
+		request.First, request.Second = request.Second, request.First
+		communityKeys[0], communityKeys[1] = communityKeys[1], communityKeys[0]
+	}
+	frame, err := request.frame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.First.Signature = b64.EncodeToString(ed25519.Sign(communityKeys[0], frame))
+	request.Second.Signature = b64.EncodeToString(ed25519.Sign(communityKeys[1], frame))
+	stored := relayCommonCommunityStoredRequest{Version: 3, Request: request,
+		FirstRevision: 1, SecondRevision: 1}
+	stored.Request.First.Signature, stored.Request.Second.Signature = "", ""
+
+	hostScope := relayCommunityAuthorityScope{Project: fixture.gate.project, ServerID: request.ServerID,
+		CutoverDigest: request.CutoverDigest, RelayID: request.RelayID, GenerationID: request.GenerationID}
+	// The independent test Host starts from the committed full projection.
+	// Its head lives outside SQLite and is never read back from Server data
+	// when an HTTP proof is requested.
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var serial int64
+	if err := tx.QueryRowContext(ctx, `SELECT serial FROM community_disclosure_mutation_marker WHERE id=1`).Scan(&serial); err != nil {
+		t.Fatal(err)
+	}
+	hostHead := relayCommunityAuthorityHead{Sequence: 1, OperationID: strings.Repeat("2", 64)}
+	hostHead.AuthorityDigest, err = communityDisclosureAuthorityDigest(ctx, tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO community_disclosure_authority
+		(id,project,server_id,cutover_digest,relay_id,generation_id,sequence,operation_id,authority_digest,mutation_serial)
+		VALUES(1,?,?,?,?,?,?,?,?,?)`, hostScope.Project, hostScope.ServerID, hostScope.CutoverDigest,
+		hostScope.RelayID, hostScope.GenerationID, hostHead.Sequence, hostHead.OperationID,
+		hostHead.AuthorityDigest, serial); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	issuer := ed25519.NewKeyFromSeed(bytesOf(23, ed25519.SeedSize))
+	issuerPublic := issuer.Public().(ed25519.PublicKey)
+	var hostSecret [32]byte
+	hostSecret[0] = 9
+	var pending *relayCommunityAuthorityHead
+	var hostOperations []string
+	hostClient := communityDisclosureHostRuntimeClient{scope: hostScope,
+		runtimeID: strings.Repeat("a", 32), secret: hostSecret,
+		clock: func() time.Time { return fixture.clock }}
+	hostClient.exchange = func(_ context.Context, raw []byte) ([]byte, error) {
+		var envelope struct {
+			Operation string                    `json:"operation"`
+			Request   relayCommunityHostRequest `json:"request"`
+		}
+		if err := json.Unmarshal(raw, &envelope); err != nil {
+			return nil, err
+		}
+		r := envelope.Request
+		if envelope.Operation != "community-disclosure" || r.Scope != hostScope {
+			return nil, errors.New("foreign Host request")
+		}
+		hostOperations = append(hostOperations, r.Action)
+		switch r.Action {
+		case "beginRuntime":
+			if r.Head == nil || *r.Head != hostHead {
+				return nil, errors.New("Host begin on stale head")
+			}
+		case "prepare":
+			if r.Predecessor == nil || *r.Predecessor != hostHead || r.NextSequence == nil ||
+				*r.NextSequence != hostHead.Sequence+1 || pending != nil {
+				return nil, errors.New("Host prepare mismatch")
+			}
+			pending = &relayCommunityAuthorityHead{Sequence: *r.NextSequence, OperationID: r.OperationID}
+		case "finalize":
+			if r.Predecessor == nil || *r.Predecessor != hostHead || r.Successor == nil || pending == nil ||
+				r.Successor.Sequence != pending.Sequence || r.Successor.OperationID != pending.OperationID {
+				return nil, errors.New("Host finalize mismatch")
+			}
+			hostHead, pending = *r.Successor, nil
+		case "observe":
+			if r.Head == nil || *r.Head != hostHead {
+				return nil, errors.New("Host refused stale observation")
+			}
+			artifact := relayCommunityClientAttestation{Schema: 1, Scope: hostScope, Head: hostHead,
+				RequestDigest: r.RequestDigest, ProofNonce: r.ProofNonce, ExpiresAtMS: r.ExpiresAtMS,
+				IssuerKeyID: publicKeyID(issuerPublic)}
+			artifactFrame, err := artifact.frame()
+			if err != nil {
+				return nil, err
+			}
+			artifact.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(issuer, artifactFrame))
+			mac, err := r.observeResponseMAC(hostSecret, artifact)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(relayCommunityHostResponse{Schema: 3, Action: r.Action,
+				Nonce: r.Nonce, Attestation: &artifact, MAC: hex.EncodeToString(mac)})
+		case "endRuntime":
+			if r.Committed == nil || *r.Committed != hostHead {
+				return nil, errors.New("Host end on stale head")
+			}
+		default:
+			return nil, errors.New("unexpected Host operation")
+		}
+		mac, err := r.mac(hostSecret, true)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(relayCommunityHostResponse{Schema: 2, Action: r.Action, Nonce: r.Nonce, MAC: hex.EncodeToString(mac)})
+	}
+	closeGuard, err := openCommunityDisclosureGuard(ctx, store.db, hostScope, hostClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := closeGuard(t.Context()); err != nil {
+			t.Errorf("Host runtime close: %v", err)
+		}
+	}()
+	fixture.gate.runtime.authorizeSelected = relayLedgerSessionAuthority(relayDirectReceive)
+	fixture.gate.runtime.limits.MaxActive = 4
+	mailbox := relayDeviceMailbox{gate: fixture.gate, authorize: authorizeStoredRelayDirectRoute}
+	handler := newRelayMailboxHTTPHandler(mailbox, 2).(*relayMailboxHTTPHandler)
+	if err := attachCommonCommunityHostIssuer(handler, hostClient,
+		base64.RawURLEncoding.EncodeToString(issuerPublic), true); err != nil {
+		t.Fatal(err)
+	}
+
+	// A real TLS 1.3 connection, with an exact certificate pin, is used for
+	// both device session authentication and the Community operations.
+	certificate, _, err := roomCertificate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewUnstartedServer(handler)
+	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}}
+	server.StartTLS()
+	defer server.Close()
+	pinned := sha256.Sum256(certificate.Certificate[0])
+	clients := [2]*v38HostHTTPDevice{}
+	for i, party := range [2]relayCommunityDisclosureParty{request.First, request.Second} {
+		var signer ed25519.PrivateKey
+		for _, friend := range friends {
+			if publicKeyID(friend.device.Public().(ed25519.PublicKey)) == party.FriendsDeviceID {
+				signer = friend.device
+			}
+		}
+		if signer == nil {
+			t.Fatal("missing Friends signer")
+		}
+		clients[i] = newV38HostHTTPDevice(t, server.URL, pinned, fixture.scope,
+			party, signer)
+		defer clients[i].close()
+		clients[i].authenticate(ctx)
+	}
+	for i, party := range [2]relayCommunityDisclosureParty{request.First, request.Second} {
+		peer := request.Second
+		if i == 1 {
+			peer = request.First
+		}
+		action := relaySharedCommunityConsentAction{Version: 1, ServerID: request.ServerID,
+			CutoverDigest: request.CutoverDigest, RelayID: request.RelayID,
+			GenerationID: request.GenerationID, OwnerFriendsProfileID: party.FriendsProfileID,
+			PeerFriendsProfileID: peer.FriendsProfileID, FriendsDeviceID: party.FriendsDeviceID,
+			FriendsRosterHead: party.FriendsRosterHead, CommunityProfileID: party.CommunityProfileID,
+			CommunityDeviceID: party.CommunityDeviceID, GrantID: party.GrantID,
+			Purpose: relaySharedCommunityPurpose, State: "active", Revision: 1,
+			IssuedAtMS: fixture.clock.UnixMilli(), ExpiresAtMS: fixture.clock.Add(time.Minute).UnixMilli()}
+		frame, err := action.frame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var friendSigner ed25519.PrivateKey
+		for _, friend := range friends {
+			if publicKeyID(friend.device.Public().(ed25519.PublicKey)) == party.FriendsDeviceID {
+				friendSigner = friend.device
+			}
+		}
+		action.FriendsSignature = b64.EncodeToString(ed25519.Sign(friendSigner, frame))
+		action.CommunitySignature = b64.EncodeToString(ed25519.Sign(communityKeys[i], frame))
+		var reply struct {
+			Revision int64 `json:"revision"`
+		}
+		clients[i].post(ctx, map[string]any{"op": "recordSharedCommunityConsent",
+			"sharedCommunityConsent": action}, &reply)
+		if reply.Revision != 1 {
+			t.Fatalf("consent revision %d = %d", i, reply.Revision)
+		}
+	}
+	var result struct {
+		Proof           relayCommonCommunityStoredProof `json:"proof"`
+		HostAttestation relayCommunityClientAttestation `json:"hostAttestation"`
+	}
+	clients[0].post(ctx, map[string]any{"op": "proveCommonCommunityV3",
+		"commonCommunity": stored}, &result)
+	if !result.Proof.matchesRequest(stored) ||
+		!result.HostAttestation.verifySignature(issuerPublic) ||
+		result.HostAttestation.Head != hostHead {
+		t.Fatalf("HTTPS proof did not bind pair and independent Host: %+v", result)
+	}
+	if got := strings.Join(hostOperations, ","); got != "beginRuntime,prepare,finalize,prepare,finalize,observe" {
+		t.Fatalf("wrong independent Host transitions: %s", got)
+	}
+	beforeNoOp := hostHead
+	noOpTx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noOpPermit, err := access.VerifyDisclosureStrict(ctx, store.db, noOpTx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := access.CommitDisclosureStrict(ctx, store.db, noOpTx, noOpPermit); err != nil {
+		t.Fatal(err)
+	}
+	if hostHead != beforeNoOp || len(hostOperations) != 6 {
+		t.Fatal("no-op strict commit advanced Host authority")
+	}
+}
+
+func bytesOf(value byte, length int) []byte { return bytes.Repeat([]byte{value}, length) }
+
+type v38HostHTTPDevice struct {
+	t          *testing.T
+	origin     string
+	client     *http.Client
+	transport  *http.Transport
+	binding    [32]byte
+	claim      relaySessionClaim
+	scope      relaypolicy.FriendCodeScope
+	key        ed25519.PrivateKey
+	credential string
+}
+
+func newV38HostHTTPDevice(t *testing.T, origin string, pinned [32]byte,
+	scope relaypolicy.FriendCodeScope, party relayCommunityDisclosureParty,
+	key ed25519.PrivateKey) *v38HostHTTPDevice {
+	t.Helper()
+	device := &v38HostHTTPDevice{t: t, origin: origin, scope: scope, key: key,
+		claim: relaySessionClaim{ProfileID: party.FriendsProfileID,
+			DeviceID: party.FriendsDeviceID, RosterHead: party.FriendsRosterHead,
+			Scopes: relayDirectReceive}}
+	config := &tls.Config{MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13,
+		InsecureSkipVerify: true, // Exact fixture certificate pin below.
+		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+			if len(raw) != 1 || sha256.Sum256(raw[0]) != pinned {
+				return errors.New("Relay certificate pin mismatch")
+			}
+			return nil
+		}}
+	device.transport = &http.Transport{ForceAttemptHTTP2: false, MaxConnsPerHost: 1,
+		MaxIdleConnsPerHost: 1, DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			raw, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			secure := tls.Client(raw, config)
+			if err := secure.HandshakeContext(ctx); err != nil {
+				_ = raw.Close()
+				return nil, err
+			}
+			device.binding, err = relayConnectionBinding(secure)
+			if err != nil {
+				_ = secure.Close()
+				return nil, err
+			}
+			return secure, nil
+		}}
+	device.client = &http.Client{Transport: device.transport, Timeout: 5 * time.Second}
+	return device
+}
+
+func (device *v38HostHTTPDevice) close() { device.transport.CloseIdleConnections() }
+
+func (device *v38HostHTTPDevice) post(ctx context.Context, payload any, output any) {
+	device.t.Helper()
+	data, err := json.Marshal(payload)
+	if err != nil {
+		device.t.Fatal(err)
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		device.origin+relayMailboxHTTPPath, bytes.NewReader(data))
+	if err != nil {
+		device.t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	if device.credential != "" {
+		request.Header.Set("Authorization", "Bearer "+device.credential)
+	}
+	response, err := device.client.Do(request)
+	if err != nil {
+		device.t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(response.Body, 16<<10))
+	if err != nil {
+		device.t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK {
+		device.t.Fatalf("V38 HTTPS status %d: %s", response.StatusCode, body)
+	}
+	if err := json.Unmarshal(body, output); err != nil {
+		device.t.Fatal(err)
+	}
+}
+
+func (device *v38HostHTTPDevice) authenticate(ctx context.Context) {
+	device.t.Helper()
+	var begin struct {
+		Challenge relayDeviceChallenge `json:"challenge"`
+	}
+	device.post(ctx, map[string]any{"op": "begin", "profileId": device.claim.ProfileID,
+		"deviceId": device.claim.DeviceID, "rosterHead": device.claim.RosterHead,
+		"scopes": device.claim.Scopes}, &begin)
+	challenge := relaySessionChallenge{Scope: device.scope, RuntimeID: begin.Challenge.RuntimeID,
+		Claim: device.claim, Nonce: begin.Challenge.Nonce, IssuedMS: begin.Challenge.IssuedMS,
+		ExpiresMS: begin.Challenge.ExpiresMS, binding: device.binding}
+	signature := signRelaySessionTestChallenge(device.t, challenge, device.key)
+	var finish struct {
+		Credential string `json:"credential"`
+	}
+	device.post(ctx, map[string]any{"op": "finish", "nonce": begin.Challenge.Nonce,
+		"signature": signature}, &finish)
+	if finish.Credential == "" {
+		device.t.Fatal("Relay withheld device credential")
+	}
+	device.credential = finish.Credential
+}
