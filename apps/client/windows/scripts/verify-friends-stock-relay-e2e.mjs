@@ -773,13 +773,9 @@ try {
     let nextReceiverWake = 0;
     const published = reply => reply?.status === 'ready' && reply.items?.some(item => item.messageId === sent.messageId &&
       ['relay-accepted', 'device-delivered', 'read'].includes(item.deliveryStatus));
-    if (!managed) {
-      // Poll the Relay probe while the sender owns the foreground. Repeated
-      // renderer IPC reads can themselves trigger a native focus transition
-      // and retire the in-flight protected handoff on a shared desktop.
-      await eventually(() => readRelayAckCount(sender.identity.profileId),
-        count => count > acknowledgedBeforeText, 'installed text Relay acknowledgement', 120_000);
-    }
+    // Keep the sender in the foreground until Relay publication is durable.
+    // The receiving installed window cannot fetch and ACK this message until
+    // its own foreground interval begins below.
     await eventually(async () => {
       const current = await readCurrentDeliveryStatus();
       if (published(current)) return current;
