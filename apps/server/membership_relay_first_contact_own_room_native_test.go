@@ -12,7 +12,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -55,12 +58,33 @@ func prepareFirstContactOwnTemporaryRoom(t *testing.T, ctx context.Context, writ
 	trace := newTemporaryOwnDeviceNativeTrace()
 	handler = trace.wrap(handler)
 	var peakSessions atomic.Int64
+	telemetryDirectory := t.TempDir()
+	stages := []string{"bootstrap", "friendship", "poll", "checklist"}
+	stageSessions := make(map[string][3]int)
+	var stageMu sync.Mutex
 	observed := handler
 	handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		observed.ServeHTTP(w, r)
 		relay.mailbox.gate.runtime.mu.Lock()
 		active := int64(len(relay.mailbox.gate.runtime.active))
+		now := relay.mailbox.gate.runtime.clock().UnixMilli()
+		valid := 0
+		for _, entry := range relay.mailbox.gate.runtime.active {
+			if entry.ExpiresMS > now {
+				valid++
+			}
+		}
 		relay.mailbox.gate.runtime.mu.Unlock()
+		stageMu.Lock()
+		for _, stage := range stages {
+			if _, seen := stageSessions[stage]; seen {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(telemetryDirectory, stage)); err == nil {
+				stageSessions[stage] = [3]int{int(active), valid, int(peakSessions.Load())}
+			}
+		}
+		stageMu.Unlock()
 		for old := peakSessions.Load(); active > old; old = peakSessions.Load() {
 			if peakSessions.CompareAndSwap(old, active) {
 				break
@@ -68,6 +92,14 @@ func prepareFirstContactOwnTemporaryRoom(t *testing.T, ctx context.Context, writ
 		}
 	})
 	t.Cleanup(func() {
+		stageMu.Lock()
+		for _, stage := range stages {
+			if sample, ok := stageSessions[stage]; ok {
+				t.Logf("secondary room after %s: retained=%d live=%d priorPeak=%d limit=%d", stage,
+					sample[0], sample[1], sample[2], relay.mailbox.gate.runtime.limits.MaxActive)
+			}
+		}
+		stageMu.Unlock()
 		trace.mu.Lock()
 		defer trace.mu.Unlock()
 		t.Logf("secondary temporary room HTTPS accepted=%v rejected=%v votes=%v", trace.accepted, trace.rejected, trace.votes)
@@ -210,5 +242,6 @@ func prepareFirstContactOwnTemporaryRoom(t *testing.T, ctx context.Context, writ
 		"writerCommunityDeviceId": primarySession.DeviceID, "replicaCommunityDeviceId": siblingSession.DeviceID,
 		"communityProfileId": primarySession.ProfileID, "senderCommunityProfileId": senderSession.ProfileID,
 		"senderGrantId": senderGrant.GrantID, "senderRosterHead": senderRoster.head,
+		"telemetryDirectory": telemetryDirectory,
 	}
 }

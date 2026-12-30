@@ -2764,6 +2764,12 @@ async function runDirectly() {
         assert.ok(room && room.profileId === recipient.local.profileId);
         const roomTLS = fixtureTLS({ origin: room.dialOrigin, certPem: room.certPem }, room.origin,
           room.tlsFingerprint, { pinOnly: true });
+        const noteStage = async stage => {
+          if (process.env.PAWTALK_QUALIFY_INTERACTIVE_SIBLING !== '1') return;
+          writeFileSync(path.join(room.telemetryDirectory, stage), 'ready');
+          await probeTemporaryRoomEnrollment({ origin: room.origin,
+            tlsFingerprint: room.tlsFingerprint, signal, requireCurrent, openTLS: roomTLS });
+        };
         const branded = await probeTemporaryRoomEnrollment({ origin: room.origin,
           tlsFingerprint: room.tlsFingerprint, signal, requireCurrent, openTLS: roomTLS });
         assert.deepEqual({ ...branded }, { origin: room.origin, tlsFingerprint: room.tlsFingerprint,
@@ -2794,6 +2800,7 @@ async function runDirectly() {
           } while (clock() < deadline);
           assert.deepEqual(states.map(state => state.status), ['ready', 'ready'],
             'both current roster devices must establish the same authorized Signal session');
+          await noteStage('bootstrap');
         } finally { await Promise.all(workers.map(worker => worker.close())); }
         assert.equal(await new FriendsPairStore({ storage: sibling.storage,
           localProfileId: sibling.local.profileId }).readPair(sibling.local.profileId, sender.local.profileId), null,
@@ -2802,6 +2809,7 @@ async function runDirectly() {
           carrierTLS: openTLS, api, recipient, sibling, sender,
           requestId, signal });
         await transferOriginalFriendshipToSibling({ room, roomTLS, api, recipient, sibling, sender, signal, approved });
+        await noteStage('friendship');
         if (process.env.PAWTALK_QUALIFY_INTERACTIVE_SIBLING === '1') {
           assert.equal(fixture.historyInteractive, true);
           assert.notEqual(recipient.storage, sibling.storage, 'the two devices need independent protected stores');
@@ -2849,6 +2857,7 @@ async function runDirectly() {
           await noteStage('poll');
           const checklistChoice = await qualifySiblingInteractiveCategory({ room, roomTLS, api,
             recipient, sibling, signal, approved, category: 'checklist' });
+          await noteStage('checklist');
           for (const party of [recipient, sibling]) {
             assert.notEqual(pollChoice.get(party).digest, checklistChoice.get(party).digest,
               'checklist must require a distinct signed consent after poll');
