@@ -120,6 +120,8 @@ test('QA IPC records exact own consent, resumes without re-signing and revokes l
   const handlers = new Map();
   const selection = { storage, profileId: local.profileId, localDeviceId,
     signal: new AbortController().signal, requireCurrent: () => true };
+  let revokeBetweenRosterAndAcquire = false;
+  let routeLive = true;
   ipc.registerFriendsCommonCommunityStockIPC({
     ipcMain: { handle(name, work) { handlers.set(name, work); } },
     authorized() {}, captureForeground: () => () => true, captureDocument: () => () => true,
@@ -134,13 +136,24 @@ test('QA IPC records exact own consent, resumes without re-signing and revokes l
       openFriendsRelayCommunity: async () => connection,
       signSharedCommunityConsent: async () => 'B'.repeat(86),
     },
-    direct: { sharedCommunityRoutes: { withRecipients: (_input, work) => work(roster),
-      acquire: async () => lease },
+    direct: { sharedCommunityRoutes: { async withRecipients(_input, work) {
+      const observed = await work(roster);
+      if (revokeBetweenRosterAndAcquire) {
+        routeLive = false;
+        revokeBetweenRosterAndAcquire = false;
+      }
+      return observed;
+    }, acquire: async () => routeLive ? lease : null },
       stageSharedCommunity: async () => { staged++; return { status: 'staged' }; },
       submitSharedCommunity: async () => { sent++; return { status: 'submitted' }; } },
     confirm: async () => true, clock: () => nowMs,
   });
   const activate = handlers.get('friends-common-community-activate');
+  revokeBetweenRosterAndAcquire = true;
+  assert.deepEqual(await activate({}, peer.profileId, bundle), { status: 'unavailable' });
+  assert.deepEqual({ recorded, staged, sent, signCalls }, { recorded: 0, staged: 0, sent: 0, signCalls: 0 },
+    'a route revoked after roster observation must not commit or send V38 consent');
+  routeLive = true;
   const first = await activate({}, peer.profileId, bundle);
   assert.deepEqual({ first, recorded, staged, sent, signCalls },
     { first: { status: 'waiting-peer' }, recorded: 1, staged: 1, sent: 1, signCalls: 1 });

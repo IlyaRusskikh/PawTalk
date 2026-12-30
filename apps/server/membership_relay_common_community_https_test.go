@@ -41,6 +41,48 @@ func TestCommonCommunityTwoElectronHTTPSHost(t *testing.T) {
 	testCommonCommunityTwoMemberHTTPSHost(t, nativeRelayElectron(t))
 }
 
+func TestCommonCommunityIndependentElectronHTTPSHost(t *testing.T) {
+	t.Setenv("PAWTALK_QUALIFY_V38_INDEPENDENT_PROCESSES", "1")
+	testCommonCommunityTwoMemberHTTPSHost(t, nativeRelayElectron(t))
+}
+
+func seedV38IndependentDirectConsent(t *testing.T, ctx context.Context, publisher relayDirectConsentPublisher,
+	sender, reader relayDirectRoutePairParticipant) relayFanoutConsent {
+	t.Helper()
+	now := publisher.gate.clock().Truncate(time.Millisecond)
+	first, second := sender, reader
+	if first.Device.ProfileID > second.Device.ProfileID {
+		first, second = second, first
+	}
+	terms := relayDirectConsentTerms{route: relayVerifiedDirectRoutePairConsent{
+		Scope: publisher.gate.authority.scope, First: first, Second: second,
+		ExpectedRevisions: [2]int64{1, 1},
+		ExpiresAtMS:       now.Add(90 * time.Second).UnixMilli(), PolicyExpiresAtMS: now.Add(90 * time.Second).UnixMilli(),
+	}, challenge: strings.Repeat("1", 64), challengeExpires: now.Add(10 * time.Second).UnixMilli()}
+	digest, err := terms.digest(publisher.limits.policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := relaypolicy.FriendRequestInboxKey{RequesterID: sender.Device.ProfileID, RequestID: strings.Repeat("3", 64)}
+	if _, err := publisher.gate.change(ctx, strings.Repeat("5", 64), func(ctx context.Context, tx *sql.Tx) error {
+		ok, err := storeRelayDirectConsentOffer(ctx, tx, key, terms, digest, 2, now)
+		if err == nil && !ok {
+			return errors.New("V38 direct consent offer was not stored")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for index, participant := range []relayDirectRoutePairParticipant{sender, reader} {
+		committed, err := publisher.confirm(ctx, terms, participant.Device,
+			func(context.Context, *sql.Tx) (relayDirectRoutePairParticipant, error) { return participant, nil })
+		if err != nil || committed != (index == 1) {
+			t.Fatalf("V38 direct consent half %d: committed=%t, %v", index+1, committed, err)
+		}
+	}
+	return relayFanoutConsent{reader.Device.DeviceID, key.RequestID, digest}
+}
+
 func testCommonCommunityTwoMemberHTTPSHost(t *testing.T, electron string) {
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	ctx := t.Context()
@@ -329,11 +371,29 @@ func testCommonCommunityTwoMemberHTTPSHost(t *testing.T, electron string) {
 		mailbox.maxTTL = time.Minute
 		mailbox.limits = relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 8192,
 			MaxReservedBytes: 65536, MaxReservations: 16}
+		if os.Getenv("PAWTALK_QUALIFY_V38_INDEPENDENT_PROCESSES") == "1" {
+			mailbox.directConsent = &relayDirectConsentHTTPPolicy{maxOffers: 1, limits: relayDirectConsentLimits{
+				maxPairs: 1, challengeTTL: 15 * time.Second, maxLease: 2 * time.Minute,
+				policy: strings.Repeat("a", 64),
+			}}
+		}
 	}
 	handler := newRelayMailboxHTTPHandler(mailbox, 2).(*relayMailboxHTTPHandler)
 	if err := attachCommonCommunityHostIssuer(handler, hostClient,
 		base64.RawURLEncoding.EncodeToString(issuerPublic), true); err != nil {
 		t.Fatal(err)
+	}
+	var directConsent *relayFanoutConsent
+	if mailbox.directConsent != nil {
+		toParticipant := func(p relayCommunityDisclosureParty) relayDirectRoutePairParticipant {
+			return relayDirectRoutePairParticipant{Device: relayDirectRoutePairDevice{
+				ProfileID: p.FriendsProfileID, DeviceID: p.FriendsDeviceID,
+			}, GrantID: p.GrantID, RosterHead: p.FriendsRosterHead}
+		}
+		publisher := relayDirectConsentPublisher{gate: fixture.gate, limits: mailbox.directConsent.limits}
+		seeded := seedV38IndependentDirectConsent(t, ctx, publisher,
+			toParticipant(request.First), toParticipant(request.Second))
+		directConsent = &seeded
 	}
 	var restoreHostHead *relayCommunityAuthorityHead
 	served := http.Handler(handler)
@@ -371,9 +431,13 @@ func testCommonCommunityTwoMemberHTTPSHost(t *testing.T, electron string) {
 	if electron != "" {
 		runCommonCommunityTwoElectronHTTPSHost(t, ctx, electron, server.URL,
 			certificate.Certificate[0], hostScope, issuerPublic, current.Draft.Revision,
-			current.Digest, fixture.clock.UnixMilli(), request, friends, communityKeys)
-		if hostHead.Sequence != 4 {
-			t.Fatalf("Electron revoke did not finalize Host sequence 4: %+v", hostHead)
+			current.Digest, fixture.clock.UnixMilli(), request, friends, communityKeys, rosterProofs, directConsent)
+		expectedSequence := int64(4)
+		if directConsent != nil {
+			expectedSequence++
+		}
+		if hostHead.Sequence != expectedSequence {
+			t.Fatalf("Electron revoke did not finalize Host sequence %d: %+v", expectedSequence, hostHead)
 		}
 		return
 	}
@@ -463,7 +527,8 @@ func bytesOf(value byte, length int) []byte { return bytes.Repeat([]byte{value},
 func runCommonCommunityTwoElectronHTTPSHost(t *testing.T, ctx context.Context, electron, origin string,
 	certificate []byte, scope relayCommunityAuthorityScope, issuer ed25519.PublicKey,
 	policyRevision int64, policyDigest string, serverNowMs int64, request relayCommonCommunityRequest,
-	friends [2]testMemberSigner, communityKeys [2]ed25519.PrivateKey) {
+	friends [2]testMemberSigner, communityKeys [2]ed25519.PrivateKey,
+	rosterProofs [2]relayRosterProof, directConsent *relayFanoutConsent) {
 	t.Helper()
 	parties := make([]map[string]any, 0, 2)
 	for i, party := range [2]relayCommunityDisclosureParty{request.First, request.Second} {
@@ -511,10 +576,47 @@ func runCommonCommunityTwoElectronHTTPSHost(t *testing.T, ctx context.Context, e
 		"origin": origin, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate})),
 		"fingerprint": hex.EncodeToString(pin[:]), "scope": scope,
 		"serverNowMs":   serverNowMs,
+		"directConsent": directConsent,
 		"hostPublicKey": base64.RawURLEncoding.EncodeToString(issuer),
 		"policy":        map[string]any{"revision": policyRevision, "digest": policyDigest},
 		"parties":       parties,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var independentInputs [2][]byte
+	if os.Getenv("PAWTALK_QUALIFY_V38_INDEPENDENT_PROCESSES") == "1" {
+		for i := range parties {
+			peer := parties[1-i]
+			var localRoster, peerRoster relayRosterProof
+			for _, proof := range rosterProofs {
+				if verifiedTestRelayRoster(t, proof).profileID == parties[i]["friendsProfileId"] {
+					localRoster = proof
+				}
+				if verifiedTestRelayRoster(t, proof).profileID == peer["friendsProfileId"] {
+					peerRoster = proof
+				}
+			}
+			independentInputs[i], err = json.Marshal(map[string]any{
+				"origin": origin, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate})),
+				"fingerprint": hex.EncodeToString(pin[:]), "scope": scope,
+				"serverNowMs": serverNowMs, "hostPublicKey": base64.RawURLEncoding.EncodeToString(issuer),
+				"directConsent": directConsent,
+				"policy":        map[string]any{"revision": policyRevision, "digest": policyDigest},
+				"role":          i, "local": parties[i], "localRoster": localRoster, "peerRoster": peerRoster,
+				"peer": map[string]any{
+					"friendsProfileId": peer["friendsProfileId"], "friendsDeviceId": peer["friendsDeviceId"],
+					"friendsRosterHead":  peer["friendsRosterHead"],
+					"communityProfileId": peer["communityProfileId"], "communityDeviceId": peer["communityDeviceId"],
+					"friendsRootPublic": base64.RawURLEncoding.EncodeToString(friends[1-i].root.Public().(ed25519.PublicKey)),
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clear(independentInputs[i])
+		}
+	}
 	for _, party := range parties {
 		for _, field := range []string{"friendsRootKey", "friendsDeviceKey", "communityDeviceKey"} {
 			clear(party[field].([]byte))
@@ -524,6 +626,10 @@ func runCommonCommunityTwoElectronHTTPSHost(t *testing.T, ctx context.Context, e
 		t.Fatal(err)
 	}
 	defer clear(input)
+	if os.Getenv("PAWTALK_QUALIFY_V38_INDEPENDENT_PROCESSES") == "1" {
+		runCommonCommunityIndependentElectronHTTPSHost(t, ctx, electron, independentInputs)
+		return
+	}
 	script, err := filepath.Abs(filepath.Join("..", "client", "windows", "tests", "friends-common-community-native.cjs"))
 	if err != nil {
 		t.Fatal(err)
@@ -549,6 +655,66 @@ func runCommonCommunityTwoElectronHTTPSHost(t *testing.T, ctx context.Context, e
 	if err := json.Unmarshal(bytes.TrimSpace(output), &result); err != nil ||
 		result.Status != "native-v38-host-https" || result.Profiles != 2 || !result.Revoked {
 		t.Fatalf("two protected Electron clients returned %+v: %v\n%s\n%s", result, err, output, stderr.String())
+	}
+}
+
+func runCommonCommunityIndependentElectronHTTPSHost(t *testing.T, ctx context.Context, electron string,
+	inputs [2][]byte) {
+	t.Helper()
+	script, err := filepath.Abs(filepath.Join("..", "client", "windows", "tests", "friends-common-community-native.cjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := t.TempDir()
+	childCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	type result struct {
+		Status  string `json:"status"`
+		Role    int    `json:"role"`
+		PID     int    `json:"pid"`
+		Revoked bool   `json:"revoked"`
+	}
+	type completed struct {
+		index      int
+		result     result
+		err        error
+		diagnostic string
+	}
+	finished := make(chan completed, 2)
+	for i := 0; i < 2; i++ {
+		go func(index int) {
+			command := exec.CommandContext(childCtx, electron, script)
+			command.WaitDelay = 3 * time.Second
+			hideWindow(command)
+			command.Env = append(os.Environ(), "PAWTALK_TEST_COMMON_COMMUNITY_DIRECTORY="+directory,
+				"PAWTALK_TEST_COMMON_COMMUNITY_ROLE="+string(rune('0'+index)))
+			command.Stdin = bytes.NewReader(inputs[index])
+			var diagnostics bytes.Buffer
+			command.Stderr = &diagnostics
+			output, err := command.Output()
+			var parsed result
+			if err == nil {
+				err = json.Unmarshal(bytes.TrimSpace(output), &parsed)
+			}
+			finished <- completed{index, parsed, err, diagnostics.String()}
+		}(i)
+	}
+	var results [2]result
+	var failures []string
+	for range 2 {
+		one := <-finished
+		if one.err != nil || one.result.Status != "independent-v38-host-https" ||
+			one.result.Role != one.index || !one.result.Revoked {
+			failures = append(failures, fmt.Sprintf("V38 independent client %d: %+v, %v\n%s",
+				one.index, one.result, one.err, one.diagnostic))
+		}
+		results[one.index] = one.result
+	}
+	if len(failures) > 0 {
+		t.Fatal(strings.Join(failures, "\n"))
+	}
+	if results[0].PID == results[1].PID {
+		t.Fatal("V38 clients shared an Electron process")
 	}
 }
 

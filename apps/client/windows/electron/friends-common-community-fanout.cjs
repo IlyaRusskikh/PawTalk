@@ -180,7 +180,9 @@ async function sendSharedCommunityFanout({ api, storage, withTextRecipients, acq
       action.peerFriendsProfileId !== peerId || signal?.aborted || requireCurrent() !== true) return unavailable;
   try {
     const fixedAction = canonicalSharedCommunityConsentAction(action);
-    return await withTextRecipients({ storage, profileId, peerId, expectedPairRevision,
+    // The full roster lease and each exact-device route use the same
+    // checkpoint gate. Snapshot the verified batch before acquiring routes.
+    const cohort = await withTextRecipients({ storage, profileId, peerId, expectedPairRevision,
       friendSinceMs, signal, requireCurrent, reconcileMissing: false, requireMessageTTL: true },
     async scope => {
       const { targets, batchDigest, slot } = describeTargets(api, scope, fixedAction,
@@ -193,45 +195,60 @@ async function sendSharedCommunityFanout({ api, storage, withTextRecipients, acq
         return await currentBatch(tx, { consent, action: fixedAction, episodeId, scope,
           batchDigest, slot, expiresAtMs, requireCurrent, currentEpisode, clock }) ? expiresAtMs : null;
       });
-      if (!positive(saved)) return unavailable;
+      if (!positive(saved)) return null;
+      return { targets, batchDigest, slot, saved, localDeviceId: scope.localDeviceId,
+        localRosterHead: scope.localRosterHead, route: scope.route };
+    });
+    if (!cohort || !requireCurrent()) return unavailable;
+    const routes = [];
+    try {
+      for (const target of cohort.targets) {
+        const route = await acquireRoute({ storage, profileId, peerId,
+          localDeviceId: cohort.localDeviceId, peerDeviceId: target.peerDeviceId,
+          route: cohort.route, expectedPairRevision, friendSinceMs, signal, requireCurrent });
+        if (route) routes.push({ target, route });
+        if (!route || route.routeBinding?.digest !== target.routeBinding.digest ||
+            route.routeBinding.sendRevision !== target.routeBinding.sendRevision ||
+            route.routeBinding.receiveRevision !== target.routeBinding.receiveRevision ||
+            route.context?.localProfileId !== profileId || route.context?.peerProfileId !== peerId ||
+            route.context?.localDeviceId !== cohort.localDeviceId ||
+            route.context?.peerDeviceId !== target.peerDeviceId ||
+            route.context?.route?.relayId !== action.relayId ||
+            route.context?.route?.generationId !== action.generationId ||
+            route.context?.pairRevision !== expectedPairRevision ||
+            route.context?.friendSinceMs !== friendSinceMs ||
+            route.localRosterHead !== cohort.localRosterHead ||
+            typeof route.withCurrent !== 'function' ||
+            typeof route.requireCurrent !== 'function' ||
+            typeof route.verifyPair !== 'function') return unavailable;
+      }
+      const allCurrent = () => requireCurrent() && routes.length === cohort.targets.length &&
+        routes.every(({ route }) => route.requireCurrent());
+      const scope = { localDeviceId: cohort.localDeviceId, requireCurrent: allCurrent,
+        async verifyTargets(tx) {
+          for (const { route } of routes) if (!await route.verifyPair(tx) || !allCurrent()) return false;
+          return allCurrent();
+        } };
+      if (!allCurrent()) return unavailable;
       let accepted = 0;
       let deferred = 0;
-      for (const target of targets) {
-        if (!requireCurrent() || !scope.requireCurrent()) throw lost();
-        const address = addressFor(profileId, peerId, scope.localDeviceId, batchDigest, target.peerDeviceId);
-        const route = await acquireRoute({ storage, profileId, peerId,
-          localDeviceId: scope.localDeviceId, peerDeviceId: target.peerDeviceId,
-          route: scope.route, expectedPairRevision, friendSinceMs, signal, requireCurrent });
-        if (!route) { deferred++; continue; }
-        try {
-          if (route.routeBinding?.digest !== target.routeBinding.digest ||
-              route.routeBinding.sendRevision !== target.routeBinding.sendRevision ||
-              route.routeBinding.receiveRevision !== target.routeBinding.receiveRevision ||
-              route.context?.localProfileId !== profileId ||
-              route.context?.peerProfileId !== peerId ||
-              route.context?.localDeviceId !== scope.localDeviceId ||
-              route.context?.peerDeviceId !== target.peerDeviceId ||
-              route.context?.route?.relayId !== action.relayId ||
-              route.context?.route?.generationId !== action.generationId ||
-              route.context?.pairRevision !== expectedPairRevision ||
-              route.context?.friendSinceMs !== friendSinceMs ||
-              typeof route.withCurrent !== 'function' ||
-              typeof route.requireCurrent !== 'function') throw lost();
-          const authorized = tx => currentBatch(tx, { consent, action: fixedAction,
-            episodeId, scope, batchDigest, slot, expiresAtMs: saved,
-            requireCurrent: () => requireCurrent() && route.requireCurrent(), currentEpisode, clock });
-          const result = await submitStagedRelayDMText({ storage, mailbox: route.mailbox,
-            address, withCurrent: callback => route.withCurrent(callback),
-            requireCurrent: () => requireCurrent() && scope.requireCurrent() && route.requireCurrent(),
-            sharedCommunityAuthorize: authorized,
-            checkRouteBinding: authorized, routeRevision: target.routeBinding.sendRevision,
-            signal, now: clock });
-          if (['relay-accepted', 'delivered'].includes(result.status)) accepted++;
-          else deferred++;
-        } finally { await route.release?.(); }
+      for (const { target, route } of routes) {
+        if (!allCurrent()) throw lost();
+        const address = addressFor(profileId, peerId, cohort.localDeviceId,
+          cohort.batchDigest, target.peerDeviceId);
+        const authorized = tx => currentBatch(tx, { consent, action: fixedAction,
+          episodeId, scope, batchDigest: cohort.batchDigest, slot: cohort.slot,
+          expiresAtMs: cohort.saved, requireCurrent: allCurrent, currentEpisode, clock });
+        const result = await submitStagedRelayDMText({ storage, mailbox: route.mailbox,
+          address, withCurrent: callback => route.withCurrent(callback),
+          requireCurrent: allCurrent, sharedCommunityAuthorize: authorized,
+          checkRouteBinding: authorized, routeRevision: target.routeBinding.sendRevision,
+          signal, now: clock });
+        if (['relay-accepted', 'delivered'].includes(result.status)) accepted++;
+        else deferred++;
       }
       return { status: deferred ? 'waiting' : 'submitted', accepted, deferred };
-    }) ?? unavailable;
+    } finally { await Promise.all(routes.map(({ route }) => route.release?.())); }
   } catch { return unavailable; }
 }
 

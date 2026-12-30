@@ -81,7 +81,10 @@ function registerFriendsCommonCommunityStockIPC({ ipcMain, authorized, captureFo
             current.pairRevision === friendship.pairRevision &&
             current.peerRoot === friendship.peerRoot ? current.episodeId : null;
         };
-        return direct.sharedCommunityRoutes.withRecipients({ storage, profileId, peerId,
+        // The roster checkpoint lease and exact route acquisition use the
+        // same checkpoint gate. Finish the first observation before acquiring
+        // the route, then compare the independently rechecked route binding.
+        const cohort = await direct.sharedCommunityRoutes.withRecipients({ storage, profileId, peerId,
           expectedPairRevision: friendship.pairRevision, friendSinceMs: friendship.friendSinceMs,
           signal, requireCurrent: live }, async roster => {
           if (!sameRoute(route, roster.route) || roster.localDeviceId !== localDeviceId ||
@@ -89,37 +92,42 @@ function registerFriendsCommonCommunityStockIPC({ ipcMain, authorized, captureFo
               !await storage.transaction(tx => roster.verifyTargets(tx))) return unavailable;
           const target = roster.targets[0];
           if (!id(target?.peerDeviceId)) return unavailable;
-          const lease = await direct.sharedCommunityRoutes.acquire({ storage, profileId,
-            peerId, peerDeviceId: target.peerDeviceId, route, signal,
-            requireCurrent: () => live() && roster.requireCurrent() });
-          if (!lease || lease.context?.localDeviceId !== localDeviceId ||
-              lease.context?.peerDeviceId !== target.peerDeviceId ||
-              lease.context?.pairRevision !== friendship.pairRevision ||
-              lease.context?.friendSinceMs !== friendship.friendSinceMs ||
-              lease.localRosterHead !== roster.localRosterHead ||
-              lease.routeBinding?.digest !== target.routeBinding.digest ||
-              !lease.requireCurrent()) return unavailable;
-          const current = () => live() && roster.requireCurrent() && lease.requireCurrent();
-          const withCurrent = callback => lease.withCurrent(() =>
-            membership.withCurrentFriendsRelayCommunity({ route,
-              serverId: community.serverId, cutoverDigest: community.trust.cutoverDigest,
-              anchorDigest: community.trust.anchorDigest }, () => current() ? callback() : null));
-          const connection = await membership.openFriendsRelayCommunity({ route,
-            serverId: community.serverId, requireCurrent: current, withSend: withCurrent,
-            signal, clock });
-          if (!connection || connection.serverId !== hostScope.serverId ||
-              connection.cutoverDigest !== hostScope.cutoverDigest ||
-              !id(connection.profileId) || !id(connection.deviceId) || !current()) return unavailable;
-          const consent = { localProfileId: profileId, localRoot: root.profileKey,
-            peerProfileId: peerId, peerRoot: friendship.peerRoot,
-            serverId: hostScope.serverId, cutoverDigest: hostScope.cutoverDigest,
-            communityProfileId: connection.profileId };
-          const pin = await storage.transaction(tx => readCommonCommunityHostPin(tx, profileId, hostScope));
-          if (pin?.issuerKeyId !== bundle.issuerKeyId || pin.publicKey !== bundle.publicKey || !current()) return unavailable;
-          return work({ storage, profileId, peerId, localDeviceId, signal,
-            route, hostScope, community, connection, consent, roster, lease,
-            friendship, currentEpisode, withCurrent, current, root, pin });
+          return { localRosterHead: roster.localRosterHead, targets: roster.targets,
+            target: { peerDeviceId: target.peerDeviceId, routeBinding: target.routeBinding } };
         }) ?? unavailable;
+        if (!cohort?.target || !live()) return unavailable;
+        const lease = await direct.sharedCommunityRoutes.acquire({ storage, profileId,
+          peerId, peerDeviceId: cohort.target.peerDeviceId, route, signal,
+          requireCurrent: live });
+        if (!lease || lease.context?.localDeviceId !== localDeviceId ||
+            lease.context?.peerDeviceId !== cohort.target.peerDeviceId ||
+            lease.context?.pairRevision !== friendship.pairRevision ||
+            lease.context?.friendSinceMs !== friendship.friendSinceMs ||
+            lease.localRosterHead !== cohort.localRosterHead ||
+            lease.routeBinding?.digest !== cohort.target.routeBinding.digest ||
+            lease.routeBinding?.sendRevision !== cohort.target.routeBinding.sendRevision ||
+            lease.routeBinding?.receiveRevision !== cohort.target.routeBinding.receiveRevision ||
+            !lease.requireCurrent()) return unavailable;
+        const current = () => live() && lease.requireCurrent();
+        const withCurrent = callback => lease.withCurrent(() =>
+          membership.withCurrentFriendsRelayCommunity({ route,
+            serverId: community.serverId, cutoverDigest: community.trust.cutoverDigest,
+            anchorDigest: community.trust.anchorDigest }, () => current() ? callback() : null));
+        const connection = await membership.openFriendsRelayCommunity({ route,
+          serverId: community.serverId, requireCurrent: current, withSend: withCurrent,
+          signal, clock });
+        if (!connection || connection.serverId !== hostScope.serverId ||
+            connection.cutoverDigest !== hostScope.cutoverDigest ||
+            !id(connection.profileId) || !id(connection.deviceId) || !current()) return unavailable;
+        const consent = { localProfileId: profileId, localRoot: root.profileKey,
+          peerProfileId: peerId, peerRoot: friendship.peerRoot,
+          serverId: hostScope.serverId, cutoverDigest: hostScope.cutoverDigest,
+          communityProfileId: connection.profileId };
+        const pin = await storage.transaction(tx => readCommonCommunityHostPin(tx, profileId, hostScope));
+        if (pin?.issuerKeyId !== bundle.issuerKeyId || pin.publicKey !== bundle.publicKey || !current()) return unavailable;
+        return work({ storage, profileId, peerId, localDeviceId, signal,
+          route, hostScope, community, connection, consent, roster: cohort, lease,
+          friendship, currentEpisode, withCurrent, current, root, pin });
       });
       authorized(event);
       return result ?? unavailable;
