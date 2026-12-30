@@ -524,26 +524,37 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
 
   async function preflightTextRecipients({ storage, profileId, peerId, expectedPairRevision,
     friendSinceMs, signal, requireCurrent }) {
-    const candidates = [...entries.values()].filter(entry => {
-      const context = entry.snapshot.context;
-      return context.localProfileId === profileId && context.peerProfileId === peerId &&
-        context.pairRevision === expectedPairRevision && context.friendSinceMs === friendSinceMs && isCurrent(entry);
-    });
-    if (!candidates.length) return false;
-    for (const entry of candidates) {
-      let lease;
-      try {
-        lease = await acquireRoute({ profileId, peerId, peerDeviceId: entry.snapshot.context.peerDeviceId,
-          storage, signal, requireCurrent, localOnly: false });
-        if (lease && !lease.messageDeadlineMs) return 'ttl-unsupported';
-        if (!lease?.messageDeadlineMs || lease.messageDeadlineMs <= clock()) return false;
-      } catch {
-        return false;
-      } finally {
-        await lease?.release?.();
+    // A successful lookup can refresh an active snapshot while this read-only
+    // preflight is walking the cohort. Re-observe the entire set once if that
+    // exact entry was replaced. No Signal state or outgoing intent is touched.
+    for (let pass = 0; pass < 2; pass++) {
+      const candidates = [...entries.values()].filter(entry => {
+        const context = entry.snapshot.context;
+        return context.localProfileId === profileId && context.peerProfileId === peerId &&
+          context.pairRevision === expectedPairRevision && context.friendSinceMs === friendSinceMs && isCurrent(entry);
+      });
+      if (!candidates.length) return false;
+      let replaced = false;
+      for (const entry of candidates) {
+        let lease;
+        try {
+          lease = await acquireRoute({ profileId, peerId, peerDeviceId: entry.snapshot.context.peerDeviceId,
+            storage, signal, requireCurrent, localOnly: false });
+          if (!lease && pass === 0 && entries.get(entryKey(entry.snapshot.context)) !== entry) {
+            replaced = true;
+            break;
+          }
+          if (lease && !lease.messageDeadlineMs) return 'ttl-unsupported';
+          if (!lease?.messageDeadlineMs || lease.messageDeadlineMs <= clock()) return false;
+        } catch {
+          return false;
+        } finally {
+          await lease?.release?.();
+        }
       }
+      if (!replaced) return true;
     }
-    return true;
+    return false;
   }
 
   // The caller owns the one protected writer. All exact consent observations
