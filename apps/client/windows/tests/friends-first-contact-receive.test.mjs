@@ -291,6 +291,7 @@ function receiver(setup, guarded = false, supportsPreacceptEvents) {
         assert.equal(localHeld || peerHeld, false);
         notices.push('committed');
       } }),
+      ...(!guarded && decisionHeadEnabled && { onCommitted() { notices.push('committed'); } }),
       readRosterHistory: () => knownHead && { headProof: knownHead },
       bindSignal({ api: supplied, local: recipient, peer }) {
         assert.equal(supplied, api);
@@ -447,6 +448,7 @@ test('a protected decision genesis retries identical signed bytes after a lost r
     fixture.enableDecisionHead();
     assert.deepEqual(await fixture.process(storage), counts({ deferred: 1 }));
     assert.equal(fixture.genesisCalls.length, 0);
+    assert.deepEqual(fixture.notices, []);
     await storage.transaction(tx => decisionGenesis.stageDecisionGenesisFromTransaction(tx, {
       address: { localProfileId: setup.local.profileId, localDeviceId: setup.local.deviceId,
         peerProfileId: setup.sender.profileId, requestId: setup.reference.requestId },
@@ -457,12 +459,14 @@ test('a protected decision genesis retries identical signed bytes after a lost r
     fixture.loseGenesisReply();
     assert.deepEqual(await fixture.process(storage), counts({ deferred: 1 }));
     assert.equal(fixture.relayCalls.filter(call => call === 'acknowledge').length, 1);
+    assert.deepEqual(fixture.notices, []);
     await storage.close();
     storage = openStorage(setup.local.profileId, path);
     assert.deepEqual(await fixture.process(storage), counts({ duplicate: 1, settled: 1 }));
     assert.equal(fixture.genesisCalls.length, 2);
     assert.equal(fixture.genesisCalls[0], fixture.genesisCalls[1]);
     assert.equal(fixture.relayCalls.filter(call => call === 'acknowledge').length, 2);
+    assert.deepEqual(fixture.notices, ['committed']);
   } finally {
     await storage.close();
     unlinkSync(path);

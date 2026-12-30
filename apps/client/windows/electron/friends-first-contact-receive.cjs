@@ -148,6 +148,9 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
     const receipt = await loadFirstContactReceipt({ storage, ...receiptInput(address) });
     if (receipt) {
       if (!await confirmStoredGenesis(address, expiresAtMs)) return 'deferred';
+      if (mailbox.supportsDecisionHead && onCommitted) {
+        try { await onCommitted(); } catch { /* A notice cannot undo the protected receipt. */ }
+      }
       return settle(address, receipt.digest, expiresAtMs, 'duplicate');
     }
 
@@ -291,7 +294,8 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
     } finally { staged?.ciphertext?.fill(0); }
     if (result?.status === 'committed' || result?.status === 'duplicate') {
       if (!await confirmStoredGenesis(address, expiresAtMs)) return 'deferred';
-      if (result.status === 'committed' && !['withdrawn', 'expired'].includes(result.decision) && onCommitted) {
+      if ((result.status === 'committed' || (result.status === 'duplicate' && mailbox.supportsDecisionHead)) &&
+          !['withdrawn', 'expired'].includes(result.decision) && onCommitted) {
         try { await onCommitted(); } catch { /* A failed notice cannot undo a durable commit. */ }
       }
       return settle(address, createHash('sha256').update(ciphertext).digest('hex'), expiresAtMs, result.status);
