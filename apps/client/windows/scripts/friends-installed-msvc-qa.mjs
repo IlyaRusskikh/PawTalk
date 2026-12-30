@@ -143,6 +143,7 @@ if (process.env.PAWTALK_INSTALLED_QA_FIXTURE === '1') {
   const allowed = new Set([
     'dm-qualified-attachment-preview-relay-native.cjs',
     'ear17-notification-activation-native.cjs',
+    'ear16-hello-installed-native.cjs',
     'qa-dispatch-smoke.cjs',
   ]);
   const matches = process.argv.slice(1).filter(arg =>
@@ -244,6 +245,23 @@ if (process.env.PAWTALK_EAR17_INSTALLED_QA === '1') {
     ear17Reports.push(report);
   }
 }
+let ear16Report = null;
+if (process.env.PAWTALK_EAR16_INTERACTIVE === '1') {
+  const fixture = path.join(project, 'apps/client/windows/tests/ear16-hello-installed-native.cjs');
+  const resultPath = path.join(work, 'ear16-hello.json');
+  console.log('EAR-16: the installed QA window will request two real Windows Hello prompts. Cancel the first and approve the second.');
+  const result = spawnSync(exe, [fixture], {
+    cwd: installed, windowsHide: false, timeout: 180_000, encoding: 'utf8', maxBuffer: 1024 * 1024,
+    env: friendsStockProbeEnv(process.env, { PAWTALK_INSTALLED_QA_FIXTURE: '1',
+      PAWTALK_EAR16_INTERACTIVE: '1', PAWTALK_EAR16_RESULT_PATH: resultPath }),
+  });
+  if (result.error) throw result.error;
+  ear16Report = JSON.parse(await readFile(resultPath, 'utf8'));
+  assert.equal(result.status, 0, `Installed EAR-16 interactive Hello failed: ${JSON.stringify(ear16Report)}`);
+  assert.deepEqual({ result: ear16Report.result, installedQa: ear16Report.installedQa,
+    cancelled: ear16Report.cancelled, verified: ear16Report.verified },
+  { result: 'PASS', installedQa: true, cancelled: 'cancelled', verified: 'verified' });
+}
 const installedResources = path.join(installed, 'resources');
 const hashes = {
   ordinary: await digest(native.ordinary), hello: await digest(native.hello), dpapi: await digest(native.dpapi),
@@ -325,6 +343,8 @@ const report = { result: 'INSTALLED_QA_NATIVE_PASS', sourceHead, electron: '45.2
   installerSha256: await digest(installer), nativeSha256: hashes,
   work, installed, nativeRelayFixture: true, stockFriendsWindows: false,
   noProductionActivation: true,
+  ...(ear16Report && { ear16: { installedNativePrompt: ear16Report,
+    lockLifecycle: 'not-tested', productionActivation: false } }),
   ...(ear17Reports.length && { ear17: { cases: ear17Reports,
     actionCenterOrigin: 'manual-observation-required', protectedSend: false } }) };
 await writeFile(path.join(work, 'manifest.json'), JSON.stringify(report, null, 2) + '\n');
