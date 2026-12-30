@@ -111,6 +111,7 @@ type relayMailboxHTTPRequest struct {
 	commonCommunityStored                     relayCommonCommunityStoredRequest
 	sharedCommunityConsentRaw                 json.RawMessage
 	sharedCommunityConsent                    relaySharedCommunityConsentAction
+	sharedCommunityConsentQuery               relaySharedCommunityConsentQuery
 }
 
 func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error) {
@@ -217,6 +218,16 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		}
 		var err error
 		request.sharedCommunityConsent, err = decodeRelaySharedCommunityConsentAction(request.sharedCommunityConsentRaw)
+		if err != nil {
+			return request, errRelaySessionDenied
+		}
+		expected = []string{"sharedCommunityConsent"}
+	case "readSharedCommunityConsent":
+		if len(request.sharedCommunityConsentRaw) == 0 || len(request.sharedCommunityConsentRaw) > 2048 {
+			return request, errRelaySessionDenied
+		}
+		var err error
+		request.sharedCommunityConsentQuery, err = decodeRelaySharedCommunityConsentQuery(request.sharedCommunityConsentRaw)
 		if err != nil {
 			return request, errRelaySessionDenied
 		}
@@ -780,6 +791,8 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		return mailbox.proveCommonCommunityStoredHTTP(ctx, controller, request.commonCommunityStored, binding, credential, reply)
 	case "recordSharedCommunityConsent":
 		return mailbox.recordSharedCommunityConsentHTTP(ctx, controller, request.sharedCommunityConsent, binding, credential, reply)
+	case "readSharedCommunityConsent":
+		return mailbox.readSharedCommunityConsentHTTP(ctx, controller, request.sharedCommunityConsentQuery, binding, credential, reply)
 	case "prepareTemporaryOwnDeviceConsent", "confirmTemporaryOwnDeviceConsent", "revokeTemporaryOwnDeviceConsent":
 		return handler.handleTemporaryOwnDeviceConsentHTTP(ctx, request, binding, credential, reply)
 	case "publishOwnDeviceSyncPreKey", "claimOwnDeviceSyncPreKey":
