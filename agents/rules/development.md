@@ -49,9 +49,10 @@ skip required integration tests or replace them with a apps/client/windows/build
 Do not run npm ci while other jobs use node_modules; avoid unnecessary installs,
 full builds and heavy tests. No test-result hash cache is required.
 
-Before a manual `check.yml` dispatch, inspect active runs for the same branch and
-component. Its standard manual concurrency group has `cancel-in-progress: true`:
-a new run cancels an older one even when their SHAs differ. Wait for the older
+Before a manual `check.yml` dispatch, inspect active runs for the same branch,
+component and QA mode. The ordinary Client, stock installed and source-native
+modes have separate groups. Each group has `cancel-in-progress: true`: a new run
+cancels an older one in that group even when their SHAs differ. Wait for the older
 run to finish unless replacing it is intentional, and record a replacement as
 cancelled evidence rather than a product failure. The opt-in EAR-14 installed
 transition uses a separate group and excludes the other jobs; selecting its flag
