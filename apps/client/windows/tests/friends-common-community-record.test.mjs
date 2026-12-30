@@ -28,6 +28,10 @@ function fixture() {
     const tx = {
       async getState(space, key) { const raw = records.get(`${space}.${key}`); return raw ? Buffer.from(raw) : null; },
       async putState(space, key, raw) { records.set(`${space}.${key}`, Buffer.from(raw)); },
+      async insertState(space, key, raw) {
+        assert.equal(records.has(`${space}.${key}`), false);
+        records.set(`${space}.${key}`, Buffer.from(raw));
+      },
     };
     return work(tx);
   } };
@@ -39,6 +43,8 @@ test('recorded action is durable only after exact Relay reply and protected hand
   await storage.transaction(tx => consent.stageSharedCommunityConsent(tx, scope,
     { state: 'active', episodeId, expectedRevision: 0, nowMs: 100,
       currentEpisode: async () => episodeId }));
+  await storage.transaction(tx => local.prepareLocalSharedCommunityAction(tx,
+    { consent: scope, action, episodeId, currentEpisode: async () => episodeId }));
   let live = true;
   let handoffs = 0;
   const mailbox = { async recordSharedCommunityConsent(sent, guard) {
@@ -66,6 +72,8 @@ test('lost reply and revoked intent never create a fresh local accepted action',
   await storage.transaction(tx => consent.stageSharedCommunityConsent(tx, scope,
     { state: 'active', episodeId, expectedRevision: 0, nowMs: 100,
       currentEpisode: async () => episodeId }));
+  await storage.transaction(tx => local.prepareLocalSharedCommunityAction(tx,
+    { consent: scope, action, episodeId, currentEpisode: async () => episodeId }));
   let handoffs = 0;
   const options = { storage, consent: scope, action, episodeId,
     currentEpisode: async () => episodeId,

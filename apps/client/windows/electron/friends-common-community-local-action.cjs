@@ -7,6 +7,7 @@ const { validSharedCommunityConsentAction, canonicalSharedCommunityConsentAction
   require('./friends-common-community-action.cjs');
 
 const namespace = 'dm-common-community-local';
+const pendingNamespace = 'dm-common-community-pending';
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const invalid = () => new Error('Shared Community local action unavailable');
 
@@ -25,6 +26,54 @@ function slotFor(scope, { relayId, generationId, friendsDeviceId }) {
     scope.localProfileId, scope.peerProfileId, scope.serverId,
     scope.cutoverDigest, scope.communityProfileId, relayId, generationId,
     friendsDeviceId)).digest('hex');
+}
+
+async function matchingIntent(tx, scope, action, episodeId, currentEpisode) {
+  const intent = await readSharedCommunityConsent(tx, scope);
+  return Boolean(intent && intent.episodeId === episodeId &&
+    intent.revision === action.revision && intent.state === action.state &&
+    (action.state === 'revoked' || await currentEpisode(tx, scope) === episodeId));
+}
+
+// Persist the exact signed bytes before contacting the Relay. An uncertain
+// response or crash must resume this same revision, not sign a new action.
+async function prepareLocalSharedCommunityAction(tx,
+  { consent: scopeInput, action, episodeId, currentEpisode }) {
+  if (typeof tx?.getState !== 'function' || typeof tx?.insertState !== 'function' ||
+      typeof currentEpisode !== 'function' || !id(episodeId)) throw invalid();
+  const scope = consentScope(scopeInput);
+  const key = slot(scope, action);
+  if (!await matchingIntent(tx, scope, action, episodeId, currentEpisode)) throw invalid();
+  const value = { version: 1, episodeId, action: canonicalSharedCommunityConsentAction(action) };
+  const bytes = Buffer.from(JSON.stringify(value));
+  try {
+    const previous = await tx.getState(pendingNamespace, key);
+    if (previous !== null) {
+      try { if (!previous.equals(bytes)) throw invalid(); }
+      finally { previous.fill(0); }
+    } else await tx.insertState(pendingNamespace, key, bytes);
+  } finally { bytes.fill(0); }
+  return value;
+}
+
+async function readPreparedLocalSharedCommunityAction(tx,
+  { consent: scopeInput, relayId, generationId, friendsDeviceId, currentEpisode }) {
+  if (typeof tx?.getState !== 'function' || typeof currentEpisode !== 'function') throw invalid();
+  const scope = consentScope(scopeInput);
+  const key = slotFor(scope, { relayId, generationId, friendsDeviceId });
+  const raw = await tx.getState(pendingNamespace, key);
+  if (raw === null) return null;
+  try {
+    if (!Buffer.isBuffer(raw) || raw.length < 2 || raw.length > 4096) throw invalid();
+    const value = JSON.parse(raw.toString('utf8'));
+    const action = canonicalSharedCommunityConsentAction(value?.action);
+    if (value?.version !== 1 || !id(value?.episodeId) || !action ||
+        JSON.stringify(value) !== JSON.stringify({ version: 1, episodeId: value.episodeId, action }) ||
+        slot(scope, action) !== key ||
+        !await matchingIntent(tx, scope, action, value.episodeId, currentEpisode)) return null;
+    return { action, episodeId: value.episodeId };
+  } catch { throw invalid(); }
+  finally { raw.fill(0); }
 }
 
 // Store only after the pinned Relay has acknowledged this exact revision.
@@ -72,4 +121,5 @@ async function readAcceptedLocalSharedCommunityAction(tx,
 }
 
 module.exports = { recordAcceptedLocalSharedCommunityAction,
-  readAcceptedLocalSharedCommunityAction };
+  readAcceptedLocalSharedCommunityAction, prepareLocalSharedCommunityAction,
+  readPreparedLocalSharedCommunityAction };

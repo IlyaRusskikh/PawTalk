@@ -27,6 +27,10 @@ function store() {
   return { records, tx: {
     async getState(space, key) { const raw = records.get(`${space}.${key}`); return raw ? Buffer.from(raw) : null; },
     async putState(space, key, raw) { records.set(`${space}.${key}`, Buffer.from(raw)); },
+    async insertState(space, key, raw) {
+      assert.equal(records.has(`${space}.${key}`), false);
+      records.set(`${space}.${key}`, Buffer.from(raw));
+    },
   } };
 }
 
@@ -38,6 +42,12 @@ test('only exact acknowledged action follows current protected consent and accep
   const read = changes => local.readAcceptedLocalSharedCommunityAction(tx,
     { consent: scope, ...route, friendsDeviceId, currentEpisode, ...changes });
   assert.equal(await read(), null);
+  await local.prepareLocalSharedCommunityAction(tx,
+    { consent: scope, action, episodeId, currentEpisode });
+  assert.deepEqual(await local.readPreparedLocalSharedCommunityAction(tx,
+    { consent: scope, ...route, friendsDeviceId, currentEpisode }), { action, episodeId });
+  await assert.rejects(local.prepareLocalSharedCommunityAction(tx,
+    { consent: scope, action: { ...action, grantId: 'other-grant' }, episodeId, currentEpisode }));
   await assert.rejects(local.recordAcceptedLocalSharedCommunityAction(tx,
     { consent: scope, action, episodeId, relayRevision: 2, currentEpisode }));
   await local.recordAcceptedLocalSharedCommunityAction(tx,
@@ -49,4 +59,6 @@ test('only exact acknowledged action follows current protected consent and accep
     { state: 'revoked', episodeId, expectedRevision: 1, nowMs: 101,
       currentEpisode: async () => null });
   assert.equal(await read(), null);
+  assert.equal(await local.readPreparedLocalSharedCommunityAction(tx,
+    { consent: scope, ...route, friendsDeviceId, currentEpisode }), null);
 });

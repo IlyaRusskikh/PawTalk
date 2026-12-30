@@ -2,7 +2,8 @@
 
 const { consentScope, readSharedCommunityConsent } = require('./friends-common-community-consent.cjs');
 const { validSharedCommunityConsentAction } = require('./friends-common-community-action.cjs');
-const { recordAcceptedLocalSharedCommunityAction } = require('./friends-common-community-local-action.cjs');
+const { recordAcceptedLocalSharedCommunityAction, readPreparedLocalSharedCommunityAction } =
+  require('./friends-common-community-local-action.cjs');
 
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const unavailable = () => new Error('Shared Community consent unavailable');
@@ -27,7 +28,12 @@ async function recordOwnSharedCommunityConsent({ storage, mailbox, consent,
     if (!Number.isSafeInteger(now) || now < 1 || now >= action.expiresAtMs ||
         requireCurrent() !== true || signal?.aborted) return false;
     const intent = await readSharedCommunityConsent(tx, scope);
-    return Boolean(intent && intent.episodeId === episodeId &&
+    const prepared = await readPreparedLocalSharedCommunityAction(tx,
+      { consent: scope, relayId: action.relayId, generationId: action.generationId,
+        friendsDeviceId: action.friendsDeviceId, currentEpisode });
+    return Boolean(prepared && prepared.episodeId === episodeId &&
+      JSON.stringify(prepared.action) === JSON.stringify(action) &&
+      intent && intent.episodeId === episodeId &&
       intent.revision === action.revision && intent.state === action.state &&
       (action.state === 'revoked' || await currentEpisode(tx, scope) === episodeId));
   }
