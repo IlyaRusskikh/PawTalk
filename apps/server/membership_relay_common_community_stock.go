@@ -15,7 +15,9 @@ func attachCommonCommunityHostIssuer(handler *relayMailboxHTTPHandler,
 		return nil
 	}
 	if handler == nil || handler.mailbox.gate == nil || client.exchange == nil ||
-		client.secret == [32]byte{} || client.scope.Project != handler.mailbox.gate.project {
+		client.secret == [32]byte{} || client.scope.Project != handler.mailbox.gate.project ||
+		client.scope.RelayID != handler.mailbox.gate.authority.scope.RelayID ||
+		client.scope.GenerationID != handler.mailbox.gate.authority.scope.GenerationID {
 		return errRelayCommonCommunityDenied
 	}
 	key, err := decodeFixed(encodedPublic, ed25519.PublicKeySize)

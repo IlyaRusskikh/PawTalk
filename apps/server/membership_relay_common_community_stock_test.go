@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"pawtalk/server/internal/relaypolicy"
 )
 
 func TestStockCommonCommunityIssuerNeedsNativeQualification(t *testing.T) {
@@ -55,6 +57,9 @@ func TestStockCommonCommunityIssuerNeedsNativeQualification(t *testing.T) {
 	newHandler := func() *relayMailboxHTTPHandler {
 		return &relayMailboxHTTPHandler{mailbox: relayDeviceMailbox{gate: &relayAuthorityGate{
 			project: scope.Project, runtime: &relaySessionRuntime{},
+			authority: relayAuthorityDatabase{scope: relaypolicy.FriendCodeScope{
+				RelayID: scope.RelayID, GenerationID: scope.GenerationID,
+			}},
 		}}}
 	}
 	stock := newHandler()
@@ -86,6 +91,8 @@ func TestStockCommonCommunityIssuerNeedsNativeQualification(t *testing.T) {
 	}{
 		{"missing exchange", communityDisclosureHostRuntimeClient{scope: scope, secret: secret}, encodedPublic},
 		{"wrong project", communityDisclosureHostRuntimeClient{scope: relayCommunityAuthorityScope{Project: "pawtalk-aaaaaaaaaaaa"}, secret: secret, exchange: client.exchange}, encodedPublic},
+		{"wrong Relay", communityDisclosureHostRuntimeClient{scope: relayCommunityAuthorityScope{Project: scope.Project, RelayID: strings.Repeat("f", 64), GenerationID: scope.GenerationID}, secret: secret, exchange: client.exchange}, encodedPublic},
+		{"wrong generation", communityDisclosureHostRuntimeClient{scope: relayCommunityAuthorityScope{Project: scope.Project, RelayID: scope.RelayID, GenerationID: strings.Repeat("f", 64)}, secret: secret, exchange: client.exchange}, encodedPublic},
 		{"invalid pin", client, "invalid"},
 	} {
 		t.Run(candidate.name, func(t *testing.T) {
