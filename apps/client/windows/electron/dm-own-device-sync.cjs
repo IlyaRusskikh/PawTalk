@@ -261,8 +261,9 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         .some(field => typeof interactive[field] !== 'function'))) throw invalid();
   if (temporary && history !== undefined && authority.category !== 'text-history') throw invalid();
   if (offer !== undefined && (!temporary || !['text-history', 'thumbnail', 'poll', 'checklist'].includes(authority.category) ||
-      !exact(offer, ['requireCurrent', role === 'sender' ? 'capture' : 'apply']) ||
-      typeof offer.requireCurrent !== 'function' || typeof offer[role === 'sender' ? 'capture' : 'apply'] !== 'function')) throw invalid();
+      !exact(offer, ['requireCurrent', role === 'sender' ? 'capture' : 'apply', ...(offer?.check ? ['check'] : [])]) ||
+      typeof offer.requireCurrent !== 'function' || typeof offer[role === 'sender' ? 'capture' : 'apply'] !== 'function' ||
+      (offer.check !== undefined && (role !== 'sender' || typeof offer.check !== 'function')))) throw invalid();
   if (preview !== undefined && (!temporary || authority.category !== 'thumbnail' ||
       !exact(preview, ['peerId', 'episodeId', 'transferId', 'messageId', 'requireCurrent',
         ...(preview?.authorizeInTransaction ? ['authorizeInTransaction'] : [])]) ||
@@ -458,6 +459,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         current(deadline, onExpiry);
         if (unpin && !unpin.check(held)) throw new ScopeLost();
         if (interactive && interactive.check(held) !== true) throw new ScopeLost();
+        if (offer?.check && offer.check(held) !== true) throw new ScopeLost();
         if (interactiveCompletion && interactiveCompletion.check(held) !== true) throw new ScopeLost();
       });
     });
@@ -1097,6 +1099,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
           signal?.throwIfAborted();
           if (!open || !transportCurrent(transport, method) || (unpin && !unpin.check(tx)) ||
               (interactive && interactive.check(tx) !== true) ||
+              (offer?.check && offer.check(tx) !== true) ||
               (interactiveCompletion && interactiveCompletion.check(tx) !== true)) throw new ScopeLost();
           started = true;
           start();

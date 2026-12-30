@@ -146,12 +146,20 @@ async function dispatchInteractive({ api, storage, sender, recipient, choice, op
         return matchesOriginalSource(source, wanted, sender.deviceId) && await currentConsent(tx);
       };
       let selected = pending[0];
+      const offerFences = new WeakMap();
       // The exact offer ID is learned before the recipient can request its
       // nonce-bound lifecycle challenge. The offer contains no original E;
       // every page capture, retry, import and Relay handoff requires a fence.
       const offer = createDMOwnDeviceSync({ api, storage, capability: sender, clock,
-        offer: { requireCurrent: current, capture: async (tx, _deadline, revision) =>
-          await authorizeJob(tx, selected) ? ownTransferOfferFromJob(sending, revision, selected.body.event.id) : null } });
+        offer: { requireCurrent: current, check: tx => offerFences.get(tx)?.() === true && current(),
+          capture: async (tx, _deadline, revision) => {
+            if (!await authorizeJob(tx, selected)) return null;
+            const body = ownTransferOfferFromJob(sending, revision, selected.body.event.id);
+            const fence = await authorizeEpisode(tx, freshnessScope('sender', body.transferId));
+            if (typeof fence !== 'function' || fence() !== true || !current()) return null;
+            offerFences.set(tx, fence);
+            return body;
+          } } });
       const offered = await offer.readOfferProgress();
       if (offered.status !== 'progress') return;
       const matching = pending.find(item => offered.revision && offered.bodyDigest === createHash('sha256')
@@ -195,6 +203,7 @@ async function dispatchInteractive({ api, storage, sender, recipient, choice, op
       }
       const revision = reuse ? offered.revision : offered.revision + 1;
       if (revision > 24) return;
+      await request('sender', offerFor(revision).transferId);
       const expiresAtMs = Math.min(sending.expiresAtMs, context.expiresAtMs, recipient.context.expiresAtMs,
         clock() + Math.min(packetTTL, 20_000));
       if (expiresAtMs <= clock()) return;

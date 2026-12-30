@@ -1116,8 +1116,13 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     const encryptedOffer = { category: 'text-history', peerId: historyPeer, episodeId, transferId,
       snapshotDigest: review.review.snapshotDigest, rowCount: review.review.rowCount };
     let offered = null;
+    let offerFresh = true;
+    const offerFences = new WeakMap();
     const offerSender = createDMOwnDeviceSync({ api, storage: writer.storage, capability: textSender.capability, clock,
-      offer: { requireCurrent, capture: async () => encryptedOffer } });
+      offer: { requireCurrent, capture: async tx => {
+        offerFences.set(tx, () => offerFresh);
+        return encryptedOffer;
+      }, check: tx => offerFences.get(tx)?.() === true } });
     const offerReceiver = createDMOwnDeviceSync({ api, storage: replica.storage, capability: textReceiver.capability, clock,
       offer: { requireCurrent, apply: async (_tx, value, deadline) => {
         assert.deepEqual(value, encryptedOffer);
@@ -1128,6 +1133,11 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     assert.deepEqual(await offerSender.stageOffer({ operationId: randomBytes(16).toString('hex'), expectedRevision: 0,
       expiresAtMs: historyExpiresAtMs }),
       { status: 'staged', revision: 1 });
+    offerFresh = false;
+    assert.equal((await offerSender.sendPending({ transport: textSender.mailbox, signal })).status, 'retry',
+      'a protected offer cannot leave after its author proof is lost');
+    assert.equal((await textReceiver.mailbox.pending()).items.length, 0);
+    offerFresh = true;
     assert.deepEqual(await offerSender.sendPending({ transport: textSender.mailbox, signal }),
       { status: 'relay-accepted', revision: 1 });
     const offeredPending = (await textReceiver.mailbox.pending()).items;
