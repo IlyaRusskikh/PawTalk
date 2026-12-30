@@ -40,4 +40,10 @@ function validSharedCommunityConsentAction(action) {
     /^[A-Za-z0-9_-]{86}$/.test(action.communitySignature);
 }
 
-module.exports = { sharedCommunityConsentFrame, validSharedCommunityConsentAction };
+function canonicalSharedCommunityConsentAction(action) {
+  if (!validSharedCommunityConsentAction(action)) return null;
+  return Object.fromEntries(fields.map(field => [field, action[field]]));
+}
+
+module.exports = { sharedCommunityConsentFrame, validSharedCommunityConsentAction,
+  canonicalSharedCommunityConsentAction };

@@ -241,7 +241,7 @@ async function acceptDMReceipt({ address, ciphertext, storage, temporary }) {
 // pair-bound decrypt authenticates that direction once, in the same transaction
 // that records the text or the receipt for the reverse outgoing address.
 async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, recovery, readReceipt, readReceiptContext, profile,
-  textMutation, sharedPin, routeProposal, temporaryRendezvous, lifecycleOrigin, lifecycleChallenge, lifecycleResponse, lifecycleEvidence, typing, standby, temporary,
+  textMutation, sharedPin, sharedCommunity, routeProposal, temporaryRendezvous, lifecycleOrigin, lifecycleChallenge, lifecycleResponse, lifecycleEvidence, typing, standby, temporary,
   authorizeRoute,
   reportNewText = false, reportNewInteractive = false,
   signal, requireExistingAttachment = false,
@@ -278,6 +278,7 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
     let profileRecord;
     let textMutationRecord;
     let sharedPinRecord;
+    let sharedCommunityRecord;
     try {
       file = await tx.getIncomingFile?.(target) ?? null;
       interactiveRecord = await tx.getIncomingInteractive?.(target) ?? null;
@@ -288,6 +289,8 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       profileRecord = await require('./dm-profile-receive.cjs').readDMProfileEnvelopeRecord(tx, target);
       textMutationRecord = await require('./dm-text-mutation-receive.cjs').readDMTextMutationReceipt(tx, target);
       sharedPinRecord = await require('./dm-shared-pin-receive.cjs').readDMSharedPinReceipt(tx, target);
+      sharedCommunityRecord = await require('./friends-common-community-peer-event.cjs')
+        .readSharedCommunityPeerReceipt(tx, target);
       const proposalReceipt = await require('./friends-relay-route-proposals.cjs').readRelayRouteProposalReceipt(tx, target);
       const temporaryRendezvousReceipt = await require('./friends-temporary-route-rendezvous-receive.cjs')
         .readTemporaryRouteRendezvousReceipt(tx, target);
@@ -298,6 +301,18 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       const evidenceReceipt = await require('./friends-lifecycle-evidence-receive.cjs').readLifecycleEvidenceReceipt(tx, target);
       if (typing && typeof tx.getState !== 'function') throw new Error('Protected typing inbox state unavailable');
       const typingReceipt = typeof tx.getState === 'function' ? await readTypingStockReceipt(tx, target) : null;
+      if (sharedCommunityRecord !== null) {
+        if (previous || pending || file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord ||
+            textMutationRecord || sharedPinRecord || proposalReceipt || temporaryRendezvousReceipt ||
+            originReceipt || challengeReceipt || responseReceipt || evidenceReceipt || typingReceipt ||
+            standby || temporaryDigest !== null || requireExistingAttachment ||
+            sharedCommunity?.isEstablishedPacket(packet) !== true) {
+          throw new Error('Conflicting or unavailable shared Community consent envelope');
+        }
+        const result = await sharedCommunity.retry(tx, target, sharedCommunityRecord, packetDigest);
+        requireCurrent();
+        return result;
+      }
       if (typingReceipt !== null) {
         if (previous || pending || file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord ||
             textMutationRecord || sharedPinRecord || proposalReceipt || temporaryRendezvousReceipt ||
@@ -418,6 +433,7 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       profileRecord?.fill(0);
       textMutationRecord?.fill(0);
       sharedPinRecord?.fill(0);
+      sharedCommunityRecord?.fill(0);
     }
     if (previous !== null) {
       if (previous.digest !== packetDigest || (pending && pending.receiptDigest !== null)) {
@@ -486,6 +502,12 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       }
       if (kind === 'friends-shared-pin' && pending === null && sharedPin?.isEstablishedPacket(packet)) {
         const result = await sharedPin.receiver.stage(tx, target, plaintext, packetDigest);
+        requireCurrent();
+        return result;
+      }
+      if (kind === 'friends-shared-community-consent' && pending === null &&
+          !standby && temporaryDigest === null && sharedCommunity?.isEstablishedPacket(packet)) {
+        const result = await sharedCommunity.stage(tx, target, plaintext, packetDigest);
         requireCurrent();
         return result;
       }

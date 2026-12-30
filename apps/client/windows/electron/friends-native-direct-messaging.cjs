@@ -65,7 +65,7 @@ class SiblingIntentAuthorityLost extends Error {}
 
 // A protected observation can stage text without a Relay connection. An
 // online operation independently reauthorizes the exact offer and device pair.
-function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, profileExchange, textMutations, sharedPins, ownSharedUnpins,
+function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, profileExchange, textMutations, sharedPins, sharedCommunity, ownSharedUnpins,
   routeDisclosure, probeRelayCandidate, standbyText, lifecycleControl,
   requireCompleteTextRoster = false, enablePendingText = false, enableSiblingBootstrap = false,
   enableTypingControl = false,
@@ -1289,7 +1289,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   }
   const primaryInbox = createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, clock,
     typingControlEnabled: enableTypingControl === true,
-    attachments: files?.incoming, interactive, profileExchange, textMutations, sharedPins, routeDisclosure, lifecycleControl });
+    attachments: files?.incoming, interactive, profileExchange, textMutations, sharedPins, sharedCommunity, routeDisclosure, lifecycleControl });
   const deliveryWorkers = bindFriendsStandbyDelivery({ outbox: primaryOutbox, inbox: primaryInbox, standby });
 
   // A typing audience is issued by the active conversation in History. This

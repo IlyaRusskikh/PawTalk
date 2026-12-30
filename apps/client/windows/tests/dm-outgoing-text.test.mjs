@@ -33,6 +33,32 @@ const expiresAtMs = 200;
 const queueKey = `${address.senderProfileId}.${address.senderDeviceId}`;
 const historyScope = { profileId: address.senderProfileId, peerId: address.recipientProfileId };
 
+test('shared Community descriptor uses ordinary protected Signal outbox without becoming a text message', async t => {
+  const f = await fixture(t, { expectedKind: 'friends-shared-community-consent' });
+  const action = { version: 1, serverId: '1'.repeat(32), cutoverDigest: id('2'),
+    relayId: id('3'), generationId: id('4'),
+    ownerFriendsProfileId: address.senderProfileId, peerFriendsProfileId: address.recipientProfileId,
+    friendsDeviceId: address.senderDeviceId, friendsRosterHead: id('5'),
+    communityProfileId: id('6'), communityDeviceId: id('7'), grantId: 'grant-1',
+    purpose: 'shared-community-card-v1', state: 'active', revision: 1,
+    issuedAtMs: now, expiresAtMs: 150,
+    friendsSignature: 'A'.repeat(86), communitySignature: 'B'.repeat(86) };
+  let valid = true;
+  const options = { storage: f.options.storage, address, action, episodeId: id('8'),
+    expiresAtMs, requireCurrent: () => true, authorize: async () => valid, now: () => now };
+  assert.deepEqual(await outgoing.stageOutgoingDMSharedCommunity(options), { status: 'staged' });
+  assert.equal(f.attempts(), 1);
+  assert.deepEqual(await outgoing.stageOutgoingDMSharedCommunity(options), { status: 'already-staged' });
+  assert.equal(f.attempts(), 1);
+  assert.equal(f.packetContent().episodeId, id('8'));
+  const page = await listStagedOutgoingDMText({ storage: f.raw, senderProfileId: address.senderProfileId,
+    senderDeviceId: address.senderDeviceId, nowMs: now });
+  // The generic retry worker cannot recheck revocable Community consent.
+  assert.equal(page.items.length, 0);
+  valid = false;
+  assert.deepEqual(await outgoing.stageOutgoingDMSharedCommunity(options), { status: 'unavailable' });
+});
+
 test('authenticated edit before the original materializes once, and terminal deletion survives late edits and replay', async t => {
   const f = await fixture(t, { history: true });
   const original = incoming(id('6'));
@@ -599,7 +625,7 @@ function list(storage, changes) {
     senderDeviceId: address.senderDeviceId, nowMs: now, ...changes });
 }
 
-async function fixture(t, { mayEncrypt, history = false, bookmarks = false, onRemove } = {}) {
+async function fixture(t, { mayEncrypt, history = false, bookmarks = false, onRemove, expectedKind } = {}) {
   let pending;
   let saved = new Map();
   const order = (prefix, before, limit) => [...pending].filter(([key]) => key.startsWith(prefix) && (!before || key < prefix + before))
@@ -649,7 +675,8 @@ async function fixture(t, { mayEncrypt, history = false, bookmarks = false, onRe
       assert.notEqual(selected, address);
       assert.deepEqual({ ...selected, envelopeId: address.envelopeId }, address);
       packetContent = JSON.parse(payload.toString());
-      assert.equal(packetContent.text, 'synthetic outgoing text');
+      if (expectedKind) assert.equal(packetContent.kind, expectedKind);
+      else assert.equal(packetContent.text, 'synthetic outgoing text');
       assert.deepEqual(options, { requireWhisper: true });
       attempts++;
       await tx.putState('test-ratchet', 'current', Buffer.of(attempts));

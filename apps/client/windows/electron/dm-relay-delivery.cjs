@@ -404,6 +404,11 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
           return true;
         } }),
       };
+      const sharedCommunity = !exact && peer.sharedCommunity && {
+        isEstablishedPacket: peer.isEstablishedPacket,
+        stage: (tx, address, plaintext, digest) => peer.sharedCommunity.stage(tx, address, plaintext, digest),
+        retry: (tx, address, receipt, digest) => peer.sharedCommunity.retry(tx, address, receipt, digest),
+      };
       const routeProposal = !exact && peer.routeProposal && {
         isEstablishedPacket: peer.isEstablishedPacket,
         stage: (tx, address, plaintext, digest) => peer.routeProposal.stage(tx, address, plaintext, digest, reference.expiresAtMs),
@@ -431,7 +436,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
       const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment, requireExistingAttachment: exact,
         authorizeRoute: peer.authorizeRoute,
         interactive: peer.interactive, recovery, readReceipt, profile: exact ? undefined : peer.profile,
-        textMutation, sharedPin, routeProposal, temporaryRendezvous, lifecycleOrigin, lifecycleChallenge, lifecycleResponse, lifecycleEvidence,
+        textMutation, sharedPin, sharedCommunity, routeProposal, temporaryRendezvous, lifecycleOrigin, lifecycleChallenge, lifecycleResponse, lifecycleEvidence,
         typing,
         standby: peer.standby, temporary: peer.temporary, signal, requireCurrent: verifyPacket, reportNewText: true,
         reportNewInteractive: reportNotification,

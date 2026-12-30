@@ -22,6 +22,7 @@ const { validateFriendsInteractiveJournalLimits } = require('./friends-interacti
 const { siblingBootstrapEnvelopeId } = require('./friends-sibling-bootstrap-id.cjs');
 const { temporarySiblingSignalState } = require('./friends-temporary-sibling-signal.cjs');
 const { createStockTypingReceiver } = require('./dm-typing-stock-receiver.cjs');
+const { createSharedCommunityPeerReceiver } = require('./friends-common-community-peer-receive.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
 
@@ -166,7 +167,7 @@ function bindInteractive(policy, lease, address, storage, current) {
 
 // Main provides the previously authenticated exact peer pin and current route
 // gates. Mailbox data alone never grants a device access to protected delivery.
-function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, attachments, interactive, profileExchange, textMutations, sharedPins, routeDisclosure,
+function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, attachments, interactive, profileExchange, textMutations, sharedPins, sharedCommunity, routeDisclosure,
   lifecycleControl,
   temporary = false, typingControlEnabled = false, clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || !Number.isSafeInteger(api.CiphertextMessageType?.Whisper) ||
@@ -175,6 +176,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
       (profileExchange !== undefined && typeof profileExchange?.supportsPeer !== 'function') ||
       (textMutations !== undefined && typeof textMutations?.supportsPeer !== 'function') ||
       (sharedPins !== undefined && typeof sharedPins?.supportsPeer !== 'function') ||
+      (sharedCommunity !== undefined && typeof sharedCommunity?.supportsPeer !== 'function') ||
       (lifecycleControl !== undefined && (typeof lifecycleControl?.forStorage !== 'function' ||
         typeof lifecycleControl?.signResponse !== 'function' ||
         typeof lifecycleControl?.readLocalRosterProof !== 'function')) ||
@@ -424,6 +426,22 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
             return true;
           },
         }) : null;
+      const communityAllowed = () => current() && sharedCommunity?.supportsPeer(lease) === true;
+      const communityPairs = !temporary && !bootstrap && sharedCommunity &&
+        isId(route.relayId) && isId(route.generationId) && typeof lease.verifyPair === 'function'
+        ? new FriendsPairStore({ storage: store, localProfileId: profileId }) : null;
+      const sharedCommunityReceiver = communityPairs && communityAllowed()
+        ? createSharedCommunityPeerReceiver({ relayId: route.relayId, generationId: route.generationId,
+          verifyPair: tx => lease.verifyPair(tx),
+          acceptedEpisode: (tx) => readCurrentTypingEpisodeFromTransaction(tx,
+            { pairs: communityPairs, profileId, peerProfileId, context,
+              verifyPair: lease.verifyPair, requireCurrent: communityAllowed }),
+          requireCurrent: communityAllowed, clock }) : null;
+      const sharedCommunityControl = sharedCommunityReceiver && Object.freeze({
+        stage(...args) { usedCommunity = true; return sharedCommunityReceiver.stage(...args); },
+        retry(...args) { usedCommunity = true; return sharedCommunityReceiver.retry(...args); },
+      });
+      let usedCommunity = false;
       // Older ordinary accepted offers need not carry an episode in their
       // route context. The current signed pair supplies it under the same
       // protected route authority, and each typing commit checks it again.
@@ -458,6 +476,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         (!usedContactPresence || contactPresenceAllowed()) &&
         (!usedMutation || mutationAllowed()) && (!usedPin || pinAllowed()) && (!usedProposal || proposalAllowed()) &&
         (!usedOrigin || originAllowed()) && (!usedControl || controlAllowed()) &&
+        (!usedCommunity || communityAllowed()) &&
         (!usedTemporaryRendezvous || temporaryRendezvousAllowed()) && (!usedTyping || typingAllowed());
       transferred = true;
       return Object.freeze({ storage, receiptRoute: mailbox, receiptRouteRevision: routeBinding?.sendRevision,
@@ -477,6 +496,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         ...(lifecycleEvidence && { lifecycleEvidence }),
         ...(textMutation && { textMutation }),
         ...(sharedPin && { sharedPin }),
+        ...(sharedCommunityControl && { sharedCommunity: sharedCommunityControl }),
         ...(typing && { typing }),
         requireCurrent: peerCurrent, withCurrent, release,
         beforeCommit() { if (!peerCurrent()) throw stale(); } });
