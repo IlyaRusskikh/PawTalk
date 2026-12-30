@@ -356,16 +356,21 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
     closing = true;
     clearTimeout(timer);
     timer = undefined;
-    if (!running && active) {
-      const { outbound, inbound } = active;
-      active.outbound = undefined;
-      active.inbound = undefined;
-      await Promise.allSettled([outbound, inbound].filter(Boolean).map(mailbox =>
-        typeof mailbox.release === 'function' ? mailbox.release() : mailbox.close()));
+    try {
+      // Do not abort an accepted protected operation merely to free its
+      // transport slot. Polling is fenced above; let the current pass finish.
+      await running;
+      if (active) {
+        const { outbound, inbound } = active;
+        active.outbound = undefined;
+        active.inbound = undefined;
+        await Promise.allSettled([outbound, inbound].filter(Boolean).map(mailbox =>
+          typeof mailbox.release === 'function' ? mailbox.release() : mailbox.close()));
+      }
+    } finally {
+      controller.abort();
+      disconnect();
     }
-    controller.abort();
-    disconnect();
-    await running;
   }
 
   return Object.freeze({ poll, wake, close, status: () => live() ? status : unavailable });
