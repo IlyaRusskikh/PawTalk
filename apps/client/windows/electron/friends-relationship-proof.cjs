@@ -7,6 +7,7 @@ const { readFriendsClosureImportGuardFromTransaction } = require('./friends-rela
 const { readOwnDeviceSyncAuthority } = require('./friends-own-device-sync-authority.cjs');
 const { permitsEstablishedOwnDeviceSync } = require('./dm-own-device-bootstrap.cjs');
 const { saveTemporarySiblingRouteFromTransaction } = require('./friends-temporary-sibling-route-store.cjs');
+const { ensureSiblingLocalLifecycleOrigin } = require('./friends-lifecycle-origin-provider.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { verifyPrivateFriendRequest, verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
 const { snapshotVersionedRequestProof, verifyVersionedRequest } = require('./friends-request-versioned.cjs');
@@ -409,7 +410,7 @@ async function installStagedRelationshipFromTransaction(tx, { storage, localProf
 }
 
 async function installVerifiedTemporarySiblingRelationship({ storage, candidate, ownDevice, localRoot, signal,
-  requireCurrent, clock = Date.now }) {
+  requireCurrent, clock = Date.now, lifecycleOrigin }) {
   if (!candidate || !(signal instanceof AbortSignal) || typeof requireCurrent !== 'function' || typeof storage?.transaction !== 'function') return null;
   // Keep the staging store independent of the network worker during startup.
   const { readNativeTemporarySiblingConsent } = require('./friends-native-temporary-sibling-consent.cjs');
@@ -425,6 +426,18 @@ async function installVerifiedTemporarySiblingRelationship({ storage, candidate,
     return true;
   };
   if (!current() || await candidate.revalidate() !== true || !current()) return null;
+  async function finish(result) {
+    if (result?.status === 'installed' && lifecycleOrigin && current()) {
+      try {
+        await ensureSiblingLocalLifecycleOrigin({ storage, ...lifecycleOrigin,
+          profileId: localProfileId, deviceId: route.localDeviceId, peerId: peerProfileId,
+          episodeId, rosterHead: route.rosterHeads.localRosterHead, requireCurrent: current, clock });
+      } catch {
+        // The signed origin remains pending. A later current route poll retries it.
+      }
+    }
+    return result;
+  }
   try {
     const existing = await storage.transaction(async tx => {
       if (!current()) return null;
@@ -438,12 +451,12 @@ async function installVerifiedTemporarySiblingRelationship({ storage, candidate,
         pair: { friendSinceMs: pair.friendSinceMs, pairRevision: pair.revision }, nowMs: observedAt });
       return { status: saved ? 'installed' : 'unavailable' };
     }, () => { if (!current()) throw new StagedRelationshipScopeLost(); });
-    if (existing || route.siblingRole !== 'receiver' || !ownDevice || !current()) return existing;
+    if (existing || route.siblingRole !== 'receiver' || !ownDevice || !current()) return finish(existing);
     const ownContext = ownDevice.context;
     if (!ownContext?.temporaryRoom || ownContext.profileId !== localProfileId || ownContext.recipientDeviceId !== route.localDeviceId ||
         ownContext.rosterHead !== route.rosterHeads.localRosterHead || ownContext.temporaryRoom.relayId !== route.temporaryRoom.relayId ||
         ownContext.temporaryRoom.generationId !== route.temporaryRoom.generationId) return null;
-    return await withCurrentStagedFriendsRelationship({ storage, capability: ownDevice, localRoot, peerRoot, signal, requireCurrent: current, clock },
+    return await finish(await withCurrentStagedFriendsRelationship({ storage, capability: ownDevice, localRoot, peerRoot, signal, requireCurrent: current, clock },
       async (tx, evidence, stillCurrent) => {
         const pair = await installStagedRelationshipFromTransaction(tx, { storage, localProfileId, peerProfileId,
           localRoot, peerRoot, evidence, episodeId, nowMs: observedAt });
@@ -452,7 +465,7 @@ async function installVerifiedTemporarySiblingRelationship({ storage, candidate,
           throw new StagedRelationshipScopeLost();
         }
         return { status: 'installed' };
-      });
+      }));
   } catch (error) {
     if (error instanceof StagedRelationshipScopeLost) return null;
     throw error;

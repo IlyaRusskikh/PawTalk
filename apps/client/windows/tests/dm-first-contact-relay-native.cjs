@@ -2422,7 +2422,8 @@ async function installCandidateSiblingFriendship({ room, roomTLS, api, recipient
       const proof = readNativeTemporarySiblingConsent(candidate);
       assert.equal(proof?.episodeId, approved.postAcceptCandidate.proposal.episodeId);
       assert.deepEqual(await installVerifiedTemporarySiblingRelationship({ storage: party.storage, candidate,
-        ownDevice, localRoot: party.root.profileKey, signal, requireCurrent: approved.current, clock }),
+        ownDevice, localRoot: party.root.profileKey, signal, requireCurrent: approved.current, clock,
+        lifecycleOrigin: { identity: party.identity, devices: party.devices, rosters: party.rosters } }),
       { status: 'installed' });
     } finally { candidate.release(); }
   }
@@ -2431,6 +2432,15 @@ async function installCandidateSiblingFriendship({ room, roomTLS, api, recipient
   assert.equal(acceptedFriendsEpisode(pair?.pair, sibling.local.profileId, sender.local.profileId),
     approved.postAcceptCandidate.proposal.episodeId,
   'the new device must install the exact accepted episode with the two original lifecycle authors');
+  const siblingOriginScope = { profileId: sender.local.profileId, peerId: sibling.local.profileId,
+    episodeId: approved.postAcceptCandidate.proposal.episodeId };
+  const siblingOrigin = await sibling.storage.transaction(tx => readLifecycleOriginFromTransaction(tx, siblingOriginScope));
+  assert.equal(siblingOrigin?.origin?.authorDeviceId, sibling.local.deviceId,
+    'verified sibling installs only its own signed lifecycle origin');
+  assert.equal(await sibling.storage.transaction(tx => readLifecycleOriginFromTransaction(tx,
+    { profileId: sibling.local.profileId, peerId: sender.local.profileId,
+      episodeId: siblingOriginScope.episodeId })), null,
+  'the peer origin still requires original authenticated peer delivery');
   const senderPair = await new FriendsPairStore({ storage: sender.storage,
     localProfileId: sender.local.profileId }).readPair(sender.local.profileId, recipient.local.profileId);
   const stockTemporary = createNativeTemporaryDirectRoute({ identity: sender.identity, devices: sender.devices,

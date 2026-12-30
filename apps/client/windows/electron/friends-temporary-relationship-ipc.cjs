@@ -95,7 +95,8 @@ function registerTemporaryFriendsRelationshipIPC({ ipcMain, authorized, captureD
         if (candidate?.status === 'waiting') return { status: 'waiting' };
         if (candidate?.status !== 'active') return unavailable;
         try {
-          return await installVerifiedTemporarySiblingRelationship({ ...access, candidate, ownDevice: access.capability }) ?? unavailable;
+          return await installVerifiedTemporarySiblingRelationship({ ...access, candidate, ownDevice: access.capability,
+            lifecycleOrigin: { identity, devices, rosters } }) ?? unavailable;
         } finally { candidate.release(); }
       }));
       document();

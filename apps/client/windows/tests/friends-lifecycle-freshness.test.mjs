@@ -668,6 +668,57 @@ test('issuer reads its protected pair and closure journal immediately before sig
   assert.notEqual(closed.stateDigest, open.stateDigest);
 });
 
+test('verified sibling signs only its current local episode origin and repeats without replacement', async () => {
+  const root = identity(), signer = identity(), peer = identity();
+  const profileId = friendsProfileIdForRoot(root.deviceKey);
+  const peerId = friendsProfileIdForRoot(peer.deviceKey);
+  const db = storage();
+  const roster = signedRoster(root, [signer]);
+  const pair = { localProfileId: profileId, peerProfileId: peerId, revision: 1, blocked: false,
+    closedThroughMs: 0, friendSinceMs: 100, changedAtMs: 100,
+    requests: [{ requestId: id('1'), requestDigest: id('2'), senderProfileId: peerId,
+      recipientProfileId: profileId, issuedAtMs: 50, expiresAtMs: 1000, status: 'accepted' }] };
+  const pairs = new FriendsPairStore({ storage: db, localProfileId: profileId });
+  assert.equal(await pairs.compareAndSetPair(profileId, peerId, null,
+    { peerRoot: peer.deviceKey, peerTrust: 'tofu', pair }), true);
+  const episodeId = acceptedFriendsEpisode(pair, profileId, peerId);
+  let current = true, rosterHead = roster.head, signatures = 0;
+  const input = { storage: db, profileId, deviceId: signer.deviceId, peerId, episodeId,
+    rosterHead: roster.head, clock: () => 200, requireCurrent: () => current,
+    identity: { get: async () => ({ profileId, profileKey: root.deviceKey }) },
+    rosters: { readStoredProof: async () => roster.proof,
+      readCurrentDevice: async () => ({ rosterHead }) },
+    devices: { async signLifecycleOrigin(value) {
+      if (value.preview === true) return { ...signer, rosterHead: roster.head };
+      signatures++;
+      return { ...signer, rosterHead: roster.head,
+        signature: sign(null, freshness.originFrame(value), signer.privateKey).toString('base64url') };
+    } } };
+  const ensure = originProvider.ensureSiblingLocalLifecycleOrigin;
+  assert.equal(await ensure({ ...input, episodeId: id('0') }), false, 'wrong episode has no authority');
+  rosterHead = id('3');
+  assert.equal(await ensure(input), false, 'replaced roster cannot sign under old head');
+  rosterHead = roster.head;
+  current = false;
+  assert.equal(await ensure(input), false, 'revoked selection cannot sign');
+  current = true;
+  assert.equal(await ensure(input), true);
+  const localScope = { profileId: peerId, peerId: profileId, episodeId };
+  const first = await db.transaction(tx => readLifecycleOriginFromTransaction(tx, localScope));
+  assert.equal(first?.origin?.authorDeviceId, signer.deviceId);
+  assert.equal(await db.transaction(tx => readLifecycleOriginFromTransaction(tx,
+    { profileId, peerId, episodeId })), null, 'the peer origin is not synthesized');
+  assert.equal(await ensure(input), true, 'retry observes the same durable origin');
+  assert.deepEqual(await db.transaction(tx => readLifecycleOriginFromTransaction(tx, localScope)), first);
+  assert.equal(signatures, 1);
+  const blocked = { ...pair, revision: 2, blocked: true, changedAtMs: 201,
+    closedThroughMs: 201, friendSinceMs: null,
+    requests: pair.requests.map(row => ({ ...row, status: 'closed' })) };
+  assert.equal(await pairs.compareAndSetPair(profileId, peerId, await pairs.readPair(profileId, peerId),
+    { peerRoot: peer.deviceKey, peerTrust: 'tofu', pair: blocked }), true);
+  assert.equal(await ensure(input), false, 'closed pair cannot use even a saved origin');
+});
+
 test('live challenge slots are bounded and closure invalidates an already returned handoff fence', () => {
   let wall = 100;
   let tick = 0;

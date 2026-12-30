@@ -5,6 +5,7 @@ const { listCurrentTemporarySiblingRoutesFromTransaction, listRetiredTemporarySi
   listTemporarySiblingRenewalsFromTransaction } =
   require('./friends-temporary-sibling-route-store.cjs');
 const { installVerifiedTemporarySiblingRelationship } = require('./friends-relationship-proof.cjs');
+const { ensureSiblingLocalLifecycleOrigin } = require('./friends-lifecycle-origin-provider.cjs');
 
 function createTemporarySiblingDispatcher({ identity, devices, rosters, sibling, revokeRetiredRoute, publishReceiverPreKey,
   reconcileReceipt, renewal, clock = Date.now }) {
@@ -14,6 +15,7 @@ function createTemporarySiblingDispatcher({ identity, devices, rosters, sibling,
     let retiredAfter = '';
     let receiptAfter = '';
     let renewalAfter = '';
+    const originRetryAfter = new Map();
     const settledReceipts = new Set();
     const live = () => !signal.aborted && requireCurrent() === true;
 
@@ -40,6 +42,22 @@ function createTemporarySiblingDispatcher({ identity, devices, rosters, sibling,
         return { entries, installed, retired, approved };
       });
       if (!current || !live()) return false;
+      const currentRoutes = new Set(current.installed.map(route => route.digest));
+      for (const digest of originRetryAfter.keys()) if (!currentRoutes.has(digest)) originRetryAfter.delete(digest);
+      for (const route of current.installed) {
+        if (!live()) return false;
+        const nowMs = clock();
+        if ((originRetryAfter.get(route.digest) ?? 0) > nowMs) continue;
+        originRetryAfter.set(route.digest, nowMs + 5000);
+        try {
+          await ensureSiblingLocalLifecycleOrigin({ storage, identity, devices, rosters,
+            profileId, deviceId: local.deviceId, peerId: route.peerProfileId,
+            episodeId: route.episodeId, rosterHead: route.rosterHeads.localRosterHead,
+            requireCurrent: live, clock });
+        } catch {
+          if (!live()) return false;
+        }
+      }
       const retired = [...current.retired].sort((a, b) => a.digest < b.digest ? -1 : 1);
       const nextRevocation = retired.find(route => route.digest > retiredAfter) ?? retired[0];
       if (nextRevocation) {
@@ -106,7 +124,7 @@ function createTemporarySiblingDispatcher({ identity, devices, rosters, sibling,
       if (candidate?.status !== 'active') return recoveredReceipt;
       try {
         const installed = await installVerifiedTemporarySiblingRelationship({ storage, candidate, localRoot: root.profileKey,
-          signal, requireCurrent: live, clock });
+          signal, requireCurrent: live, clock, lifecycleOrigin: { identity, devices, rosters } });
         return installed?.status === 'installed' || recoveredReceipt;
       } finally { candidate.release(); }
     }
