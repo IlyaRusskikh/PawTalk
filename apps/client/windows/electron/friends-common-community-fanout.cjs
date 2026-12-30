@@ -130,7 +130,9 @@ async function stageSharedCommunityFanout({ api, storage, withTextRecipients,
         }
         if (!await authorized()) throw lost();
         const saved = await tx.getState(namespace, slot);
-        const ceiling = Math.min(now + packetTTL, action.expiresAtMs,
+        // The signed action deadline only limits its first Host-ledger commit.
+        // The accepted consent remains live until a later explicit revocation.
+        const ceiling = Math.min(now + packetTTL,
           ...targets.map(target => target.expiresAtMs));
         let expiresAtMs = ceiling;
         if (saved !== null) {

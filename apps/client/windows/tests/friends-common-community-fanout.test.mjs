@@ -32,7 +32,7 @@ const base = { api, consent: {}, action, episodeId: id('d'),
 test('fanout refuses partial or bootstrap targets before touching Signal storage', async () => {
   let touched = 0;
   const storage = { transaction: async work => work({}), delivery() { touched++; throw new Error('delivery'); } };
-  const work = selected => fanout.stageSharedCommunityFanout({ ...base, storage,
+  const work = (selected, selectedAction = action) => fanout.stageSharedCommunityFanout({ ...base, storage, action: selectedAction,
     withTextRecipients: (_request, callback) => callback(selected) });
   assert.deepEqual(await work({ ...scope, targets: [] }), { status: 'unavailable' });
   assert.deepEqual(await work({ ...scope, targets: [{ ...target, bootstrapRole: 'initiator' }] }),
@@ -41,6 +41,8 @@ test('fanout refuses partial or bootstrap targets before touching Signal storage
   assert.equal(touched, 0);
   assert.deepEqual(await work(scope), { status: 'unavailable' });
   assert.equal(touched, 1);
+  assert.deepEqual(await work(scope, { ...action, expiresAtMs: 150 }), { status: 'unavailable' });
+  assert.equal(touched, 2);
 });
 
 test('fanout requires exact complete roster provider and active signed action', async () => {

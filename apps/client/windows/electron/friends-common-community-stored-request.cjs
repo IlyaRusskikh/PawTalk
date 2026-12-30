@@ -29,8 +29,7 @@ function prepareSharedCommunityStoredRequest({ scope, localAction, peerAction,
       localAction.communityDeviceId === peerAction.communityDeviceId ||
       [localAction, peerAction].some(action => action.state !== 'active' ||
         action.serverId !== scope.serverId || action.cutoverDigest !== scope.cutoverDigest ||
-        action.relayId !== scope.relayId || action.generationId !== scope.generationId ||
-        action.expiresAtMs <= expiresAtMs)) throw unavailable();
+        action.relayId !== scope.relayId || action.generationId !== scope.generationId)) throw unavailable();
   const party = action => ({ friendsProfileId: action.ownerFriendsProfileId,
     friendsDeviceId: action.friendsDeviceId, friendsRosterHead: action.friendsRosterHead,
     grantId: action.grantId, communityProfileId: action.communityProfileId,

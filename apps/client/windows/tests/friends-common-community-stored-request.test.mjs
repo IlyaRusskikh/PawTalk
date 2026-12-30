@@ -38,6 +38,11 @@ test('v3 request uses two exact signed actions but sends no signatures or friend
     localProfileId: peer.ownerFriendsProfileId, peerProfileId: local.ownerFriendsProfileId,
     localDeviceId: peer.friendsDeviceId, peerDeviceId: local.friendsDeviceId });
   assert.deepEqual(reversed, stored);
+  // The action deadline bounds ledger admission, not a consent that the Host
+  // already accepted. A fresh proof can still name its current revision.
+  assert.deepEqual(builder.prepareSharedCommunityStoredRequest({ ...input,
+    nowMs: 200_000, expiresAtMs: 205_000 }),
+  { ...stored, request: { ...stored.request, expiresAtMs: 205_000 } });
 });
 
 test('v3 request rejects stale actions, mismatched devices, route and reused Community identity', () => {
@@ -46,7 +51,6 @@ test('v3 request rejects stale actions, mismatched devices, route and reused Com
     { peerAction: { ...peer, ownerFriendsProfileId: id('1') } },
     { peerAction: { ...peer, communityProfileId: local.communityProfileId } },
     { peerAction: { ...peer, state: 'revoked', grantId: '', communityDeviceId: '', communitySignature: '' } },
-    { peerAction: { ...peer, expiresAtMs: input.expiresAtMs } },
     { scope: { ...scope, generationId: id('1') } },
     { expiresAtMs: 61_001 },
   ]) assert.throws(() => builder.prepareSharedCommunityStoredRequest({ ...input, ...change }));
