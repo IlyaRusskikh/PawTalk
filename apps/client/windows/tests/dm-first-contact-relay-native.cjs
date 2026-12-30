@@ -57,6 +57,8 @@ const { createNativeTemporarySiblingSignalBootstrap, publishTemporarySiblingSign
 const { createNativeTemporarySiblingConsent, readNativeTemporarySiblingConsent } =
   require('../electron/friends-native-temporary-sibling-consent.cjs');
 const { createNativeTemporaryOwnDeviceConsentControl } = require('../electron/friends-native-temporary-own-device-consent.cjs');
+const { registerTemporaryFriendsOwnDeviceSyncIPC } = require('../electron/friends-temporary-own-device-ipc.cjs');
+const { listOwnInteractiveAuthorJobsFromTransaction } = require('../electron/friends-own-interactive-author-jobs.cjs');
 const { readTemporaryOwnDeviceChoice, beginTemporaryOwnDeviceChoice,
   settleTemporaryOwnDeviceChoice, acquireTemporaryOwnDeviceApproval,
   closeTemporaryOwnDeviceChoice, acknowledgeTemporaryOwnDeviceRevocation } = require('../electron/friends-temporary-own-device-choice.cjs');
@@ -2733,6 +2735,42 @@ async function qualifySiblingInteractiveCategory({ room, roomTLS, api, recipient
   return selections;
 }
 
+async function queueSiblingInteractiveOriginal({ room, roomTLS, approved, recipient, sibling, sender,
+  category, originals, signal }) {
+  let active = recipient;
+  const handlers = new Map();
+  const delegate = field => new Proxy({}, { get: (_target, method) => (...args) => active[field][method](...args) });
+  registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain: { handle: (name, handler) => handlers.set(name, handler) },
+    authorized: () => {}, captureDocument: () => () => {}, captureForeground: () => () => {},
+    withSelectionAccess: work => work({ ...approved.scopeFor(active), localDeviceId: active.local.deviceId }),
+    identity: { get: () => active.identity.get() }, devices: delegate('devices'), rosters: delegate('rosters'),
+    membership: approved.membership, clock,
+    acquireRoom: options => acquireTemporaryRoomRoute({ ...options, openTLS: roomTLS }),
+    createControl: options => createNativeTemporaryOwnDeviceConsentControl({ ...options, openTLS: roomTLS }),
+    listOriginals: (tx, input) => originals.listLocalAuthoredSourcesFromTransaction(tx, input),
+    confirmTransfer: prepared => prepared.category === category && prepared.peerId === sender.local.profileId &&
+      prepared.peerDeviceId === (active === recipient ? sibling : recipient).local.deviceId,
+  });
+  const queue = handlers.get('friends-temporary-own-device-interactive-transfer');
+  assert.equal(typeof queue, 'function');
+  const choose = async (party, other, role) => {
+    active = party;
+    return queue({}, room.serverId, other.local.deviceId, sender.local.profileId, role, category);
+  };
+  const outbound = await choose(recipient, sibling, 'sender');
+  const inbound = await choose(sibling, recipient, 'recipient');
+  assert.equal(outbound?.status, 'queued', `B1 ${category} original must become a protected sync job`);
+  assert.equal(inbound?.status, 'queued', `B2 ${category} import must have a separate protected job`);
+  const authored = await recipient.storage.transaction(tx => listOwnInteractiveAuthorJobsFromTransaction(tx,
+    { profileId: recipient.local.profileId, deviceId: recipient.local.deviceId, nowMs: clock() }));
+  assert.ok(authored.some(job => job.approval.category === category && job.peerId === sender.local.profileId &&
+    job.body.event.type === (category === 'poll' ? 'poll.vote' : 'checklist.mark')),
+  `B1 ${category} job must retain the original checked event, not a sibling retelling`);
+  signal.throwIfAborted();
+  return { outbound, inbound };
+}
+
+
 async function runDirectly() {
   assert.equal(process.platform, 'win32');
   assert.equal(process.arch, 'x64');
@@ -2863,9 +2901,13 @@ async function runDirectly() {
             originals.listLocalAuthoredSourcesFromTransaction(tx, { peerId: sender.local.profileId, category: 'poll' }));
           assert.ok(authoredPoll.sources.some(({ source }) => source.body.event.type === 'poll.vote'),
             'the recipient original vote must remain an indexed protected source after peer delivery');
+          await queueSiblingInteractiveOriginal({ room, roomTLS, approved, recipient, sibling,
+            sender, category: 'poll', originals, signal });
           await noteStage('poll');
           const checklistChoice = await qualifySiblingInteractiveCategory({ room, roomTLS, api,
             recipient, sibling, signal, approved, category: 'checklist' });
+          await queueSiblingInteractiveOriginal({ room, roomTLS, approved, recipient, sibling,
+            sender, category: 'checklist', originals, signal });
           await noteStage('checklist');
           for (const party of [recipient, sibling]) {
             assert.notEqual(pollChoice.get(party).digest, checklistChoice.get(party).digest,
