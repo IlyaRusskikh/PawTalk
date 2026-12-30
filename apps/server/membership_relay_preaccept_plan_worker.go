@@ -47,9 +47,25 @@ func runStandaloneRelayPreacceptPlanWorker() error {
 	return runRelayPreacceptPlanWorker(ctx, stateDir(), os.Stdin, os.Stdout)
 }
 
+func runStandaloneRelayDecisionPlanWorker() error {
+	ctx, stop := standaloneOneShotWorkerContext()
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	return runRelayDecisionPlanWorker(ctx, stateDir(), os.Stdin, os.Stdout)
+}
+
+func runRelayDecisionPlanWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer) error {
+	return runRelayMigrationPlanWorker(ctx, dataDir, input, output, true)
+}
+
 // The volume is mounted read-only and the worker returns only a prospective
 // head. It cannot issue a capability, prepare Host authority, or migrate SQL.
 func runRelayPreacceptPlanWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer) error {
+	return runRelayMigrationPlanWorker(ctx, dataDir, input, output, false)
+}
+
+func runRelayMigrationPlanWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer, decision bool) error {
 	reader := bufio.NewReaderSize(input, relayPreacceptPlanFrameLimit+1)
 	line, err := reader.ReadSlice('\n')
 	if err != nil || len(line) > relayPreacceptPlanFrameLimit || ctx.Err() != nil {
@@ -85,7 +101,11 @@ func runRelayPreacceptPlanWorker(ctx context.Context, dataDir string, input io.R
 	if secret == [32]byte{} {
 		return errRelayServerAuthorityMismatch
 	}
-	want, err := relayHostMAC(secret, append([]string{relayPreacceptPlanRequestDomain}, relayPreacceptPlanFields(request)...)...)
+	requestDomain, responseDomain := relayPreacceptPlanRequestDomain, relayPreacceptPlanResponseDomain
+	if decision {
+		requestDomain, responseDomain = relayDecisionPlanRequestDomain, relayDecisionPlanResponseDomain
+	}
+	want, err := relayHostMAC(secret, append([]string{requestDomain}, relayPreacceptPlanFields(request)...)...)
 	proof, proofErr := hex.DecodeString(request.MAC)
 	if err != nil || proofErr != nil || !hmac.Equal(want, proof) {
 		return errRelayServerAuthorityMismatch
@@ -117,7 +137,13 @@ func runRelayPreacceptPlanWorker(ctx context.Context, dataDir string, input io.R
 		return err
 	}
 	defer tx.Rollback()
-	successor, err := authority.planRelayPreacceptMigration(ctx, tx, request.Head, request.Operation)
+	var successor relayHostAuthorityHead
+	if decision {
+		authority.protocol = 4
+		successor, err = authority.planRelayDecisionHeadMigration(ctx, tx, request.Head, request.Operation)
+	} else {
+		successor, err = authority.planRelayPreacceptMigration(ctx, tx, request.Head, request.Operation)
+	}
 	if err != nil {
 		return err
 	}
@@ -128,7 +154,7 @@ func runRelayPreacceptPlanWorker(ctx context.Context, dataDir string, input io.R
 		Operation: request.Operation, Nonce: request.Nonce, Successor: &successor}
 	fields := append(relayPreacceptPlanFields(response), strconv.FormatInt(successor.Revision, 10),
 		successor.Operation, successor.Digest)
-	mac, err := relayHostMAC(secret, append([]string{relayPreacceptPlanResponseDomain}, fields...)...)
+	mac, err := relayHostMAC(secret, append([]string{responseDomain}, fields...)...)
 	if err != nil {
 		return err
 	}

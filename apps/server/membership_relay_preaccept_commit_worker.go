@@ -41,7 +41,26 @@ func runStandaloneRelayPreacceptCommitWorker() error {
 	return runRelayPreacceptCommitWorker(ctx, stateDir(), os.Stdin, os.Stdout)
 }
 
+func runStandaloneRelayDecisionCommitWorker() error {
+	if runtime.GOOS != "linux" {
+		return errRelayServerAuthorityMismatch
+	}
+	ctx, stop := standaloneOneShotWorkerContext()
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	return runRelayDecisionCommitWorker(ctx, stateDir(), os.Stdin, os.Stdout)
+}
+
+func runRelayDecisionCommitWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer) error {
+	return runRelayMigrationCommitWorker(ctx, dataDir, input, output, true)
+}
+
 func runRelayPreacceptCommitWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer) error {
+	return runRelayMigrationCommitWorker(ctx, dataDir, input, output, false)
+}
+
+func runRelayMigrationCommitWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer, decision bool) error {
 	reader := bufio.NewReaderSize(input, relayPreacceptPlanFrameLimit+1)
 	line, err := reader.ReadSlice('\n')
 	if err != nil || len(line) > relayPreacceptPlanFrameLimit || ctx.Err() != nil {
@@ -83,7 +102,11 @@ func runRelayPreacceptCommitWorker(ctx context.Context, dataDir string, input io
 		return errRelayServerAuthorityMismatch
 	}
 	proof, _ := hex.DecodeString(request.MAC)
-	want, err := relayHostMAC(secret, append([]string{relayPreacceptCommitRequestDomain}, relayPreacceptCommitFields(request)...)...)
+	requestDomain, responseDomain := relayPreacceptCommitRequestDomain, relayPreacceptCommitResponseDomain
+	if decision {
+		requestDomain, responseDomain = relayDecisionCommitRequestDomain, relayDecisionCommitResponseDomain
+	}
+	want, err := relayHostMAC(secret, append([]string{requestDomain}, relayPreacceptCommitFields(request)...)...)
 	if err != nil || !hmac.Equal(want, proof) {
 		return errRelayServerAuthorityMismatch
 	}
@@ -127,12 +150,18 @@ func runRelayPreacceptCommitWorker(ctx context.Context, dataDir string, input io
 	}
 	scope := relaypolicy.FriendCodeScope{RelayID: request.Binding.RelayID, GenerationID: request.Binding.Generation}
 	authority := relayAuthorityDatabase{db: db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
-	if err := authority.commitPreparedRelayPreacceptMigration(ctx, request.Head, *request.Successor); err != nil {
+	if decision {
+		authority.protocol = 4
+		err = authority.commitPreparedRelayDecisionHeadMigration(ctx, request.Head, *request.Successor)
+	} else {
+		err = authority.commitPreparedRelayPreacceptMigration(ctx, request.Head, *request.Successor)
+	}
+	if err != nil {
 		return err
 	}
 	response := relayPreacceptPlanFrame{Version: 1, Binding: request.Binding, Head: request.Head,
 		Operation: request.Operation, Nonce: request.Nonce, Successor: request.Successor}
-	mac, err := relayHostMAC(secret, append([]string{relayPreacceptCommitResponseDomain}, relayPreacceptCommitFields(response)...)...)
+	mac, err := relayHostMAC(secret, append([]string{responseDomain}, relayPreacceptCommitFields(response)...)...)
 	if err != nil {
 		return err
 	}
