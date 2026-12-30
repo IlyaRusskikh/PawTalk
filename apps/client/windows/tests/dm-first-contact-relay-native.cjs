@@ -2887,4 +2887,4 @@ if (launchedDirectly) app.whenReady().then(runDirectly).catch(error => {
   process.stderr.write(`${error.stack}\n`, () => app.exit(1));
 });
 
-module.exports = { exercise };
+module.exports = launchedDirectly ? { exercise } : { exercise, firstContactParty };

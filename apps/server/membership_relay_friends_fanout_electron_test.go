@@ -28,6 +28,11 @@ func TestRelayFriendsFanoutElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout")
 }
 
+func TestRelayFriendsIndependentProcessesConsentNativeHTTPS(t *testing.T) {
+	t.Setenv("PAWTALK_QUALIFY_INDEPENDENT_PROCESS_CONSENT", "1")
+	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout")
+}
+
 func TestRelayFriendsTextExpiryRetryElectronNativeHTTPS(t *testing.T) {
 	t.Setenv("PAWTALK_QUALIFY_TEXT_RETRY", "1")
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout")
@@ -284,6 +289,10 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 		input[field] = b64.EncodeToString(key[:])
 		clear(key[:])
 	}
+	if os.Getenv("PAWTALK_QUALIFY_INDEPENDENT_PROCESS_CONSENT") == "1" {
+		runRelayFanoutIndependentProcessesConsent(t, ctx, electron, input)
+		return
+	}
 	var result relayFanoutNativeResult
 	runRelayFanoutElectron(t, ctx, electron, input, &result)
 	if readReceipts != (result.ReadReceipt != nil) {
@@ -388,6 +397,63 @@ type relayFanoutNativeResult struct {
 type relayFanoutReadReceipt struct {
 	EnvelopeID string `json:"envelopeId"`
 	Digest     string `json:"digest"`
+}
+
+func runRelayFanoutIndependentProcessesConsent(t *testing.T, ctx context.Context, electron string, input map[string]any) {
+	t.Helper()
+	script, err := filepath.Abs(filepath.Join("..", "client", "windows", "tests", "friends-direct-independent-processes-native.cjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(payload)
+	directory := t.TempDir()
+	type result struct {
+		Status    string `json:"status"`
+		Role      string `json:"role"`
+		PID       int    `json:"pid"`
+		ProfileID string `json:"profileId"`
+	}
+	type completed struct {
+		role       string
+		result     result
+		err        error
+		diagnostic string
+	}
+	finished := make(chan completed, 3)
+	for _, role := range []string{"sender", "recipient", "sibling"} {
+		go func(role string) {
+			command := exec.CommandContext(ctx, electron, script)
+			hideWindow(command)
+			command.Env = append(os.Environ(), "PAWTALK_TEST_SIGNAL_RELAY_DIRECTORY="+directory,
+				"PAWTALK_TEST_FANOUT_ROLE="+role)
+			command.Stdin = bytes.NewReader(payload)
+			var diagnostics bytes.Buffer
+			command.Stderr = &diagnostics
+			output, err := command.Output()
+			var parsed result
+			if err == nil {
+				err = json.Unmarshal(bytes.TrimSpace(output), &parsed)
+			}
+			finished <- completed{role: role, result: parsed, err: err, diagnostic: diagnostics.String()}
+		}(role)
+	}
+	seen := map[string]result{}
+	for range 3 {
+		one := <-finished
+		if one.err != nil || one.result.Status != "independent-process-direct-consent" || one.result.Role != one.role {
+			t.Fatalf("%s native consent child: %+v, %v\n%s", one.role, one.result, one.err, one.diagnostic)
+		}
+		seen[one.role] = one.result
+	}
+	if seen["sender"].PID == seen["recipient"].PID || seen["sender"].PID == seen["sibling"].PID ||
+		seen["recipient"].PID == seen["sibling"].PID ||
+		seen["sender"].ProfileID == seen["recipient"].ProfileID {
+		t.Fatal("direct consent did not use independent Electron processes and Friends profiles")
+	}
 }
 
 func runRelayFanoutElectron(t *testing.T, ctx context.Context, electron string, input map[string]any, result *relayFanoutNativeResult) {

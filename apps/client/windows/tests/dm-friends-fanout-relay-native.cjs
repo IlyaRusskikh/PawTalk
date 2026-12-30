@@ -1268,5 +1268,7 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
   }
 }
 
-module.exports = { runNativeTextFanout, exchangeFixturePreKeys, activatePersistentSiblingConsent,
-  deliverOriginalInteractiveRootsToSibling };
+module.exports = process.env.PAWTALK_TEST_FANOUT_ROLE
+  ? { runNativeTextFanout, exchangeFixturePreKeys, seedPair, seedConsent, fixturePin }
+  : { runNativeTextFanout, exchangeFixturePreKeys, activatePersistentSiblingConsent,
+    deliverOriginalInteractiveRootsToSibling };
