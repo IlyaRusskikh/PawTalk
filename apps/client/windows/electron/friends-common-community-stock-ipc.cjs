@@ -13,6 +13,7 @@ const { readOwnSharedCommunityIndex, saveOwnSharedCommunityIndex } =
   require('./friends-common-community-own-index.cjs');
 const { recordOwnSharedCommunityConsent } = require('./friends-common-community-record.cjs');
 const { proveCurrentSharedCommunity } = require('./friends-common-community-prove.cjs');
+const { reconcileSharedCommunityConsent } = require('./friends-common-community-read.cjs');
 
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const unavailable = Object.freeze({ status: 'unavailable' });
@@ -117,7 +118,7 @@ function registerFriendsCommonCommunityStockIPC({ ipcMain, authorized, captureFo
           if (pin?.issuerKeyId !== bundle.issuerKeyId || pin.publicKey !== bundle.publicKey || !current()) return unavailable;
           return work({ storage, profileId, peerId, localDeviceId, signal,
             route, hostScope, community, connection, consent, roster, lease,
-            friendship, currentEpisode, withCurrent, current, root });
+            friendship, currentEpisode, withCurrent, current, root, pin });
         }) ?? unavailable;
       });
       authorized(event);
@@ -156,10 +157,18 @@ function registerFriendsCommonCommunityStockIPC({ ipcMain, authorized, captureFo
           friendSinceMs: friendship.friendSinceMs };
         const pending = await storage.transaction(tx => readPreparedLocalSharedCommunityAction(tx, actionScope));
         if (!pending || pending.episodeId !== friendship.episodeId) return unavailable;
-        const retry = await recordOwnSharedCommunityConsent({ storage, mailbox: context.lease.mailbox,
+        let retry;
+        try { retry = await recordOwnSharedCommunityConsent({ storage, mailbox: context.lease.mailbox,
           consent, action: pending.action, episodeId: friendship.episodeId,
-          currentEpisode, withCurrent, requireCurrent: current, signal, clock });
-        return retry.status === 'recorded' ? { status: 'recorded', action: pending.action, consent,
+          currentEpisode, withCurrent, requireCurrent: current, signal, clock }); }
+        catch {
+          retry = await reconcileSharedCommunityConsent({ storage, mailbox: context.lease.mailbox,
+            consent, scope: hostScope, localDeviceId, peerProfileId: peer,
+            localProfileId: profileId, localRosterHead: roster.localRosterHead,
+            pinnedHostKey: Buffer.from(context.pin.publicKey, 'base64url'),
+            currentEpisode, withCurrent, requireCurrent: current, signal, clock });
+        }
+        return ['recorded', 'active'].includes(retry.status) ? { status: 'recorded', action: pending.action, consent,
           episodeId: friendship.episodeId, pairRevision: friendship.pairRevision,
           friendSinceMs: friendship.friendSinceMs } : unavailable;
       }
@@ -271,7 +280,15 @@ function registerFriendsCommonCommunityStockIPC({ ipcMain, authorized, captureFo
             episodeId: friendship.episodeId, currentEpisode, withCurrent,
             requireCurrent: current, signal, clock });
           return retried.status === 'recorded' ? { status: 'revoked' } : { status: 'local-revoked' };
-        } catch { return { status: 'local-revoked' }; }
+        } catch {
+          const reconciled = await reconcileSharedCommunityConsent({ storage,
+            mailbox: context.lease.mailbox, consent, scope: hostScope,
+            localDeviceId, peerProfileId: peer, localProfileId: profileId,
+            localRosterHead: roster.localRosterHead,
+            pinnedHostKey: Buffer.from(context.pin.publicKey, 'base64url'),
+            currentEpisode, withCurrent, requireCurrent: current, signal, clock });
+          return { status: reconciled.status === 'revoked' ? 'revoked' : 'local-revoked' };
+        }
       }
       // If an earlier attempt closed locally before the device could sign,
       // sign this exact unsubmitted revision once. A persisted, expired

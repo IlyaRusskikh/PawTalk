@@ -9,6 +9,7 @@ const { friendsRosterWriterFrame, friendsRosterRecordFrame } = require('../../..
 const { assertRelayTLSPin, openAutomaticRelayTLS } = require('./dm-relay-connection.cjs');
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
 const { validSharedCommunityConsentAction } = require('./friends-common-community-action.cjs');
+const { sharedCommunityReadQueryDigest } = require('./friends-common-community-read.cjs');
 const { storedRequestDigest } = require('./friends-common-community-stored-proof.cjs');
 const { rosterPublicationWire } = require('./dm-roster-reader.cjs');
 const { parseFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
@@ -1222,6 +1223,24 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       return serial(() => ({ op: 'recordSharedCommunityConsent', sharedCommunityConsent: action }), reply => {
         if (!isShape(reply, ['revision']) || reply.revision !== action.revision) throw mailboxError('PROTOCOL');
         return Object.freeze({ revision: reply.revision });
+      }, maxControlBytes, beforeSend, operationSignal, withSend);
+    },
+    async readSharedCommunityConsent(query, guard) {
+      if (!(selected.scopes & directScopes.receive) || !sharedCommunityReadQueryDigest(query) ||
+          query.ownerFriendsProfileId !== selected.profileId ||
+          query.friendsDeviceId !== selected.deviceId ||
+          query.friendsRosterHead !== selected.rosterHead ||
+          query.relayId !== selected.relayId || query.generationId !== selected.generationId ||
+          query.expiresAtMs <= Date.now() || query.expiresAtMs > Date.now() + 5000) {
+        throw mailboxError('INVALID');
+      }
+      const [beforeSend, operationSignal, withSend] = sendGuard(guard);
+      if (!withSend) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'readSharedCommunityConsent', sharedCommunityConsent: query }), reply => {
+        if (!isShape(reply, reply?.found ?
+          ['found', 'revision', 'state', 'actionDigest', 'authorityHead', 'hostAttestation'] :
+          ['found', 'authorityHead', 'hostAttestation'])) throw mailboxError('PROTOCOL');
+        return Object.freeze(reply);
       }, maxControlBytes, beforeSend, operationSignal, withSend);
     },
     async proveCommonCommunityV3(storedRequest, guard) {
