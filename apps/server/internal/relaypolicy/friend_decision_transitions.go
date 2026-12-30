@@ -118,6 +118,27 @@ func InsertFriendDecisionGenesis(ctx context.Context, tx *sql.Tx, scope FriendCo
 	return friendDecisionAffected(result, err)
 }
 
+// Activation never infers recipient consent from delivery or Relay ACK. Its
+// caller must verify the exact recipient-signed genesis and Host PREPARE before
+// replacing the pinned requester commitment with the epoch-one decision head.
+func ConfirmFriendDecisionGenesis(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	pending FriendDecisionHead, genesisDigest string) error {
+	if tx == nil || !validDecisionScope(scope, pending) || pending.Epoch != 0 ||
+		pending.Phase != "PENDING" || pending.PendingDigest != "" || pending.AckDigest != "" ||
+		pending.ClosedAtMS != 0 || !validDecisionHex(genesisDigest) || genesisDigest == pending.HeadDigest {
+		return ErrFriendDecisionHeadDenied
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE main.relay_friend_decision_heads
+		SET epoch=1,head_digest=?,phase='ACTIVE'
+		WHERE relay_id=? AND generation_id=? AND requester_id=? AND request_id=?
+		AND request_digest=? AND recipient_id=? AND current_device_id=?
+		AND epoch=0 AND head_digest=? AND phase='PENDING' AND pending_digest=''
+		AND ack_digest='' AND closed_at_ms=0`, genesisDigest,
+		scope.RelayID, scope.GenerationID, pending.RequesterID, pending.RequestID,
+		pending.RequestDigest, pending.RecipientID, pending.CurrentDeviceID, pending.HeadDigest)
+	return friendDecisionAffected(result, err)
+}
+
 func BeginFriendDecisionTransfer(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
 	current FriendDecisionHead, intentDigest string) error {
 	if tx == nil || !validDecisionScope(scope, current) || current.Phase != "ACTIVE" ||

@@ -101,6 +101,16 @@ func TestFriendDecisionPendingCommitmentCannotBeReplaced(t *testing.T) {
 	if err := InsertFriendDecisionPending(ctx, tx, scope, head, commitment); err == nil {
 		t.Fatalf("duplicate replaced pending head: %v", err)
 	}
+	genesis := strings.Repeat("7", 64)
+	if err := ConfirmFriendDecisionGenesis(ctx, tx, scope, head, genesis); err != nil {
+		t.Fatal(err)
+	}
+	if err := ConfirmFriendDecisionGenesis(ctx, tx, scope, head, genesis); !errors.Is(err, ErrFriendDecisionHeadDenied) {
+		t.Fatalf("duplicate genesis replaced head: %v", err)
+	}
+	if err := BeginFriendDecisionTransfer(ctx, tx, scope, head, strings.Repeat("8", 64)); !errors.Is(err, ErrFriendDecisionHeadDenied) {
+		t.Fatalf("pending holder transferred active head: %v", err)
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE main.relay_friend_decision_heads SET commitment_json='bad'
 		WHERE relay_id=? AND generation_id=? AND requester_id=? AND request_id=?`,
 		scope.RelayID, scope.GenerationID, head.RequesterID, head.RequestID); err != nil {
