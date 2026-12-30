@@ -4,6 +4,10 @@ Updated: 30 December 2026. Working branch `rename-me-before-pr`. The [single que
 
 ## Current verified milestone
 
+Snapshot `0d058184` (local): the DM-03 lifecycle fence and an installed interactive Windows Hello QA scenario were integrated while production activation remains off. Full Server `go test ./... -timeout 15m` passed with LiveKit 1.13.11; `go vet ./...` passed. Full `npm test` passed after fixing the local `python3` alias: 2367 pass, 72 skip, 0 fail; the first run without the shim failed due to the environment. The Client built. Installed DM-01 delivery, DM-03 pinned HTTPS, interactive Hello, B38 public/migration and DM-10 privacy remain open.
+
+Snapshot `f40ac650` (local): DM-01 TTL V2 and the B38 Host-fenced ledger were integrated. Independent DM-01 review led to a fix for the P1 in other new-packet paths; B38 review found no P0/P1. On the combined tree, 482 targeted Node tests passed (3 native skips), the Client built, targeted B38/DM-01/DM-10 Go tests and `go vet ./...` passed with Go 1.27.4. Installed two-profile DM-01, public B38, migration of existing Host installations and the full Server suite on this SHA remain unverified.
+
 Snapshot `c2027ac7` (local): the disabled DM-10 release ledger and a repeated Host check before quota release are integrated. Targeted `TestOpaqueFriend|TestPreaccept` Go tests passed on the combined tree in a Go 1.27.4 container; `check:public` passed. Full Server, real JetStream/Host, restore, power loss and privacy E2E remain unverified. The first DM-01 TTL fix `c3c4249f` is held outside the branch after P1 review: several other new-packet paths still lack a verified TTL cap.
 
 The separate [EAR-14 installed QA 52712467242](https://github.com/IlyaRusskikh/PawTalk/actions/runs/52712467242) passed on `806c412a` with unpublished NSIS fixtures: the old safeStorage container was preserved, the new DPAPI container failed closed on downgrade and reopened on upgrade, and Community credentials were preserved. This run did not qualify ordinary installed two-profile DM-01 delivery or interactive Windows Hello.
