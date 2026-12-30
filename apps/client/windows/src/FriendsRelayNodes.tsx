@@ -507,7 +507,7 @@ function CommunityHostPinDialog({ row, access, onClose }: {
     {status === 'installed' && <p role="status">{t('Ключ подтверждён на этом устройстве.')}</p>}
     {access.activate && access.card && pinned && <>
       <p>{t('Показ общих Community требует отдельного согласия каждого участника и свежего подтверждения сервера.')}</p>
-      {disclosure === 'waiting' && <p role="status">{t('Ожидаем подтверждения другого устройства или проверки сервера.')}</p>}
+      {disclosure === 'waiting' && !revoked && <p role="status">{t('Ожидаем подтверждения другого устройства или проверки сервера.')}</p>}
       {disclosure === 'unavailable' && <p role="status">{t('Не удалось подтвердить общую Community. Проверьте согласия и маршрут.')}</p>}
       {revoked && <p role="status">{t('Показ общих Community отключён на этом устройстве. Серверный отзыв может ожидать подключения.')}</p>}
       {card && <p role="status">{t('Подтверждена общая Community')}: <bdi>{card.serverId}</bdi></p>}
