@@ -59,20 +59,24 @@ const (
 	StageReset     Kind = "STAGE_RESET"
 	AuthorizeReset Kind = "AUTHORIZE_RESET"
 	CommitReset    Kind = "COMMIT_RESET"
+	// AdvanceProtocol finalizes an already prepared Host successor only after
+	// the stopped Server has durably committed that exact successor.
+	AdvanceProtocol Kind = "ADVANCE_PROTOCOL"
 )
 
 // Command carries exact predicates, never a caller-supplied successor F. For
 // reset, Head is the initial head of the new generation; for prepare/finalize
 // it is the observed committed predecessor. Successor is the proposed head.
 type Command struct {
-	Kind          Kind
-	Project       string
-	RelayID       string
-	Generation    string
-	Head          Head
-	Successor     Head
-	NewRelayID    string
-	NewGeneration string
+	Kind           Kind
+	Project        string
+	RelayID        string
+	Generation     string
+	Head           Head
+	Successor      Head
+	NewRelayID     string
+	NewGeneration  string
+	TargetProtocol int `json:"targetProtocol,omitempty"`
 }
 
 func validHead(head Head) bool {
@@ -217,6 +221,9 @@ func Plan(raw []byte, command Command) ([]byte, error) {
 		return nil, ErrDenied
 	}
 	a := &floor.Authority
+	if command.Kind != AdvanceProtocol && command.TargetProtocol != 0 {
+		return nil, ErrDenied
+	}
 	if command.Kind != StageReset && command.Kind != AuthorizeReset && command.Kind != CommitReset &&
 		(command.NewRelayID != "" || command.NewGeneration != "") {
 		return nil, ErrDenied
@@ -237,6 +244,16 @@ func Plan(raw []byte, command Command) ([]byte, error) {
 			return nil, ErrDenied
 		}
 		a.Committed, a.Pending = command.Successor, nil
+	case AdvanceProtocol:
+		if (floor.MinimumProtocol != 3 && floor.MinimumProtocol != 4) ||
+			command.TargetProtocol != floor.MinimumProtocol+1 ||
+			a.Quarantined != nil || a.Reset != nil || a.GenesisAvailable != nil ||
+			a.Pending == nil || a.Committed != command.Head || *a.Pending != command.Successor ||
+			!validSuccessor(command.Head, command.Successor) {
+			return nil, ErrDenied
+		}
+		a.Committed, a.Pending = command.Successor, nil
+		floor.MinimumProtocol = command.TargetProtocol
 	case SpendGenesis:
 		if a.GenesisAvailable == nil || !*a.GenesisAvailable || a.Quarantined != nil || a.Pending != nil ||
 			a.Committed != command.Head {

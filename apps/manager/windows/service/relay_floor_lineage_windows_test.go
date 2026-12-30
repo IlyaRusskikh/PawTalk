@@ -429,6 +429,70 @@ func TestWindowsRelayFloorLineageResolvesExactInterruptedTransition(t *testing.T
 	}
 }
 
+func TestWindowsRelayFloorLineageAdvancesPreparedProtocolOnlyOnce(t *testing.T) {
+	root := windowsRelayQualifiedTestDirectory(t)
+	path := filepath.Join(root, "control")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := openWindowsRelayFloorDirectory(path, testWindowsRelayFloorOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.close()
+	key := sha256.Sum256([]byte("synthetic stopped migration Host key"))
+	before := testWindowsFloorRaw()
+	if err := dir.writeCAS([32]byte{}, before); err != nil {
+		t.Fatal(err)
+	}
+	if err := dir.establishVerifiedLineage(testWindowsFloorOperation, key,
+		func(observed []byte) bool { return bytes.Equal(observed, before) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := dir.promoteProtocol(testWindowsFloorProject, "11111111111111111111111111111111", 3, key); err != nil {
+		t.Fatal(err)
+	}
+	command := relayfloor.Command{Kind: relayfloor.Prepare, Project: testWindowsFloorProject,
+		RelayID: strings.Repeat("d", 64), Generation: strings.Repeat("a", 64),
+		Head:      relayfloor.Head{Revision: 1, Operation: strings.Repeat("b", 64), Digest: strings.Repeat("c", 64)},
+		Successor: relayfloor.Head{Revision: 2, Operation: strings.Repeat("1", 64), Digest: strings.Repeat("2", 64)}}
+	if err := dir.applyLifecycle("22222222222222222222222222222222", command, key); err != nil {
+		t.Fatal(err)
+	}
+	command.Kind, command.TargetProtocol = relayfloor.AdvanceProtocol, 4
+	if err := dir.applyLifecycle("33333333333333333333333333333333", command, key); err != nil {
+		t.Fatal(err)
+	}
+	dir.close()
+	dir, err = openWindowsRelayFloorDirectory(path, testWindowsRelayFloorOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.close()
+	if err := dir.applyLifecycle("33333333333333333333333333333333", command, key); err != nil {
+		t.Fatalf("exact lost-response retry rejected: %v", err)
+	}
+	wrong := command
+	wrong.TargetProtocol = 5
+	if err := dir.applyLifecycle("33333333333333333333333333333333", wrong, key); err == nil {
+		t.Fatal("same operation changed its protocol target")
+	}
+	wc := command
+	wc.Successor.Digest = strings.Repeat("3", 64)
+	if err := dir.applyLifecycle("33333333333333333333333333333333", wc, key); err == nil {
+		t.Fatal("same operation changed its committed successor")
+	}
+	snapshot, err := dir.readVerifiedSnapshot(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := relayfloor.Decode(snapshot.raw)
+	if err != nil || state.MinimumProtocol != 4 || state.Authority.Pending != nil ||
+		state.Authority.Committed != command.Successor {
+		t.Fatal("durable Host F advanced without the exact head")
+	}
+}
+
 func TestWindowsRelayFloorAppendRejectsMissingOrReplacedJournal(t *testing.T) {
 	for _, mutation := range []string{"deleted", "replaced with valid foreign baseline"} {
 		t.Run(mutation, func(t *testing.T) {

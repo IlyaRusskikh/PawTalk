@@ -66,6 +66,55 @@ func TestPrepareFinalizeExactLifecycle(t *testing.T) {
 	}
 }
 
+func TestStoppedProtocolAdvanceRequiresPreparedExactHead(t *testing.T) {
+	raw, cmd := fixture()
+	state, _ := Decode(raw)
+	state.MinimumProtocol = 3
+	raw, _ = json.Marshal(state)
+	cmd.Kind = AdvanceProtocol
+	cmd.TargetProtocol = 4
+	denied(t, raw, cmd) // No Host PREPARE: a later Server commit is ambiguous.
+	cmd.Kind = Prepare
+	cmd.TargetProtocol = 0
+	prepared := mustPlan(t, raw, cmd)
+	cmd.Kind = AdvanceProtocol
+	cmd.TargetProtocol = 4
+	wrong := cmd
+	wrong.TargetProtocol = 5
+	denied(t, prepared, wrong)
+	wrong = cmd
+	wrong.Successor.Digest = hex("0")
+	denied(t, prepared, wrong)
+	wrong = cmd
+	wrong.Head.Revision++
+	denied(t, prepared, wrong)
+	advanced := mustPlan(t, prepared, cmd)
+	state, _ = Decode(advanced)
+	if state.MinimumProtocol != 4 || state.Authority.Committed != cmd.Successor || state.Authority.Pending != nil {
+		t.Fatal("v4 did not carry the exact committed successor")
+	}
+	denied(t, advanced, cmd)
+	cmd.Kind = Prepare
+	cmd.TargetProtocol = 0
+	cmd.Head, cmd.Successor = state.Authority.Committed,
+		Head{Revision: 3, Operation: hex("1"), Digest: hex("2")}
+	prepared = mustPlan(t, advanced, cmd)
+	cmd.Kind = AdvanceProtocol
+	cmd.TargetProtocol = 5
+	advanced = mustPlan(t, prepared, cmd)
+	state, _ = Decode(advanced)
+	if state.MinimumProtocol != 5 || state.Authority.Committed != cmd.Successor || state.Authority.Pending != nil {
+		t.Fatal("v5 did not carry the exact committed successor")
+	}
+	cmd.Kind = Prepare
+	cmd.TargetProtocol = 5
+	denied(t, advanced, cmd)
+	encoded, _ := json.Marshal(Command{Kind: Finalize})
+	if bytes.Contains(encoded, []byte("targetProtocol")) {
+		t.Fatal("new optional field changed old lineage commands")
+	}
+}
+
 func TestGenesisQuarantineAndResetPhases(t *testing.T) {
 	raw, cmd := fixture()
 	state, _ := Decode(raw)
