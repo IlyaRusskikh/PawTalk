@@ -983,6 +983,54 @@ test('read-only own-device lookup closes its request and accepts the complete au
     'publishOwnDeviceSyncIdentity', 'lookupOwnDeviceSync']);
 });
 
+test('shared Community v3 operations stay on the exact pinned credential and require a send fence', async t => {
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op === 'recordSharedCommunityConsent') {
+      reply(response, 200, { revision: input.sharedCommunityConsent.revision });
+      return true;
+    }
+    if (input.op === 'proveCommonCommunityV3') {
+      reply(response, 200, { proof: { version: 3 }, hostAttestation: { schema: 1 } });
+      return true;
+    }
+    return false;
+  });
+  const mailbox = await relay.open();
+  t.after(() => mailbox.close());
+  const selected = relay.expected;
+  const action = { version: 1, serverId: '1'.repeat(32), cutoverDigest: hexId('a'),
+    relayId: selected.relayId, generationId: selected.generationId,
+    ownerFriendsProfileId: selected.profileId, peerFriendsProfileId: hexId('b'),
+    friendsDeviceId: selected.deviceId, friendsRosterHead: selected.rosterHead,
+    communityProfileId: hexId('c'), communityDeviceId: hexId('d'), grantId: 'grant-1',
+    purpose: 'shared-community-card-v1', state: 'active', revision: 1,
+    issuedAtMs: 1_800_000_000_000, expiresAtMs: 1_800_000_030_000,
+    friendsSignature: 'A'.repeat(86), communitySignature: 'B'.repeat(86) };
+  const request = { serverId: action.serverId, cutoverDigest: action.cutoverDigest,
+    relayId: selected.relayId, generationId: selected.generationId,
+    policyRevision: 3, policyDigest: hexId('e'), nonce: hexId('f'),
+    expiresAtMs: 1_800_000_030_000,
+    first: { friendsProfileId: selected.profileId, friendsDeviceId: selected.deviceId,
+      friendsRosterHead: selected.rosterHead, grantId: 'grant-1',
+      communityProfileId: hexId('c'), communityDeviceId: hexId('d'), signature: '' },
+    second: { friendsProfileId: hexId('b'), friendsDeviceId: hexId('a'),
+      friendsRosterHead: hexId('b'), grantId: 'grant-2',
+      communityProfileId: hexId('e'), communityDeviceId: hexId('f'), signature: '' } };
+  const storedRequest = { version: 3, request, firstRevision: 1, secondRevision: 1 };
+  let handoffs = 0;
+  const guard = { withSend: work => { handoffs++; return work(); } };
+  assert.deepEqual(await mailbox.recordSharedCommunityConsent(action, guard), { revision: 1 });
+  assert.deepEqual(await mailbox.proveCommonCommunityV3(storedRequest, guard),
+    { proof: { version: 3 }, hostAttestation: { schema: 1 } });
+  assert.equal(handoffs, 2);
+  assert.deepEqual(relay.seen.slice(-2).map(item => item.op),
+    ['recordSharedCommunityConsent', 'proveCommonCommunityV3']);
+  await assert.rejects(mailbox.recordSharedCommunityConsent(action), { code: 'DM_RELAY_MAILBOX_INVALID' });
+  await assert.rejects(mailbox.proveCommonCommunityV3(storedRequest), { code: 'DM_RELAY_MAILBOX_INVALID' });
+  await assert.rejects(mailbox.recordSharedCommunityConsent({ ...action, relayId: hexId('c') }, guard),
+    { code: 'DM_RELAY_MAILBOX_INVALID' });
+});
+
 test('announced Relay credential lifetime retires a pooled mailbox before the server rejects it', async t => {
   const relay = await fixture(t, () => false, value => value, { sessionMaxAgeHeader: '5010' });
   const first = await relay.open();

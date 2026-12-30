@@ -8,6 +8,8 @@ const { maximumRosterChainProofs } = require('../../../../shared/dm-roster-check
 const { friendsRosterWriterFrame, friendsRosterRecordFrame } = require('../../../../shared/friends-device-roster.mjs');
 const { assertRelayTLSPin, openAutomaticRelayTLS } = require('./dm-relay-connection.cjs');
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
+const { validSharedCommunityConsentAction } = require('./friends-common-community-action.cjs');
+const { storedRequestDigest } = require('./friends-common-community-stored-proof.cjs');
 const { rosterPublicationWire } = require('./dm-roster-reader.cjs');
 const { parseFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
 const { readTemporaryOwnDeviceConsentOffer, readTemporaryOwnDeviceConsentPrepare, readTemporaryOwnDeviceConsentConfirm,
@@ -1205,6 +1207,41 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   }
 
   const mailbox = Object.freeze({
+    // Both operations use the existing credential's pinned, serial HTTPS
+    // socket. The caller must hold a current protected authorization fence.
+    async recordSharedCommunityConsent(action, guard) {
+      if (!(selected.scopes & directScopes.receive) || !validSharedCommunityConsentAction(action) ||
+          action.ownerFriendsProfileId !== selected.profileId ||
+          action.friendsDeviceId !== selected.deviceId ||
+          action.friendsRosterHead !== selected.rosterHead ||
+          action.relayId !== selected.relayId || action.generationId !== selected.generationId) {
+        throw mailboxError('INVALID');
+      }
+      const [beforeSend, operationSignal, withSend] = sendGuard(guard);
+      if (!withSend) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'recordSharedCommunityConsent', sharedCommunityConsent: action }), reply => {
+        if (!isShape(reply, ['revision']) || reply.revision !== action.revision) throw mailboxError('PROTOCOL');
+        return Object.freeze({ revision: reply.revision });
+      }, maxControlBytes, beforeSend, operationSignal, withSend);
+    },
+    async proveCommonCommunityV3(storedRequest, guard) {
+      const request = storedRequest?.request;
+      const local = [request?.first, request?.second].find(party => party?.friendsProfileId === selected.profileId);
+      if (!(selected.scopes & directScopes.receive) || !storedRequestDigest(storedRequest) ||
+          !local || local.friendsDeviceId !== selected.deviceId ||
+          local.friendsRosterHead !== selected.rosterHead ||
+          request.relayId !== selected.relayId || request.generationId !== selected.generationId) {
+        throw mailboxError('INVALID');
+      }
+      const [beforeSend, operationSignal, withSend] = sendGuard(guard);
+      if (!withSend) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'proveCommonCommunityV3', commonCommunity: storedRequest }), reply => {
+        if (!isShape(reply, ['proof', 'hostAttestation'])) throw mailboxError('PROTOCOL');
+        // Full signature, exact authority and protected friendship/consent
+        // verification belongs to the current-card reader before display.
+        return Object.freeze(reply);
+      }, maxControlBytes, beforeSend, operationSignal, withSend);
+    },
     get supportsFriendRosterChain() { return supportsFriendRosterChain; },
     get supportsFriendTarget() { return supportsFriendTarget; },
     get supportsFriendResolution() { return supportsFriendResolution; },

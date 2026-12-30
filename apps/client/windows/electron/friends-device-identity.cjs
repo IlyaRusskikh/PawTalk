@@ -23,6 +23,7 @@ const { archiveBeforeRosterCommit, confirmRosterArchive } = require('./friends-l
 const { issueRosterWriterTransfer, acceptRosterWriterTransfer, rosterWriterAuthorityId, rosterWriterFenced } =
   require('./friends-roster-writer-transfer.cjs');
 const { FriendsPreacceptDecisionCheckpoint } = require('./friends-preaccept-decision-checkpoint.cjs');
+const { sharedCommunityConsentFrame } = require('./friends-common-community-action.cjs');
 
 const runningByCredentials = new WeakMap();
 const slotPrefix = 'pawtalk:friends:device:v1:';
@@ -500,6 +501,34 @@ class FriendsDeviceIdentity {
             friendsRosterHead !== current.rosterHead || current.deviceKey !== device.deviceKey ||
             requireCurrent() !== true) return null;
         return sign(null, prepared.frame, key).toString('base64url');
+      });
+    });
+  }
+
+  async signSharedCommunityConsent({ action, rosters, requireCurrent, clock = Date.now, signal }) {
+    signal?.throwIfAborted();
+    const frame = sharedCommunityConsentFrame(action);
+    if (!frame || typeof rosters?.readStoredProof !== 'function' ||
+        typeof rosters?.useCurrentDevice !== 'function' ||
+        typeof requireCurrent !== 'function' || requireCurrent() !== true) return null;
+    const at = clock();
+    if (!Number.isSafeInteger(at) || at < action.issuedAtMs || at >= action.expiresAtMs) return null;
+    return this.#use(action.ownerFriendsProfileId, async (_slot, key) => {
+      const root = await this.#friendsIdentity.get();
+      if (!key || root?.profileId !== action.ownerFriendsProfileId) return null;
+      const local = publicIdentity(action.ownerFriendsProfileId, key);
+      if (local.deviceId !== action.friendsDeviceId) return null;
+      const scope = { localProfileId: action.ownerFriendsProfileId, pinnedRoot: root.profileKey,
+        deviceId: action.friendsDeviceId };
+      const proof = await rosters.readStoredProof({ ...scope, nowMs: at });
+      if (!proof) return null;
+      return rosters.useCurrentDevice({ ...scope, proof, nowMs: at }, current => {
+        signal?.throwIfAborted();
+        const now = clock();
+        if (!Number.isSafeInteger(now) || now < at || now >= action.expiresAtMs ||
+            now >= current.expiresAtMs || current.rosterHead !== action.friendsRosterHead ||
+            current.deviceKey !== local.deviceKey || requireCurrent() !== true) return null;
+        return sign(null, frame, key).toString('base64url');
       });
     });
   }

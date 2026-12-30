@@ -75,6 +75,7 @@ const { deviceBindingCard, openDeviceBindingCard } = require('./protected-device
 const { ProtectedDeviceBindingStorage } = require('./protected-device-binding-storage.cjs');
 const { makeProfileLinkCard, openProfileLinkCard, linkDraft } = require('./protected-profile-link-card.cjs');
 const { signProtectedProfileLinkConsent, signProtectedProfileUnlinkConsent } = require('./protected-profile-linking.cjs');
+const { sharedCommunityConsentFrame } = require('./friends-common-community-action.cjs');
 const { advanceScopeAuthority, scopeAuthorityGenesis, signScopeAuthorityLink,
   buildScopeOwnerTransferOffer, acceptScopeOwnerTransferOffer, scopeAuthorityRequiresV2,
   buildScopeDeviceHandoverOffer, verifyScopeDeviceHandoverOffer, acceptScopeDeviceHandoverOffer } = require('./protected-scope-authority.cjs');
@@ -1210,6 +1211,40 @@ class MembershipClient {
         local.deviceId !== selected.communityDeviceId || local.profileId !== selected.communityProfileId ||
         requireCurrent() !== true) return null;
     return sign(null, prepared.frame, local.device).toString('base64url');
+  }
+
+  // This signer never exposes a Community key to Friends or the renderer.
+  // The current protected API 3 session and exact device are required again
+  // immediately before signing; the Server checks current membership and
+  // Host-guarded authority when the action is committed.
+  async signSharedCommunityConsent({ connection, action, requireCurrent, clock = Date.now, signal }) {
+    signal?.throwIfAborted();
+    const frame = sharedCommunityConsentFrame(action);
+    const authenticated = this.#relayEnrollmentSessions.get(connection);
+    if (!frame || action.state !== 'active' || typeof requireCurrent !== 'function' ||
+        requireCurrent() !== true || !authenticated || connection.pendingInvite ||
+        !authenticated.base.startsWith('https:') || !hexID(authenticated.fingerprint, 64)) return null;
+    const matches = () => Object.entries(authenticated).every(([field, value]) => connection[field] === value) &&
+      !connection.pendingInvite && connection.serverId === action.serverId &&
+      connection.cutoverDigest === action.cutoverDigest &&
+      connection.profileId === action.communityProfileId &&
+      connection.deviceId === action.communityDeviceId &&
+      Number.isSafeInteger(connection.expiresAt) && connection.expiresAt >= action.expiresAtMs;
+    if (!matches()) return null;
+    const at = clock();
+    if (!Number.isSafeInteger(at) || at < action.issuedAtMs || at >= action.expiresAtMs) return null;
+    // A cached connection is insufficient: this authenticated read verifies
+    // the current API 3 session still has Community access before signing.
+    await this.readProtectedRuntimeState(connection);
+    if (!matches() || requireCurrent() !== true || signal?.aborted) return null;
+    const saved = await this.credentials.load('pawtalk:identity:v2', { required: true });
+    if (!saved) return null;
+    const identity = readMembershipIdentity(saved);
+    const now = clock();
+    if (!matches() || !Number.isSafeInteger(now) || now < at || now >= action.expiresAtMs ||
+        identity.profileId !== action.communityProfileId ||
+        identity.deviceId !== action.communityDeviceId || requireCurrent() !== true || signal?.aborted) return null;
+    return sign(null, frame, identity.device).toString('base64url');
   }
   #protectedInviteRequest(connection, path, method = 'GET', input) {
     if (connection?.pendingInvite || !hexID(connection?.fingerprint, 64) || !connection.base?.startsWith('https:')) {

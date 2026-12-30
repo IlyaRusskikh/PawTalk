@@ -120,6 +120,7 @@ async function enrollmentFixture(onEnrollment) {
       return Response.json({ token, profileId: community.profileId,
         deviceId: community.deviceId, sessionId: expected.communitySessionId, expiresAt: now + 5000 });
     }
+    if (path === '/api/v3/state') return Response.json({ Channels: [], Events: [] });
     if (path === '/api/v3/relay/enrollment/policy') {
       assert.equal(request.method, 'GET');
       assert.equal(request.body, undefined);
@@ -172,6 +173,36 @@ test('independent Community and Friends signers approve exactly the same existin
   assert.equal(authentic(communitySignature, community.deviceKey), true);
   assert.equal(authentic(friendsSignature, friends.deviceKey), true);
   assert.equal(authentic(friendsSignature, community.deviceKey), false);
+});
+
+test('shared Community consent signers require current exact Community session and Friends roster', async () => {
+  const { membership, community, friends, devices, rosters, expected, connection } = await enrollmentFixture();
+  const action = { version: 1, serverId: expected.serverId,
+    cutoverDigest: expected.cutoverDigest, relayId: expected.relayAudience,
+    generationId: expected.relayGeneration, ownerFriendsProfileId: expected.friendsProfileId,
+    peerFriendsProfileId: '4'.repeat(64), friendsDeviceId: expected.friendsDeviceId,
+    friendsRosterHead: expected.friendsRosterHead, communityProfileId: community.profileId,
+    communityDeviceId: community.deviceId, grantId: 'grant-1',
+    purpose: 'shared-community-card-v1', state: 'active', revision: 1,
+    issuedAtMs: now, expiresAtMs: now + 1000, friendsSignature: '', communitySignature: '' };
+  const frame = signatureFrame('pawtalk-shared-community-consent-v1',
+    '1', action.serverId, action.cutoverDigest, action.relayId, action.generationId,
+    action.ownerFriendsProfileId, action.peerFriendsProfileId, action.friendsDeviceId,
+    action.friendsRosterHead, action.communityProfileId, action.communityDeviceId,
+    action.grantId, action.purpose, action.state, '1', String(now), String(now + 1000));
+  const args = { action, requireCurrent: () => true, clock: () => now };
+  const [communitySignature, friendsSignature] = await Promise.all([
+    membership.signSharedCommunityConsent({ ...args, connection }),
+    devices.signSharedCommunityConsent({ ...args, rosters }),
+  ]);
+  const key = value => createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: value }, format: 'jwk' });
+  assert.ok(verify(null, frame, key(community.deviceKey), Buffer.from(communitySignature, 'base64url')));
+  assert.ok(verify(null, frame, key(friends.deviceKey), Buffer.from(friendsSignature, 'base64url')));
+  assert.equal(await membership.signSharedCommunityConsent({ ...args, connection: { ...connection } }), null);
+  assert.equal(await membership.signSharedCommunityConsent({ ...args, connection,
+    requireCurrent: () => false }), null);
+  assert.equal(await devices.signSharedCommunityConsent({ ...args, rosters,
+    action: { ...action, friendsRosterHead: 'f'.repeat(64) } }), null);
 });
 
 test('stored Community must match the exact selected origin and certificate before policy or enrollment', async () => {
