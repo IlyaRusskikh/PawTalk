@@ -145,4 +145,4 @@ async function verifyCommonCommunityClientDisclosure({ request, proof, hostAttes
 }
 
 module.exports = { validScope, verifyCommonCommunityHostProof, verifyCommonCommunityReplyBinding,
-  verifyCommonCommunityClientDisclosure };
+  verifyCommonCommunityClientDisclosure, commonCommunityConsentFrame };

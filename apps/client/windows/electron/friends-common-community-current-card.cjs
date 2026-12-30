@@ -8,6 +8,7 @@ const { readCommonCommunityHostPin } = require('./friends-common-community-host-
 const { readSharedCommunityConsent, currentSharedCommunityConsent } =
   require('./friends-common-community-consent.cjs');
 const { verifyCommonCommunityClientDisclosure } = require('./friends-common-community-host-proof.cjs');
+const { verifyCommonCommunityStoredReply } = require('./friends-common-community-stored-proof.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -46,7 +47,8 @@ async function readCardAuthority(tx, { storage, localProfileId, peerProfileId, l
   if (!currentSharedCommunityConsent(consent, episodeId)) return null;
   const pin = await readCommonCommunityHostPin(tx, localProfileId, scope);
   if (!pin) return null;
-  return { episodeId, pairRevision: pair.pair.revision, peerRoot: pair.peerRoot, pin };
+  return { episodeId, pairRevision: pair.pair.revision, peerRoot: pair.peerRoot,
+    consentRevision: consent.revision, pin };
 }
 
 // This currently verifies the closed two-live-signature QA reply. The
@@ -88,4 +90,40 @@ async function verifyCurrentCommonCommunityCard({ storage, localProfileId, peerP
   } catch { return unavailable; }
 }
 
-module.exports = { verifyCurrentCommonCommunityCard, readCurrentCommonCommunityCardAuthority: readCardAuthority };
+// v3 reads the independently Host-attested, durable two-direction consent
+// ledger. A local intent alone cannot grant disclosure, and an older Host
+// response cannot outlive a changed local friendship or consent revision.
+async function verifyCurrentStoredCommonCommunityCard({ storage, localProfileId, peerProfileId,
+  localRoot, scope, storedRequest, proof, hostAttestation, requireCurrent, clock = Date.now }) {
+  const request = storedRequest?.request;
+  if (!storage?.transaction || !id(localProfileId) || !id(peerProfileId) ||
+      localProfileId === peerProfileId || friendsProfileIdForRoot(localRoot) !== localProfileId ||
+      typeof requireCurrent !== 'function' || typeof clock !== 'function' || requireCurrent() !== true ||
+      ![request?.first?.friendsProfileId, request?.second?.friendsProfileId].includes(localProfileId) ||
+      ![request?.first?.friendsProfileId, request?.second?.friendsProfileId].includes(peerProfileId)) return unavailable;
+  try {
+    const started = clock();
+    const before = await storage.transaction(tx => readCardAuthority(tx,
+      { storage, localProfileId, peerProfileId, localRoot, scope, request, nowMs: started }));
+    const ownRevision = request.first.friendsProfileId === localProfileId ?
+      storedRequest.firstRevision : storedRequest.secondRevision;
+    if (!before || before.consentRevision !== ownRevision || requireCurrent() !== true ||
+        !verifyCommonCommunityStoredReply({ storedRequest, proof, hostAttestation,
+          pinnedHostKey: Buffer.from(before.pin.publicKey, 'base64url'), expectedScope: scope,
+          nowMs: started })) return unavailable;
+    const finished = clock();
+    const after = await storage.transaction(tx => readCardAuthority(tx,
+      { storage, localProfileId, peerProfileId, localRoot, scope, request, nowMs: finished }));
+    if (!after || after.episodeId !== before.episodeId || after.pairRevision !== before.pairRevision ||
+        after.peerRoot !== before.peerRoot || after.consentRevision !== before.consentRevision ||
+        after.pin.issuerKeyId !== before.pin.issuerKeyId || requireCurrent() !== true ||
+        finished < started || !verifyCommonCommunityStoredReply({ storedRequest, proof, hostAttestation,
+          pinnedHostKey: Buffer.from(after.pin.publicKey, 'base64url'), expectedScope: scope,
+          nowMs: finished })) return unavailable;
+    return Object.freeze({ status: 'ready', serverId: scope.serverId,
+      expiresAtMs: hostAttestation.expiresAtMs });
+  } catch { return unavailable; }
+}
+
+module.exports = { verifyCurrentCommonCommunityCard, verifyCurrentStoredCommonCommunityCard,
+  readCurrentCommonCommunityCardAuthority: readCardAuthority };

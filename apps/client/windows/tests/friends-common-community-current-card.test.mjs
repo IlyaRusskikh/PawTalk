@@ -8,6 +8,7 @@ import pairStore from '../electron/friends-pair-store.cjs';
 import pins from '../electron/friends-common-community-host-pin.cjs';
 import consent from '../electron/friends-common-community-consent.cjs';
 import card from '../electron/friends-common-community-current-card.cjs';
+import storedProof from '../electron/friends-common-community-stored-proof.cjs';
 
 const nowMs = 1_700_000_000_000;
 const key = () => {
@@ -117,4 +118,47 @@ test('shared Community card stays hidden without both signed current consents an
   assert.equal(await db.transaction(tx => card.readCurrentCommonCommunityCardAuthority(tx,
     { ...base, nowMs: nowMs + 1 })), null);
   assert.deepEqual(await card.verifyCurrentCommonCommunityCard(base), { status: 'unavailable' });
+});
+
+test('stored card requires matching protected local consent revision before and after Host proof', async () => {
+  const { db, own, episodeId } = await fixture();
+  const localParty = { ...own, communityDeviceId: '9'.repeat(64), signature: '' };
+  const peerParty = { friendsProfileId: peer.profileId, friendsDeviceId: 'a'.repeat(64),
+    friendsRosterHead: 'b'.repeat(64), grantId: 'peer-grant',
+    communityProfileId: 'c'.repeat(64), communityDeviceId: 'd'.repeat(64), signature: '' };
+  const sorted = [localParty, peerParty].sort((a, b) => a.friendsProfileId.localeCompare(b.friendsProfileId));
+  const request = { serverId: scope.serverId, cutoverDigest: scope.cutoverDigest,
+    relayId: scope.relayId, generationId: scope.generationId, policyRevision: 3,
+    policyDigest: 'e'.repeat(64), nonce: 'f'.repeat(64), expiresAtMs: nowMs + 30_000,
+    first: sorted[0], second: sorted[1] };
+  const ownFirst = request.first.friendsProfileId === local.profileId;
+  const storedRequest = { version: 3, request,
+    firstRevision: ownFirst ? 1 : 2, secondRevision: ownFirst ? 2 : 1 };
+  const digest = storedProof.storedRequestDigest(storedRequest);
+  const head = { sequence: 4, operationId: '1'.repeat(64), authorityDigest: '2'.repeat(64) };
+  const proof = { version: 3, requestDigest: digest, nonce: request.nonce,
+    first: request.first, second: request.second,
+    firstRevision: storedRequest.firstRevision, secondRevision: storedRequest.secondRevision,
+    expiresAtMs: nowMs + 20_000, authorityHead: head };
+  const issuerKeyId = createHash('sha256').update(hostKey).digest('hex');
+  const hostAttestation = { schema: 1, scope, head, requestDigest: digest,
+    proofNonce: request.nonce, expiresAtMs: nowMs + 4000, issuerKeyId };
+  const frame = signatureFrame('pawtalk-community-disclosure-client-attestation-v1',
+    ...Object.values(scope), String(head.sequence), head.operationId, head.authorityDigest,
+    digest, request.nonce, String(hostAttestation.expiresAtMs), issuerKeyId);
+  hostAttestation.signature = sign(null, frame, host.privateKey).toString('base64url');
+  const input = { storage: db, localProfileId: local.profileId, peerProfileId: peer.profileId,
+    localRoot: local.root, scope, storedRequest, proof, hostAttestation,
+    requireCurrent: () => true, clock: () => nowMs };
+  assert.deepEqual(await card.verifyCurrentStoredCommonCommunityCard(input),
+    { status: 'ready', serverId: scope.serverId, expiresAtMs: nowMs + 4000 });
+  assert.deepEqual(await card.verifyCurrentStoredCommonCommunityCard({ ...input,
+    storedRequest: { ...storedRequest, firstRevision: storedRequest.firstRevision + 1 } }),
+  { status: 'unavailable' });
+  await db.transaction(tx => consent.stageSharedCommunityConsent(tx, { localProfileId: local.profileId,
+    localRoot: local.root, peerProfileId: peer.profileId, peerRoot: peer.root,
+    serverId: scope.serverId, cutoverDigest: scope.cutoverDigest,
+    communityProfileId: own.communityProfileId }, { state: 'revoked', episodeId,
+    expectedRevision: 1, nowMs: nowMs + 1, currentEpisode: async () => null }));
+  assert.deepEqual(await card.verifyCurrentStoredCommonCommunityCard(input), { status: 'unavailable' });
 });
