@@ -21,6 +21,7 @@ const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 const { DMStorageKeyProvider } = require('../electron/dm-storage-keys.cjs');
 const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
 const { createDMSignalBinding } = require('../electron/dm-signal-binding.cjs');
+const { initializeOriginalIndexEra } = require('../electron/dm-interactive-outgoing.cjs');
 const { queueFriendsFileIntent } = require('../electron/dm-outgoing-file-intent.cjs');
 const { listFriendsConsentRevocations, listFriendsDirectRoutesFromTransaction } =
   require('../electron/friends-consent-revocations.cjs');
@@ -155,6 +156,7 @@ async function firstContactParty(fixture, name, api, native) {
       })
     : (storageKey = Buffer.from(fixture[`${name}StorageKey`], 'base64url'), open('initialize'));
   try {
+    await initializeOriginalIndexEra(storage, profileId);
     const admissions = new FriendsRelayAdmissions({ storage, profileId, clock });
     const grant = { origin: publicOrigin, relayId, generationId, fingerprint, grantId: authority.grantId,
       profileId, deviceId, expiresAtMs: authority.grantExpiresAtMs };
