@@ -245,7 +245,7 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
         profileId: receiver.profileId, deviceId: receiver.deviceId,
         signal, requireCurrent: () => live(deadline), work: commit,
       }) : await commit(null);
-    } finally { staged?.ciphertext.fill(0); }
+    } finally { staged?.ciphertext?.fill(0); }
     if (result?.status === 'committed' || result?.status === 'duplicate') {
       if (result.status === 'committed' && !['withdrawn', 'expired'].includes(result.decision) && onCommitted) {
         try { await onCommitted(); } catch { /* A failed notice cannot undo a durable commit. */ }

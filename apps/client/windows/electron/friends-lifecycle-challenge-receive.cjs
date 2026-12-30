@@ -83,7 +83,9 @@ function createLifecycleChallengeReceiver({ storage, address: input, verifyPair,
       senderDeviceId: address.recipientDeviceId, recipientProfileId: address.senderProfileId,
       recipientDeviceId: address.senderDeviceId };
     const previous = await readLifecycleReplyOutbox(tx, reverse);
-    if (previous && previous.expiresAtMs > clock()) throw denied();
+    // The accepted response is already at the Relay. Never overwrite a
+    // pending response whose exact ciphertext may still need a retry.
+    if (previous && !previous.accepted && previous.expiresAtMs > clock()) throw denied();
     const answer = Buffer.from(JSON.stringify({ kind: 'friends-lifecycle-response', response }));
     let ciphertext;
     try {

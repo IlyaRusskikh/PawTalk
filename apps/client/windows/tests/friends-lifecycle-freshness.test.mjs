@@ -449,6 +449,38 @@ test('authenticated control challenge stages an exact signed reply and imports i
     { kind: 'friends-lifecycle-response', duplicate: false });
   assert.equal(typeof await requester.transaction(tx => freshnessService.authorizeEpisode(tx,
     { ...operation, nowMs: 200 })), 'function');
+  const replySlot = [peerId, author.deviceId, profileId, address.senderDeviceId].join('.');
+  const nextOperation = { ...operation, category: 'checklist', operationId: id('d') };
+  const nextStarted = freshnessService.start({ ...nextOperation, requireCurrent: () => true });
+  const nextBound = await requester.transaction(tx => freshnessService.bindRoster(tx, nextStarted, scope));
+  const nextChallenge = { ...challenge, id: nextBound.id, contextDigest: nextBound.contextDigest,
+    category: nextOperation.category, operationId: nextOperation.operationId };
+  const nextAddress = { ...address, envelopeId: id('e') };
+  const nextPacket = Buffer.from(JSON.stringify({ kind: 'friends-lifecycle-challenge', challenge: nextChallenge }));
+  const pendingReply = rollbackStorage(responder);
+  const pendingIncoming = challengeReceive.createLifecycleChallengeReceiver({ storage: pendingReply,
+    address: nextAddress, verifyPair: async () => true, requireCurrent: () => true, clock: () => 200,
+    signResponse: signed, encryptResponse: async () => Buffer.of(1, 2) });
+  await assert.rejects(pendingReply.transaction(tx => pendingIncoming.stage(tx, nextAddress,
+    nextPacket, id('f'))), 'an unaccepted reply must keep its exact ciphertext for retry');
+  await responder.transaction(tx => tx.putState('friends-lifecycle-reply-v1', replySlot,
+    Buffer.from(JSON.stringify({ ...saved, accepted: true }))));
+  const nextIncoming = challengeReceive.createLifecycleChallengeReceiver({ storage: responder,
+    address: nextAddress, verifyPair: async () => true, requireCurrent: () => true, clock: () => 200,
+    signResponse: signed, encryptResponse: (tx, replyAddress, bytes) => tx.encryptMessage(replyAddress, bytes) });
+  assert.deepEqual(await responder.transaction(tx => nextIncoming.stage(tx, nextAddress, nextPacket, id('f'))),
+  { kind: 'friends-lifecycle-challenge', duplicate: false },
+  'an accepted reply must not block a different exact operation until TTL expiry');
+  const nextSaved = await responder.transaction(tx => challengeReceive.readLifecycleReplyOutbox(tx,
+    { senderProfileId: peerId, senderDeviceId: author.deviceId,
+      recipientProfileId: profileId, recipientDeviceId: address.senderDeviceId }));
+  assert.equal(nextSaved.challengeId, nextBound.id);
+  const nextResponse = challengeReceive.createLifecycleResponseReceiver({ freshness: freshnessService,
+    address: nextSaved.address, verifyPair: async () => true, requireCurrent: () => true, clock: () => 200 });
+  assert.deepEqual(await requester.transaction(tx => nextResponse.stage(tx, nextSaved.address, answer, id('1'))),
+    { kind: 'friends-lifecycle-response', duplicate: false });
+  assert.equal(typeof await requester.transaction(tx => freshnessService.authorizeEpisode(tx,
+    { ...nextOperation, nowMs: 200 })), 'function');
   await assert.rejects(requester.transaction(tx => response.stage(tx, reverse,
     Buffer.from(JSON.stringify({ kind: 'friends-lifecycle-response', response: {
       ...JSON.parse(answer.toString('utf8')).response, challengeId: id('c') } })), id('c'))));

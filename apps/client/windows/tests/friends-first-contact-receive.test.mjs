@@ -118,7 +118,7 @@ function openStorage(profileId, path) {
   }, profileId);
 }
 
-function receiver(setup, guarded = false) {
+function receiver(setup, guarded = false, supportsPreacceptEvents) {
   const { local, localRoot, sender, senderDevice, reference, plaintext, signalPublicKey, initial, updated } = setup;
   const rosterSlots = new Map();
   const checkpointCredentials = {
@@ -208,6 +208,7 @@ function receiver(setup, guarded = false) {
   async function process(storage, temporaryRoom) {
     const expectedTarget = { senderId: sender.profileId, requestId: reference.requestId };
     const mailbox = {
+      ...(supportsPreacceptEvents !== undefined && { supportsPreacceptEvents }),
       async pendingFriendRequests(cursor, guard) {
         assert.equal(cursor, null);
         await metadataHandoff('list', guard);
@@ -319,6 +320,15 @@ function receiver(setup, guarded = false) {
 
 const counts = overrides => ({ committed: 0, duplicate: 0, rejected: 0, deferred: 0, settled: 0, ackDeferred: 0,
   nextCursor: null, ...overrides });
+
+test('ordinary first-contact intake succeeds when the Relay explicitly has no preaccept events', async () => {
+  const setup = example();
+  const fixture = receiver(setup, false, false);
+  const storage = openStorage(setup.local.profileId, ':memory:');
+  try {
+    assert.deepEqual(await fixture.process(storage), counts({ committed: 1, settled: 1 }));
+  } finally { await storage.close(); }
+});
 
 test('a rejected native packet cannot hold up the next valid item in the same page', async t => {
   for (const [name, error, disposition] of [

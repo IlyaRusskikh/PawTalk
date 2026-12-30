@@ -71,7 +71,10 @@ function createLifecycleChallengeSender({ api, clock = Date.now }) {
         const previous = await read(tx, permission);
         if (previous?.observedAtMs > now) return null;
         if (previous?.challengeId === challenge.id && previous.expiresAtMs > now) return previous;
-        if (previous && previous.expiresAtMs > now) return null;
+        // An accepted packet is already durable at the Relay. Keep an
+        // unaccepted packet for exact retry, but allow the next operation to
+        // use this bounded per-pair slot without waiting for its TTL.
+        if (previous && !previous.accepted && previous.expiresAtMs > now) return null;
         const address = { envelopeId: randomBytes(32).toString('hex'), senderProfileId: profileId,
           senderDeviceId: deviceId, recipientProfileId: peerId, recipientDeviceId: peerDeviceId };
         const wire = { kind: 'friends-lifecycle-challenge', challenge: { version: 1,
