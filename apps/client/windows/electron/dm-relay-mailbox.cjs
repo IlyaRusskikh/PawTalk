@@ -1621,6 +1621,23 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       return serial(() => ({ op: 'getFriendIdentity', senderId, requestId }), reply => friendRequestSenderFrom(reply, senderId),
         maxFriendSenderBytes, beforeSend, operationSignal, withSend);
     },
+    async confirmFriendDecisionGenesis(input, { signal: operationSignal, beforeSend, withSend } = {}) {
+      if (!supportsDecisionHead || !(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
+      if (!isShape(input, ['requesterId', 'requestId', 'decisionGenesis']) ||
+          !hex(input.requesterId) || input.requesterId === selected.profileId || !hex(input.requestId) ||
+          !isShape(input.decisionGenesis, ['version', 'scope', 'holderDeviceId', 'holderDeviceKey',
+            'rosterHead', 'issuedAtMs', 'expiresAtMs', 'signature']) ||
+          !isShape(input.decisionGenesis.scope, ['localProfileId', 'peerProfileId', 'requestId', 'requestDigest']) ||
+          input.decisionGenesis.scope.localProfileId !== selected.profileId ||
+          input.decisionGenesis.scope.peerProfileId !== input.requesterId ||
+          input.decisionGenesis.scope.requestId !== input.requestId ||
+          input.decisionGenesis.holderDeviceId !== selected.deviceId ||
+          !validSendGuards(beforeSend, withSend)) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'confirmFriendDecisionGenesis', ...input }), reply => {
+        if (!isShape(reply, ['ok']) || reply.ok !== true) throw mailboxError('PROTOCOL');
+        return true;
+      }, 128, beforeSend, operationSignal, withSend);
+    },
     async fetchFriendRequestRosterChain(input, { signal: operationSignal, beforeSend, withSend } = {}) {
       if (!supportsFriendRosterChain || !(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
       if (!isShape(input, ['senderId', 'requestId', 'knownRevision', 'knownHead', 'rosterHead'])) throw mailboxError('INVALID');

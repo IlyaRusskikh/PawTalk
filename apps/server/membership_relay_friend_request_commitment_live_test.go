@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -160,5 +161,68 @@ func TestFriendRequestCommitmentLivePinnedHostV5HTTPS(t *testing.T) {
 			wrong.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(fixture.senderSigner.root, wrongFrame))
 			changed["requestCommitment"] = wrong
 			readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, changed), http.StatusForbidden, nil)
+			deviceKey := base64.RawURLEncoding.EncodeToString(fixture.recipientSigner.device.Public().(ed25519.PublicKey))
+			genesis := relayFriendDecisionGenesis{Version: 1,
+				Scope: relayFriendDecisionGenesisScope{LocalProfileID: commitment.RecipientID,
+					PeerProfileID: commitment.RequesterID, RequestID: requestID,
+					RequestDigest: commitment.RequestDigest},
+				HolderDeviceID: commitment.RecipientDeviceID, HolderDeviceKey: deviceKey,
+				RosterHead: recipientRoster.head, IssuedAtMS: fixture.now.UnixMilli(), ExpiresAtMS: deadline}
+			scopeBytes, err := json.Marshal([]string{genesis.Scope.LocalProfileID, genesis.Scope.PeerProfileID,
+				genesis.Scope.RequestID, genesis.Scope.RequestDigest})
+			if err != nil {
+				t.Fatal(err)
+			}
+			genesisFrame, err := signatureFrame("pawtalk-friends-preaccept-decision-v1", "genesis",
+				string(scopeBytes), genesis.HolderDeviceID, genesis.HolderDeviceKey, genesis.RosterHead,
+				strconv.FormatInt(genesis.IssuedAtMS, 10), strconv.FormatInt(genesis.ExpiresAtMS, 10))
+			if err != nil {
+				t.Fatal(err)
+			}
+			genesis.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(fixture.recipientSigner.device, genesisFrame))
+			genesisBody := map[string]any{"op": "confirmFriendDecisionGenesis", "requesterId": commitment.RequesterID,
+				"requestId": requestID, "decisionGenesis": genesis}
+			badGenesis := map[string]any{}
+			for key, value := range genesisBody {
+				badGenesis[key] = value
+			}
+			wrongGenesis := genesis
+			wrongGenesis.Scope.RequestDigest = strings.Repeat("8", 64)
+			badGenesis["decisionGenesis"] = wrongGenesis
+			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, badGenesis), http.StatusForbidden, nil)
+			wrongRoster := genesis
+			wrongRoster.RosterHead = strings.Repeat("a", 64)
+			wrongRosterFrame, err := signatureFrame("pawtalk-friends-preaccept-decision-v1", "genesis",
+				string(scopeBytes), wrongRoster.HolderDeviceID, wrongRoster.HolderDeviceKey,
+				wrongRoster.RosterHead, strconv.FormatInt(wrongRoster.IssuedAtMS, 10),
+				strconv.FormatInt(wrongRoster.ExpiresAtMS, 10))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wrongRoster.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(fixture.recipientSigner.device, wrongRosterFrame))
+			badGenesis["decisionGenesis"] = wrongRoster
+			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, badGenesis), http.StatusForbidden, nil)
+			readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, genesisBody), http.StatusForbidden, nil)
+			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, genesisBody), http.StatusOK, nil)
+			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, genesisBody), http.StatusOK, nil)
+			pinned, err := fixture.store.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			head, _, err := relaypolicy.ReadFriendDecisionCommitment(ctx, pinned, scope, commitment.RequesterID, requestID)
+			_ = pinned.Rollback()
+			rawGenesis, marshalErr := json.Marshal(genesis)
+			genesisDigest := sha256.Sum256(rawGenesis)
+			if err != nil || marshalErr != nil || head.Phase != "ACTIVE" || head.Epoch != 1 ||
+				head.HeadDigest != hex.EncodeToString(genesisDigest[:]) {
+				t.Fatalf("signed genesis did not become Host-pinned holder: %+v %v %v", head, err, marshalErr)
+			}
+			if _, err := mailbox.gate.change(ctx, strings.Repeat("b", 64), func(ctx context.Context, tx *sql.Tx) error {
+				_, err := relaypolicy.RevokeGrantLineage(ctx, tx, fixture.now, fixture.permission.RecipientGrantID)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, genesisBody), http.StatusForbidden, nil)
 		})
 }

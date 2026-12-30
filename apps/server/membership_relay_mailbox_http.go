@@ -108,6 +108,7 @@ type relayMailboxHTTPRequest struct {
 	rosterPublicationAncestors                []json.RawMessage
 	commonCommunityRaw                        json.RawMessage
 	requestCommitmentRaw                      json.RawMessage
+	decisionGenesisRaw                        json.RawMessage
 	commonCommunity                           relayCommonCommunityRequest
 	commonCommunityStored                     relayCommonCommunityStoredRequest
 	sharedCommunityConsentRaw                 json.RawMessage
@@ -127,6 +128,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"knownRevision": &request.knownRevision, "knownHead": &request.knownHead,
 		"signalPublicKey": &request.signalPublicKey, "requestId": &request.requestID, "friendCode": &request.friendCode, "codeId": &request.codeID, "proof": &request.preKeyProof,
 		"requestCommitment": &request.requestCommitmentRaw,
+		"decisionGenesis":   &request.decisionGenesisRaw,
 		"requesterId":       &request.requesterID, "includeRouteExpiry": &request.includeRouteExpiry,
 		"anchorDigest": &request.anchorDigest, "attemptId": &request.attemptID, "ticket": &request.ticket,
 		"consentDigest":   &request.consentDigest,
@@ -309,6 +311,11 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			"expiresAtMs", "ciphertext", "rosterHead", "signalPublicKey", "signature"}
 		if seen["requestCommitment"] {
 			expected = append(expected, "requestCommitment")
+		}
+	case "confirmFriendDecisionGenesis":
+		expected = []string{"requesterId", "requestId", "decisionGenesis"}
+		if len(request.decisionGenesisRaw) < 2 || len(request.decisionGenesisRaw) > 2048 {
+			return request, errRelaySessionDenied
 		}
 	case "acknowledgeFriend":
 		expected = []string{"senderId", "requestId", "digest"}
@@ -986,6 +993,13 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 			Sequence    string `json:"sequence"`
 			ExpiresAtMS int64  `json:"expiresAtMs"`
 		}{Sequence: strconv.FormatUint(accepted.Sequence, 10), ExpiresAtMS: accepted.ExpiresAt.UnixMilli()})
+	}
+	if request.op == "confirmFriendDecisionGenesis" {
+		if err := mailbox.confirmFriendDecisionGenesis(ctx, binding, credential,
+			request.requesterID, request.requestID, request.decisionGenesisRaw); err != nil {
+			return err
+		}
+		return reply(map[string]bool{"ok": true})
 	}
 	if request.op == "acknowledgeFriend" {
 		if !validHexID(request.digest, 64) {
