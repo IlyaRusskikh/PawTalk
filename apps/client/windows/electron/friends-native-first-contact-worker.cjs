@@ -28,6 +28,8 @@ async function createNativeFriendsFirstContactWorker({ identity, devices, roster
       work: ({ localDeviceKey, signDeviceFrame }) => localDeviceKey === input.senderDeviceKey ?
         identity.issuePrivateFriendRequestV2({ ...input, expectedProfileId: profileId,
           signDeviceFrame }) : { status: 'device-authority-required' } }),
+    issueRequestCommitment: input => identity.issueFriendRequestCommitment({ ...input,
+      expectedProfileId: profileId }),
     recordLifecycleOrigin: createLocalLifecycleOriginProvider({ storage, rosters, deviceIdentity: devices,
       readIdentity: () => identity.get(), localDeviceId: device.deviceId }),
     openMailbox: options => openRelayMailbox({ openTLS, ...options }),

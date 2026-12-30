@@ -224,7 +224,7 @@ const relayFriendDecisionHeadTable = "relay_friend_decision_heads"
 
 var relayFriendDecisionHeadAuthorityProjection = relayAuthorityRows{
 	"preaccept-decision-heads", `SELECT json_array(requester_id,request_id,request_digest,recipient_id,
-		current_device_id,epoch,head_digest,phase,pending_digest,ack_digest,closed_at_ms)
+		current_device_id,epoch,head_digest,phase,pending_digest,ack_digest,closed_at_ms,commitment_json)
 		FROM main.relay_friend_decision_heads WHERE relay_id=? AND generation_id=?
 		ORDER BY requester_id,request_id`, true,
 }

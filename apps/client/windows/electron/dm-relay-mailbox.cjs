@@ -35,7 +35,7 @@ const maxSignalIdentityBytes = 1024;
 const maxConsentReceiptBytes = 1024;
 const maxReadReceiptCapabilityBytes = 1024;
 const maxRosterProofBytes = 8192;
-const maxFriendSenderBytes = 2 * maxRosterProofBytes + maxSignalIdentityBytes + 128;
+const maxFriendSenderBytes = 2 * maxRosterProofBytes + maxSignalIdentityBytes + 2176;
 const maxFriendRosterChainBytes = maximumRosterChainProofs * maxRosterProofBytes + 128;
 const maxFriendTargetBytes = maxFriendRosterChainBytes + maxRosterProofBytes + 256;
 const requestTimeoutMs = 5000;
@@ -289,19 +289,27 @@ function friendRoster(roster, senderDeviceId) {
 }
 
 function friendRequestSenderFrom(reply, senderId) {
-  const hasHistory = isShape(reply, ['proof', 'roster', 'previousRoster', 'verifiedAtMs']);
-  const proof = hasHistory || isShape(reply, ['proof', 'roster']) ? signalIdentityProof(reply.proof) : null;
+  const commitment = reply?.requestCommitment;
+  const base = commitment === undefined ? reply : { ...reply, requestCommitment: undefined };
+  if (commitment !== undefined && (!isShape(commitment, ['version', 'relayId', 'generationId', 'requestId',
+    'requestDigest', 'requesterId', 'requesterRoot', 'recipientId', 'recipientDeviceId', 'expiresAtMs', 'signature']) ||
+      commitment.version !== 1)) throw mailboxError('PROTOCOL');
+  if (commitment !== undefined) delete base.requestCommitment;
+  const hasHistory = isShape(base, ['proof', 'roster', 'previousRoster', 'verifiedAtMs']);
+  const proof = hasHistory || isShape(base, ['proof', 'roster']) ? signalIdentityProof(reply.proof) : null;
   if (!proof || proof.profileId !== senderId) throw mailboxError('PROTOCOL');
   const roster = friendRoster(reply.roster, proof.deviceId);
   // These public facts still require roster and signature verification.
-  if (!hasHistory) return Object.freeze({ proof: Object.freeze(proof), roster });
+  if (!hasHistory) return Object.freeze({ proof: Object.freeze(proof), roster,
+    ...(commitment !== undefined && { requestCommitment: Object.freeze({ ...commitment }) }) });
   const previousRoster = friendRoster(reply.previousRoster, proof.deviceId);
   const { verifiedAtMs } = reply;
   if (!timestamp(verifiedAtMs) || verifiedAtMs >= previousRoster.record.expiresAtMs
     || previousRoster.root !== roster.root || previousRoster.record.revision >= roster.record.revision) {
     throw mailboxError('PROTOCOL');
   }
-  return Object.freeze({ proof: Object.freeze(proof), roster, previousRoster, verifiedAtMs });
+  return Object.freeze({ proof: Object.freeze(proof), roster, previousRoster, verifiedAtMs,
+    ...(commitment !== undefined && { requestCommitment: Object.freeze({ ...commitment }) }) });
 }
 
 function friendRosterChainFrom(reply, knownRevision) {
@@ -706,6 +714,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsFriendResolution = false;
   let supportsPreacceptEvents = false;
   let supportsPreacceptControl = false;
+  let supportsDecisionHead = false;
   let supportsDirectConsent = false;
   let supportsDirectConsentTTL = false;
   let supportsClosureControl = false;
@@ -806,6 +815,9 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsPreacceptControl = supportsPreacceptEvents &&
               response.headersDistinct['pawtalk-preaccept-control']?.length === 1 &&
               response.headersDistinct['pawtalk-preaccept-control'][0] === '1';
+            supportsDecisionHead = supportsPreacceptControl &&
+              response.headersDistinct['pawtalk-decision-head']?.length === 1 &&
+              response.headersDistinct['pawtalk-decision-head'][0] === '1';
             const consent = response.headersDistinct['pawtalk-direct-consent'];
             supportsDirectConsent = consent?.length === 1 && consent[0] === '1';
             const consentTTL = response.headersDistinct['pawtalk-direct-consent-ttl'];
@@ -1298,6 +1310,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsFriendResolution() { return supportsFriendResolution; },
     get supportsPreacceptEvents() { return !lifetime.signal.aborted && supportsPreacceptEvents; },
     get supportsPreacceptControl() { return !lifetime.signal.aborted && supportsPreacceptControl; },
+    get supportsDecisionHead() { return !lifetime.signal.aborted && supportsDecisionHead; },
     get supportsDirectConsent() { return supportsDirectConsent; },
     get supportsDirectConsentTTL() { return supportsDirectConsentTTL; },
     get supportsClosureControl() { return supportsClosureControl; },
@@ -1582,17 +1595,21 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     },
     async submitDeviceFriendRequest(input, { signal: operationSignal, beforeSend, withSend } = {}) {
       if (!(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
-      const { recipientDeviceId, senderProof } = input ?? {};
+      const { recipientDeviceId, senderProof, requestCommitment } = input ?? {};
       const proof = signalIdentityProof(senderProof);
       if (!hex(recipientDeviceId) || !proof || proof.profileId !== selected.profileId
         || proof.deviceId !== selected.deviceId || proof.rosterHead !== selected.rosterHead) {
         throw mailboxError('INVALID');
       }
+      if (supportsDecisionHead !== (requestCommitment !== undefined) ||
+          (supportsDecisionHead && (requestCommitment === null || typeof requestCommitment !== 'object' ||
+            Array.isArray(requestCommitment)))) throw mailboxError('INVALID');
       const { recipientId, requestId, friendCode, expiresAtMs, ciphertext } =
         friendRequestBody(input, selected.profileId, beforeSend, withSend);
       const { rosterHead, signalPublicKey, signature } = proof;
       return serial(() => ({ op: 'submitDeviceFriend', recipientId, recipientDeviceId, requestId,
-        friendCode, expiresAtMs, ciphertext, rosterHead, signalPublicKey, signature }),
+        friendCode, expiresAtMs, ciphertext, rosterHead, signalPublicKey, signature,
+        ...(supportsDecisionHead && { requestCommitment }) }),
       reply => friendRequestAcceptanceFrom(reply, expiresAtMs), undefined, beforeSend, operationSignal, withSend);
     },
     async fetchFriendRequestSender(input, { signal: operationSignal, beforeSend, withSend } = {}) {

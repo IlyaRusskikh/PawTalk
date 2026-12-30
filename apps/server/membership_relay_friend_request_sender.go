@@ -11,11 +11,12 @@ import (
 )
 
 type relayFriendRequestSenderProof struct {
-	Proof          relaySignalIdentityProof `json:"proof"`
-	Roster         relayRosterProof         `json:"roster"`
-	PreviousRoster *relayRosterProof        `json:"previousRoster,omitempty"`
-	VerifiedAtMS   int64                    `json:"verifiedAtMs,omitempty"`
-	Chain          []relayRosterProof       `json:"-"`
+	Proof             relaySignalIdentityProof      `json:"proof"`
+	Roster            relayRosterProof              `json:"roster"`
+	PreviousRoster    *relayRosterProof             `json:"previousRoster,omitempty"`
+	VerifiedAtMS      int64                         `json:"verifiedAtMs,omitempty"`
+	Chain             []relayRosterProof            `json:"-"`
+	RequestCommitment *relayFriendRequestCommitment `json:"requestCommitment,omitempty"`
 }
 
 type relayFriendRosterChainRequest struct {
@@ -114,6 +115,24 @@ func (mailbox relayDeviceMailbox) friendRequestSender(ctx context.Context, bindi
 		reply, err = resolveFriendRequestSenderProof(proof, address, roster, now)
 		if err != nil {
 			return err
+		}
+		if gate.authority.protocol == 5 {
+			head, raw, err := relaypolicy.ReadFriendDecisionCommitment(ctx, tx, scope, senderID, requestID)
+			if err != nil || head.Phase != "PENDING" || head.RecipientID != session.Claim.ProfileID ||
+				head.CurrentDeviceID != session.Claim.DeviceID || head.RequesterID != senderID {
+				return errRelaySessionDenied
+			}
+			var candidate relayFriendRequestCommitment
+			if json.Unmarshal([]byte(raw), &candidate) != nil {
+				return errRelaySessionDenied
+			}
+			commitment, digest, err := verifyRelayFriendRequestCommitment(json.RawMessage(raw), scope,
+				senderID, session.Claim.ProfileID, session.Claim.DeviceID, requestID, candidate.ExpiresAtMS)
+			if err != nil || commitment.ExpiresAtMS < expires.UnixMilli() ||
+				digest != head.HeadDigest || commitment.RequestDigest != head.RequestDigest {
+				return errRelaySessionDenied
+			}
+			reply.RequestCommitment = &commitment
 		}
 		if chain != nil {
 			if roster.head != chain.RosterHead {

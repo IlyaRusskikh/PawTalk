@@ -11,6 +11,7 @@ const { readReceivedFriendWithdrawalFromTransaction } = require('./friends-reque
 const { readCrossedRequestDeadline } = require('./friends-crossed-request-authority.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { snapshotVersionedRequestProof } = require('./friends-request-versioned.cjs');
+const { verifyFriendRequestCommitment } = require('./friends-request-commitment.cjs');
 
 const namespace = 'friends-first-contact-inbox';
 const maxCiphertextBytes = 256 * 1024;
@@ -95,6 +96,7 @@ async function commitFirstContactPacket({
   deferOnOpaqueStage = false,
   pairedPreaccept,
   recordLifecycleOrigin,
+  requestCommitment, requireDecisionHead = false,
 }) {
   const temporaryRoom = readTemporaryIncomingRoom(requestedRoom);
   const temporaryScope = temporaryRoom ? firstContactReturnBinding(temporaryRoom) : undefined;
@@ -179,6 +181,13 @@ async function commitFirstContactPacket({
       if (packet.proof.version === 2 && (packet.proof.recipientDeviceId !== localDeviceId ||
           packet.proof.recipientDeviceKey !== localDeviceKey)) {
         throw new RejectedFirstContactPacket({ status: 'wrong-recipient-device' });
+      }
+      if (requireDecisionHead && (!returnRoute || !requestCommitment || packet.proof.version !== 2 ||
+          requestCommitment.relayId !== returnRoute.relayId ||
+          requestCommitment.generationId !== returnRoute.generationId ||
+          requestCommitment.expiresAtMs < expiresAtMs ||
+          !verifyFriendRequestCommitment(requestCommitment, packet.proof))) {
+        throw new RejectedFirstContactPacket({ status: 'decision-head-unverified' });
       }
       const paired = hasOpaqueStage && await pairedPreaccept({ tx, packet,
         requestDigest: digest, nowMs: requireLive(), requireCurrent: () => Boolean(requireLive()) });

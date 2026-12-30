@@ -77,7 +77,8 @@ function staleAuthority() {
 // expiresAtMs, requireCurrent, signChallenge, release}. verifyPending may
 // only inspect local authorization while the roster lock is held.
 function createFirstContactRequestWorker({ api, local, storage, rosters, acquireRoute, acquireTemporaryRoute, readRosterProof,
-  readSenderCard, readSenderSignalProof, issueRequestV2, policy, maximumRequests, verifyPending, recordLifecycleOrigin, openMailbox = openRelayMailbox,
+  readSenderCard, readSenderSignalProof, issueRequestV2, issueRequestCommitment,
+  policy, maximumRequests, verifyPending, recordLifecycleOrigin, openMailbox = openRelayMailbox,
   createSealer = createFirstContactSignalSealer, readLocalSenderDevice, now = Date.now }) {
   const sender = Object.freeze({ profileId: local.profileId, deviceId: local.deviceId, registrationId: local.registrationId });
   const pairs = new FriendsPairStore({ storage, localProfileId: sender.profileId });
@@ -341,10 +342,22 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
       const senderProof = await readSenderSignalProof({ local: sender, rosterHead: localRosterHead, signal });
       if (!senderProof || senderProof.profileId !== sender.profileId || senderProof.deviceId !== sender.deviceId ||
           senderProof.rosterHead !== localRosterHead) return { status: 'sender-proof-unavailable' };
+      let requestCommitment;
+      if (mailbox.supportsDecisionHead) {
+        if (signedProof.version !== 2 || typeof issueRequestCommitment !== 'function') {
+          return { status: 'decision-head-required' };
+        }
+        requestCommitment = await issueRequestCommitment({ request: signedProof,
+          relayId: route.relayId, generationId: route.generationId,
+          recipientDeviceId: peerDeviceId, expiresAtMs: packet.expiresAtMs,
+          requireCurrent: () => live(Math.min(deadline, packet.expiresAtMs)) });
+        if (!requestCommitment) return { status: 'decision-head-required' };
+      }
       let result;
       try {
         result = await mailbox.submitDeviceFriendRequest({ recipientId: peerProfileId,
           recipientDeviceId: peerDeviceId, requestId, senderProof,
+          ...(requestCommitment && { requestCommitment }),
           friendCode: intent.friendCode, expiresAtMs: packet.expiresAtMs, ciphertext: packet.ciphertext }, { withSend: beforeSend, signal });
       } catch (error) {
         if (error?.code !== 'DM_RELAY_MAILBOX_BUSY') throw error;

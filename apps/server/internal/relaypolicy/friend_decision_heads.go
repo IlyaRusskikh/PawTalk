@@ -15,16 +15,19 @@ func InstallFriendDecisionHeadSchema(ctx context.Context, tx *sql.Tx) error {
 		relay_id TEXT NOT NULL, generation_id TEXT NOT NULL,
 		requester_id TEXT NOT NULL, request_id TEXT NOT NULL, request_digest TEXT NOT NULL,
 		recipient_id TEXT NOT NULL, current_device_id TEXT NOT NULL,
-		epoch INTEGER NOT NULL CHECK (epoch >= 1 AND epoch <= 17),
-		head_digest TEXT NOT NULL, phase TEXT NOT NULL CHECK (phase IN ('ACTIVE','TRANSFERRING','CLOSED')),
+		epoch INTEGER NOT NULL CHECK (epoch >= 0 AND epoch <= 17),
+		head_digest TEXT NOT NULL, phase TEXT NOT NULL CHECK (phase IN ('PENDING','ACTIVE','TRANSFERRING','CLOSED')),
+		commitment_json TEXT NOT NULL DEFAULT '',
 		pending_digest TEXT NOT NULL DEFAULT '', ack_digest TEXT NOT NULL DEFAULT '',
 		closed_at_ms INTEGER NOT NULL DEFAULT 0 CHECK (closed_at_ms >= 0),
 		PRIMARY KEY (relay_id,generation_id,requester_id,request_id),
 		CHECK (length(requester_id)=64 AND length(request_id)=64 AND length(recipient_id)=64
 			AND length(current_device_id)=64 AND length(request_digest)=64 AND length(head_digest)=64),
 		CHECK (length(pending_digest) IN (0,64) AND length(ack_digest) IN (0,64)),
+		CHECK (length(commitment_json) <= 2048),
 		CHECK ((phase='TRANSFERRING') = (pending_digest != '')),
 		CHECK (phase='TRANSFERRING' OR ack_digest=''),
+		CHECK ((phase='PENDING') = (epoch=0)),
 		CHECK ((phase='CLOSED') = (closed_at_ms > 0))
 	) STRICT, WITHOUT ROWID`)
 	return err

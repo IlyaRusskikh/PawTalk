@@ -3,6 +3,7 @@ package relaypolicy
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 )
 
@@ -37,7 +38,7 @@ func validDecisionScope(scope FriendCodeScope, head FriendDecisionHead) bool {
 		validDecisionHex(head.RequesterID) && validDecisionHex(head.RequestID) &&
 		validDecisionHex(head.RequestDigest) && validDecisionHex(head.RecipientID) &&
 		validDecisionHex(head.CurrentDeviceID) && validDecisionHex(head.HeadDigest) &&
-		head.RequesterID != head.RecipientID && head.Epoch >= 1 && head.Epoch <= 17
+		head.RequesterID != head.RecipientID && head.Epoch >= 0 && head.Epoch <= 17
 }
 
 func friendDecisionAffected(result sql.Result, err error) error {
@@ -52,6 +53,52 @@ func friendDecisionAffected(result sql.Result, err error) error {
 		return ErrFriendDecisionHeadDenied
 	}
 	return nil
+}
+
+// The signed requester commitment is stored before delivery, but it does not
+// authorize an accepting holder until the recipient verifies the E2EE request
+// and installs a separately signed genesis under Host PREPARE.
+func InsertFriendDecisionPending(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, head FriendDecisionHead, commitment string) error {
+	if tx == nil || !validDecisionScope(scope, head) || head.Epoch != 0 ||
+		head.Phase != "PENDING" || head.PendingDigest != "" || head.AckDigest != "" || head.ClosedAtMS != 0 ||
+		len(commitment) < 2 || len(commitment) > 2048 || !json.Valid([]byte(commitment)) {
+		return ErrFriendDecisionHeadDenied
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO main.relay_friend_decision_heads
+		(relay_id,generation_id,requester_id,request_id,request_digest,recipient_id,
+		 current_device_id,epoch,head_digest,phase,commitment_json)
+		VALUES (?,?,?,?,?,?,?,?,?,'PENDING',?)`, scope.RelayID, scope.GenerationID,
+		head.RequesterID, head.RequestID, head.RequestDigest, head.RecipientID,
+		head.CurrentDeviceID, head.Epoch, head.HeadDigest, commitment)
+	return friendDecisionAffected(result, err)
+}
+
+// The signed public commitment is readable only through an authorized
+// addressed-request path. The caller must reverify it against the Host-pinned
+// head before exposing it to a recipient.
+func ReadFriendDecisionCommitment(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	requesterID, requestID string) (FriendDecisionHead, string, error) {
+	var head FriendDecisionHead
+	var commitment string
+	if tx == nil || !scope.valid() || !validDecisionHex(requesterID) || !validDecisionHex(requestID) {
+		return head, "", ErrFriendDecisionHeadDenied
+	}
+	err := tx.QueryRowContext(ctx, `SELECT request_digest,recipient_id,current_device_id,epoch,
+		head_digest,phase,pending_digest,ack_digest,closed_at_ms,commitment_json
+		FROM main.relay_friend_decision_heads WHERE relay_id=? AND generation_id=?
+		AND requester_id=? AND request_id=?`, scope.RelayID, scope.GenerationID,
+		requesterID, requestID).Scan(&head.RequestDigest, &head.RecipientID,
+		&head.CurrentDeviceID, &head.Epoch, &head.HeadDigest, &head.Phase,
+		&head.PendingDigest, &head.AckDigest, &head.ClosedAtMS, &commitment)
+	if err != nil {
+		return FriendDecisionHead{}, "", ErrFriendDecisionHeadDenied
+	}
+	head.RequesterID, head.RequestID = requesterID, requestID
+	if !validDecisionScope(scope, head) || len(commitment) < 2 || len(commitment) > 2048 ||
+		!json.Valid([]byte(commitment)) {
+		return FriendDecisionHead{}, "", ErrFriendDecisionHeadDenied
+	}
+	return head, commitment, nil
 }
 
 // Every caller must wrap the exact transition in authority.plan and

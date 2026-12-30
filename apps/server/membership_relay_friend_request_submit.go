@@ -27,6 +27,7 @@ func (policy *relayFriendRequestPolicy) requestDeadline(now time.Time) time.Time
 type relayFriendRequestSubmission struct {
 	RecipientID, RecipientDeviceID, RequestID, FriendCode string
 	RosterHead, SignalPublicKey, Signature                string
+	RequestCommitment                                     json.RawMessage
 	ExpiresAt                                             time.Time
 	Ciphertext                                            []byte
 }
@@ -48,6 +49,10 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 	}
 	addressed := input.RecipientDeviceID != ""
 	if addressed != (mailbox.signalPreKeys != nil) || (addressed && !validHexID(input.RecipientDeviceID, 64)) {
+		return relayFriendRequestAccepted{}, errRelaySessionDenied
+	}
+	decisionHead := mailbox.gate.authority.protocol == 5
+	if (decisionHead && addressed) != (len(input.RequestCommitment) != 0) {
 		return relayFriendRequestAccepted{}, errRelaySessionDenied
 	}
 	gate := mailbox.gate
@@ -78,6 +83,19 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 		now := gate.clock()
 		if now.UnixMilli() < started.UnixMilli() || !input.ExpiresAt.After(now) {
 			return relaypolicy.ErrFriendCodeUnavailable
+		}
+		var pendingDecision relaypolicy.FriendDecisionHead
+		if decisionHead {
+			commitment, commitmentDigest, err := verifyRelayFriendRequestCommitment(input.RequestCommitment,
+				gate.authority.scope, session.Claim.ProfileID, input.RecipientID, input.RecipientDeviceID,
+				input.RequestID, input.ExpiresAt.UnixMilli())
+			if err != nil {
+				return err
+			}
+			pendingDecision = relaypolicy.FriendDecisionHead{RequesterID: session.Claim.ProfileID,
+				RequestID: input.RequestID, RequestDigest: commitment.RequestDigest,
+				RecipientID: input.RecipientID, CurrentDeviceID: input.RecipientDeviceID,
+				Epoch: 0, HeadDigest: commitmentDigest, Phase: "PENDING"}
 		}
 		var recipientHead string
 		var rosterUntil time.Time
@@ -154,8 +172,31 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 			return errRelaySessionDenied
 		}
 		if admitted.Duplicate {
+			if decisionHead {
+				_, stored, err := relaypolicy.ReadFriendDecisionCommitment(ctx, tx, gate.authority.scope,
+					session.Claim.ProfileID, input.RequestID)
+				if err != nil {
+					return err
+				}
+				var candidate relayFriendRequestCommitment
+				if json.Unmarshal([]byte(stored), &candidate) != nil {
+					return errRelaySessionDenied
+				}
+				_, storedDigest, err := verifyRelayFriendRequestCommitment(json.RawMessage(stored),
+					gate.authority.scope, session.Claim.ProfileID, input.RecipientID, input.RecipientDeviceID,
+					input.RequestID, candidate.ExpiresAtMS)
+				if err != nil || storedDigest != pendingDecision.HeadDigest {
+					return errRelaySessionDenied
+				}
+			}
 			// plan rolls back and does not request another host transition.
 			return errRelayFriendRequestAlreadyReserved
+		}
+		if decisionHead {
+			if err := relaypolicy.InsertFriendDecisionPending(ctx, tx, gate.authority.scope, pendingDecision,
+				string(input.RequestCommitment)); err != nil {
+				return err
+			}
 		}
 		if err := chargeRelayNewContact(ctx, session.Claim.ProfileID, session.Claim.DeviceID); err != nil {
 			return err

@@ -107,6 +107,7 @@ type relayMailboxHTTPRequest struct {
 	rosterPublicationProof                    json.RawMessage
 	rosterPublicationAncestors                []json.RawMessage
 	commonCommunityRaw                        json.RawMessage
+	requestCommitmentRaw                      json.RawMessage
 	commonCommunity                           relayCommonCommunityRequest
 	commonCommunityStored                     relayCommonCommunityStoredRequest
 	sharedCommunityConsentRaw                 json.RawMessage
@@ -125,7 +126,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"routeRevision": &request.routeRevision,
 		"knownRevision": &request.knownRevision, "knownHead": &request.knownHead,
 		"signalPublicKey": &request.signalPublicKey, "requestId": &request.requestID, "friendCode": &request.friendCode, "codeId": &request.codeID, "proof": &request.preKeyProof,
-		"requesterId": &request.requesterID, "includeRouteExpiry": &request.includeRouteExpiry,
+		"requestCommitment": &request.requestCommitmentRaw,
+		"requesterId":       &request.requesterID, "includeRouteExpiry": &request.includeRouteExpiry,
 		"anchorDigest": &request.anchorDigest, "attemptId": &request.attemptID, "ticket": &request.ticket,
 		"consentDigest":   &request.consentDigest,
 		"siblingDeviceId": &request.siblingDeviceID, "replaceDigest": &request.replacesDigest,
@@ -593,6 +595,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		}
 		if request.op == "finish" && handler.preacceptControlHTTPEnabled() {
 			w.Header().Set("PawTalk-Preaccept-Control", "1")
+			if handler.mailbox.gate.authority.protocol == 5 {
+				w.Header().Set("PawTalk-Decision-Head", "1")
+			}
 		}
 		if request.op == "finish" && handler.mailbox.directConsentHTTPEnabled() {
 			w.Header().Set("PawTalk-Direct-Consent", "1")
@@ -968,7 +973,8 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 			RecipientID: request.recipientID, RecipientDeviceID: request.recipientDeviceID,
 			RequestID: request.requestID, FriendCode: request.friendCode,
 			RosterHead: request.rosterHead, SignalPublicKey: request.signalPublicKey, Signature: request.signature,
-			ExpiresAt: time.UnixMilli(request.expiresAtMS), Ciphertext: ciphertext,
+			RequestCommitment: request.requestCommitmentRaw,
+			ExpiresAt:         time.UnixMilli(request.expiresAtMS), Ciphertext: ciphertext,
 		})
 		if err != nil {
 			return err

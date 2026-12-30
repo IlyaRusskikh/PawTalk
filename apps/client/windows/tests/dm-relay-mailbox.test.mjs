@@ -802,7 +802,8 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
   const { friendTargetHeader, directConsentRefreshHeader, directConsentRefreshRosterHeader, directConsentRefreshCompletionHeader,
     refreshedConsentReceiptHeader, alternateConsentHeader, alternateConsentRosterHeader, alternateConsentLookupHeader,
     readReceiptCapabilityHeader, fileGalleryCapabilityHeader, candidateConsentHeader, ownDeviceHeader, relayStorageHeader,
-    sessionMaxAgeHeader, sessionReleaseHeader, preacceptEventsHeader, preacceptControlHeader, directConsentTTLHeader,
+    sessionMaxAgeHeader, sessionReleaseHeader, preacceptEventsHeader, preacceptControlHeader,
+    decisionHeadHeader, directConsentTTLHeader,
     temporaryOwnDeviceConsentHeader, temporarySiblingRosterHeader, temporarySiblingReactivationHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
@@ -872,6 +873,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(friendResolution && { 'PawTalk-Friend-Resolution': '1' }),
             ...(preacceptEventsHeader !== undefined && { 'PawTalk-Preaccept-Events': preacceptEventsHeader }),
             ...(preacceptControlHeader !== undefined && { 'PawTalk-Preaccept-Control': preacceptControlHeader }),
+            ...(decisionHeadHeader !== undefined && { 'PawTalk-Decision-Head': decisionHeadHeader }),
             ...(attachmentHeader !== undefined && { 'PawTalk-Attachments': attachmentHeader }),
             ...(ownDeviceHeader !== undefined && { 'PawTalk-Own-Device-Sync': ownDeviceHeader }),
             ...(resumeHeader !== undefined && { 'PawTalk-Attachment-Resume': resumeHeader }),
@@ -2135,6 +2137,28 @@ test('addressed friend request snapshots its device proof and receives separate 
   assert.deepEqual(relay.counts(), { connects: 1, tlsOpened: 1, signingCalls: 1, maxActive: 1 });
 });
 
+test('qualified decision-head Relay requires and sends the exact request commitment', async t => {
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op !== 'submitDeviceFriend') return false;
+    reply(response, 200, { sequence: '7', expiresAtMs: friendRequest.expiresAtMs - 500 });
+    return true;
+  }, undefined, { scopes: 1, relayStorageHeader: 'persistent', preacceptEventsHeader: '1',
+    preacceptControlHeader: '1', decisionHeadHeader: '1' });
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsDecisionHead, true);
+  const { profileId, deviceId, rosterHead } = relay.expected;
+  const submission = { ...friendRequest, recipientDeviceId: destination.recipientDeviceId,
+    ciphertext: Buffer.from(bytes), senderProof: signalProof(profileId, deviceId, rosterHead) };
+  await assert.rejects(mailbox.submitDeviceFriendRequest(submission), invalid);
+  const commitment = Object.freeze({ version: 1, requestId: friendRequest.requestId });
+  await mailbox.submitDeviceFriendRequest({ ...submission, requestCommitment: commitment });
+  assert.deepEqual(relay.seen.at(-1).requestCommitment, commitment);
+  const unqualified = await fixture(t, undefined, undefined, { scopes: 1, decisionHeadHeader: '1' });
+  const legacy = await unqualified.open();
+  assert.equal(legacy.supportsDecisionHead, false);
+  await assert.rejects(legacy.submitDeviceFriendRequest({ ...submission, requestCommitment: commitment }), invalid);
+});
+
 test('addressed friend request rejects invalid device proofs and scope before traffic', async t => {
   const sender = await fixture(t, undefined, undefined, { scopes: 1 });
   const outbound = await sender.open();
@@ -2177,6 +2201,22 @@ test('first-contact sender metadata can include a separate frozen signed roster 
   assert.equal(Object.isFrozen(sender.previousRoster.approval), true);
   assert.equal(Object.isFrozen(sender.previousRoster.record), true);
   assert.equal(Object.isFrozen(sender.previousRoster.record.devices[0]), true);
+});
+
+test('decision-head sender commitment remains a separate bounded public fact', async t => {
+  const commitment = { version: 1, relayId: hexId('a'), generationId: hexId('b'),
+    requestId: friendReference.requestId, requestDigest: hexId('c'),
+    requesterId: friendReference.senderId, requesterRoot: Buffer.alloc(32, 1).toString('base64url'),
+    recipientId: hexId('d'), recipientDeviceId: hexId('e'), expiresAtMs: 1000,
+    signature: Buffer.alloc(64, 2).toString('base64url') };
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.deepEqual(input, { op: 'getFriendIdentity', ...friendReference });
+    reply(response, 200, { ...friendSenderFacts(), requestCommitment: commitment });
+    return true;
+  }, undefined, { scopes: 2 });
+  const sender = await (await relay.open()).fetchFriendRequestSender(friendReference);
+  assert.deepEqual(sender.requestCommitment, commitment);
+  assert.equal(Object.isFrozen(sender.requestCommitment), true);
 });
 
 test('oversized first-contact sender metadata closes the mailbox even with a valid response shape', async t => {

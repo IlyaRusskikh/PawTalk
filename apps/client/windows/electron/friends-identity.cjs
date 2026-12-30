@@ -11,6 +11,7 @@ const { preparePrivateFriendRequestDeviceV2, preparePrivateFriendRequestV2 } = r
 const { preparePreacceptWithdrawalDeviceV2, preparePreacceptWithdrawalV2 } =
   require('./friends-preaccept-withdraw-v2.cjs');
 const { preparePreacceptDecisionAck, matchesAuthority } = require('./friends-preaccept-decision-ack.cjs');
+const { prepareFriendRequestCommitment } = require('./friends-request-commitment.cjs');
 
 const rootCredential = 'pawtalk:friends:root:v1';
 const initializingByCredentials = new WeakMap();
@@ -403,6 +404,19 @@ class FriendsIdentity {
     const signature = sign(null, prepared.frame, root.privateKey).toString('base64url');
     if (requireCurrent() !== true) return { status: 'roster-required' };
     return { status: 'issued-request', proof: Object.freeze({ ...prepared.proof, signature }) };
+  }
+
+  async issueFriendRequestCommitment({ expectedProfileId, request, relayId, generationId,
+    recipientDeviceId, expiresAtMs, requireCurrent }) {
+    if (typeof requireCurrent !== 'function' || requireCurrent() !== true) return null;
+    const root = await this.#loadBoundRoot(expectedProfileId);
+    if (!root.privateKey || root.recovered || root.profileKey !== request?.senderRoot ||
+        root.profileId !== request?.senderProfileId || requireCurrent() !== true) return null;
+    const prepared = prepareFriendRequestCommitment({ request, relayId, generationId,
+      recipientDeviceId, expiresAtMs });
+    if (!prepared || requireCurrent() !== true) return null;
+    return Object.freeze({ ...prepared.proof,
+      signature: sign(null, prepared.frame, root.privateKey).toString('base64url') });
   }
 
   async issuePreacceptDecisionAck({ expectedProfileId, request, intent, issuedAtMs,

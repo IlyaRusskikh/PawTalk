@@ -13,6 +13,7 @@ import selections from '../electron/friends-relay-selections.cjs';
 import service from '../electron/friends-proof-service.cjs';
 import requests from '../electron/friends-request-proof.cjs';
 import requestV2 from '../electron/friends-request-v2.cjs';
+import requestCommitments from '../electron/friends-request-commitment.cjs';
 import returnState from '../electron/friends-first-contact-return.cjs';
 import { readFriendsRelationshipRequestFromTransaction } from '../electron/friends-relationship-proof.cjs';
 import withdrawalState from '../electron/friends-request-withdraw-pending.cjs';
@@ -170,8 +171,22 @@ test('v2 first contact pins the exact recipient device and retains the decision 
   const wrong = await commitFirstContactPacket({ ...input, localDeviceKey: null, storage,
     openPacket: opened, returnRoute, peerSignalPublicKey });
   assert.deepEqual(wrong, { status: 'wrong-recipient-device' });
-  const result = await commitFirstContactPacket({ ...input, storage, openPacket: opened,
-    returnRoute, peerSignalPublicKey });
+  const commitmentFrame = requestCommitments.prepareFriendRequestCommitment({ request: proof,
+    relayId: returnRoute.relayId, generationId: returnRoute.generationId,
+    recipientDeviceId: localDeviceId, expiresAtMs: input.expiresAtMs });
+  assert.ok(commitmentFrame);
+  const requestCommitment = { ...commitmentFrame.proof,
+    signature: sign(null, commitmentFrame.frame, base.senderPrivateKey).toString('base64url') };
+  const guarded = { ...input, storage, openPacket: opened, returnRoute, peerSignalPublicKey,
+    requireDecisionHead: true };
+  assert.deepEqual(await commitFirstContactPacket(guarded), { status: 'decision-head-unverified' });
+  assert.deepEqual(await commitFirstContactPacket({ ...guarded,
+    requestCommitment: { ...requestCommitment, relayId: 'f'.repeat(64) } }),
+  { status: 'decision-head-unverified' });
+  assert.deepEqual(await commitFirstContactPacket({ ...guarded,
+    requestCommitment: { ...requestCommitment, requestDigest: 'f'.repeat(64) } }),
+  { status: 'decision-head-unverified' });
+  const result = await commitFirstContactPacket({ ...guarded, requestCommitment });
   assert.deepEqual(result, { status: 'committed', decision: 'pending' });
   const pair = await new FriendsPairStore({ storage, localProfileId: input.localProfileId })
     .readPair(input.localProfileId, input.senderProfileId);

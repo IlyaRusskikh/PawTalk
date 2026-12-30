@@ -207,6 +207,8 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
       localRoot, senderProfileId: senderId, senderDeviceId,
       senderDeviceKey: device.deviceKey, senderRosterHead: device.rosterHead,
       senderRoot, requestId, expiresAtMs, ciphertext,
+      requestCommitment: metadata.requestCommitment,
+      requireDecisionHead: mailbox.supportsDecisionHead === true,
       now: readTime, requireCurrent: requireAuthority, policy, maximumRequests, authorizePending,
       ...(routeBinding && { ...routeBinding, peerSignalPublicKey: Buffer.from(peer.publicKey.serialize()).toString('base64url') }),
       establishedPacket: ciphertext[0] === api.CiphertextMessageType.Whisper,

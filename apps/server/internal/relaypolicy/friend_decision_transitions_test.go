@@ -74,3 +74,40 @@ func TestFriendDecisionHeadCASAndTerminalTombstone(t *testing.T) {
 		t.Fatalf("terminal tombstone reopened: %v", err)
 	}
 }
+
+func TestFriendDecisionPendingCommitmentCannotBeReplaced(t *testing.T) {
+	db := newGrantTestDB(t)
+	ctx := t.Context()
+	scope := FriendCodeScope{RelayID: strings.Repeat("a", 64), GenerationID: strings.Repeat("b", 64)}
+	head := FriendDecisionHead{RequesterID: strings.Repeat("1", 64), RequestID: strings.Repeat("2", 64),
+		RequestDigest: strings.Repeat("3", 64), RecipientID: strings.Repeat("4", 64),
+		CurrentDeviceID: strings.Repeat("5", 64), HeadDigest: strings.Repeat("6", 64), Phase: "PENDING"}
+	commitment := `{"version":1,"requestId":"` + head.RequestID + `"}`
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := InstallFriendDecisionHeadSchema(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := InsertFriendDecisionPending(ctx, tx, scope, head, commitment); err != nil {
+		t.Fatal(err)
+	}
+	stored, raw, err := ReadFriendDecisionCommitment(ctx, tx, scope, head.RequesterID, head.RequestID)
+	if err != nil || raw != commitment || stored != head {
+		t.Fatalf("pending read: %+v %q %v", stored, raw, err)
+	}
+	if err := InsertFriendDecisionPending(ctx, tx, scope, head, commitment); err == nil {
+		t.Fatalf("duplicate replaced pending head: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE main.relay_friend_decision_heads SET commitment_json='bad'
+		WHERE relay_id=? AND generation_id=? AND requester_id=? AND request_id=?`,
+		scope.RelayID, scope.GenerationID, head.RequesterID, head.RequestID); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = ReadFriendDecisionCommitment(ctx, tx, scope, head.RequesterID, head.RequestID)
+	if !errors.Is(err, ErrFriendDecisionHeadDenied) {
+		t.Fatalf("corrupt proof accepted: %v", err)
+	}
+}
