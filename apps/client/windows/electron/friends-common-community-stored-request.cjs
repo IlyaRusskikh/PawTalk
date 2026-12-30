@@ -35,8 +35,8 @@ function prepareSharedCommunityStoredRequest({ scope, localAction, peerAction,
     friendsDeviceId: action.friendsDeviceId, friendsRosterHead: action.friendsRosterHead,
     grantId: action.grantId, communityProfileId: action.communityProfileId,
     communityDeviceId: action.communityDeviceId, signature: '' });
-  const sides = [localAction, peerAction].sort((a, b) =>
-    a.ownerFriendsProfileId.localeCompare(b.ownerFriendsProfileId));
+  const sides = localProfileId < peerProfileId
+    ? [localAction, peerAction] : [peerAction, localAction];
   const stored = { version: 3, request: {
     serverId: scope.serverId, cutoverDigest: scope.cutoverDigest,
     relayId: scope.relayId, generationId: scope.generationId,
