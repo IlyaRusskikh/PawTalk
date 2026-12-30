@@ -55,6 +55,10 @@ test('shared Community descriptor uses ordinary protected Signal outbox without 
     senderDeviceId: address.senderDeviceId, nowMs: now });
   // The generic retry worker cannot recheck revocable Community consent.
   assert.equal(page.items.length, 0);
+  assert.equal(await f.raw.transaction(tx => outgoing.readStagedOutgoingDMSharedCommunityFromTransaction(tx,
+    { storage: f.raw, address, nowMs: now, authorize: async () => false })), null);
+  assert.ok(await f.raw.transaction(tx => outgoing.readStagedOutgoingDMSharedCommunityFromTransaction(tx,
+    { storage: f.raw, address, nowMs: now, authorize: async () => true })));
   valid = false;
   assert.deepEqual(await outgoing.stageOutgoingDMSharedCommunity(options), { status: 'unavailable' });
 });

@@ -115,12 +115,12 @@ async function readQueue(tx, owner) {
   return entries;
 }
 
-async function readPrepared(tx, storage, address, key, nowMs) {
+async function readPrepared(tx, storage, address, key, nowMs, allowSharedCommunity = false) {
   const staged = await readMarker(tx, key);
   if (!staged || staged.expiresAtMs <= nowMs || staged.revision !== await currentRevision(tx, storage, address, nowMs)) return null;
   // This control carries an independently revocable consent. The ordinary
   // queue cannot recheck that authority at the final network handoff.
-  if (staged.sharedCommunity) return null;
+  if (staged.sharedCommunity && !allowSharedCommunity) return null;
   if (staged.fileRecovery && !await currentFileRecovery(tx, address, staged.marker.toString('hex', 1, digestOffset), nowMs)) return null;
   if (!staged.fileRecovery && !staged.textMutation && !staged.sharedPin && !staged.sharedCommunity &&
       (await readTextDispatch(tx, address) === 'retired' || await isOutgoingTemporaryTextRetired(tx, address))) return null;
@@ -128,9 +128,9 @@ async function readPrepared(tx, storage, address, key, nowMs) {
   return packet ? { packet, staged } : null;
 }
 
-async function pendingDescriptor(tx, storage, owner, entry, nowMs) {
+async function pendingDescriptor(tx, storage, owner, entry, nowMs, allowSharedCommunity = false) {
   const { address, key } = addressScope(queueAddress(owner, entry));
-  const prepared = await readPrepared(tx, storage, address, key, nowMs);
+  const prepared = await readPrepared(tx, storage, address, key, nowMs, allowSharedCommunity);
   if (!prepared || prepared.packet.receiptDigest !== null) return null;
   return { address, messageId: prepared.staged.marker.toString('hex', 1, digestOffset),
     expiresAtMs: prepared.staged.expiresAtMs };
@@ -144,7 +144,7 @@ async function ensureQueued(tx, storage, address, nowMs) {
     const pending = [];
     const owner = { senderProfileId: address.senderProfileId, senderDeviceId: address.senderDeviceId };
     for (const existing of entries) {
-      if (await pendingDescriptor(tx, storage, owner, existing, nowMs)) pending.push(existing);
+      if (await pendingDescriptor(tx, storage, owner, existing, nowMs, true)) pending.push(existing);
     }
     entries = pending;
     if (entries.length === maxQueueEntries) return false;
@@ -243,6 +243,7 @@ async function stageOutgoingDMPacket({ storage, address, key, messageId, plainte
         // Backfill older packets when there is room. A full discovery index
         // leaves the original keyed retry valid.
         if (packet.receiptDigest === null) await ensureQueued(tx, storage, address, at);
+        if (authorize && await authorize(tx) !== true) throw new OutgoingAuthorizationLost();
         authorizedTime();
         return { status: 'already-staged' };
       }
@@ -279,6 +280,17 @@ async function readStagedOutgoingDMTextFromTransaction(tx, { storage, address: i
   const logicalText = includeLogicalText && staged.marker[0] === markerVersion
     ? { messageId: staged.marker.toString('hex', 1, digestOffset), pairRevision: staged.revision } : undefined;
   return { ...prepared.packet, expiresAtMs: staged.expiresAtMs, ...(logicalText && { logicalText }) };
+}
+
+// Only the dedicated consent sender may read this marker. It supplies the
+// current protected consent check again at every network handoff and retry.
+async function readStagedOutgoingDMSharedCommunityFromTransaction(tx,
+  { storage, address: input, nowMs, authorize }) {
+  if (!isPositiveInteger(nowMs) || typeof authorize !== 'function') return null;
+  const { address, key } = addressScope(input);
+  const prepared = await readPrepared(tx, storage, address, key, nowMs, true);
+  if (!prepared?.staged.sharedCommunity || await authorize(tx) !== true) return null;
+  return { ...prepared.packet, expiresAtMs: prepared.staged.expiresAtMs };
 }
 
 // The index carries exact addresses. Ciphertext and authorization are resolved
@@ -341,6 +353,7 @@ async function readOutgoingDMTextEvidenceFromTransaction(tx, input) {
 }
 
 module.exports = { stageOutgoingDMText, stageOutgoingDMFileRecovery, stageOutgoingDMTextMutation,
-  stageOutgoingDMSharedPin, stageOutgoingDMSharedCommunity, readStagedOutgoingDMTextFromTransaction, listStagedOutgoingDMText,
+  stageOutgoingDMSharedPin, stageOutgoingDMSharedCommunity, readStagedOutgoingDMTextFromTransaction,
+  readStagedOutgoingDMSharedCommunityFromTransaction, listStagedOutgoingDMText,
   hasPendingOutgoingDMTextFromTransaction,
   countPendingOutgoingDMTextFromTransaction, readOutgoingDMTextEvidenceFromTransaction };

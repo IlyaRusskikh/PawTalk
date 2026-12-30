@@ -5,7 +5,8 @@ const { readAuthenticatedDirectMailboxRoute, readAuthenticatedDirectMailboxStora
 const { copyDMAddress, receiveDMText, retryDMReceipt, acceptDMReceipt, acceptDiscoveredDMEnvelope } = require('./dm-message-delivery.cjs');
 const { createDMReadReceiptReceiver } = require('./dm-read-receipt.cjs');
 const { createDMTextMutationReceiver } = require('./dm-text-mutation-receive.cjs');
-const { listStagedOutgoingDMText, readStagedOutgoingDMTextFromTransaction } = require('./dm-outgoing-text.cjs');
+const { listStagedOutgoingDMText, readStagedOutgoingDMTextFromTransaction,
+  readStagedOutgoingDMSharedCommunityFromTransaction } = require('./dm-outgoing-text.cjs');
 const { markTextDispatch, recordOutgoingAcceptance } = require('./dm-outgoing-history.cjs');
 const { createDMIncomingFileReceiver } = require('./dm-incoming-file.cjs');
 const { createDMFileRecoveryReceiver } = require('./dm-file-recovery-control.cjs');
@@ -38,9 +39,11 @@ function observeRelayTransmit(onTransmit, { peerId, messageId, pairRevision }, r
 // Main obtains a current route lease first. The protected store owns the
 // relationship check, including at the synchronous HTTPS handoff.
 async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent, requireCurrent, checkRouteBinding, routeRevision,
-  standbyDigest, signal, onTransmit, onAttempt, now = Date.now }) {
+  standbyDigest, signal, onTransmit, onAttempt, sharedCommunityAuthorize, now = Date.now }) {
   const target = copyDMAddress(address);
   if (typeof withCurrent !== 'function' || typeof requireCurrent !== 'function' || typeof now !== 'function' ||
+      (sharedCommunityAuthorize !== undefined && (typeof sharedCommunityAuthorize !== 'function' ||
+        standbyDigest !== undefined || typeof onTransmit === 'function')) ||
       (standbyDigest !== undefined && (!validStandbyDigest(standbyDigest) || typeof checkRouteBinding !== 'function'))) {
     throw new TypeError('Trusted DM send authority is required');
   }
@@ -56,8 +59,11 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
   }
   async function readPrepared(tx) {
     if (await readStandbyPacketDigest(tx, target) !== (standbyDigest ?? null)) return null;
-    const prepared = await readStagedOutgoingDMTextFromTransaction(tx, { storage, address: target, nowMs: liveTime(),
-      includeLogicalText: typeof onTransmit === 'function' });
+    const prepared = sharedCommunityAuthorize
+      ? await readStagedOutgoingDMSharedCommunityFromTransaction(tx,
+        { storage, address: target, nowMs: liveTime(), authorize: sharedCommunityAuthorize })
+      : await readStagedOutgoingDMTextFromTransaction(tx, { storage, address: target, nowMs: liveTime(),
+        includeLogicalText: typeof onTransmit === 'function' });
     if (prepared && checkRouteBinding && !await checkRouteBinding(tx, prepared.expiresAtMs)) return null;
     return prepared;
   }
