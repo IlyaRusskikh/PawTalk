@@ -572,6 +572,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if request.op == "finish" && handler.mailbox.friendResolutionEnabled() {
 			w.Header().Set("PawTalk-Friend-Resolution", "1")
 		}
+		if request.op == "finish" && handler.preacceptEventsHTTPEnabled() {
+			w.Header().Set("PawTalk-Preaccept-Events", "1")
+		}
 		if request.op == "finish" && handler.mailbox.directConsentHTTPEnabled() {
 			w.Header().Set("PawTalk-Direct-Consent", "1")
 			if handler.mailbox.maxTTL > 0 {

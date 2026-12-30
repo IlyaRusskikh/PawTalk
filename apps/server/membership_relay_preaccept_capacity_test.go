@@ -52,6 +52,49 @@ func TestOpaqueFriendCapacityRequiresExactHostGenerationAndBoundedBudget(t *test
 	}
 }
 
+func TestOpaqueFriendHTTPAnnouncementRequiresQualifiedPersistentRoute(t *testing.T) {
+	scope := relaypolicy.FriendCodeScope{RelayID: "relay", GenerationID: "generation"}
+	limits := relaypolicy.OpaqueFriendLimits{MaxCapabilities: 2, MaxRetainedEvents: 4,
+		MaxEventsPerCapability: 2, MaxEnvelopeBytes: 128, MaxReservedBytes: 512,
+		MaxLifetime: time.Hour}
+	capacity := relayCapacitySnapshot{relayID: scope.RelayID, generation: scope.GenerationID,
+		maxQueuedBytes: 1024, messageTTL: 2 * time.Hour}
+	ready := &relayMailboxHTTPHandler{storageClass: "persistent", mailbox: relayDeviceMailbox{
+		gate:              &relayAuthorityGate{authority: relayAuthorityDatabase{scope: scope, protocol: 4}},
+		qualifiedCapacity: &capacity, opaqueFriendLimits: &limits,
+		broker: &relayFriendRequestTestBroker{}, friendRequests: &relayFriendRequestPolicy{maxTTL: time.Hour},
+		signalPreKeys: &relaySignalPreKeyPolicy{maxTotal: 8, maxPerDevice: 4},
+	}}
+	if !ready.preacceptEventsHTTPEnabled() {
+		t.Fatal("qualified Host v4 persistent route not announced")
+	}
+	for name, mutate := range map[string]func(*relayMailboxHTTPHandler){
+		"stock off": func(h *relayMailboxHTTPHandler) { h.mailbox.opaqueFriendLimits = nil },
+		"old Host":  func(h *relayMailboxHTTPHandler) { h.mailbox.gate.authority.protocol = 3 },
+		"other generation": func(h *relayMailboxHTTPHandler) {
+			copy := *h.mailbox.qualifiedCapacity
+			copy.generation = "other"
+			h.mailbox.qualifiedCapacity = &copy
+		},
+		"volatile":               func(h *relayMailboxHTTPHandler) { h.storageClass = "volatile" },
+		"unclassified":           func(h *relayMailboxHTTPHandler) { h.storageClass = "" },
+		"missing broker":         func(h *relayMailboxHTTPHandler) { h.mailbox.broker = nil },
+		"missing request policy": func(h *relayMailboxHTTPHandler) { h.mailbox.friendRequests = nil },
+		"missing prekeys":        func(h *relayMailboxHTTPHandler) { h.mailbox.signalPreKeys = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			copy := *ready
+			copy.mailbox = ready.mailbox
+			gate := *ready.mailbox.gate
+			copy.mailbox.gate = &gate
+			mutate(&copy)
+			if copy.preacceptEventsHTTPEnabled() {
+				t.Fatal("unqualified preaccept route announced")
+			}
+		})
+	}
+}
+
 func TestOpaqueFriendReservationRejectsSharedHostQueueOverflow(t *testing.T) {
 	fixture := newRelayRosterTestFixture(t)
 	tx := fixture.tx(t)

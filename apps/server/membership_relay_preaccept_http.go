@@ -7,6 +7,18 @@ import (
 	"pawtalk/server/internal/relaypolicy"
 )
 
+// Announce this capability only after an authenticated finish on a persistent
+// mailbox. The same qualified Host v4 policy must admit the issuer, event and
+// reverse-receipt routes; supplying limits alone must not advertise it.
+func (handler *relayMailboxHTTPHandler) preacceptEventsHTTPEnabled() bool {
+	if handler == nil || handler.storageClass != "persistent" {
+		return false
+	}
+	mailbox := handler.mailbox
+	return mailbox.qualifiedOpaqueFriendCapacity() && mailbox.broker != nil &&
+		mailbox.friendRequests != nil && mailbox.friendRequests.maxTTL > 0 && mailbox.signalPreKeys != nil
+}
+
 // This narrow issuer only records a capability for a previously published,
 // exact-device friend request. The issuer validates the current Host authority,
 // grants and rosters in its writer transition. Stock mailbox construction leaves
