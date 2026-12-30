@@ -6,10 +6,12 @@ import test from 'node:test';
 import settingsModule from '../electron/paw-lock-settings.cjs';
 import migrationModule from '../electron/paw-lock-profile-migration.cjs';
 import credentialModule from '../electron/credentials.cjs';
+import controllerModule from '../electron/paw-lock-controller.cjs';
 
 const { createPawLockSettings } = settingsModule;
 const { createPawLockProfileMigration } = migrationModule;
 const { CredentialStore } = credentialModule;
+const { createPawLockController } = controllerModule;
 const profileId = 'c'.repeat(64);
 
 test('verified legacy profile initializes off and records an independent protected marker', async t => {
@@ -73,6 +75,51 @@ test('legacy profile marker does not require the new Friends secret provider', a
     settings: createPawLockSettings({ directory: path.join(directory, 'policy') }), credentials });
   assert.deepEqual(await migration.resolve(), { state: 'off', idleMinutes: 5, profileId });
   assert.deepEqual(await migration.resolve(), { state: 'off', idleMinutes: 5, profileId });
+});
+
+test('enabled policy survives a client without qualified Hello and later resumes without changing the profile', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'paw-lock-version-cycle-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const settings = createPawLockSettings({ directory });
+  const records = new Map();
+  const credentials = { load: async key => records.get(key) ?? null,
+    async save(key, value) { records.set(key, value); } };
+  const identity = { get: async () => ({ profileId }) };
+  const resolveAsNewProcess = () => createPawLockProfileMigration({ identity,
+    settings: createPawLockSettings({ directory }), credentials }).resolve();
+  assert.deepEqual(await resolveAsNewProcess(), { state: 'off', idleMinutes: 5, profileId });
+  await settings.save(profileId, 'on', 5);
+  const marker = [...records.values()];
+
+  const oldClient = createPawLockController({ adapter: { availability: async () => 'unavailable',
+    verify: async () => { throw new Error('an unqualified client must not prompt'); } },
+  idleSeconds: () => 0, systemAccess: { status: () => 'available', capture: () => () => {} } });
+  try {
+    const restored = await resolveAsNewProcess();
+    assert.deepEqual(restored, { state: 'on', idleMinutes: 5, profileId });
+    oldClient.select({ profile: profileId, window: 'old-window', session: 'old-session',
+      savedSetting: restored.state, idleMinutes: restored.idleMinutes });
+    assert.throws(() => oldClient.capture(), /PAW_LOCK_CLOSED/);
+    assert.equal(await oldClient.verify({ purpose: 'unlock', profile: profileId, window: 'old-window',
+      session: 'old-session', focused: () => true }), 'unavailable');
+    oldClient.revoke();
+    assert.equal(oldClient.status().access, false);
+    assert.deepEqual(await resolveAsNewProcess(), restored);
+    assert.deepEqual([...records.values()], marker);
+  } finally { oldClient.dispose(); }
+
+  const newClient = createPawLockController({ adapter: { availability: async () => 'available',
+    verify: async () => 'verified' }, idleSeconds: () => 0,
+  systemAccess: { status: () => 'available', capture: () => () => {} } });
+  try {
+    const restored = await resolveAsNewProcess();
+    newClient.select({ profile: profileId, window: 'new-window', session: 'new-session',
+      savedSetting: restored.state, idleMinutes: restored.idleMinutes });
+    assert.equal(await newClient.verify({ purpose: 'unlock', profile: profileId, window: 'new-window',
+      session: 'new-session', focused: () => true }), 'verified');
+    newClient.capture()();
+    assert.deepEqual([...records.values()], marker);
+  } finally { newClient.dispose(); }
 });
 
 test('repair binds the current root and recovers after a credential-marker write failure', async t => {

@@ -249,11 +249,15 @@ let ear16Report = null;
 if (process.env.PAWTALK_EAR16_INTERACTIVE === '1') {
   const fixture = path.join(project, 'apps/client/windows/tests/ear16-hello-installed-native.cjs');
   const resultPath = path.join(work, 'ear16-hello.json');
-  console.log('EAR-16: the installed QA window will request two real Windows Hello prompts. Cancel the first and approve the second.');
+  const lifecycle = process.env.PAWTALK_EAR16_LIFECYCLE === '1';
+  console.log(lifecycle
+    ? 'EAR-16: the installed QA window will request four real Windows Hello prompts. Cancel the first and approve the next three.'
+    : 'EAR-16: the installed QA window will request two real Windows Hello prompts. Cancel the first and approve the second.');
   const result = spawnSync(exe, [fixture], {
     cwd: installed, windowsHide: false, timeout: 180_000, encoding: 'utf8', maxBuffer: 1024 * 1024,
     env: friendsStockProbeEnv(process.env, { PAWTALK_INSTALLED_QA_FIXTURE: '1',
-      PAWTALK_EAR16_INTERACTIVE: '1', PAWTALK_EAR16_RESULT_PATH: resultPath }),
+      PAWTALK_EAR16_INTERACTIVE: '1', PAWTALK_EAR16_LIFECYCLE: lifecycle ? '1' : '0',
+      PAWTALK_EAR16_RESULT_PATH: resultPath }),
   });
   if (result.error) throw result.error;
   ear16Report = JSON.parse(await readFile(resultPath, 'utf8'));
@@ -261,6 +265,8 @@ if (process.env.PAWTALK_EAR16_INTERACTIVE === '1') {
   assert.deepEqual({ result: ear16Report.result, installedQa: ear16Report.installedQa,
     cancelled: ear16Report.cancelled, verified: ear16Report.verified },
   { result: 'PASS', installedQa: true, cancelled: 'cancelled', verified: 'verified' });
+  if (lifecycle) assert.deepEqual(ear16Report.lifecycle,
+    { unlock: 'verified', manualLock: true, lateVerified: 'stale', accessAfterRevoke: false });
 }
 const installedResources = path.join(installed, 'resources');
 const hashes = {
