@@ -37,6 +37,22 @@ type relayFriendCodeClientAuthority struct {
 	Directory        string           `json:"directory,omitempty"`
 }
 
+func TestRelayMailboxReleaseSessionRequestHasNoAuthorityFields(t *testing.T) {
+	valid, err := readRelayMailboxHTTPRequest(strings.NewReader(`{"op":"releaseSession"}`))
+	if err != nil || valid.op != "releaseSession" {
+		t.Fatalf("exact release request = (%+v, %v)", valid, err)
+	}
+	for _, body := range []string{
+		`{"op":"releaseSession","profileId":"other"}`,
+		`{"op":"releaseSession","nonce":"other"}`,
+		`{"op":"releaseSession","op":"releaseSession"}`,
+	} {
+		if _, err := readRelayMailboxHTTPRequest(strings.NewReader(body)); !errors.Is(err, errRelaySessionDenied) {
+			t.Fatalf("release accepted extra authority field %q: %v", body, err)
+		}
+	}
+}
+
 func TestRelayMailboxNodeClientHTTPS(t *testing.T) {
 	testRelayMailboxNodeClientHTTPS(t, false, "")
 }

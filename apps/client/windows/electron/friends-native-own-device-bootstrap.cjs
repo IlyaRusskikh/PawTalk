@@ -78,6 +78,7 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
   const readReverse = resolver(reverseRole, responder, initiator);
   let active;
   let running;
+  let closing = false;
   let timer;
   let status = awaitingPermission;
   let failures = 0;
@@ -330,13 +331,13 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
   }
 
   function poll() {
-    if (!live()) return Promise.resolve(unavailable);
+    if (closing || !live()) return Promise.resolve(unavailable);
     if (!running) running = advance().then(next => (status = live() ? next : unavailable)).finally(() => { running = undefined; });
     return running;
   }
 
   function wake() {
-    if (!live() || timer !== undefined) return;
+    if (closing || !live() || timer !== undefined) return;
     timer = setTimeout(async () => {
       timer = undefined;
       const state = await poll();
@@ -352,9 +353,17 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
   }
 
   async function close() {
-    controller.abort();
+    closing = true;
     clearTimeout(timer);
     timer = undefined;
+    if (!running && active) {
+      const { outbound, inbound } = active;
+      active.outbound = undefined;
+      active.inbound = undefined;
+      await Promise.allSettled([outbound, inbound].filter(Boolean).map(mailbox =>
+        typeof mailbox.release === 'function' ? mailbox.release() : mailbox.close()));
+    }
+    controller.abort();
     disconnect();
     await running;
   }

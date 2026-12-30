@@ -25,7 +25,12 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
   const lifetime = new AbortController();
   let credential;
   let supportsPreKey = false;
+  let supportsSessionRelease = false;
   let busy = false;
+  let retiring = false;
+  let idle = Promise.resolve();
+  let finishRun;
+  let releasePromise;
   let readingTerminalResponse = false;
 
   const requireCurrent = () => !signal.aborted && !lifetime.signal.aborted && !socket.destroyed && authority.current();
@@ -54,7 +59,11 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
   socket.once('close', peerClosed);
 
   async function exchange(payload, limit, operationSignal, terminal) {
-    requireLive(operationSignal);
+    if (payload.op === 'releaseSession') {
+      // Releasing a bearer must remain possible after its application grant
+      // was revoked; no application operation is authorized by this path.
+      if (signal.aborted || lifetime.signal.aborted || !socket.writable) throw mailboxError('CLOSED');
+    } else requireLive(operationSignal);
     const body = Buffer.from(JSON.stringify(payload));
     if (body.length > maxControlBytes) throw mailboxError('INVALID');
     const headers = { 'Content-Type': 'application/json', 'Content-Length': String(body.length) };
@@ -77,6 +86,8 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
           }
           const preKey = response.headersDistinct['pawtalk-own-device-prekey'];
           supportsPreKey = preKey?.length === 1 && preKey[0] === '1';
+          const release = response.headersDistinct['pawtalk-relay-session-release'];
+          supportsSessionRelease = release?.length === 1 && release[0] === '1';
         }
         const allowBusy = payload.op === 'begin' || payload.op === 'finish' || payload.op === 'claimOwnDeviceSyncPreKey' ||
           (payload.op === 'submitOwnDeviceSync' && credential !== undefined && scopes === 16);
@@ -98,8 +109,10 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
     if (typeof withSend !== 'function' || (operationSignal !== undefined && !(operationSignal instanceof AbortSignal))) {
       throw mailboxError('INVALID');
     }
+    if (retiring) throw mailboxError('CLOSED');
     if (busy) throw mailboxError('BUSY');
     busy = true;
+    idle = new Promise(resolve => { finishRun = resolve; });
     const terminal = terminalLookup && payload.op === 'lookupOwnDeviceSync';
     try {
       const reply = await guardedSend(() => {
@@ -124,7 +137,27 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
       throw error;
     } finally {
       busy = false;
+      finishRun();
     }
+  }
+
+  function release() {
+    if (releasePromise) return releasePromise;
+    retiring = true;
+    releasePromise = (async () => {
+      try {
+        await idle;
+        if (!supportsSessionRelease || lifetime.signal.aborted) return false;
+        const reply = await exchange({ op: 'releaseSession' }, maxControlBytes);
+        if (!isShape(reply, ['released']) || reply.released !== true) throw mailboxError('PROTOCOL');
+        return true;
+      } catch {
+        return false;
+      } finally {
+        close();
+      }
+    })();
+    return releasePromise;
   }
 
   const handshakeSend = start => authority.withCurrent(start);
@@ -140,7 +173,7 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
     close();
     throw error;
   }
-  return { run, handshakeSend, requireCurrent, supportsPreKey, close };
+  return { run, handshakeSend, requireCurrent, supportsPreKey, close, release };
 }
 
 async function queryOwnDeviceRelayPermission({ route, profileId, deviceId, role, senderDeviceId, recipientDeviceId,
@@ -154,7 +187,7 @@ async function queryOwnDeviceRelayPermission({ route, profileId, deviceId, role,
   const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
   const scopes = role === 'sender' ? 16 : 32;
   const selected = Object.freeze({ profileId, deviceId, rosterHead, relayId, generationId, scopes, fingerprint });
-  const { run, handshakeSend, close } = await openOwnDeviceRelaySession({ selected, origin, authority, devices, openTLS,
+  const { run, handshakeSend, release } = await openOwnDeviceRelaySession({ selected, origin, authority, devices, openTLS,
     signal, clock, terminalLookup });
   try {
     if (publishIdentity) {
@@ -170,7 +203,7 @@ async function queryOwnDeviceRelayPermission({ route, profileId, deviceId, role,
       return Object.freeze(reply);
     }, handshakeSend);
   } finally {
-    close();
+    await release();
   }
 }
 
@@ -189,7 +222,7 @@ async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAu
   const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
   const scopes = role === 'sender' ? 16 : 32;
   const selected = Object.freeze({ profileId, deviceId, rosterHead, relayId, generationId, scopes, fingerprint });
-  const { run, handshakeSend, requireCurrent, supportsPreKey, close } = await openOwnDeviceRelaySession({
+  const { run, handshakeSend, requireCurrent, supportsPreKey, close, release } = await openOwnDeviceRelaySession({
     selected, origin, authority, devices, openTLS, signal, clock,
   });
 
@@ -204,7 +237,7 @@ async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAu
     return packet.envelopeId;
   }
 
-  if (role === 'sender') return Object.freeze({ role, deviceId, context, requireCurrent, supportsPreKey, close,
+  if (role === 'sender') return Object.freeze({ role, deviceId, context, requireCurrent, supportsPreKey, close, release,
     async claimSignalPreKey(attemptId, { signal, withSend } = {}) {
       if (!supportsPreKey) throw mailboxError('DENIED');
       if (!hex(attemptId)) throw mailboxError('INVALID');
@@ -227,7 +260,7 @@ async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAu
     },
   });
 
-  return Object.freeze({ role, deviceId, context, requireCurrent, supportsPreKey, close,
+  return Object.freeze({ role, deviceId, context, requireCurrent, supportsPreKey, close, release,
     async publishSignalPreKey(proof, { signal, withSend } = {}) {
       if (!supportsPreKey) throw mailboxError('DENIED');
       const publication = parseFriendsSignalPreKeyProof(proof);

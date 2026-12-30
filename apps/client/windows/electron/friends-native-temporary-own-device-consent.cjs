@@ -68,7 +68,8 @@ function createNativeTemporaryOwnDeviceConsentControl({ identity, devices, roste
               readAuthenticatedDirectMailboxStorage(mailbox, profileId, deviceId) !== 'volatile' || !current()) return null;
           return await work(mailbox, guard);
         } finally {
-          mailbox.close();
+          if (typeof mailbox.release === 'function') await mailbox.release();
+          else mailbox.close();
         }
       }
       return await work({ scope, temporaryRoom, current, withAuthority, exchange, readTime, signal: lease.signal, expiresAtMs: deadline,

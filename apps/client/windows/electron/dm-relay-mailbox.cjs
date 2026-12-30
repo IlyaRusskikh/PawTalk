@@ -731,8 +731,11 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsAttachments = false;
   let supportsAttachmentResume = false;
   let supportsAttachmentReferences = false;
+  let supportsSessionRelease = false;
   let tail = Promise.resolve();
   let pending = 0;
+  let retiring = false;
+  let releasePromise;
 
   function close() {
     if (lifetime.signal.aborted) return;
@@ -789,6 +792,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             }
             const storage = response.headersDistinct['pawtalk-relay-storage'];
             if (storage?.length === 1 && (storage[0] === 'volatile' || storage[0] === 'persistent')) storageClass = storage[0];
+            const release = response.headersDistinct['pawtalk-relay-session-release'];
+            supportsSessionRelease = release?.length === 1 && release[0] === '1';
             supportsFriendRosterChain = response.headers['pawtalk-friend-roster-chain'] === '1';
             const friendTarget = response.headersDistinct['pawtalk-friend-target'];
             supportsFriendTarget = friendTarget?.length === 1 && friendTarget[0] === '1';
@@ -985,7 +990,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
 
   function queueOperation(prepare, beforeSend, operationSignal, withSend) {
     if (operationSignal !== undefined && !(operationSignal instanceof AbortSignal)) throw mailboxError('INVALID');
-    if (lifetime.signal.aborted || operationSignal?.aborted) throw mailboxError('CLOSED');
+    if (retiring || lifetime.signal.aborted || operationSignal?.aborted) throw mailboxError('CLOSED');
     if (pending >= maxPendingCalls) throw mailboxError('BUSY');
     const run = prepare();
     pending++;
@@ -997,6 +1002,28 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     })).finally(() => { pending--; });
     tail = current.catch(() => {});
     return current;
+  }
+
+  function release() {
+    if (releasePromise) return releasePromise;
+    retiring = true;
+    releasePromise = (async () => {
+      try {
+        // Earlier operations have exclusive use of this TLS-bound bearer.
+        await tail;
+        if (!supportsSessionRelease || lifetime.signal.aborted) return false;
+        return await exchange({ op: 'releaseSession' }, reply => {
+          if (!isShape(reply, ['released']) || reply.released !== true) throw mailboxError('PROTOCOL');
+          return true;
+        });
+      } catch {
+        // Older or unreachable Relays retain the credential only until TTL.
+        return false;
+      } finally {
+        close();
+      }
+    })();
+    return releasePromise;
   }
 
   function exchangeHandshake(payload, parse) {
@@ -1987,6 +2014,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       await serial(() => ({ op: 'acknowledge', ...senderAddress(input), digest: digestHex }), acknowledgementFrom, undefined, ...sendGuard(guard));
     },
     close,
+    release,
   });
   const route = Object.freeze({ origin: target.origin, relayId: selected.relayId,
     generationId: selected.generationId, tlsFingerprint: selected.fingerprint });

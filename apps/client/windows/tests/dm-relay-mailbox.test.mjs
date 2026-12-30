@@ -802,7 +802,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
   const { friendTargetHeader, directConsentRefreshHeader, directConsentRefreshRosterHeader, directConsentRefreshCompletionHeader,
     refreshedConsentReceiptHeader, alternateConsentHeader, alternateConsentRosterHeader, alternateConsentLookupHeader,
     readReceiptCapabilityHeader, fileGalleryCapabilityHeader, candidateConsentHeader, ownDeviceHeader, relayStorageHeader,
-    sessionMaxAgeHeader, preacceptEventsHeader, directConsentTTLHeader,
+    sessionMaxAgeHeader, sessionReleaseHeader, preacceptEventsHeader, directConsentTTLHeader,
     temporaryOwnDeviceConsentHeader, temporarySiblingRosterHeader, temporarySiblingReactivationHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
@@ -862,6 +862,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ? temporarySiblingReactivationHeader() : temporarySiblingReactivationHeader;
           reply(response, 200, { credential: token }, {
             ...(sessionMaxAgeHeader !== undefined && { 'PawTalk-Relay-Session-Max-Age-Ms': sessionMaxAgeHeader }),
+            ...(sessionReleaseHeader !== undefined && { 'PawTalk-Relay-Session-Release': sessionReleaseHeader }),
             ...(storage !== undefined && { 'PawTalk-Relay-Storage': storage }),
             ...(ownDeviceConsent !== undefined && { 'PawTalk-Temporary-Own-Device-Consent': ownDeviceConsent }),
             ...(temporarySiblingRosterHeader !== undefined && { 'PawTalk-Temporary-Sibling-Roster': temporarySiblingRosterHeader }),
@@ -1049,6 +1050,45 @@ test('malformed Relay credential lifetime fails the pinned handshake closed', as
   const relay = await fixture(t, () => false, value => value, { sessionMaxAgeHeader: 'unbounded' });
   await assert.rejects(relay.open(), protocol);
   assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+});
+
+test('session release drains the pinned mailbox tail and rejects later work', async t => {
+  let started;
+  let finish;
+  const entered = new Promise(resolve => { started = resolve; });
+  const hold = new Promise(resolve => { finish = resolve; });
+  const relay = await fixture(t, async (input, response, reply) => {
+    if (input.op === 'submit') {
+      started();
+      await hold;
+      reply(response, 200, { sequence: '1' });
+      return true;
+    }
+    if (input.op === 'releaseSession') {
+      reply(response, 200, { released: true });
+      return true;
+    }
+    return false;
+  }, value => value, { sessionReleaseHeader: '1' });
+  const mailbox = await relay.open();
+  const submitted = mailbox.submit(destination);
+  await entered;
+  const released = mailbox.release();
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'submit']);
+  await assert.rejects(mailbox.submit(destination), closed);
+  finish();
+  await submitted;
+  assert.equal(await released, true);
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'submit', 'releaseSession']);
+  assert.equal(await mailbox.release(), true);
+});
+
+test('legacy Relay closes without attempting session release', async t => {
+  const relay = await fixture(t);
+  const mailbox = await relay.open();
+  assert.equal(await mailbox.release(), false);
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+  await assert.rejects(mailbox.submit(destination), closed);
 });
 
 test('native direct inbox opens Whisper and fences PreKey continuations to the crossed requester lease', async t => {

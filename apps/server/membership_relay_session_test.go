@@ -273,6 +273,27 @@ func TestRelayDeviceSessionResolvedAuthorizationUsesExactGrantAndFreshExpiry(t *
 	check(relayResolvedSession{}, errRelaySessionDenied)
 }
 
+func TestRelayDeviceSessionReleaseRetiresOnlyExactTLSBoundBearer(t *testing.T) {
+	fixture := newRelaySessionTestFixture(t)
+	fixture.limits.MaxActive = 1
+	runtime := fixture.runtime(t, nil)
+	challenge := beginRelaySessionTestChallenge(t, runtime, fixture)
+	token := finishRelaySessionTestChallenge(t, runtime, fixture, challenge,
+		signRelaySessionTestChallenge(t, challenge, fixture.key), fixture.binding, nil)
+	otherBinding := sha256.Sum256([]byte("other connection"))
+	if runtime.releaseCredential(token, otherBinding) || runtime.releaseCredential("invalid", fixture.binding) {
+		t.Fatal("foreign connection or malformed bearer retired a session")
+	}
+	resolveRelaySessionTestCredential(t, runtime, fixture, token, fixture.binding, relayRequestSubmit, nil)
+	if !runtime.releaseCredential(token, fixture.binding) || runtime.releaseCredential(token, fixture.binding) {
+		t.Fatal("exact release must retire once")
+	}
+	resolveRelaySessionTestCredential(t, runtime, fixture, token, fixture.binding, relayRequestSubmit, errRelaySessionDenied)
+	second := beginRelaySessionTestChallenge(t, runtime, fixture)
+	finishRelaySessionTestChallenge(t, runtime, fixture, second,
+		signRelaySessionTestChallenge(t, second, fixture.key), fixture.binding, nil)
+}
+
 func TestRelayDeviceSessionRechecksCurrentAuthority(t *testing.T) {
 	for _, tc := range []struct {
 		name, change string

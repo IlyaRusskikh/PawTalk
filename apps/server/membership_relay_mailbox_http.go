@@ -182,6 +182,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"profileId", "deviceId", "rosterHead", "scopes"}
 	case "finish":
 		expected = []string{"nonce", "signature"}
+	case "releaseSession":
+		expected = []string{}
 	case "publishRoster":
 		expected = []string{"grantId", "roster", "signature"}
 		if seen["ancestors"] {
@@ -564,6 +566,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 			handler.temporaryEnrollment && handler.storageClass == "volatile" && claim.Proof == nil && claim.allocationExpired {
 			w.Header().Set("PawTalk-Consent-PreKey-Expired", "1")
 		}
+		if request.op == "finish" {
+			w.Header().Set("PawTalk-Relay-Session-Release", "1")
+		}
 		if _, own := value.(relayOwnDeviceCredentialReply); own {
 			w.Header().Set("PawTalk-Own-Device-Sync", "1")
 			if handler.mailbox.ownDeviceSyncPreKeyEnabled() {
@@ -774,6 +779,15 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	credential, err := relayMailboxBearer(authorization)
 	if err != nil {
 		return err
+	}
+	if request.op == "releaseSession" {
+		// Release is valid only for the exact bearer on its issuing TLS
+		// connection. A lost reply leaves the client safely closed; a repeat
+		// receives denial rather than treating an unknown bearer as valid.
+		if !mailbox.gate.runtime.releaseCredential(credential, binding) {
+			return errRelaySessionDenied
+		}
+		return reply(map[string]bool{"released": true})
 	}
 	if strings.HasSuffix(request.op, "ClosureControl") {
 		return mailbox.closureControlHTTP(ctx, controller, request, credential, binding, reply)

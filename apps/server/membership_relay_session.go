@@ -395,6 +395,30 @@ func (runtime *relaySessionRuntime) discardCredential(credential string) {
 	runtime.mu.Unlock()
 }
 
+// releaseCredential retires only the bearer issued on this TLS connection.
+// The HTTP adapter accepts release after the connection's earlier requests
+// complete, so retiring this entry cannot grant a new operation.
+func (runtime *relaySessionRuntime) releaseCredential(credential string, binding [32]byte) bool {
+	if binding == [32]byte{} || len(credential) != len(relaySessionTokenPrefix)+43 ||
+		!strings.HasPrefix(credential, relaySessionTokenPrefix) {
+		return false
+	}
+	secret, err := decodeFixed(credential[len(relaySessionTokenPrefix):], 32)
+	if err != nil {
+		return false
+	}
+	digest := sha256.Sum256(secret)
+	clear(secret)
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	entry, found := runtime.active[digest]
+	if !found || runtime.closed || entry.Binding != binding {
+		return false
+	}
+	delete(runtime.active, digest)
+	return true
+}
+
 func (runtime *relaySessionRuntime) resolve(ctx context.Context, tx *sql.Tx, credential string,
 	binding [32]byte, required relayRequestScope) (relaySessionClaim, error) {
 	session, err := runtime.resolveAuthorized(ctx, tx, credential, binding, required)

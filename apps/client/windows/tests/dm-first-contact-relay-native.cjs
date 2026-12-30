@@ -2620,6 +2620,9 @@ async function transferOriginalFriendshipToSibling({ room, roomTLS, api, recipie
       await installCandidateSiblingFriendship({ room, roomTLS, api, recipient, sibling, sender,
         signal, approved, receiverCapability });
     }
+    // End the old category's application sessions before revoking its
+    // authority, while the exact TLS-bound release remains deliverable.
+    await Promise.all(parties.map(party => party.temporaryOwn.worker.close()));
     const siblingScope = scopeFor(sibling);
     const selected = await readTemporaryOwnDeviceChoice(siblingScope);
     const closed = await closeTemporaryOwnDeviceChoice(siblingScope, {
