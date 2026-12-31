@@ -1374,7 +1374,7 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
                          'SystemRoot': os.environ.get('SystemRoot', '')}
             try:
                 probe = subprocess.run([str(controller.runtime.binary(installed)),
-                                        'relay-community-disclosure-virgin'],
+                                        'serve', 'relay-community-disclosure-virgin'],
                                        input=probe_wire, capture_output=True, timeout=10,
                                        env=probe_env)
                 try:

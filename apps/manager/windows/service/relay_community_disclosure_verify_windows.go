@@ -114,7 +114,7 @@ func (active *windowsRelayPinnedCommunitySession) verifyDisclosureProjection(ctx
 	if len(legacy) == 1 && legacy[0] {
 		worker = "relay-community-disclosure-verify-legacy"
 	}
-	command := exec.CommandContext(deadline, plan.serverImage, worker)
+	command := exec.CommandContext(deadline, plan.serverImage, "serve", worker)
 	command.Dir = plan.workDir
 	command.Env = []string{"PAWTALK_DATA_DIR=" + plan.dataDir, "SystemRoot=" + os.Getenv("SystemRoot")}
 	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
@@ -185,7 +185,7 @@ func (active *windowsRelayPinnedCommunitySession) verifyDisclosureVirginScope(ct
 	}
 	deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	command := exec.CommandContext(deadline, plan.serverImage, "relay-community-disclosure-virgin")
+	command := exec.CommandContext(deadline, plan.serverImage, "serve", "relay-community-disclosure-virgin")
 	command.Dir = plan.workDir
 	command.Env = []string{"PAWTALK_DATA_DIR=" + plan.dataDir, "SystemRoot=" + os.Getenv("SystemRoot")}
 	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
