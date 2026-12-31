@@ -98,6 +98,9 @@ func TestFriendDecisionVerifyWorkerRequiresPinnedV5ProjectionAndExactRequest(t *
 	request.FriendRequestDigest = strings.Repeat("a", 64)
 	verify(false)
 	request.FriendRequestDigest = requestDigest
+	request.RequestID = strings.Repeat("0", 64)
+	verify(false)
+	request.RequestID = requestID
 	request.Scope.GenerationID = strings.Repeat("0", 64)
 	verify(false)
 	request.Scope.GenerationID = fixture.scope.GenerationID
@@ -106,6 +109,9 @@ func TestFriendDecisionVerifyWorkerRequiresPinnedV5ProjectionAndExactRequest(t *
 	if _, err := verifyFriendDecisionSnapshot(ctx, path, []byte(duplicate)); err == nil {
 		t.Fatal("duplicate field accepted")
 	}
+	request.ClientNonce = "invalid"
+	verify(false)
+	request.ClientNonce = strings.Repeat("8", 64)
 	if _, err := authority.db.ExecContext(ctx, `UPDATE main.relay_friend_decision_heads SET current_device_id=? WHERE requester_id=? AND request_id=?`,
 		strings.Repeat("c", 64), requester, requestID); err != nil {
 		t.Fatal(err)
