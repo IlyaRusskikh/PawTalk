@@ -43,8 +43,8 @@ native_cutover_qa = '--ear23-native-cutover-scm' in sys.argv
 native_restart_qa = '--ear23-native-restart-scm' in sys.argv
 native_cutover_qa = native_cutover_qa or native_restart_qa
 friends_managed_e2e = '--friends-managed-e2e' in sys.argv
-if friends_managed_e2e and not native_cutover_qa:
-    raise RuntimeError('Installed Friends integration requires the managed Relay cutover scenario')
+if friends_managed_e2e and not (native_cutover_qa and native_restart_qa):
+    raise RuntimeError('Installed Friends and B38 integration requires the managed Relay successor restart')
 if native_cutover_qa and not scm:
     raise RuntimeError('Native Relay cutover QA requires isolated real SCM')
 if not scm:

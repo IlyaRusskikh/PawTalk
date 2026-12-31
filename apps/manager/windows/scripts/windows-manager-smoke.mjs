@@ -48,8 +48,10 @@ try{
  const uiAddress=`http://127.0.0.1:${vite.httpServer.address().port}`;
  const env={...process.env,PAWTALK_MANAGER_HOST:path.join(stage,'pawtalkctl.exe'),PAWTALK_UI_TEST_URL:uiAddress,PAWTALK_ELECTRON:createRequire(import.meta.url)('electron')};delete env.ELECTRON_RUN_AS_NODE;
  if(process.argv.includes('--friends-managed-e2e')){
-  if(!process.argv.includes('--ear23-native-cutover-scm')||process.env.GITHUB_ACTIONS!=='true'||process.env.CI!=='true')
-   throw Error('Installed Friends integration requires the hosted managed Relay cutover');
+  if(!process.argv.includes('--ear23-native-cutover-scm')||
+     !process.argv.includes('--ear23-native-restart-scm')||
+     process.env.GITHUB_ACTIONS!=='true'||process.env.CI!=='true')
+   throw Error('Installed Friends and B38 integration requires the hosted managed Relay successor restart');
   const clientVersion=JSON.parse(await readFile(path.join(root,'apps/client/windows/package.json'))).version;
   const installer=path.join(root,'release/friends-stock-qa',`PawTalk Setup ${clientVersion}.exe`);
   if((await stat(installer)).size<=0)throw Error('Unpublished Friends QA installer missing');
