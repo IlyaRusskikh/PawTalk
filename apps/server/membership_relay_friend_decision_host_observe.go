@@ -42,20 +42,17 @@ func (mailbox relayDeviceMailbox) observeFriendDecisionHost(ctx context.Context,
 			return err
 		}
 		session, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayRequestReceive)
-		if err != nil || session.Claim.ProfileID == requesterID {
+		if err != nil && gate.authority.protocol == 6 {
+			session, err = gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayRequestSubmit)
+		}
+		if err != nil || (session.Claim.ProfileID == requesterID && gate.authority.protocol != 6) {
 			return errRelaySessionDenied
 		}
 		now := gate.clock()
-		address, until, err := relaypolicy.ReadPublishedFriendRequestAddress(ctx, tx, gate.authority.scope, now,
-			relaypolicy.FriendRequestDeliveryTarget{RequesterID: requesterID, RequestID: requestID,
-				RecipientID: session.Claim.ProfileID, RecipientDeviceID: session.Claim.DeviceID}, session.GrantID)
-		if err != nil {
-			return errRelaySessionDenied
-		}
 		current, raw, err := relaypolicy.ReadFriendDecisionCommitment(ctx, tx, gate.authority.scope,
 			requesterID, requestID)
-		if err != nil || current.RecipientID != session.Claim.ProfileID ||
-			current.RequestDigest != requestDigest {
+		if err != nil || current.RequestDigest != requestDigest ||
+			(session.Claim.ProfileID != requesterID && current.RecipientID != session.Claim.ProfileID) {
 			return errRelaySessionDenied
 		}
 		var commitment relayFriendRequestCommitment
@@ -67,25 +64,79 @@ func (mailbox relayDeviceMailbox) observeFriendDecisionHost(ctx context.Context,
 			requestID, commitment.ExpiresAtMS); err != nil || commitment.RequestDigest != requestDigest {
 			return errRelaySessionDenied
 		}
-		var signal relaySignalIdentityProof
-		if json.Unmarshal([]byte(address.SenderSignalProof), &signal) != nil ||
-			signal.ProfileID != requesterID || signal.DeviceID != address.RequesterDeviceID {
-			return errRelaySessionDenied
-		}
-		roster, err := loadRelayRoster(ctx, tx, gate.authority.scope, requesterID)
-		if err != nil || roster.quarantined || roster.proof.Record.ExpiresMS <= now.UnixMilli() {
-			return errRelaySessionDenied
-		}
-		if _, err := resolveFriendRequestSenderProof(signal, address, roster, now); err != nil {
-			return errRelaySessionDenied
-		}
-		requesterUntil, err := relaypolicy.ActiveGrantExpiry(ctx, tx, now.UnixMilli(),
-			requesterID, address.RequesterGrantID)
+		originalDevice, originalGrant, err := relaypolicy.ReadFriendDecisionRequesterBasis(ctx, tx,
+			gate.authority.scope, requesterID, requestID, current.RecipientID)
 		if err != nil {
 			return errRelaySessionDenied
 		}
-		deadline = time.UnixMilli(min(until.UnixMilli(), session.ExpiresMS,
-			requesterUntil, roster.proof.Record.ExpiresMS, commitment.ExpiresAtMS))
+		requesterRoster, err := loadRelayRoster(ctx, tx, gate.authority.scope, requesterID)
+		if err != nil || requesterRoster.quarantined || requesterRoster.proof.Record.ExpiresMS <= now.UnixMilli() {
+			return errRelaySessionDenied
+		}
+		requesterDeviceCurrent := false
+		for _, device := range requesterRoster.proof.Record.Devices {
+			if device.DeviceID == originalDevice {
+				requesterDeviceCurrent = true
+				break
+			}
+		}
+		if !requesterDeviceCurrent {
+			return errRelaySessionDenied
+		}
+		requesterUntil, err := relaypolicy.ActiveGrantExpiry(ctx, tx, now.UnixMilli(), requesterID, originalGrant)
+		if err != nil {
+			return errRelaySessionDenied
+		}
+		publicationUntil := commitment.ExpiresAtMS
+		var recipientUntil int64
+		if session.Claim.ProfileID == requesterID {
+			if _, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayRequestSubmit); err != nil ||
+				session.Claim.DeviceID != originalDevice || session.GrantID != originalGrant ||
+				session.Claim.RosterHead != requesterRoster.head {
+				return errRelaySessionDenied
+			}
+			recipientUntil = commitment.ExpiresAtMS
+		} else {
+			if _, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayRequestReceive); err != nil {
+				return errRelaySessionDenied
+			}
+			recipientRoster, err := loadRelayRoster(ctx, tx, gate.authority.scope, current.RecipientID)
+			if err != nil || recipientRoster.quarantined || recipientRoster.head != session.Claim.RosterHead ||
+				recipientRoster.proof.Record.ExpiresMS <= now.UnixMilli() {
+				return errRelaySessionDenied
+			}
+			if session.Claim.DeviceID != commitment.RecipientDeviceID {
+				if gate.authority.protocol != 6 || !relayFriendDecisionSuccessorObserver(ctx, tx,
+					gate.authority.scope, current, session.Claim.DeviceID, session.GrantID,
+					requesterRoster.head, recipientRoster.head, now.UnixMilli()) {
+					return errRelaySessionDenied
+				}
+			} else {
+				address, until, err := relaypolicy.ReadPublishedFriendRequestAddress(ctx, tx, gate.authority.scope, now,
+					relaypolicy.FriendRequestDeliveryTarget{RequesterID: requesterID, RequestID: requestID,
+						RecipientID: session.Claim.ProfileID, RecipientDeviceID: session.Claim.DeviceID}, session.GrantID)
+				if err != nil {
+					return errRelaySessionDenied
+				}
+				publicationUntil = until.UnixMilli()
+				var signal relaySignalIdentityProof
+				if json.Unmarshal([]byte(address.SenderSignalProof), &signal) != nil ||
+					signal.ProfileID != requesterID || signal.DeviceID != originalDevice {
+					return errRelaySessionDenied
+				}
+				if _, err := resolveFriendRequestSenderProof(signal, address, requesterRoster, now); err != nil {
+					return errRelaySessionDenied
+				}
+			}
+			recipientUntil, err = relaypolicy.ActiveGrantExpiry(ctx, tx, now.UnixMilli(),
+				session.Claim.ProfileID, session.GrantID)
+			if err != nil {
+				return errRelaySessionDenied
+			}
+			recipientUntil = min(recipientUntil, recipientRoster.proof.Record.ExpiresMS)
+		}
+		deadline = time.UnixMilli(min(session.ExpiresMS, requesterUntil, recipientUntil,
+			requesterRoster.proof.Record.ExpiresMS, commitment.ExpiresAtMS, publicationUntil))
 		if !deadline.After(now) {
 			return errRelaySessionDenied
 		}
