@@ -41,6 +41,14 @@ func verifyFriendEventFenceMixedChain(ctx context.Context, tx *sql.Tx,
 	scope relaypolicy.FriendCodeScope, fence relaypolicy.FriendDecisionEventFence,
 	original relayFriendRequestCommitment, originalDigest string,
 	raw json.RawMessage, expectedHolders []friendEventFenceHolder) bool {
+	return verifyFriendEventFenceMixedChainHolder(ctx, tx, scope, fence, original,
+		originalDigest, raw, expectedHolders, nil)
+}
+
+func verifyFriendEventFenceMixedChainHolder(ctx context.Context, tx *sql.Tx,
+	scope relaypolicy.FriendCodeScope, fence relaypolicy.FriendDecisionEventFence,
+	original relayFriendRequestCommitment, originalDigest string,
+	raw json.RawMessage, expectedHolders []friendEventFenceHolder, finalHolder *string) bool {
 	if tx == nil || !validHexID(originalDigest, 64) ||
 		original.RequesterID != fence.RequesterID || original.RecipientID != fence.RecipientID ||
 		original.RequestID != fence.RequestID || original.RequestDigest != fence.RequestDigest ||
@@ -199,5 +207,6 @@ func verifyFriendEventFenceMixedChain(ctx context.Context, tx *sql.Tx,
 			return false
 		}
 	}
+	if finalHolder != nil { *finalHolder = current.CurrentDeviceID }
 	return true
 }

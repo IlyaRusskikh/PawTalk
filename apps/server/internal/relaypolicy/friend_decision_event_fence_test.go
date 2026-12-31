@@ -128,6 +128,16 @@ func TestFriendDecisionEventFenceMonotoneCAS(t *testing.T) {
 	if err := apply(func(tx *sql.Tx) error { return AdvanceFriendDecisionEventFence(ctx, tx, scope, closed, complete) }); err == nil {
 		t.Fatal("terminal tombstone reopened")
 	}
+	if err := apply(func(tx *sql.Tx) error {
+		stored, err := ReadFriendDecisionEventFence(ctx, tx, scope, fence.RequesterID,
+			fence.RequestID, fence.EventDigest)
+		if err != nil || stored != closed {
+			t.Fatal("exact protected fence read failed", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestFriendDecisionEventFenceClosePendingWithoutReceipts(t *testing.T) {

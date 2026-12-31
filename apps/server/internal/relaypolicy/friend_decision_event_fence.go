@@ -30,6 +30,33 @@ type FriendDecisionEventFence struct {
 	CommittedAtMS                                 int64
 }
 
+func ReadFriendDecisionEventFence(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	requesterID, requestID, eventDigest string) (FriendDecisionEventFence, error) {
+	var fence FriendDecisionEventFence
+	if tx == nil || !scope.valid() || !validDecisionHex(requesterID) ||
+		!validDecisionHex(requestID) || !validDecisionHex(eventDigest) {
+		return fence, ErrFriendDecisionEventFenceDenied
+	}
+	err := tx.QueryRowContext(ctx, `SELECT requester_device_id,recipient_id,request_digest,
+		decision_head_digest,decision_origin_protocol,predecessor_head_digest,
+		decision_epoch,audience_digest,scope_digest,audience_count,phase,
+		receipts_root,receipt_count,evidence_json,committed_at_ms
+		FROM main.relay_friend_decision_event_fences WHERE relay_id=? AND generation_id=?
+		AND requester_id=? AND request_id=? AND event_digest=?`, scope.RelayID,
+		scope.GenerationID, requesterID, requestID, eventDigest).Scan(
+		&fence.RequesterDeviceID, &fence.RecipientID, &fence.RequestDigest,
+		&fence.DecisionHeadDigest, &fence.DecisionOriginProtocol,
+		&fence.PredecessorHeadDigest, &fence.DecisionEpoch,
+		&fence.AudienceDigest, &fence.ScopeDigest, &fence.AudienceCount,
+		&fence.Phase, &fence.ReceiptsRoot, &fence.ReceiptCount,
+		&fence.EvidenceJSON, &fence.CommittedAtMS)
+	fence.RequesterID, fence.RequestID, fence.EventDigest = requesterID, requestID, eventDigest
+	if err != nil || !fence.valid(scope) {
+		return FriendDecisionEventFence{}, ErrFriendDecisionEventFenceDenied
+	}
+	return fence, nil
+}
+
 func (f FriendDecisionEventFence) valid(scope FriendCodeScope) bool {
 	if !scope.valid() || !validDecisionHex(f.RequesterID) || !validDecisionHex(f.RequestID) ||
 		!validDecisionHex(f.EventDigest) || !validDecisionHex(f.RequesterDeviceID) ||
