@@ -105,6 +105,14 @@ func TestFriendDecisionEvidenceSQLiteStorageMeasurement(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			requesterPin := FriendDecisionRosterPin{RequesterID: fence.RequesterID,
+				RequestID: fence.RequestID, EventDigest: fence.EventDigest,
+				ProfileID: fence.RequesterID, DeviceID: fmt.Sprintf("%064x", 999),
+				DeviceKey: strings.Repeat("K", 43), RosterHead: fmt.Sprintf("%064x", 999),
+				RosterProofJSON: proof, OriginProtocol: 6, DecisionEpoch: 1}
+			if err := InsertFriendDecisionRosterPin(ctx, tx, scope, requesterPin); err != nil {
+				t.Fatal(err)
+			}
 			if err := tx.Commit(); err != nil {
 				t.Fatal(err)
 			}
