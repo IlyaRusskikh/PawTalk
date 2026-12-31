@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testWindowsFriendEventFenceRequest(t *testing.T) ([]byte, [32]byte, windowsFriendEventFenceFrame) {
@@ -166,5 +167,42 @@ func TestWindowsFriendEventFenceLiveChallengeVectorsAndReplay(t *testing.T) {
 	bad := encode("friend-event-fence-host-read-finish-v7", closing)
 	if _, _, err := windowsFriendEventFenceLiveFinish(bad, pending, secret, closing.IssuedAtMS+1); err == nil {
 		t.Fatal("accepted incomplete fence")
+	}
+}
+
+func TestWindowsFriendEventFenceHostRejectsStaleLineageAndBrokerReady(t *testing.T) {
+	_, _, frame := testWindowsFriendEventFenceRequest(t)
+	marker := &windowsRelayV2BudgetMigrationMarker{Predecessor: frame.Lineage.PredecessorHead,
+		Successor: frame.Lineage.TransitionHead, ApprovalDigest: frame.Lineage.ApprovalDigest}
+	if !windowsFriendEventFenceLineageMatches(marker, frame.Lineage) {
+		t.Fatal("exact F7 lineage rejected")
+	}
+	changed := frame.Lineage
+	changed.ApprovalDigest = strings.Repeat("0", 64)
+	if windowsFriendEventFenceLineageMatches(marker, changed) ||
+		windowsFriendEventFenceLineageMatches(nil, frame.Lineage) {
+		t.Fatal("accepted missing or changed migration approval")
+	}
+	physical := strings.Repeat("a", 64)
+	now := time.Now().UnixMilli()
+	active := &windowsRelayPinnedCommunitySession{brokerReady: &windowsRelayV2BrokerStatusReady{
+		binding: frame.Binding, head: frame.Head, physicalDigest: physical,
+		expires: now + 5000}}
+	if !active.windowsFriendEventFenceBrokerReady(frame.Binding, frame.Head, physical,
+		now) {
+		t.Fatal("rejected fresh exact broker status")
+	}
+	foreign := frame.Binding
+	foreign.RuntimeID = strings.Repeat("d", 32)
+	if active.windowsFriendEventFenceBrokerReady(foreign, frame.Head, physical, now) ||
+		active.windowsFriendEventFenceBrokerReady(frame.Binding, frame.Head, strings.Repeat("b", 64), now) ||
+		active.windowsFriendEventFenceBrokerReady(frame.Binding, frame.Head, physical, now+5000) {
+		t.Fatal("accepted stale process, physical state or status deadline")
+	}
+	if !active.consumeWindowsRelayV2BrokerStatus(frame.Binding, frame.Head, physical) {
+		t.Fatal("could not consume exact broker status")
+	}
+	if active.windowsFriendEventFenceBrokerReady(frame.Binding, frame.Head, physical, now) {
+		t.Fatal("accepted consumed broker status")
 	}
 }
