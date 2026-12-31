@@ -6,6 +6,9 @@ import { signatureFrame } from '../../../../shared/framing.mjs';
 
 const require = createRequire(import.meta.url);
 const { verifyFriendDecisionHostProof } = require('../electron/friends-decision-host-proof.cjs');
+const { observeFriendDecisionHostChain } = require('../electron/friends-decision-host-chain.cjs');
+const { prepareShadowDecisionFrame } = require('../electron/friends-preaccept-decision-authority-prototype.cjs');
+const { FriendsPreacceptDecisionCheckpoint } = require('../electron/friends-preaccept-decision-checkpoint.cjs');
 const repeat = (char, length = 64) => char.repeat(length);
 
 test('decision Host proof binds the pinned issuer, exact request, nonce and full decision', () => {
@@ -43,4 +46,74 @@ test('decision Host proof binds the pinned issuer, exact request, nonce and full
     extra: 'forged' } }), false);
   assert.equal(verifyFriendDecisionHostProof({ ...input, expectedScope: { ...scope,
     generationId: repeat('0') } }), false);
+});
+
+test('fresh Host head must match signed holder chain and protected checkpoint', async () => {
+  const host = generateKeyPairSync('ed25519');
+  const pinnedPublicKey = host.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32);
+  const holder = generateKeyPairSync('ed25519');
+  const holderKey = holder.publicKey.export({ format: 'jwk' }).x;
+  const holderID = createHash('sha256').update(Buffer.from(holderKey, 'base64url')).digest('hex');
+  const sender = generateKeyPairSync('ed25519');
+  const senderRoot = sender.publicKey.export({ format: 'jwk' }).x;
+  const senderID = createHash('sha256').update(signatureFrame('pawtalk-friends-profile-id-v1',
+    senderRoot)).digest('hex');
+  const request = { version: 2, decisionFloor: 'decision-epoch-v2', requestId: repeat('1'),
+    requestDigest: repeat('2'), senderProfileId: senderID, recipientProfileId: repeat('3'),
+    senderRoot, recipientDeviceId: holderID, recipientDeviceKey: holderKey,
+    issuedAtMs: 1000, expiresAtMs: 10000 };
+  const scope = { localProfileId: request.recipientProfileId, peerProfileId: senderID,
+    requestId: request.requestId, requestDigest: request.requestDigest };
+  const unsigned = { version: 1, scope, holderDeviceId: holderID, holderDeviceKey: holderKey,
+    rosterHead: repeat('4'), issuedAtMs: 1000, expiresAtMs: 9000 };
+  const genesis = { ...unsigned, signature: sign(null,
+    prepareShadowDecisionFrame('genesis', unsigned), holder.privateKey).toString('base64url') };
+  const record = { version: 1, scope, genesis, transfers: [], pending: null, closure: null };
+  const headDigest = createHash('sha256').update(JSON.stringify(genesis)).digest('hex');
+  const hostScope = { project: 'pawtalk-012345abcdef', serverId: repeat('a', 32),
+    cutoverDigest: repeat('b'), relayId: repeat('c'), generationId: repeat('d') };
+  const decision = { requesterId: senderID, requestId: request.requestId,
+    friendRequestDigest: request.requestDigest, recipientId: request.recipientProfileId,
+    currentDeviceId: holderID, epoch: 1, headDigest, phase: 'ACTIVE',
+    pendingDigest: '', ackDigest: '', closedAtMs: 0 };
+  const artifact = { schema: 1, scope: hostScope,
+    head: { revision: 3, operation: repeat('5'), digest: repeat('6') }, decision,
+    clientNonce: repeat('7'), expiresAtMs: 3000,
+    issuerKeyId: createHash('sha256').update(pinnedPublicKey).digest('hex'), signature: '' };
+  const frame = signatureFrame('pawtalk-friend-decision-host-attestation-v1',
+    hostScope.project, hostScope.serverId, hostScope.cutoverDigest, hostScope.relayId,
+    hostScope.generationId, '3', artifact.head.operation, artifact.head.digest,
+    decision.requesterId, decision.requestId, decision.friendRequestDigest,
+    decision.recipientId, decision.currentDeviceId, '1', decision.headDigest, 'ACTIVE', '', '',
+    '0', artifact.clientNonce, '3000', artifact.issuerKeyId);
+  artifact.signature = sign(null, frame, host.privateKey).toString('base64url');
+  const data = new Map();
+  const checkpoint = new FriendsPreacceptDecisionCheckpoint({
+    load: async key => data.get(key) ?? null,
+    save: async (key, value) => { data.set(key, value); },
+  });
+  const input = { artifact, request, record, checkpoint, pinnedPublicKey,
+    expectedScope: hostScope, expectedClientNonce: artifact.clientNonce, nowMs: 2000 };
+  assert.deepEqual(await observeFriendDecisionHostChain(input), { matched: true, epoch: 1,
+    phase: 'active', holderDeviceId: holderID, head: headDigest, authoritative: false });
+  assert.equal(await observeFriendDecisionHostChain({ ...input, request: { ...request,
+    version: 1 } }), null);
+  assert.equal(await observeFriendDecisionHostChain({ ...input, record: { ...record,
+    genesis: { ...genesis, rosterHead: repeat('8') } } }), null);
+  assert.equal(await observeFriendDecisionHostChain({ ...input, artifact: { ...artifact,
+    decision: { ...decision, currentDeviceId: repeat('9') } } }), null);
+  const successor = repeat('9');
+  const successorFrame = signatureFrame('pawtalk-friend-decision-host-attestation-v1',
+    hostScope.project, hostScope.serverId, hostScope.cutoverDigest, hostScope.relayId,
+    hostScope.generationId, '3', artifact.head.operation, artifact.head.digest,
+    decision.requesterId, decision.requestId, decision.friendRequestDigest,
+    decision.recipientId, successor, '1', decision.headDigest, 'ACTIVE', '', '',
+    '0', artifact.clientNonce, '3000', artifact.issuerKeyId);
+  const moved = { ...artifact, decision: { ...decision, currentDeviceId: successor },
+    signature: sign(null, successorFrame, host.privateKey).toString('base64url') };
+  assert.equal(verifyFriendDecisionHostProof({ artifact: moved, pinnedPublicKey,
+    expectedScope: hostScope, expectedRequesterId: senderID,
+    expectedRequestId: request.requestId, expectedRequestDigest: request.requestDigest,
+    expectedClientNonce: artifact.clientNonce, nowMs: 2000 }), true);
+  assert.equal(await observeFriendDecisionHostChain({ ...input, artifact: moved }), null);
 });
