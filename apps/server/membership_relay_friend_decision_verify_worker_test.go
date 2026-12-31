@@ -124,7 +124,13 @@ func TestFriendDecisionVerifyWorkerV6RefusesV5Projection(t *testing.T) {
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	authority := fixture.gate.authority
 	predecessor := fixture.initial
-	for protocol, operation := range map[int]string{4: "d", 5: "e", 6: "f"} {
+	for _, step := range []struct {
+		protocol  int
+		operation string
+	}{
+		{4, "d"}, {5, "e"}, {6, "f"},
+	} {
+		protocol, operation := step.protocol, step.operation
 		tx, err := authority.db.BeginTx(ctx, nil)
 		if err != nil {
 			t.Fatal(err)
