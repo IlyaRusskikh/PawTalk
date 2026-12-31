@@ -284,26 +284,31 @@ func TestCommunityDisclosureLaunchIntentReopensAfterRefresh(t *testing.T) {
 }
 
 func TestCommunityDisclosurePartialSchemaCannotRetryGenesis(t *testing.T) {
-	fixture := newProtectedRelayEnrollmentTestFixture(t)
-	store := fixture.runtime.store
-	scope := relayCommunityAuthorityScope{Project: "pawtalk-012345abcdef", ServerID: fixture.runtime.serverID,
-		CutoverDigest: fixture.runtime.cutoverDigest, RelayID: fixture.scope.RelayID,
-		GenerationID: fixture.scope.GenerationID}
-	if _, err := store.db.ExecContext(t.Context(), `CREATE TABLE community_disclosure_partial(id INTEGER)`); err != nil {
-		t.Fatal(err)
-	}
-	called := false
-	client := communityDisclosureHostRuntimeClient{scope: scope, runtimeID: strings.Repeat("b", 32),
-		exchange: func(context.Context, []byte) ([]byte, error) {
-			called = true
-			return nil, errors.New("unexpected Host request")
-		}}
-	if _, err := openOrInstallCommunityDisclosureGuard(t.Context(), store.db, scope, strings.Repeat("d", 64), client); err == nil || called {
-		t.Fatalf("partial schema attempted Host activation: err=%v called=%v", err, called)
-	}
-	var count int
-	if err := store.db.QueryRowContext(t.Context(), `SELECT count(*) FROM main.sqlite_schema WHERE name='community_disclosure_authority'`).Scan(&count); err != nil || count != 0 {
-		t.Fatalf("partial schema was extended into a new head: count=%d err=%v", count, err)
+	for _, name := range []string{"community_disclosure_partial", "COMMUNITY_DISCLOSURE_PARTIAL"} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newProtectedRelayEnrollmentTestFixture(t)
+			store := fixture.runtime.store
+			scope := relayCommunityAuthorityScope{Project: "pawtalk-012345abcdef", ServerID: fixture.runtime.serverID,
+				CutoverDigest: fixture.runtime.cutoverDigest, RelayID: fixture.scope.RelayID,
+				GenerationID: fixture.scope.GenerationID}
+			if _, err := store.db.ExecContext(t.Context(), `CREATE TABLE `+name+`(id INTEGER)`); err != nil {
+				t.Fatal(err)
+			}
+			called := false
+			client := communityDisclosureHostRuntimeClient{scope: scope, runtimeID: strings.Repeat("b", 32),
+				exchange: func(context.Context, []byte) ([]byte, error) {
+					called = true
+					return nil, errors.New("unexpected Host request")
+				}}
+			if _, err := openOrInstallCommunityDisclosureGuard(t.Context(), store.db, scope, strings.Repeat("d", 64), client); err == nil || called ||
+				!errors.Is(err, errCommunityDisclosureLaunchReopen) {
+				t.Fatalf("partial schema attempted genesis: err=%v called=%v", err, called)
+			}
+			var count int
+			if err := store.db.QueryRowContext(t.Context(), `SELECT count(*) FROM main.sqlite_schema WHERE name='community_disclosure_authority'`).Scan(&count); err != nil || count != 0 {
+				t.Fatalf("partial schema was extended into a new head: count=%d err=%v", count, err)
+			}
+		})
 	}
 }
 

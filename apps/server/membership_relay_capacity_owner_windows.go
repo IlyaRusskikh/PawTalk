@@ -173,6 +173,19 @@ func openWindowsCommunityDisclosureOwnerGuard(ctx context.Context, store *member
 			*session.disclosure.OperationID, client, probe)
 		if err != nil {
 			switch {
+			case errors.Is(err, errCommunityDisclosureLaunchReopen):
+				switch {
+				case errors.Is(err, errCommunityDisclosureOpenHead):
+					log.Print("B38_GUARD_REOPEN_HEAD_FAILED")
+				case errors.Is(err, errCommunityDisclosureOpenSerial):
+					log.Print("B38_GUARD_REOPEN_SERIAL_FAILED")
+				case errors.Is(err, errCommunityDisclosureOpenHost):
+					log.Print("B38_GUARD_REOPEN_HOST_FAILED")
+				case errors.Is(err, errCommunityDisclosureOpenRegister):
+					log.Print("B38_GUARD_REOPEN_REGISTER_FAILED")
+				default:
+					log.Print("B38_GUARD_REOPEN_OTHER_FAILED")
+				}
 			case errors.Is(err, errCommunityDisclosureGenesisCommit):
 				log.Print("B38_GUARD_GENESIS_COMMIT_FAILED")
 			case errors.Is(err, errCommunityDisclosureGenesisActivate):

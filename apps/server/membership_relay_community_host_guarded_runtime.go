@@ -26,6 +26,7 @@ var (
 	errCommunityDisclosureGenesisCommit   = errors.New("disclosure genesis SQL commit unavailable")
 	errCommunityDisclosureGenesisActivate = errors.New("disclosure genesis Host activation unavailable")
 	errCommunityDisclosureGenesisConfirm  = errors.New("disclosure genesis guard confirmation unavailable")
+	errCommunityDisclosureLaunchReopen    = errors.New("disclosure launch intent requires guarded reopen")
 )
 
 // openCommunityDisclosureGuard bridges a pre-existing, independently
@@ -200,7 +201,11 @@ func openOrInstallCommunityDisclosureGuard(ctx context.Context, db *sql.DB,
 		return nil, errors.Join(errCommunityDisclosureHead, err)
 	}
 	if count != 0 {
-		return openCommunityDisclosureGuard(ctx, db, scope, client, probes...)
+		closeGuard, err := openCommunityDisclosureGuard(ctx, db, scope, client, probes...)
+		if err != nil {
+			return nil, errors.Join(errCommunityDisclosureLaunchReopen, err)
+		}
+		return closeGuard, nil
 	}
 	// A stale intent after local rollback may reach SQLite genesis, but Host
 	// activate still requires its independently retained armed operation. Any
