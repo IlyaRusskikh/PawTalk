@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from .config import lock, lock_held_by_current_thread
 from .release import (DIGEST, IMAGE, RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL,
-                      RELAY_DECISION_PROTOCOL,
+                      RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL,
                       community_start_mode, record_community_only_bridge,
                       loads, read_relay_installation,
                       read_relay_recovery_floor, require_compatible_relay_server, require_legacy_relay_authority,
@@ -154,7 +154,8 @@ def _canonical_relay_reset_bootstrap(state, bootstrap):
         policy = bootstrap['denyPolicy']
         if (type(policy) is not dict or policy.keys() != {'protocol', 'previousHead', 'policyDigest'}
                 or type(policy['protocol']) is not int or policy['protocol'] not in
-                (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL)
+                (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL,
+                 RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL)
                 or not _relay_reset_hex(policy['policyDigest']) or binding['relayId'] != bootstrap['previousRelayId']):
             raise ValueError('Invalid Relay deny policy worker bootstrap')
         previous = policy['previousHead']
@@ -756,7 +757,8 @@ class Runtime:
 
         image, floor = self._relay_reset_image(state)
         protocol = floor['minimumProtocol']
-        if (protocol not in (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL) or
+        if (protocol not in (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL,
+                             RELAY_SUCCESSOR_PREKEY_PROTOCOL) or
                 not all(_relay_reset_hex(value) for value in (relay_id, generation, operation)) or
                 type(projection) is not dict or set(projection) != {'rows', 'policyDigest'} or
                 not _relay_reset_hex(projection['policyDigest'])):
@@ -766,7 +768,9 @@ class Runtime:
         if (len(raw) > 12_000_000 or
                 deny_policy_digest(rows) != projection['policyDigest']):
             raise ValueError('Relay pre-accept reset Host projection changed')
-        command = 'relay-decision-reset-plan' if protocol == RELAY_DECISION_PROTOCOL else 'relay-preaccept-reset-plan'
+        command = ('relay-successor-prekey-reset-plan' if protocol == RELAY_SUCCESSOR_PREKEY_PROTOCOL
+                   else 'relay-decision-reset-plan' if protocol == RELAY_DECISION_PROTOCOL
+                   else 'relay-preaccept-reset-plan')
         args = ['run', '--rm', '-i', *self._relay_reset_container_options(), image,
                 'serve', command, relay_id, generation, operation,
                 projection['policyDigest']]
@@ -918,7 +922,8 @@ class Runtime:
             policy = bootstrap['denyPolicy']
             intent = authority.get('reset')
             allowed_intents = (dict(target, phase='ready'),)
-            if policy['protocol'] in (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL):
+            if policy['protocol'] in (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL,
+                                      RELAY_SUCCESSOR_PREKEY_PROTOCOL):
                 allowed_intents += (dict(target, phase='issued'),)
             if (floor['minimumProtocol'] != policy['protocol'] or not quarantined
                     or intent not in allowed_intents
@@ -1119,10 +1124,53 @@ class Runtime:
             raise ValueError('Relay decision-head commit requires exact prepared Host authority')
         return self._run_relay_migration_worker(state, request, image, commit=True, lane='decision')
 
+    def run_relay_successor_prekey_plan_worker(self, state, request):
+        from .release import (RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL,
+                              RELAY_RECOVERY_ARTIFACTS, has_relay_decision_evidence,
+                              has_relay_successor_prekey_evidence)
+
+        image, floor = self._relay_reset_image(state)
+        binding, head = request.get('binding'), request.get('head')
+        authority = floor['authority']
+        protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image.split('@', 1)[1], 0)
+        pending = authority.get('pending')
+        if (floor['minimumProtocol'] != RELAY_DECISION_PROTOCOL or protocol < RELAY_SUCCESSOR_PREKEY_PROTOCOL
+                or not has_relay_decision_evidence(self.directory)
+                or has_relay_successor_prekey_evidence(self.directory)
+                or type(binding) is not dict or type(head) is not dict
+                or binding.get('project') != state['project'] or binding.get('relayId') != authority.get('relayId')
+                or binding.get('generation') != authority.get('generation')
+                or authority.get('committed') != head
+                or pending is not None and (type(pending) is not dict
+                                            or pending.get('operation') != request.get('operation'))
+                or authority.get('quarantined') is True or 'reset' in authority or 'genesisAvailable' in authority):
+            raise ValueError('Relay successor-prekey plan requires clean F5 Host and exact F6 Server')
+        return self._run_relay_migration_worker(state, request, image, commit=False, lane='successor-prekey')
+
+    def run_relay_successor_prekey_commit_worker(self, state, request):
+        from .release import (RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL,
+                              RELAY_RECOVERY_ARTIFACTS, has_relay_decision_evidence,
+                              has_relay_successor_prekey_evidence)
+
+        image, floor = self._relay_reset_image(state)
+        binding, head, successor = (request.get(key) for key in ('binding', 'head', 'successor'))
+        authority = floor['authority']
+        protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image.split('@', 1)[1], 0)
+        if (floor['minimumProtocol'] != RELAY_DECISION_PROTOCOL or protocol < RELAY_SUCCESSOR_PREKEY_PROTOCOL
+                or not has_relay_decision_evidence(self.directory)
+                or not has_relay_successor_prekey_evidence(self.directory)
+                or type(binding) is not dict or type(head) is not dict or type(successor) is not dict
+                or binding.get('project') != state['project'] or binding.get('relayId') != authority.get('relayId')
+                or binding.get('generation') != authority.get('generation')
+                or authority.get('committed') != head or authority.get('pending') != successor
+                or authority.get('quarantined') is True or 'reset' in authority or 'genesisAvailable' in authority):
+            raise ValueError('Relay successor-prekey commit requires exact prepared Host authority')
+        return self._run_relay_migration_worker(state, request, image, commit=True, lane='successor-prekey')
+
     def _run_relay_migration_worker(self, state, request, image, *, commit, lane):
         from .relay_preaccept_plan import FRAME_LIMIT
 
-        if lane not in ('preaccept', 'decision'):
+        if lane not in ('preaccept', 'decision', 'successor-prekey'):
             raise ValueError('Invalid Relay migration worker lane')
 
         with self.relay_reset_daemon():

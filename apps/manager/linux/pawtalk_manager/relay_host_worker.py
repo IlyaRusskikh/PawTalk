@@ -25,7 +25,8 @@ from pawtalk_manager.controller import (
 from pawtalk_manager.platforms import secure
 
 from pawtalk_manager.release import (FLOOR_FILE, RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL,
-                                     RELAY_DECISION_PROTOCOL, _read_relay_file, _read_relay_record,
+                                     RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL,
+                                     _read_relay_file, _read_relay_record,
                                      has_relay_deny_policy_evidence, has_relay_native_host_evidence,
                                      loads, read_relay_installation, read_relay_recovery_floor,
                                      require_relay_recovery_artifact, verify_snapshot)
@@ -40,6 +41,7 @@ _WINDOWS_RECOVERY_LIMITS = dict(attachment_limit=4096, byte_limit=64 * 1024**3, 
 _WINDOWS_MIGRATION_MARKERS = {
     3: ('preaccept', 'relay-preaccept-migration-v1.json'),
     4: ('decision', 'relay-decision-migration-v1.json'),
+    5: ('successor-prekey', 'relay-successor-prekey-migration-v1.json'),
 }
 
 
@@ -388,7 +390,7 @@ def _windows_protected_reset_offer_locked(controller, stopped, request):
     floor = read_relay_recovery_floor(controller.directory)
     if (not isinstance(state, dict) or floor is None or floor['schema'] != 2 or
             floor['minimumProtocol'] not in (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL,
-                                             RELAY_DECISION_PROTOCOL) or floor['project'] != state.get('project') or
+                                             RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL) or floor['project'] != state.get('project') or
             controller.journal.exists()):
         raise ValueError('Protected Windows reset has no exact stopped proposal')
     authority = floor['authority']
@@ -471,7 +473,7 @@ def _windows_completed_protected_reset(directory, operation, state, authority):
     room = witness.get('room') if type(witness) is dict else None
     protocol = operation.get('resetProtocol', RELAY_DENY_POLICY_PROTOCOL)
     if type(protocol) is not int or protocol not in (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL,
-                                                    RELAY_DECISION_PROTOCOL):
+                                                    RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL):
         return False
     if protocol > RELAY_DENY_POLICY_PROTOCOL:
         expected.update(('resetProtocol', 'previousHead'))

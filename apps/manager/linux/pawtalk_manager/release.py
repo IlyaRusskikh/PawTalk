@@ -68,10 +68,12 @@ RELAY_DENY_POLICY_MARKER = 'relay-deny-policy-activated-v1.json'
 RELAY_DENY_POLICY_KEY = 'relay-deny-policy-key-v1'
 RELAY_PREACCEPT_MARKER = 'relay-preaccept-activated-v1.json'
 RELAY_DECISION_MARKER = 'relay-decision-head-activated-v1.json'
+RELAY_SUCCESSOR_PREKEY_MARKER = 'relay-successor-prekey-activated-v1.json'
 COMMUNITY_ONLY_BRIDGE_FILE = 'relay-community-only-bridge-v1.json'
 RELAY_DENY_POLICY_PROTOCOL = 3
 RELAY_PREACCEPT_PROTOCOL = 4
 RELAY_DECISION_PROTOCOL = 5
+RELAY_SUCCESSOR_PREKEY_PROTOCOL = 6
 _FLOOR_LIMIT = 4096
 
 # Add exact artifacts after their recovery protocol is qualified. Version
@@ -183,6 +185,17 @@ def has_relay_decision_evidence(directory):
     return False
 
 
+def has_relay_successor_prekey_evidence(directory):
+    # Even an unfinished F6 intent permanently fences older Relay launchers.
+    for name in (RELAY_SUCCESSOR_PREKEY_MARKER, 'relay-successor-prekey-migration-v1.json'):
+        try:
+            (directory / name).lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
 def has_relay_capacity_evidence(directory):
     """A partial capacity publication must never reopen the legacy Relay path.
 
@@ -229,7 +242,7 @@ def has_relay_native_host_evidence(directory):
 def has_relay_recovery_evidence(directory):
     if (has_relay_deny_policy_evidence(directory) or has_relay_capacity_evidence(directory)
             or has_relay_native_host_evidence(directory) or has_relay_preaccept_evidence(directory)
-            or has_relay_decision_evidence(directory)):
+            or has_relay_decision_evidence(directory) or has_relay_successor_prekey_evidence(directory)):
         return True
     for name in (FLOOR_FILE, RELAY_HOST_CUTOVER_FILE, RELAY_HOST_LINEAGE_FILE,
                  RELAY_PROVISIONED_FILE, COMMUNITY_ONLY_BRIDGE_FILE,
@@ -252,6 +265,8 @@ def require_legacy_relay_authority(directory, floor):
         raise ValueError('This Relay requires the pre-accept Host protocol')
     if has_relay_decision_evidence(directory):
         raise ValueError('This Relay requires the decision-head Host protocol')
+    if has_relay_successor_prekey_evidence(directory):
+        raise ValueError('This Relay requires the successor-prekey Host protocol')
     if ((floor is not None and floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL)
             or has_relay_deny_policy_evidence(directory)):
         raise ValueError('This Relay requires the negotiated deny policy bridge')
@@ -264,10 +279,13 @@ def read_relay_recovery_floor(directory):
     if floor is not None:
         _validate_floor(floor)
         preaccept = has_relay_preaccept_evidence(directory)
-        if floor['minimumProtocol'] in (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL) and not preaccept:
+        if floor['minimumProtocol'] in (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL,
+                                        RELAY_SUCCESSOR_PREKEY_PROTOCOL) and not preaccept:
             raise ValueError('Relay pre-accept Host migration is incomplete')
-        if floor['minimumProtocol'] == RELAY_DECISION_PROTOCOL and not has_relay_decision_evidence(directory):
+        if floor['minimumProtocol'] in (RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL) and not has_relay_decision_evidence(directory):
             raise ValueError('Relay decision-head Host migration is incomplete')
+        if floor['minimumProtocol'] == RELAY_SUCCESSOR_PREKEY_PROTOCOL and not has_relay_successor_prekey_evidence(directory):
+            raise ValueError('Relay successor-prekey Host migration is incomplete')
         marker = read_relay_provisioning_marker(directory)
         if (floor['schema'] == 2 and marker is None
                 or marker is not None and (floor['schema'] != 2 or marker['project'] != floor['project'])):
@@ -306,7 +324,7 @@ def require_compatible_relay_server(directory, state, *, windows):
     # A v4 artifact receipt alone cannot establish the new Host projection.
     # Keep launch closed until the stopped migration and runtime wire prove it.
     if (floor['minimumProtocol'] >= RELAY_PREACCEPT_PROTOCOL or has_relay_preaccept_evidence(directory)
-            or has_relay_decision_evidence(directory)):
+            or has_relay_decision_evidence(directory) or has_relay_successor_prekey_evidence(directory)):
         raise ValueError('Relay pre-accept Host startup is not qualified')
     return True
 
@@ -383,6 +401,8 @@ def require_relay_community_artifact(directory, floor, state, *, windows):
         floor = floor | {'minimumProtocol': RELAY_PREACCEPT_PROTOCOL}
     if floor['minimumProtocol'] < RELAY_DECISION_PROTOCOL and has_relay_decision_evidence(directory):
         floor = floor | {'minimumProtocol': RELAY_DECISION_PROTOCOL}
+    if floor['minimumProtocol'] < RELAY_SUCCESSOR_PREKEY_PROTOCOL and has_relay_successor_prekey_evidence(directory):
+        floor = floor | {'minimumProtocol': RELAY_SUCCESSOR_PREKEY_PROTOCOL}
     require_relay_recovery_artifact(floor, state, windows=windows)
 
 

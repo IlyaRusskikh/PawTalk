@@ -161,9 +161,13 @@ class RelayDenyResetWorkerTests(unittest.TestCase):
                                     'policyDigest': self.plan.policy_digest}}
         canonical = runtime._canonical_relay_reset_bootstrap(self.installed, bootstrap)
         self.assertEqual(canonical['denyPolicy']['protocol'], 4)
+        for protocol in (5, 6):
+            promoted = runtime._canonical_relay_reset_bootstrap(self.installed, bootstrap | {
+                'denyPolicy': bootstrap['denyPolicy'] | {'protocol': protocol}})
+            self.assertEqual(promoted['denyPolicy']['protocol'], protocol)
         with self.assertRaises(ValueError):
             runtime._canonical_relay_reset_bootstrap(self.installed, bootstrap | {
-                'denyPolicy': bootstrap['denyPolicy'] | {'protocol': 5}})
+                'denyPolicy': bootstrap['denyPolicy'] | {'protocol': 7}})
 
     def test_v4_stopped_reset_stage_and_exact_issued_retry(self):
         self.floor['minimumProtocol'] = 4

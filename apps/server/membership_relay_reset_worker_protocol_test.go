@@ -51,10 +51,14 @@ func TestRelayResetWorkerBindsVersionFiveToConfigurationAndReceipt(t *testing.T)
 		}
 		return frame.MAC
 	}
-	if receipt(5) == receipt(4) {
-		t.Fatal("v5 isolation receipt did not bind the selected protocol")
+	if receipt(5) == receipt(4) || receipt(6) == receipt(5) {
+		t.Fatal("isolation receipt did not bind the selected protocol")
 	}
-	for _, protocol := range []int{0, 2, 6} {
+	config.DenyPolicy.Protocol = 6
+	if _, err := decode(); err != nil {
+		t.Fatalf("F6 reset worker rejected protected protocol: %v", err)
+	}
+	for _, protocol := range []int{0, 2, 7} {
 		config.DenyPolicy.Protocol = protocol
 		if _, err := decode(); err == nil {
 			t.Fatalf("worker accepted unsupported protocol %d", protocol)

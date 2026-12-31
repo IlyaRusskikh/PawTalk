@@ -60,6 +60,27 @@ class PreacceptPlanTests(unittest.TestCase):
                                                                head['operation'], {'rows': rows, 'policyDigest': digest}),
                              head)
 
+    def test_successor_reset_plan_uses_distinct_f6_server_command(self):
+        runner = object.__new__(runtime.Runtime)
+        installed = {'project': 'pawtalk-' + '1' * 12}
+        rows = [['1' * 64, True, 1, 1000]]
+        digest = relay_deny_policy.deny_policy_digest(rows)
+        head = {'revision': 1, 'operation': 'a' * 64, 'digest': 'b' * 64}
+
+        def fake_docker(*args, **options):
+            self.assertIn('relay-successor-prekey-reset-plan', args)
+            self.assertNotIn('relay-decision-reset-plan', args)
+            self.assertNotIn('--mount', args)
+            self.assertEqual(options['input'], relay_deny_policy._encoded(rows).encode('ascii'))
+            return json.dumps(head, separators=(',', ':')).encode('ascii')
+
+        with (patch.object(runtime.Runtime, '_relay_reset_image', return_value=('pinned-image', {'minimumProtocol': 6})),
+              patch.object(runtime.Runtime, 'relay_reset_daemon', return_value=nullcontext()),
+              patch.object(runtime, '_docker_run', side_effect=fake_docker)):
+            self.assertEqual(runner.relay_preaccept_reset_plan(installed, '2' * 64, '3' * 64,
+                                                               head['operation'], {'rows': rows, 'policyDigest': digest}),
+                             head)
+
     def test_exact_stopped_successor_and_replay_scope(self):
         binding = {'project': 'pawtalk-' + '1' * 12, 'relayId': 'a' * 64,
                    'generation': 'b' * 64, 'runtimeId': 'c' * 32}

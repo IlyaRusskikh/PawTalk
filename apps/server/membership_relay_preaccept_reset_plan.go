@@ -25,9 +25,14 @@ func planRelayDecisionResetFromHostRows(ctx context.Context, scope relaypolicy.F
 	return planRelayProtectedResetFromHostRows(ctx, scope, operation, policyDigest, input, 5)
 }
 
+func planRelaySuccessorPreKeyResetFromHostRows(ctx context.Context, scope relaypolicy.FriendCodeScope,
+	operation, policyDigest string, input io.Reader) (relayHostAuthorityHead, error) {
+	return planRelayProtectedResetFromHostRows(ctx, scope, operation, policyDigest, input, 6)
+}
+
 func planRelayProtectedResetFromHostRows(ctx context.Context, scope relaypolicy.FriendCodeScope,
 	operation, policyDigest string, input io.Reader, protocol int) (relayHostAuthorityHead, error) {
-	if protocol != 4 && protocol != 5 {
+	if protocol != 4 && protocol != 5 && protocol != 6 {
 		return relayHostAuthorityHead{}, errRelayDenyPolicyWire
 	}
 	if input == nil || !validHexID(policyDigest, 64) {

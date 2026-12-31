@@ -92,7 +92,7 @@ func TestWindowsRelayResetOneShotRequiresBoundDenyPolicy(t *testing.T) {
 	}
 	config.DenyPolicy = &relayResetWorkerDenyPolicy{Protocol: relayResetDenyPolicyProtocol,
 		PreviousHead: relayHostAuthorityHead{Revision: 2, Operation: id("3"), Digest: id("4")}, PolicyDigest: id("5")}
-	for _, protocol := range []int{3, 4, 5} {
+	for _, protocol := range []int{3, 4, 5, 6} {
 		config.DenyPolicy.Protocol = protocol
 		original := encode()
 		reader, err := relayWindowsResetRequireDenyPolicy(strings.NewReader(string(original)))

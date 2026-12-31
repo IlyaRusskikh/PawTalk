@@ -94,6 +94,9 @@ class WindowsResetProtocolGateTests(unittest.TestCase):
                                   'previousHead': {'revision': 9, 'operation': 'a' * 64, 'digest': 'b' * 64}}
                 self.assertTrue(relay_host_worker._windows_completed_protected_reset(
                     directory, v5, state, authority))
+                v6 = v5 | {'resetProtocol': 6}
+                self.assertTrue(relay_host_worker._windows_completed_protected_reset(
+                    directory, v6, state, authority))
                 self.assertFalse(relay_host_worker._windows_completed_protected_reset(
                     directory, v5 | {'previousHead': operation['head']}, state, authority))
                 (directory / ('relay-reset-result-' + operation_id + '.json')).unlink()
@@ -199,6 +202,11 @@ class WindowsResetProtocolGateTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'consent changed'):
                     with relay_host_worker._windows_protected_reset_offer_locked(controller, 1, {}):
                         self.fail('Stale v5 authority was accepted')
+                floor['minimumProtocol'] = 6
+                floor['authority']['committed'] = head
+                holder['operation'] = None
+                with relay_host_worker._windows_protected_reset_offer_locked(controller, 1, {}) as (f6, _):
+                    self.assertEqual((f6['resetProtocol'], f6['previousHead']), (6, head))
 
     def test_decision_reset_journal_preserves_old_head_and_protocol(self):
         with TemporaryDirectory() as root:
@@ -233,6 +241,11 @@ class WindowsResetProtocolGateTests(unittest.TestCase):
                     Controller._validate_relay_reset_locked(
                         manager, relay_id, previous, relay_id, generation,
                         operation | {'previousHead': new_head}, windows=True)
+                floor['minimumProtocol'] = 6
+                _, f6_scope, _ = Controller._validate_relay_reset_locked(
+                    manager, relay_id, previous, relay_id, generation, None, windows=True)
+                self.assertEqual((f6_scope['schema'], f6_scope['resetProtocol'], f6_scope['previousHead']),
+                                 (2, 6, old_head))
 
     def test_protected_offer_is_refused_before_any_reset_proposal(self):
         with TemporaryDirectory() as root:

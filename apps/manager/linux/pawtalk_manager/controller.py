@@ -1847,6 +1847,59 @@ class Controller:
         from .relay_decision_migration import establish
         return establish(self, operation)
 
+    def plan_relay_successor_prekey_migration(self, operation=None):
+        """Prove an F6 successor from a stopped F5 Server without changing Host or SQLite."""
+        from .relay_successor_prekey_plan import make_request, verify_response
+        from .release import (RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL,
+                              has_relay_decision_evidence, has_relay_successor_prekey_evidence)
+
+        self.relay_recovery._require_admin()
+        if sys.platform != 'linux' or not admin():
+            raise PermissionError('Relay successor-prekey plan requires the Linux Manager administrator')
+        operation = operation or secrets.token_hex(32)
+        recovery = self.relay_recovery
+        with (recovery.reset_runtime_lease(), lock(self.directory / 'relay-supervisor.lock', timeout=0),
+              self.runtime.relay_reset_daemon()):
+            with lock(recovery.lock_file, timeout=5):
+                state = read_relay_installation(self.directory)
+                floor = read_relay_recovery_floor(self.directory)
+                if (state is None or floor is None or floor['schema'] != 2 or
+                        floor['minimumProtocol'] != RELAY_DECISION_PROTOCOL):
+                    raise ValueError('Relay successor-prekey plan requires a registered F5 installation')
+                authority = floor['authority']
+                if (authority['pending'] is not None or authority.get('quarantined') is True
+                        or authority.get('genesisAvailable') is True or 'reset' in authority
+                        or not has_relay_decision_evidence(self.directory)
+                        or has_relay_successor_prekey_evidence(self.directory) or self.journal.exists()
+                        or self.relay_reset_journal.exists()):
+                    raise ValueError('Relay successor-prekey plan requires clean Host authority')
+                current = recovery._read(state['project'], authority['generation'], require_artifact=True,
+                                         relay_id=authority['relayId'])
+                if current != floor:
+                    raise ValueError('Relay successor-prekey Host floor changed')
+                require_relay_recovery_artifact({'schema': 1, 'project': state['project'],
+                                                 'minimumProtocol': RELAY_SUCCESSOR_PREKEY_PROTOCOL},
+                                                state, windows=False)
+                config = self.config()
+                head = dict(authority['committed'])
+            binding = {'project': state['project'], 'relayId': authority['relayId'],
+                       'generation': authority['generation'], 'runtimeId': secrets.token_hex(16)}
+            secret = secrets.token_bytes(32)
+            request = make_request(binding, head, operation, secret)
+            successor = verify_response(request, self.runtime.run_relay_successor_prekey_plan_worker(state, request), secret)
+            with lock(recovery.lock_file, timeout=5):
+                latest = recovery._read(state['project'], authority['generation'], require_artifact=True,
+                                        relay_id=authority['relayId'])
+                if (latest != floor or read_relay_installation(self.directory) != state or
+                        self.config() != config or has_relay_successor_prekey_evidence(self.directory)):
+                    raise ValueError('Relay successor-prekey stopped plan became stale')
+            return {'status': 'planned', 'generation': authority['generation'],
+                    'predecessor': head, 'successor': successor}
+
+    def establish_relay_successor_prekey_migration(self, operation=None):
+        from .relay_successor_prekey_migration import establish
+        return establish(self, operation)
+
     def stage_relay_preaccept_reset(self):
         from .relay_preaccept_reset import stage
         return stage(self)
@@ -2756,15 +2809,18 @@ class Controller:
                     # The prior disabled scope and its evidence stay on the
                     # host. Import Community without issuing Relay authority.
                     return self._import_snapshot(meta, archive, resume=resume)
+                from .release import RELAY_SUCCESSOR_PREKEY_PROTOCOL
                 if (sys.platform == 'linux' and not WINDOWS and floor['minimumProtocol'] in
-                        (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL)):
+                        (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL,
+                         RELAY_SUCCESSOR_PREKEY_PROTOCOL)):
                     from .relay_preaccept_reset import require_restore_ready
                     require_restore_ready(self, previous, floor)
                 self.relay_recovery._quarantine_restore_locked()
                 authority = floor['authority']
                 if sys.platform == 'linux' and not WINDOWS and 'relayId' in authority:
                     previous_relay_id, previous_generation = authority['relayId'], authority['generation']
-                    if floor['minimumProtocol'] in (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL):
+                    if floor['minimumProtocol'] in (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL,
+                                                     RELAY_SUCCESSOR_PREKEY_PROTOCOL):
                         current = self.relay_recovery._read_scoped(previous['project'], previous_generation,
                                                                    require_artifact=True, relay_id=previous_relay_id)
                         self.relay_recovery._lineage_check(current)
