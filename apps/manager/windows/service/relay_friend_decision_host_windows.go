@@ -218,6 +218,19 @@ func windowsFriendDecisionObserveResponse(request windowsFriendDecisionObserveRe
 	}{1, request.Nonce, artifact, hex.EncodeToString(proof)})
 }
 
+func windowsFriendDecisionHostSnapshotsUnchanged(before, after windowsRelayFloorSnapshot,
+	beforePolicy, afterPolicy []byte) bool {
+	if before.state != windowsRelayFloorClean || after.state != windowsRelayFloorClean ||
+		len(before.records) == 0 || len(after.records) == 0 ||
+		!bytes.Equal(before.raw, after.raw) ||
+		before.records[len(before.records)-1].Sequence != after.records[len(after.records)-1].Sequence ||
+		before.records[len(before.records)-1].MAC != after.records[len(after.records)-1].MAC ||
+		!bytes.Equal(beforePolicy, afterPolicy) {
+		return false
+	}
+	return true
+}
+
 func (owner *windowsRelayResidentOwner) handleFriendDecisionObserveHost(ctx context.Context,
 	active *windowsRelayPinnedCommunitySession, raw []byte, live func() bool) ([]byte, error) {
 	if owner == nil || active == nil || active.session == nil || ctx == nil || ctx.Err() != nil ||
@@ -244,8 +257,8 @@ func (owner *windowsRelayResidentOwner) handleFriendDecisionObserveHost(ctx cont
 	if err != nil {
 		return nil, errWindowsFriendDecisionHost
 	}
+	defer dir.close()
 	snapshot, err := dir.readHostVerifiedSnapshot(owner.root)
-	dir.close()
 	floor, decodeErr := relayfloor.Decode(snapshot.raw)
 	if err != nil || decodeErr != nil || snapshot.state != windowsRelayFloorClean ||
 		floor.MinimumProtocol != 5 || floor.Project != binding.Project ||
@@ -264,12 +277,31 @@ func (owner *windowsRelayResidentOwner) handleFriendDecisionObserveHost(ctx cont
 	if policy.state["pending"] != nil || !windowsRelayMigrationPolicyMatches(policy.state["head"], request.Head) {
 		return nil, errWindowsFriendDecisionHost
 	}
+	policyRaw, err := policy.encode()
+	if err != nil {
+		return nil, errWindowsFriendDecisionHost
+	}
 	identity, err := localWindowsRelaySystem()
 	if err != nil || !live() {
 		return nil, errWindowsFriendDecisionHost
 	}
 	decision, err := active.verifyFriendDecisionSnapshot(ctx, request)
 	if err != nil || !live() || ctx.Err() != nil || time.Now().UnixMilli() >= request.ExpiresAtMS {
+		return nil, errWindowsFriendDecisionHost
+	}
+	freshFloor, err := dir.readHostVerifiedSnapshot(owner.root)
+	if err != nil {
+		return nil, errWindowsFriendDecisionHost
+	}
+	freshPolicy, err := readWindowsRelayDenyPolicyDocument(lease, binding.Project,
+		binding.RelayID, binding.Generation)
+	if err != nil {
+		return nil, errWindowsFriendDecisionHost
+	}
+	defer clear(freshPolicy.key[:])
+	freshPolicyRaw, err := freshPolicy.encode()
+	if err != nil || !windowsFriendDecisionHostSnapshotsUnchanged(snapshot, freshFloor,
+		policyRaw, freshPolicyRaw) || !live() || ctx.Err() != nil {
 		return nil, errWindowsFriendDecisionHost
 	}
 	seed, err := windowsCommunityDisclosureReadIssuer(lease.control, identity)

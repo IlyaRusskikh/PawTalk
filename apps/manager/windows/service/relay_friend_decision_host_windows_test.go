@@ -133,3 +133,31 @@ func TestWindowsFriendDecisionWorkerReceiptRejectsWrongHeadAndRow(t *testing.T) 
 		}
 	}
 }
+
+func TestWindowsFriendDecisionHostRejectsPostWorkerAuthorityChange(t *testing.T) {
+	before := windowsRelayFloorSnapshot{raw: []byte(`{"floor":"current"}`),
+		records: []windowsRelayFloorLineageRecord{{Sequence: 4, MAC: strings.Repeat("a", 64)}},
+		state:   windowsRelayFloorClean}
+	policy := []byte(`{"policy":"current"}`)
+	if !windowsFriendDecisionHostSnapshotsUnchanged(before, before, policy, policy) {
+		t.Fatal("unchanged authority rejected")
+	}
+	changed := before
+	changed.raw = []byte(`{"floor":"old"}`)
+	if windowsFriendDecisionHostSnapshotsUnchanged(before, changed, policy, policy) {
+		t.Fatal("changed F accepted after worker")
+	}
+	changed = before
+	changed.records = []windowsRelayFloorLineageRecord{{Sequence: 5, MAC: strings.Repeat("b", 64)}}
+	if windowsFriendDecisionHostSnapshotsUnchanged(before, changed, policy, policy) {
+		t.Fatal("changed Host lineage accepted after worker")
+	}
+	if windowsFriendDecisionHostSnapshotsUnchanged(before, before, policy, []byte(`{"policy":"old"}`)) {
+		t.Fatal("changed deny anchor accepted after worker")
+	}
+	changed = before
+	changed.state = windowsRelayFloorIntentAfter
+	if windowsFriendDecisionHostSnapshotsUnchanged(before, changed, policy, policy) {
+		t.Fatal("pending Host operation accepted after worker")
+	}
+}
