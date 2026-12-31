@@ -20,6 +20,8 @@ type windowsRelayPinnedCommunitySession struct {
 	brokerStatusMu       sync.Mutex
 	brokerPending        *windowsRelayV2BrokerStatusPending
 	brokerReady          *windowsRelayV2BrokerStatusReady
+	eventFenceMu         sync.Mutex
+	eventFencePending    *windowsFriendEventFenceLivePending
 	resourceMu           sync.Mutex
 	resourceOffer        *windowsRelayScopedResourceOffer
 	session              *windowsRelayCommunityAuthoritySession
