@@ -275,9 +275,17 @@ func (journal *windowsCommunityDisclosureJournal) transition(ctx context.Context
 		}
 		next.Phase, next.Committed, next.RuntimeID = "clean", request.Head, request.RuntimeID
 	case "beginRuntime":
-		if prior.Phase != "clean" || prior.RuntimeID != "" || !windowsCommunityDisclosureSameHead(prior.Committed, request.Head) ||
+		if prior.Phase != "clean" || (prior.RuntimeID != "" && prior.RuntimeID != request.RuntimeID) ||
+			!windowsCommunityDisclosureSameHead(prior.Committed, request.Head) ||
 			verify(ctx, request.Scope, *request.Head) != nil {
 			return errWindowsCommunityDisclosureJournal
+		}
+		// A reply can be lost after the durable append. The same pinned live
+		// process may repeat this exact begin only after the Host rechecks the
+		// committed projection. No second journal frame is needed. A different
+		// runtime must still be quarantined until the old one closes.
+		if prior.RuntimeID == request.RuntimeID {
+			return nil
 		}
 		next.RuntimeID = request.RuntimeID
 	case "beginMigration":

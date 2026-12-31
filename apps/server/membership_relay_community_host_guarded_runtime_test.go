@@ -78,6 +78,35 @@ func TestCommunityDisclosureGuardedRuntimeBeginsAndClosesExactHead(t *testing.T)
 	if strings.Join(actions, ",") != "beginRuntime,endRuntime" {
 		t.Fatalf("unexpected Host lifecycle: %v", actions)
 	}
+	// The first Host response can disappear after its durable begin. The
+	// Server must make one exact retry before quarantining this optional lane.
+	previousExchange := client.exchange
+	actions = nil
+	dropped := false
+	client.exchange = func(call context.Context, wire []byte) ([]byte, error) {
+		var envelope struct {
+			Request relayCommunityHostRequest `json:"request"`
+		}
+		if json.Unmarshal(wire, &envelope) != nil {
+			return nil, errors.New("bad Host request")
+		}
+		reply, err := previousExchange(call, wire)
+		if envelope.Request.Action == "beginRuntime" && !dropped {
+			dropped = true
+			return nil, errors.New("Host reply lost after commit")
+		}
+		return reply, err
+	}
+	reopened, err := openCommunityDisclosureGuard(ctx, store.db, scope, client)
+	if err != nil {
+		t.Fatalf("same-runtime begin retry failed: %v", err)
+	}
+	if err := reopened(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(actions, ",") != "beginRuntime,beginRuntime,endRuntime" {
+		t.Fatalf("unexpected Host retry lifecycle: %v", actions)
+	}
 }
 
 func TestCommunityDisclosureGuardedRuntimeNeedsGenesis(t *testing.T) {

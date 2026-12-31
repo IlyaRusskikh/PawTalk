@@ -1705,6 +1705,17 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
                              f'previousC={previous_capacity_revision}, head={observed_head!r}, '
                              f'host={state!r}, serverEvents={events!r}')
     assert service_pid() == active_pid, 'Automatic F OPEN replaced the pinned Community Server'
+    if friends_managed_e2e:
+        # A same-process F refresh drains and reopens the Relay owner. Check
+        # the independent disclosure runtime before the next invitation so a
+        # lost begin/end response cannot be misattributed to that mutation.
+        refreshed_bundle = subprocess.run(command+['relay-community-disclosure-bundle-native', str(root)],
+                                          capture_output=True, timeout=30)
+        assert refreshed_bundle.returncode == 0, (
+            'Installed Community Host bundle unavailable after same-process F refresh: '
+            f'beforeRefresh={pre_invite_bundle_result!r}, '
+            f'afterRefresh={(refreshed_bundle.returncode, community_bundle_reason(refreshed_bundle.stderr))!r}, '
+            f'serverCodes={community_guard_codes()!r}')
     after_set = subprocess.run(operator_entry+['show', operator_device_id], capture_output=True, timeout=30)
     stale = subprocess.run(operator_entry+['set', operator_device_id,
                            '--runtime', current_assignment['runtimeId'],

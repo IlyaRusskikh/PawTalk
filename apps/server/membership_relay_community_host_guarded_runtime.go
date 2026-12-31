@@ -45,8 +45,17 @@ func openCommunityDisclosureGuard(ctx context.Context, db *sql.DB, scope relayCo
 	if err != nil || marker != serial {
 		return nil, errors.Join(errCommunityDisclosureHead, err)
 	}
-	if err := client.begin(ctx, head); err != nil {
-		return nil, errors.Join(errCommunityDisclosureHead, err)
+	// The Host may durably record beginRuntime and lose only its response. A
+	// second exact attempt uses a new authenticated nonce; the Host accepts it
+	// only for this same live runtime and only after rechecking the projection.
+	// A foreign or ambiguous runtime remains closed. Bound the retry so an
+	// unavailable disclosure Host cannot stall the ordinary Relay indefinitely.
+	beginErr := client.begin(ctx, head)
+	if beginErr != nil && ctx.Err() == nil {
+		beginErr = client.begin(ctx, head)
+	}
+	if beginErr != nil {
+		return nil, errors.Join(errCommunityDisclosureHead, beginErr)
 	}
 	guard, err := newCommunityDisclosureLedgerGuard(scope, head, serial,
 		client.prepare, client.finalize)

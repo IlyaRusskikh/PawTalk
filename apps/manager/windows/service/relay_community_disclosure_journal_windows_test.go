@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -117,9 +119,54 @@ func TestWindowsCommunityDisclosureJournalDurableNativeTransitions(t *testing.T)
 	if record, err := journal.read(); err != nil || record.Phase != "clean" || record.RuntimeID != request.RuntimeID {
 		t.Fatalf("activated Host record unavailable: %+v %v", record, err)
 	}
+	request.Action = "beginRuntime"
+	indexBeforeRetry, err := journal.read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.transition(context.Background(), lease, request, verified); err != nil {
+		t.Fatalf("same live runtime could not recover a lost begin response: %v", err)
+	}
+	if afterRetry, err := journal.read(); err != nil || !reflect.DeepEqual(afterRetry, indexBeforeRetry) {
+		t.Fatalf("exact begin retry appended or changed the Host record: %+v %v", afterRetry, err)
+	}
+	foreign := request
+	foreign.RuntimeID = strings.Repeat("8", 32)
+	if err := journal.transition(context.Background(), lease, foreign, verified); err == nil {
+		t.Fatal("foreign runtime adopted an active disclosure session")
+	}
+	if afterForeign, err := journal.read(); err != nil || !reflect.DeepEqual(afterForeign, indexBeforeRetry) {
+		t.Fatalf("foreign runtime changed the Host record: %+v %v", afterForeign, err)
+	}
+	if err := journal.transition(context.Background(), lease, request,
+		func(context.Context, windowsCommunityDisclosureScope, windowsCommunityDisclosureHead) error {
+			return errors.New("projection changed")
+		}); err == nil {
+		t.Fatal("same runtime bypassed a failed projection check")
+	}
+	predecessor := *request.Head
+	nextSequence := int64(2)
+	prepare := windowsCommunityDisclosureHostRequest{Action: "prepare", Scope: scope,
+		RuntimeID: request.RuntimeID, Predecessor: &predecessor,
+		NextSequence: &nextSequence, OperationID: strings.Repeat("9", 64)}
+	if err := journal.transition(context.Background(), lease, prepare, verified); err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.transition(context.Background(), lease, request, verified); err == nil {
+		t.Fatal("same-runtime begin bypassed a prepared authority mutation")
+	}
+	successor := windowsCommunityDisclosureHead{Sequence: nextSequence, OperationID: prepare.OperationID,
+		AuthorityDigest: strings.Repeat("a", 64)}
+	finalize := windowsCommunityDisclosureHostRequest{Action: "finalize", Scope: scope,
+		RuntimeID: request.RuntimeID, Predecessor: &predecessor, Successor: &successor}
+	if err := journal.transition(context.Background(), lease, finalize, verified); err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.transition(context.Background(), lease, request, verified); err == nil {
+		t.Fatal("same-runtime begin accepted an old authority head")
+	}
 	request.Action, request.Head = "endRuntime", nil
-	request.Committed = &windowsCommunityDisclosureHead{Sequence: 1, OperationID: operation,
-		AuthorityDigest: strings.Repeat("6", 64)}
+	request.Committed = &successor
 	if err := journal.transition(context.Background(), lease, request, verified); err != nil {
 		t.Fatal(err)
 	}
