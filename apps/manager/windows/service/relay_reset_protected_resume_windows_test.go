@@ -32,7 +32,18 @@ func TestWindowsProtectedResetResumeRequiresMatchingHostAndPolicyPhase(t *testin
 			t.Fatalf("phase: got %d err %v, want %d", actual, err, want)
 		}
 	}
+	rejectUnqualifiedProtocol := func() {
+		t.Helper()
+		for _, protocol := range []int{4, 5} {
+			candidate := floor
+			candidate.MinimumProtocol = protocol
+			if phase, err := classifyWindowsRelayProtectedResetPhase(scope, candidate, &doc); err == nil || phase != 0 {
+				t.Fatalf("accepted protocol %d reset checkpoint without a qualified worker", protocol)
+			}
+		}
+	}
 	check(windowsRelayProtectedResetPrepared)
+	rejectUnqualifiedProtocol()
 	// F may never advance to ready before the protected pending policy is durable.
 	staged, err := relayfloor.Plan(mustJSON(t, floor), scope.command(relayfloor.StageReset))
 	if err != nil {
@@ -51,6 +62,7 @@ func TestWindowsProtectedResetResumeRequiresMatchingHostAndPolicyPhase(t *testin
 	}
 	floor = ready
 	check(windowsRelayProtectedResetReady)
+	rejectUnqualifiedProtocol()
 	issued, err := relayfloor.Plan(staged, scope.command(relayfloor.AuthorizeReset))
 	if err != nil {
 		t.Fatal(err)
@@ -60,6 +72,7 @@ func TestWindowsProtectedResetResumeRequiresMatchingHostAndPolicyPhase(t *testin
 		t.Fatal(err)
 	}
 	check(windowsRelayProtectedResetIssued)
+	rejectUnqualifiedProtocol()
 	committed, err := relayfloor.Plan(issued, scope.command(relayfloor.CommitReset))
 	if err != nil {
 		t.Fatal(err)
@@ -71,6 +84,7 @@ func TestWindowsProtectedResetResumeRequiresMatchingHostAndPolicyPhase(t *testin
 	if phase, err := classifyWindowsRelayProtectedResetPhase(scope, floor, &doc); err != nil || phase != windowsRelayProtectedResetCommitPending {
 		t.Fatal("did not isolate exact committed F with pending policy")
 	}
+	rejectUnqualifiedProtocol()
 	if changed, err := doc.commitGenerationReset(scope.PreviousGeneration, scope.Generation,
 		scope.PreviousHead, scope.Head, scope.PolicyDigest); err != nil || !changed {
 		t.Fatal("commit policy", err)
@@ -84,6 +98,7 @@ func TestWindowsProtectedResetResumeRequiresMatchingHostAndPolicyPhase(t *testin
 		t.Fatal(err)
 	}
 	check(windowsRelayProtectedResetCommitted)
+	rejectUnqualifiedProtocol()
 	altered := scope
 	altered.PolicyDigest = strings.Repeat("f", 64)
 	if phase, err := classifyWindowsRelayProtectedResetPhase(altered, floor, &doc); err == nil || phase != 0 {

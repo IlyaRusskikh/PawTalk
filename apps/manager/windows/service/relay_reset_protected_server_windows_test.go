@@ -88,4 +88,10 @@ func TestWindowsProtectedResetBootstrapRequiresDenyPolicyAndRetirement(t *testin
 	if _, err := encodeWindowsRelayProtectedResetBootstrap(config); err == nil {
 		t.Fatal("accepted legacy bootstrap")
 	}
+	for _, protocol := range []int{4, 5} {
+		config.DenyPolicy.Protocol = protocol
+		if _, err := encodeWindowsRelayProtectedResetBootstrap(config); err == nil {
+			t.Fatalf("accepted protocol %d without a qualified Windows Server reset worker", protocol)
+		}
+	}
 }

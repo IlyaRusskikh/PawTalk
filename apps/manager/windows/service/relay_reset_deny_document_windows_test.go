@@ -139,6 +139,12 @@ func TestWindowsProtectedResetRequiresExactQuarantinedNativeFloor(t *testing.T) 
 	if err != nil || !scope.matchesFloor(&floor, relayfloor.CommitReset) {
 		t.Fatal("exact committed retry denied")
 	}
+	for _, protocol := range []int{4, 5} {
+		floor.MinimumProtocol = protocol
+		if scope.matchesFloor(&floor, relayfloor.CommitReset) {
+			t.Fatalf("accepted protocol %d committed retry without a qualified reset contract", protocol)
+		}
+	}
 	floor.MinimumProtocol = 2
 	if scope.matchesFloor(&floor, relayfloor.CommitReset) {
 		t.Fatal("legacy floor accepted")
