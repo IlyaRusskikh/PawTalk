@@ -68,6 +68,7 @@ test('manual native cutover mode skips installer work while retaining exact runt
 });
 
 test('managed two-client QA builds an unpublished installer and uses one native cutover run', () => {
+  const installedStep = 'Verify two installed Friends clients and B38 on native managed Relay';
   assert.equal(check.on.workflow_dispatch.inputs.friends_managed_e2e.type, 'boolean');
   assert.equal(check.on.workflow_dispatch.inputs.friends_managed_e2e.default, false);
   assert.equal(check.on.workflow_call.inputs.friends_managed_e2e, undefined);
@@ -75,7 +76,7 @@ test('managed two-client QA builds an unpublished installer and uses one native 
     ear23_native_cutover_scm_qa: true, friends_managed_e2e: true,
   })).map(step => step.name);
   assert.ok(selected.includes('Prepare unpublished installed Friends Client for managed Relay integration'));
-  assert.ok(selected.includes('Verify two installed Friends clients on native managed Relay'));
+  assert.ok(selected.includes(installedStep));
   assert.ok(!selected.includes('Verify native Relay capacity cutover with isolated Windows SCM'));
   assert.ok(!selected.includes('Build Windows Manager installer'));
   for (const [component, runner, inputs] of [
@@ -84,7 +85,7 @@ test('managed two-client QA builds an unpublished installer and uses one native 
     ['all', 'windows-2025', { ear23_native_cutover_scm_qa: true, friends_managed_e2e: true }],
   ]) {
     const steps = managerWindows.steps.filter(step => enabled(step, component, runner, inputs));
-    assert.ok(!steps.some(step => step.name === 'Verify two installed Friends clients on native managed Relay'));
+    assert.ok(!steps.some(step => step.name === installedStep));
   }
 });
 
