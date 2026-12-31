@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,12 +21,13 @@ import (
 )
 
 const (
-	relayBrokerSubject = "pawtalk.dm.v1."
-	relayBrokerExpiry  = "PawTalk-Expires-Ms"
-	relayBrokerMarker  = "PawTalk-Terminal"
-	relayBrokerSource  = "PawTalk-Terminal-Source"
-	relayBrokerSize    = "PawTalk-Terminal-Size"
-	relayBrokerDigest  = "PawTalk-Terminal-Digest"
+	relayBrokerSubject   = "pawtalk.dm.v1."
+	relayBrokerV2Subject = "pawtalk.dm.v2."
+	relayBrokerExpiry    = "PawTalk-Expires-Ms"
+	relayBrokerMarker    = "PawTalk-Terminal"
+	relayBrokerSource    = "PawTalk-Terminal-Source"
+	relayBrokerSize      = "PawTalk-Terminal-Size"
+	relayBrokerDigest    = "PawTalk-Terminal-Digest"
 
 	relayBrokerOperationTimeout = 5 * time.Second
 	relayBrokerEnvelopeCeiling  = 256 << 10
@@ -43,15 +45,27 @@ type embeddedRelayBroker struct {
 	jetstream            jetstream.JetStream
 	stream               jetstream.Stream
 	streamID             string
+	streamV2             jetstream.Stream
+	streamV2ID           string
 	mailboxStorageClass  string // Set once after validating the actual stream.
 	maxBytes             int64
 	scratchDir           string
 	backupStore          string
 	backupBudget         relaypolicy.DeviceMailboxBrokerBudget
+	backupBudgetV2       relaypolicy.DeviceMailboxBrokerBudget
 	backupDeviceMaxBytes int64
 	backupMaxStoreBytes  int64
 	backupFirstContact   *relaypolicy.FirstContactBrokerBudget
 	backupOpaqueFriend   *relaypolicy.OpaqueFriendLimits // nil until v4 capacity and event recovery qualify
+}
+
+func (broker *embeddedRelayBroker) V2Ready() bool {
+	if broker == nil {
+		return false
+	}
+	broker.mu.RLock()
+	defer broker.mu.RUnlock()
+	return broker.streamV2 != nil && broker.streamV2ID != ""
 }
 
 var (
@@ -107,6 +121,24 @@ func createEmbeddedVolatileRelayBroker(ctx context.Context, relayID string, budg
 func openEmbeddedRelayBrokerStream(ctx context.Context, generationStore string, scope relaypolicy.FriendCodeScope,
 	budget relaypolicy.DeviceMailboxBrokerBudget, maxEnvelopeBytes int64, firstContact *relaypolicy.FirstContactBrokerBudget,
 	storage jetstream.StorageType, allowCreate bool) (*embeddedRelayBroker, error) {
+	return openEmbeddedRelayBrokerStreamQualified(ctx, generationStore, scope, budget, maxEnvelopeBytes,
+		firstContact, storage, allowCreate, nil, false)
+}
+
+// The v2 constructor is reached only after the Host has approved an exact
+// two-stream capacity split and raised the recovery protocol floor. Legacy
+// startup remains strict about unknown extra streams.
+func openEmbeddedRelayBrokerForOwnerV2(ctx context.Context, generationStore string, scope relaypolicy.FriendCodeScope,
+	legacy, v2 relaypolicy.DeviceMailboxBrokerBudget, maxEnvelopeBytes int64,
+	firstContact *relaypolicy.FirstContactBrokerBudget, createLegacy, createV2 bool) (*embeddedRelayBroker, error) {
+	return openEmbeddedRelayBrokerStreamQualified(ctx, generationStore, scope, legacy, maxEnvelopeBytes,
+		firstContact, jetstream.FileStorage, createLegacy, &v2, createV2)
+}
+
+func openEmbeddedRelayBrokerStreamQualified(ctx context.Context, generationStore string, scope relaypolicy.FriendCodeScope,
+	budget relaypolicy.DeviceMailboxBrokerBudget, maxEnvelopeBytes int64, firstContact *relaypolicy.FirstContactBrokerBudget,
+	storage jetstream.StorageType, allowCreate bool, v2Budget *relaypolicy.DeviceMailboxBrokerBudget,
+	allowCreateV2 bool) (*embeddedRelayBroker, error) {
 	name, err := relaypolicy.DeviceMailboxBrokerStreamID(scope)
 	if err != nil || !validHexID(scope.RelayID, 64) || !validHexID(scope.GenerationID, 64) || name != budget.StreamID ||
 		!filepath.IsAbs(generationStore) || budget.MaxRecords <= 0 || budget.MaxBytes < relayBrokerMinMarkerCharge ||
@@ -128,6 +160,21 @@ func openEmbeddedRelayBrokerStream(ctx context.Context, generationStore string, 
 		maxPayloadBytes = max(maxPayloadBytes, policy.MaxEnvelopeBytes)
 		firstContact = &policy
 	}
+	totalStoreBytes := maxStoreBytes
+	var v2Name string
+	if v2Budget != nil {
+		v2Name, err = relaypolicy.DeviceMailboxBrokerStreamV2ID(scope)
+		if err != nil || v2Budget.StreamID != v2Name || v2Budget.MaxRecords <= 0 ||
+			v2Budget.MaxBytes < relayBrokerMinMarkerCharge ||
+			v2Budget.PayloadOverheadBytes < relayBrokerMinPayloadCharge ||
+			v2Budget.MarkerBytes < relayBrokerMinMarkerCharge ||
+			v2Budget.MarkerBytes > v2Budget.MaxBytes ||
+			maxEnvelopeBytes > v2Budget.MaxBytes-v2Budget.PayloadOverheadBytes ||
+			v2Budget.MaxBytes > math.MaxInt64-totalStoreBytes {
+			return nil, errEmbeddedRelayBroker
+		}
+		totalStoreBytes += v2Budget.MaxBytes
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -139,19 +186,20 @@ func openEmbeddedRelayBrokerStream(ctx context.Context, generationStore string, 
 	defer cancel()
 	memoryBytes := int64(relayBrokerMemoryCeiling)
 	if storage == jetstream.MemoryStorage {
-		if !allowCreate || maxStoreBytes > memoryBytes {
+		if !allowCreate || v2Budget != nil || totalStoreBytes > memoryBytes {
 			return nil, errEmbeddedRelayBroker
 		}
-		memoryBytes = maxStoreBytes
+		memoryBytes = totalStoreBytes
 	}
-	broker, err := startEmbeddedRelayBrokerWithMemoryLimit(ctx, generationStore, maxStoreBytes, memoryBytes)
+	broker, err := startEmbeddedRelayBrokerWithMemoryLimit(ctx, generationStore, totalStoreBytes, memoryBytes)
 	if err != nil {
 		return nil, err
 	}
 	broker.streamID, broker.maxBytes = name, maxPayloadBytes
+	broker.streamV2ID = v2Name
 	if storage == jetstream.FileStorage {
 		broker.backupStore, broker.backupBudget = generationStore, budget
-		broker.backupDeviceMaxBytes, broker.backupMaxStoreBytes, broker.backupFirstContact = maxEnvelopeBytes, maxStoreBytes, firstContact
+		broker.backupDeviceMaxBytes, broker.backupMaxStoreBytes, broker.backupFirstContact = maxEnvelopeBytes, totalStoreBytes, firstContact
 	}
 	config := jetstream.StreamConfig{
 		Name: name, Subjects: []string{relayBrokerSubject + "*"}, Storage: storage, Retention: jetstream.LimitsPolicy,
@@ -162,6 +210,12 @@ func openEmbeddedRelayBrokerStream(ctx context.Context, generationStore string, 
 	if err := broker.openStream(ctx, config, allowCreate); err != nil {
 		broker.Close()
 		return nil, err
+	}
+	if v2Budget != nil {
+		if err := broker.openV2Stream(ctx, *v2Budget, maxEnvelopeBytes, storage, allowCreateV2); err != nil || broker.streamV2 == nil {
+			broker.Close()
+			return nil, errors.Join(errEmbeddedRelayBroker, err)
+		}
 	}
 	switch storage {
 	case jetstream.MemoryStorage:
@@ -219,6 +273,9 @@ func (broker *embeddedRelayBroker) openStream(ctx context.Context, config jetstr
 	listed := broker.jetstream.StreamNames(ctx)
 	found := false
 	for name := range listed.Name() {
+		if name == broker.streamV2ID && broker.streamV2ID != "" {
+			continue
+		}
 		if found || name != config.Name {
 			return errEmbeddedRelayBroker
 		}
@@ -242,17 +299,77 @@ func (broker *embeddedRelayBroker) openStream(ctx context.Context, config jetstr
 	if err != nil {
 		return errors.Join(errEmbeddedRelayBroker, err)
 	}
+	if !exactEmbeddedRelayStreamInfo(info, config, allowCreate) {
+		return errEmbeddedRelayBroker
+	}
+	return nil
+}
+
+func exactEmbeddedRelayStreamInfo(info *jetstream.StreamInfo, config jetstream.StreamConfig, allowCreate bool) bool {
+	if info == nil {
+		return false
+	}
 	actual := info.Config
-	if actual.Name != config.Name || !slices.Equal(actual.Subjects, config.Subjects) || actual.Storage != config.Storage ||
+	return !(actual.Name != config.Name || !slices.Equal(actual.Subjects, config.Subjects) || actual.Storage != config.Storage ||
 		actual.Retention != config.Retention || actual.Discard != config.Discard || actual.DiscardNewPerSubject ||
 		actual.MaxMsgs != config.MaxMsgs || actual.MaxBytes != config.MaxBytes || actual.MaxMsgsPerSubject != config.MaxMsgsPerSubject ||
 		actual.MaxMsgSize != config.MaxMsgSize || actual.Replicas != config.Replicas || actual.MaxConsumers != config.MaxConsumers ||
 		actual.PersistMode != config.PersistMode || actual.MaxAge != 0 || actual.NoAck || actual.SubjectDeleteMarkerTTL != 0 ||
-		!actual.DenyDelete || !actual.DenyPurge || actual.AllowRollup || actual.AllowMsgTTL || actual.Sealed ||
+		actual.DenyDelete != config.DenyDelete || !actual.DenyPurge || actual.AllowRollup || actual.AllowMsgTTL || actual.Sealed ||
 		actual.AllowDirect || actual.AllowMsgCounter || actual.AllowMsgSchedules || actual.AllowAtomicPublish || actual.AllowBatchPublish ||
 		actual.Mirror != nil || len(actual.Sources) != 0 || actual.SubjectTransform != nil || actual.RePublish != nil ||
-		info.State.Consumers != 0 || (allowCreate && (info.State.Msgs != 0 || info.State.LastSeq != 0)) {
+		info.State.Consumers != 0 || (allowCreate && (info.State.Msgs != 0 || info.State.LastSeq != 0)))
+}
+
+func (broker *embeddedRelayBroker) openV2Stream(ctx context.Context, budget relaypolicy.DeviceMailboxBrokerBudget,
+	maxEnvelopeBytes int64, storage jetstream.StorageType, allowCreate bool) error {
+	if broker.streamV2ID == "" || broker.stream == nil || broker.jetstream == nil {
 		return errEmbeddedRelayBroker
+	}
+	config := jetstream.StreamConfig{
+		Name: broker.streamV2ID, Subjects: []string{relayBrokerV2Subject + "*"}, Storage: storage,
+		Retention: jetstream.LimitsPolicy, Discard: jetstream.DiscardNew,
+		MaxMsgs: budget.MaxRecords, MaxBytes: budget.MaxBytes, MaxMsgsPerSubject: 1,
+		MaxMsgSize: int32(maxEnvelopeBytes + relayBrokerMinPayloadCharge), Replicas: 1, MaxConsumers: 1,
+		DenyDelete: false, DenyPurge: true, PersistMode: jetstream.DefaultPersistMode,
+	}
+	listed := broker.jetstream.StreamNames(ctx)
+	found := false
+	for name := range listed.Name() {
+		if name != broker.streamID && name != broker.streamV2ID || name == broker.streamV2ID && found {
+			return errEmbeddedRelayBroker
+		}
+		if name == broker.streamV2ID {
+			found = true
+		}
+	}
+	if err := listed.Err(); err != nil {
+		return err
+	}
+	if found {
+		var err error
+		broker.streamV2, err = broker.jetstream.Stream(ctx, broker.streamV2ID)
+		if err != nil {
+			return err
+		}
+	} else if allowCreate {
+		var err error
+		broker.streamV2, err = broker.jetstream.CreateStream(ctx, config)
+		if err != nil {
+			return err
+		}
+	} else {
+		return nil // An existing v1 generation has not activated v2.
+	}
+	info, err := broker.streamV2.Info(ctx)
+	if err != nil {
+		return err
+	}
+	if !exactEmbeddedRelayStreamInfo(info, config, allowCreate) {
+		return errEmbeddedRelayBroker
+	}
+	if storage == jetstream.FileStorage {
+		broker.backupBudgetV2 = budget
 	}
 	return nil
 }
@@ -273,22 +390,38 @@ func (broker *embeddedRelayBroker) closeLocked() {
 		broker.server.WaitForShutdown()
 		broker.server = nil
 	}
-	broker.jetstream, broker.stream = nil, nil
+	broker.jetstream, broker.stream, broker.streamV2 = nil, nil, nil
 	if broker.scratchDir != "" {
 		_ = os.RemoveAll(broker.scratchDir)
 		broker.scratchDir = ""
 	}
 }
 
-func (broker *embeddedRelayBroker) lookup(ctx context.Context, key string) (*jetstream.RawStreamMsg, error) {
-	if broker.stream == nil {
-		return nil, errEmbeddedRelayBroker
+func (broker *embeddedRelayBroker) streamForKey(key string) (jetstream.Stream, string, string, error) {
+	if strings.HasPrefix(key, "v2-") {
+		if !validHexID(strings.TrimPrefix(key, "v2-"), 64) {
+			return nil, "", "", relaypolicy.ErrDeviceEnvelopeBrokerConflict
+		}
+		if broker.streamV2 == nil || broker.streamV2ID == "" {
+			return nil, "", "", errEmbeddedRelayBroker
+		}
+		return broker.streamV2, broker.streamV2ID, relayBrokerV2Subject + strings.TrimPrefix(key, "v2-"), nil
 	}
 	if !validHexID(key, 64) {
-		return nil, relaypolicy.ErrDeviceEnvelopeBrokerConflict
+		return nil, "", "", relaypolicy.ErrDeviceEnvelopeBrokerConflict
 	}
-	subject := relayBrokerSubject + key
-	raw, err := broker.stream.GetLastMsgForSubject(ctx, subject)
+	if broker.stream == nil {
+		return nil, "", "", errEmbeddedRelayBroker
+	}
+	return broker.stream, broker.streamID, relayBrokerSubject + key, nil
+}
+
+func (broker *embeddedRelayBroker) lookup(ctx context.Context, key string) (*jetstream.RawStreamMsg, error) {
+	stream, _, subject, err := broker.streamForKey(key)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := stream.GetLastMsgForSubject(ctx, subject)
 	return checkedRelayBrokerMessage(raw, err, subject)
 }
 
@@ -376,14 +509,15 @@ func (broker *embeddedRelayBroker) Get(ctx context.Context, key string, sequence
 	defer cancel()
 	broker.mu.RLock()
 	defer broker.mu.RUnlock()
-	if broker.stream == nil {
-		return nil, errEmbeddedRelayBroker
+	stream, _, subject, err := broker.streamForKey(key)
+	if err != nil {
+		return nil, err
 	}
-	if !validHexID(key, 64) || sequence == 0 || sequence > math.MaxInt64 || maxBytes <= 0 {
+	if sequence == 0 || sequence > math.MaxInt64 || maxBytes <= 0 {
 		return nil, relaypolicy.ErrDeviceEnvelopeBrokerConflict
 	}
-	raw, err := broker.stream.GetMsg(ctx, sequence)
-	raw, err = checkedRelayBrokerMessage(raw, err, relayBrokerSubject+key)
+	raw, err := stream.GetMsg(ctx, sequence)
+	raw, err = checkedRelayBrokerMessage(raw, err, subject)
 	if err != nil || raw == nil {
 		return nil, err
 	}
@@ -398,11 +532,20 @@ func (broker *embeddedRelayBroker) Get(ctx context.Context, key string, sequence
 }
 
 func (broker *embeddedRelayBroker) put(ctx context.Context, msg *nats.Msg, predecessor uint64) error {
-	ack, err := broker.jetstream.PublishMsg(ctx, msg, jetstream.WithExpectStream(broker.streamID), jetstream.WithExpectLastSequencePerSubject(predecessor))
+	streamID := broker.streamID
+	if strings.HasPrefix(msg.Subject, relayBrokerV2Subject) {
+		if broker.streamV2 == nil || broker.streamV2ID == "" {
+			return errEmbeddedRelayBroker
+		}
+		streamID = broker.streamV2ID
+	} else if !strings.HasPrefix(msg.Subject, relayBrokerSubject) {
+		return relaypolicy.ErrDeviceEnvelopeBrokerConflict
+	}
+	ack, err := broker.jetstream.PublishMsg(ctx, msg, jetstream.WithExpectStream(streamID), jetstream.WithExpectLastSequencePerSubject(predecessor))
 	if err != nil {
 		return err
 	}
-	if ack == nil || ack.Stream != broker.streamID || ack.Duplicate || ack.Sequence <= predecessor || ack.Sequence > math.MaxInt64 {
+	if ack == nil || ack.Stream != streamID || ack.Duplicate || ack.Sequence <= predecessor || ack.Sequence > math.MaxInt64 {
 		return relaypolicy.ErrDeviceEnvelopeBrokerConflict
 	}
 	return nil
@@ -420,17 +563,25 @@ func (broker *embeddedRelayBroker) PutIfAbsent(ctx context.Context, key string, 
 	if broker.stream == nil {
 		return errEmbeddedRelayBroker
 	}
-	if !validHexID(key, 64) || len(ciphertext) == 0 || int64(len(ciphertext)) > broker.maxBytes || !validRelayBrokerExpiry(expires) {
+	_, _, subject, keyErr := broker.streamForKey(key)
+	if keyErr != nil {
+		return keyErr
+	}
+	if len(ciphertext) == 0 || int64(len(ciphertext)) > broker.maxBytes || !validRelayBrokerExpiry(expires) {
 		return relaypolicy.ErrDeviceEnvelopeBrokerConflict
 	}
-	msg := nats.NewMsg(relayBrokerSubject + key)
+	msg := nats.NewMsg(subject)
 	msg.Data = ciphertext
 	msg.Header.Set(relayBrokerExpiry, strconv.FormatInt(expires.UnixMilli(), 10))
 	return broker.put(ctx, msg, 0)
 }
 
 func (broker *embeddedRelayBroker) mark(ctx context.Context, key string, expected relaypolicy.BrokerFriendRequest) error {
-	msg := nats.NewMsg(relayBrokerSubject + key)
+	_, _, subject, err := broker.streamForKey(key)
+	if err != nil {
+		return err
+	}
+	msg := nats.NewMsg(subject)
 	msg.Header.Set(relayBrokerMarker, "1")
 	msg.Header.Set(relayBrokerSource, strconv.FormatUint(expected.Sequence, 10))
 	msg.Header.Set(relayBrokerExpiry, strconv.FormatInt(expected.ExpiresAt.UnixMilli(), 10))
@@ -491,9 +642,57 @@ func (broker *embeddedRelayBroker) ConfirmAbsent(ctx context.Context, key string
 		return errors.Join(relaypolicy.ErrDeviceEnvelopeBrokerConflict, err)
 	}
 	if info.Sequence != 0 {
-		if _, err := broker.stream.GetMsg(ctx, info.Sequence); !errors.Is(err, jetstream.ErrMsgNotFound) {
+		stream, _, _, err := broker.streamForKey(key)
+		if err != nil {
+			return err
+		}
+		if _, err := stream.GetMsg(ctx, info.Sequence); !errors.Is(err, jetstream.ErrMsgNotFound) {
 			return errors.Join(relaypolicy.ErrDeviceEnvelopeBrokerConflict, err)
 		}
 	}
 	return ctx.Err()
+}
+
+// retireTerminalV2 removes only a previously verified terminal marker. Its
+// caller holds a durable retirement intent and must retain the SQL replay
+// identity until the maximum retry horizon has passed. A missing marker is
+// ambiguous here; recovery must consult that exact intent before proceeding.
+func (broker *embeddedRelayBroker) retireTerminalV2(ctx context.Context, key string,
+	expected relaypolicy.BrokerFriendRequest) error {
+	ctx, cancel := context.WithTimeout(ctx, relayBrokerOperationTimeout)
+	defer cancel()
+	broker.mu.Lock()
+	defer broker.mu.Unlock()
+	if !strings.HasPrefix(key, "v2-") || !validRelayBrokerExpiry(expected.ExpiresAt) ||
+		expected.CiphertextBytes <= 0 || expected.CiphertextBytes > broker.maxBytes {
+		return relaypolicy.ErrDeviceEnvelopeBrokerConflict
+	}
+	stream, _, _, err := broker.streamForKey(key)
+	if err != nil {
+		return err
+	}
+	raw, err := broker.lookup(ctx, key)
+	if err != nil {
+		return err
+	}
+	if raw == nil {
+		return relaypolicy.ErrDeviceEnvelopeBrokerMissing
+	}
+	actual, terminal, err := broker.metadata(raw)
+	if err != nil || !terminal || actual != expected {
+		return errors.Join(relaypolicy.ErrDeviceEnvelopeBrokerConflict, err)
+	}
+	if err := stream.DeleteMsg(ctx, raw.Sequence); err != nil {
+		return err
+	}
+	remaining, err := broker.lookup(ctx, key)
+	if err != nil || remaining != nil {
+		return errors.Join(relaypolicy.ErrDeviceEnvelopeBrokerPending, err)
+	}
+	return ctx.Err()
+}
+
+func (broker *embeddedRelayBroker) RetireTerminalV2(ctx context.Context, key string,
+	expected relaypolicy.BrokerFriendRequest) error {
+	return broker.retireTerminalV2(ctx, key, expected)
 }

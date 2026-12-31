@@ -6,13 +6,107 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
 	"pawtalk/server/internal/relaypolicy"
 )
+
+func TestEmbeddedRelayBrokerV2CheckpointCoversBothStreams(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	fixture, mailbox, _, request, staging := testRelayAggregateCheckpoint(t)
+	scope := fixture.scope
+	_, budget := testEmbeddedRelayBrokerConfig(t, "b")
+	var err error
+	budget.StreamID, err = relaypolicy.DeviceMailboxBrokerStreamID(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget.MaxRecords = 8
+	total := 2 * budget.MaxBytes // Test-only explicit two-stream physical allocation.
+	store := t.TempDir()
+	broker, err := startEmbeddedRelayBroker(ctx, store, total)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close()
+	broker.streamID, broker.maxBytes = budget.StreamID, mailbox.limits.MaxEnvelopeBytes
+	broker.streamV2ID, err = relaypolicy.DeviceMailboxBrokerStreamV2ID(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2Budget := budget
+	v2Budget.StreamID = broker.streamV2ID
+	legacy := jetstream.StreamConfig{
+		Name: budget.StreamID, Subjects: []string{relayBrokerSubject + "*"}, Storage: jetstream.FileStorage,
+		Retention: jetstream.LimitsPolicy, Discard: jetstream.DiscardNew,
+		MaxMsgs: budget.MaxRecords, MaxBytes: budget.MaxBytes, MaxMsgsPerSubject: 1,
+		MaxMsgSize: int32(mailbox.limits.MaxEnvelopeBytes + relayBrokerMinPayloadCharge), Replicas: 1, MaxConsumers: 1,
+		DenyDelete: true, DenyPurge: true, PersistMode: jetstream.DefaultPersistMode,
+	}
+	if err := broker.openStream(ctx, legacy, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := broker.openV2Stream(ctx, v2Budget, mailbox.limits.MaxEnvelopeBytes, jetstream.FileStorage, true); err != nil {
+		t.Fatal(err)
+	}
+	broker.backupStore, broker.backupBudget = store, budget
+	broker.backupDeviceMaxBytes, broker.backupMaxStoreBytes = mailbox.limits.MaxEnvelopeBytes, total
+	mailbox.broker, mailbox.limits.DeviceBrokerBudget, mailbox.limits.DeviceBrokerV2Budget = broker, &budget, &v2Budget
+	provisionTestEmbeddedRelayBudget(t, ctx, fixture, &request, budget)
+	approved := relaypolicy.DeviceMailboxBudgetSplitApproval{PreviousV1: budget, NextV1: budget,
+		V2: v2Budget, MailboxBytes: total, QueueMaxReservations: 32,
+		QueueMaxRetainedReservations: 32, QueueMaxReservedBytes: 128 << 10,
+		FirstContactBytes: 4096, TotalStoreBytes: total + 4096}
+	approved.DecisionDigest, err = relaypolicy.DeviceMailboxBudgetSplitDigest(scope, approved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mailbox.limits.DeviceBrokerV2DecisionDigest = approved.DecisionDigest
+	mutation := func(ctx context.Context, tx *sql.Tx) error {
+		return relaypolicy.MigrateDeviceMailboxBrokerBudgetSplit(ctx, tx, scope, approved)
+	}
+	head, err := fixture.gate.authority.plan(ctx, request.Head, strings.Repeat("e", 64), mutation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.gate.authority.commitPrepared(ctx, request.Head, head, mutation); err != nil {
+		t.Fatal(err)
+	}
+	request.Head = head
+	submit := func(id string) {
+		t.Helper()
+		if _, err := mailbox.submit(ctx, fixture.binding, fixture.senderToken, relayDeviceSubmission{
+			RecipientID: fixture.permission.RecipientID, RecipientDeviceID: fixture.permission.RecipientDeviceID,
+			EnvelopeID: id, ExpiresAt: fixture.now.Add(time.Minute), Ciphertext: []byte("opaque " + id[:8]),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	submit(strings.Repeat("b", 64))
+	submit(relaypolicy.DeviceEnvelopeV2Prefix + fmt.Sprintf("%012x", fixture.now.UnixMilli()) + strings.Repeat("c", 40))
+	proof, err := mailbox.produceAggregateRelayCheckpoint(ctx, staging, request, 128<<10)
+	if err != nil {
+		t.Fatalf("two-stream checkpoint failed: %v", err)
+	}
+	if err := verifyAggregateRelayCheckpoint(ctx, staging, request, proof, fixture.gate.secret, 128<<10); err != nil {
+		t.Fatal(err)
+	}
+	if err := broker.PutIfAbsent(ctx, "v2-"+relayJetStreamTestKey("unledgered v2 payload"),
+		[]byte("unledgered ciphertext"), fixture.now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	orphan := request
+	orphan.OperationID = strings.Repeat("f", 32)
+	if _, err := mailbox.produceAggregateRelayCheckpoint(ctx, staging, orphan, 128<<10); !errors.Is(err, errRelayAggregateCheckpointInvalid) {
+		t.Fatalf("two-stream checkpoint accepted a v2 record absent from SQLite: %v", err)
+	}
+}
 
 func provisionTestEmbeddedRelayBudget(t *testing.T, ctx context.Context, fixture *managedAttachmentTestFixture,
 	request *relaySQLiteCheckpointRequest, budget relaypolicy.DeviceMailboxBrokerBudget) {

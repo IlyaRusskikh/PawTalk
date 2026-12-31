@@ -206,7 +206,7 @@ func windowsRelayMigrationEvidenceInLineage(snapshot windowsRelayFloorSnapshot,
 func windowsRelayMigrationEvidenceRequirement(protocol int,
 	kind windowsRelayMigrationKind) (bool, bool) {
 	_, target, known := windowsRelayMigrationTarget(kind)
-	return protocol >= target, known && protocol >= 1 && protocol <= 6
+	return protocol >= target, known && protocol >= 1 && protocol <= 7
 }
 
 // The retained intent is a negative startup fence until its exact Host
@@ -216,7 +216,7 @@ func verifyWindowsRelayProtocolMigrationEvidenceHeld(lease *windowsRelayHostOper
 	dir *windowsRelayFloorDirectory, selectedRoot string,
 	snapshot windowsRelayFloorSnapshot, floor relayfloor.Floor) error {
 	if lease == nil || dir == nil || snapshot.state != windowsRelayFloorClean ||
-		floor.MinimumProtocol < 1 || floor.MinimumProtocol > 6 {
+		floor.MinimumProtocol < 1 || floor.MinimumProtocol > 7 {
 		return errWindowsRelayProtocolMigrationMarker
 	}
 	key, err := readWindowsRelayFloorHostKey(dir, selectedRoot)
@@ -244,5 +244,30 @@ func verifyWindowsRelayProtocolMigrationEvidenceHeld(lease *windowsRelayHostOper
 			return errWindowsRelayProtocolMigrationMarker
 		}
 	}
+	v2, err := readWindowsRelayV2BudgetMarkerHeld(lease, key)
+	if err != nil {
+		return errWindowsRelayProtocolMigrationMarker
+	}
+	if floor.MinimumProtocol >= 7 {
+		checkpoint, checkpointErr := readWindowsRelayV2BrokerCheckpointHeld(lease, key)
+		if checkpointErr != nil || !windowsRelayV2BudgetCurrentGenerationEvidence(snapshot, floor, v2, checkpoint) {
+			return errWindowsRelayProtocolMigrationMarker
+		}
+	} else if v2 != nil {
+		return errWindowsRelayProtocolMigrationMarker
+	}
 	return nil
+}
+
+// Old-generation migration records are retained only as history after reset.
+// Until a separate authenticated baseline exists for the new generation, a
+// protocol-7 Relay cannot use them as current startup evidence.
+func windowsRelayV2BudgetCurrentGenerationEvidence(snapshot windowsRelayFloorSnapshot,
+	floor relayfloor.Floor, marker *windowsRelayV2BudgetMigrationMarker,
+	checkpoint *windowsRelayV2BrokerCheckpoint) bool {
+	return marker != nil && checkpoint != nil && marker.Project == floor.Project &&
+		marker.RelayID == floor.Authority.RelayID &&
+		marker.Generation == floor.Authority.Generation &&
+		windowsRelayV2BudgetEvidenceInLineage(snapshot, *marker) &&
+		windowsRelayV2BrokerCheckpointMatchesMarker(*checkpoint, *marker)
 }

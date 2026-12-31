@@ -176,6 +176,10 @@ func (transport relayWindowsHostTransport) exchangeCommunityDisclosureHost(ctx c
 	return transport.exchangeFrame(ctx, wire)
 }
 
+func (transport relayWindowsHostTransport) exchangeRelayV2BrokerStatus(ctx context.Context, wire []byte) ([]byte, error) {
+	return transport.exchangeFrame(ctx, wire)
+}
+
 func (transport relayWindowsHostTransport) exchangeFrame(ctx context.Context, body []byte) ([]byte, error) {
 	if ctx.Err() != nil || !transport.alive() || len(body) == 0 || len(body) > relayWindowsFrameLimit {
 		return nil, errRelayHostObservationDenied

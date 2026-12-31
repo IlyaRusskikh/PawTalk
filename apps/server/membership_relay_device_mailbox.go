@@ -134,6 +134,17 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 	if binding == [32]byte{} || mailbox.gate == nil || mailbox.broker == nil || mailbox.authorize == nil || mailbox.maxTTL <= 0 {
 		return 0, errRelayDirectRouteDenied
 	}
+	wireID := strings.TrimPrefix(input.EnvelopeID, relayOwnDeviceEnvelopePrefix)
+	if strings.HasPrefix(wireID, relaypolicy.DeviceEnvelopeV2Prefix) {
+		if _, v2 := relaypolicy.ParseDeviceEnvelopeV2ID(wireID); !v2 {
+			return 0, relaypolicy.ErrDeviceEnvelopeUnavailable
+		}
+		ready, ok := mailbox.broker.(interface{ V2Ready() bool })
+		if !ok || !ready.V2Ready() || mailbox.limits.DeviceBrokerV2Budget == nil ||
+			len(mailbox.limits.DeviceBrokerV2DecisionDigest) != 64 {
+			return 0, relaypolicy.ErrDeviceEnvelopeUnavailable
+		}
+	}
 	if input.RouteRevision < 0 || input.RouteRevision > relayHostSafeInteger ||
 		(input.RouteRevision != 0 && len(input.AttachmentIDs) > 0) {
 		return 0, errRelayDirectRouteDenied
@@ -278,7 +289,16 @@ func (mailbox relayDeviceMailbox) reconcile(ctx context.Context, sweep *relaypol
 	}); err != nil {
 		return 0, err
 	}
-	return sweep.Reconcile(held, gate.authority.db, cleaner, gate.authority.scope, gate.clock(), batch)
+	now := gate.clock()
+	completed, err := sweep.Reconcile(held, gate.authority.db, cleaner, gate.authority.scope, now, batch)
+	if err != nil || completed >= batch {
+		return completed, err
+	}
+	compacted, err := relaypolicy.CompactOneDeviceEnvelopeV2Floor(held, gate.authority.db, gate.authority.scope, now)
+	if compacted {
+		completed++
+	}
+	return completed, err
 }
 
 func earlierRelayDeadline(left, right time.Time) time.Time {

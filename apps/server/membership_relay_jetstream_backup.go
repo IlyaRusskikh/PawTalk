@@ -21,6 +21,7 @@ import (
 
 const (
 	embeddedRelaySnapshotMagic           = "PTRLYJS1"
+	embeddedRelaySnapshotV2Magic         = "PTRLYJS2"
 	embeddedRelaySnapshotChunk           = 32 << 10
 	embeddedRelaySnapshotWindow          = 256 << 10
 	embeddedRelaySnapshotDescriptorLimit = 256 << 10
@@ -32,16 +33,18 @@ type embeddedRelaySnapshotDescriptor struct {
 }
 
 type embeddedRelaySnapshotLease struct {
-	broker         *embeddedRelayBroker
-	scope          relaypolicy.FriendCodeScope
-	request        relaySQLiteCheckpointRequest
-	active         bool
-	final          bool
-	sourceConfig   jetstream.StreamConfig
-	descriptor     embeddedRelaySnapshotDescriptor
-	payloadOffset  int64
-	snapshotSize   int64
-	snapshotDigest []byte
+	broker             *embeddedRelayBroker
+	scope              relaypolicy.FriendCodeScope
+	request            relaySQLiteCheckpointRequest
+	active             bool
+	final              bool
+	sourceConfig       jetstream.StreamConfig
+	sourceConfigV2     jetstream.StreamConfig
+	sourceDescriptorV2 embeddedRelaySnapshotDescriptorV2
+	descriptor         embeddedRelaySnapshotDescriptor
+	payloadOffset      int64
+	snapshotSize       int64
+	snapshotDigest     []byte
 }
 
 var (
@@ -159,6 +162,9 @@ func relayJetStreamSnapshotStateMatches(actual jetstream.StreamState, expected n
 }
 
 func (lease *embeddedRelaySnapshotLease) writeSnapshot(ctx context.Context, out io.Writer) error {
+	if lease.broker.streamV2 != nil {
+		return lease.writeSnapshotV2(ctx, out)
+	}
 	if err := lease.requireCurrent(ctx); err != nil {
 		return err
 	}
@@ -239,6 +245,9 @@ func (lease *embeddedRelaySnapshotLease) writeSnapshot(ctx context.Context, out 
 }
 
 func (lease *embeddedRelaySnapshotLease) verifySnapshot(ctx context.Context, ledger *sql.Tx, reader io.Reader) (result error) {
+	if lease.broker.streamV2 != nil {
+		return lease.verifySnapshotV2(ctx, ledger, reader)
+	}
 	if err := lease.requireCurrent(ctx); err != nil {
 		return err
 	}

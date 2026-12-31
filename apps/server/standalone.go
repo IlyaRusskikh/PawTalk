@@ -262,6 +262,21 @@ func standaloneWithRelayOwner(args []string, relayOwner standaloneRelayOwner) er
 	if len(args) == 1 && args[0] == "relay-successor-prekey-commit-worker" {
 		return runStandaloneRelaySuccessorPreKeyCommitWorker()
 	}
+	if len(args) == 1 && args[0] == "relay-v2-budget-plan-worker" {
+		return runStandaloneRelayV2BudgetPlanWorker()
+	}
+	if len(args) == 1 && args[0] == "relay-v2-budget-commit-worker" {
+		return runStandaloneRelayV2BudgetCommitWorker()
+	}
+	if len(args) == 1 && args[0] == "relay-v2-budget-verify-head-worker" {
+		return runStandaloneRelayV2BudgetVerifyHeadWorker()
+	}
+	if len(args) > 0 && args[0] == "relay-v2-budget-broker-worker" {
+		return runStandaloneRelayV2BudgetBrokerWorker(args[1:])
+	}
+	if len(args) > 0 && args[0] == "relay-v2-budget-broker-verify" {
+		return runStandaloneRelayV2BrokerVerifyWorker(args[1:])
+	}
 	if len(args) == 1 && args[0] == "relay-preaccept-verify-head-worker" {
 		return runStandaloneRelayPreacceptVerifyHeadWorker()
 	}

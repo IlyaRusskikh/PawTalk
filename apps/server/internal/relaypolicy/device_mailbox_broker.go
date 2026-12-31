@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"math"
+	"strings"
 	"time"
 )
 
@@ -21,7 +22,12 @@ var (
 func deviceEnvelopeBrokerKey(scope FriendCodeScope, key DeviceEnvelopeKey) string {
 	digest := sha256.Sum256([]byte("pawtalk-device-mailbox\x00" + scope.RelayID + "\x00" + scope.GenerationID +
 		"\x00" + key.SenderID + "\x00" + key.SenderDeviceID + "\x00" + key.EnvelopeID))
-	return hex.EncodeToString(digest[:])
+	encoded := hex.EncodeToString(digest[:])
+	wire := strings.TrimPrefix(key.EnvelopeID, OwnDeviceEnvelopePrefix)
+	if _, v2 := ParseDeviceEnvelopeV2ID(wire); v2 {
+		return "v2-" + encoded
+	}
+	return encoded
 }
 
 func loadDeviceEnvelope(ctx context.Context, db *sql.DB, scope FriendCodeScope, clock func() time.Time,

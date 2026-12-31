@@ -35,6 +35,237 @@ func relayJetStreamTestKey(label string) string {
 	return hex.EncodeToString(digest[:])
 }
 
+func TestEmbeddedRelayBrokerV2SeparateRetirableStreamRequiresExplicitCapacity(t *testing.T) {
+	ctx := t.Context()
+	scope, budget := testEmbeddedRelayBrokerConfig(t, "e")
+	create := func(total int64, legacyBudget relaypolicy.DeviceMailboxBrokerBudget) *embeddedRelayBroker {
+		t.Helper()
+		broker, err := startEmbeddedRelayBroker(ctx, t.TempDir(), total)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(broker.Close)
+		broker.streamID, broker.maxBytes = budget.StreamID, 4096
+		broker.streamV2ID, err = relaypolicy.DeviceMailboxBrokerStreamV2ID(scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy := jetstream.StreamConfig{
+			Name: budget.StreamID, Subjects: []string{relayBrokerSubject + "*"}, Storage: jetstream.FileStorage,
+			Retention: jetstream.LimitsPolicy, Discard: jetstream.DiscardNew,
+			MaxMsgs: legacyBudget.MaxRecords, MaxBytes: legacyBudget.MaxBytes, MaxMsgsPerSubject: 1,
+			MaxMsgSize: int32(4096 + relayBrokerMinPayloadCharge), Replicas: 1, MaxConsumers: 1,
+			DenyDelete: true, DenyPurge: true, PersistMode: jetstream.DefaultPersistMode,
+		}
+		if err := broker.openStream(ctx, legacy, true); err != nil {
+			t.Fatal(err)
+		}
+		return broker
+	}
+	insufficient := create(budget.MaxBytes, budget)
+	if err := insufficient.openV2Stream(ctx, budget, 4096, jetstream.FileStorage, true); err == nil {
+		t.Fatal("created a second full-capacity stream without additional Host storage")
+	}
+	broker := create(2*budget.MaxBytes, budget)
+	if err := broker.openV2Stream(ctx, budget, 4096, jetstream.FileStorage, true); err != nil {
+		t.Fatal(err)
+	}
+	key := "v2-" + relayJetStreamTestKey("same opaque event namespace")
+	data := []byte("synthetic encrypted mailbox packet")
+	expires := time.Now().Add(time.Minute).Truncate(time.Millisecond)
+	if err := broker.PutIfAbsent(ctx, key, data, expires); err != nil {
+		t.Fatal(err)
+	}
+	got, err := broker.Lookup(ctx, key)
+	if err != nil || got == nil || got.CiphertextBytes != int64(len(data)) {
+		t.Fatalf("v2 lookup = %+v, %v", got, err)
+	}
+	if err := broker.retireTerminalV2(ctx, key, *got); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeBrokerConflict) {
+		t.Fatalf("retired a deliverable ciphertext without terminal marker: %v", err)
+	}
+	if err := broker.Delete(ctx, key, got.Sequence); err != nil {
+		t.Fatal(err)
+	}
+	if err := broker.ConfirmAbsent(ctx, key, *got); err != nil {
+		t.Fatal(err)
+	}
+	wrong := *got
+	wrong.CiphertextDigest[0] ^= 0xff
+	if err := broker.retireTerminalV2(ctx, key, wrong); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeBrokerConflict) {
+		t.Fatalf("retired a terminal marker with different ciphertext digest: %v", err)
+	}
+	if info, err := broker.streamV2.Info(ctx); err != nil || info.State.Msgs != 1 {
+		t.Fatalf("expected one v2 terminal marker: %+v, %v", info, err)
+	}
+	if err := broker.retireTerminalV2(ctx, key, *got); err != nil {
+		t.Fatalf("v2 stream refused qualified terminal retirement: %v", err)
+	}
+	if current, err := broker.Lookup(ctx, key); err != nil || current != nil {
+		t.Fatalf("physically retired v2 broker record remains: %+v, %v", current, err)
+	}
+	if err := broker.retireTerminalV2(ctx, key, *got); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeBrokerMissing) {
+		t.Fatalf("missing marker falsely proved replay-safe retirement: %v", err)
+	}
+	if info, err := broker.stream.Info(ctx); err != nil || info.State.Msgs != 0 {
+		t.Fatalf("v2 packet entered legacy stream: %+v, %v", info, err)
+	}
+	split := budget
+	split.MaxBytes /= 2
+	partitioned := create(budget.MaxBytes, split)
+	if err := partitioned.openV2Stream(ctx, split, 4096, jetstream.FileStorage, true); err != nil {
+		t.Fatalf("equal partition exceeded the original Host total: %v", err)
+	}
+}
+
+func TestEmbeddedRelayBrokerV2KeepsExactLegacyStreamAndBacklog(t *testing.T) {
+	ctx := t.Context()
+	scope, legacy := testEmbeddedRelayBrokerConfig(t, "f")
+	directory := t.TempDir()
+	broker, err := openEmbeddedRelayBrokerForOwner(ctx, directory, scope, legacy, 4096, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := relayJetStreamTestKey("backlog before F7")
+	data := []byte("durable old generation ciphertext")
+	expires := time.Now().Add(time.Hour).Truncate(time.Millisecond)
+	if err := broker.PutIfAbsent(ctx, key, data, expires); err != nil {
+		t.Fatal(err)
+	}
+	before, err := broker.Lookup(ctx, key)
+	if err != nil || before == nil {
+		t.Fatalf("old backlog: %+v, %v", before, err)
+	}
+	broker.Close()
+	v2 := legacy
+	v2.StreamID, err = relaypolicy.DeviceMailboxBrokerStreamV2ID(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2.MaxRecords, v2.MaxBytes = 4, 64<<10
+	shrunk := legacy
+	shrunk.MaxBytes--
+	if rejected, err := openEmbeddedRelayBrokerForOwnerV2(ctx, directory, scope, shrunk, v2, 4096, nil, false, true); err == nil {
+		rejected.Close()
+		t.Fatal("changed physical v1 stream accepted")
+	}
+	broker, err = openEmbeddedRelayBrokerForOwnerV2(ctx, directory, scope, legacy, v2, 4096, nil, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !broker.V2Ready() {
+		t.Fatal("approved separate v2 stream missing")
+	}
+	if after, err := broker.Lookup(ctx, key); err != nil || after == nil || *after != *before {
+		t.Fatalf("old backlog changed after F7: %+v, %v", after, err)
+	}
+	broker.Close()
+	broker, err = openEmbeddedRelayBrokerForOwnerV2(ctx, directory, scope, legacy, v2, 4096, nil, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close()
+	if after, err := broker.Lookup(ctx, key); err != nil || after == nil || *after != *before {
+		t.Fatalf("old backlog changed after restart: %+v, %v", after, err)
+	}
+}
+
+func TestStoppedRelayV2BrokerPrepareRequiresAdditiveHostStorageAndSurvivesRetry(t *testing.T) {
+	ctx := t.Context()
+	scope, legacy := testEmbeddedRelayBrokerConfig(t, "1")
+	v2 := legacy
+	var err error
+	v2.StreamID, err = relaypolicy.DeviceMailboxBrokerStreamV2ID(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2.MaxRecords, v2.MaxBytes = 4, 64<<10
+	first := relaypolicy.FirstContactBrokerBudget{MaxEnvelopeBytes: 32, MaxReservedBytes: 32, MaxReservations: 1}
+	_, firstBytes, err := first.Capacity(legacy.PayloadOverheadBytes, legacy.MarkerBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approved := relaypolicy.DeviceMailboxBudgetSplitApproval{PreviousV1: legacy, NextV1: legacy, V2: v2,
+		MailboxBytes: legacy.MaxBytes + v2.MaxBytes, QueueMaxReservations: 6,
+		QueueMaxRetainedReservations: 6, QueueMaxReservedBytes: 4096,
+		FirstContactBytes: firstBytes, TotalStoreBytes: legacy.MaxBytes + v2.MaxBytes + firstBytes}
+	approved.DecisionDigest, err = relaypolicy.DeviceMailboxBudgetSplitDigest(scope, approved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := t.TempDir()
+	broker, err := openEmbeddedRelayBrokerForOwner(ctx, directory, scope, legacy, 4096, &first, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := relayJetStreamTestKey("old ciphertext across stopped F7")
+	if err := broker.PutIfAbsent(ctx, key, []byte("old ciphertext"), time.Now().Add(time.Hour).Truncate(time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	before, err := broker.Lookup(ctx, key)
+	if err != nil || before == nil {
+		t.Fatalf("old backlog: %+v, %v", before, err)
+	}
+	broker.Close()
+	underfunded := approved
+	underfunded.TotalStoreBytes--
+	if err := prepareStoppedRelayV2Broker(ctx, directory, scope, underfunded, 4096, first); err == nil {
+		t.Fatal("unsigned additional physical storage prepared")
+	}
+	for retry := 0; retry < 2; retry++ {
+		if err := prepareStoppedRelayV2Broker(ctx, directory, scope, approved, 4096, first); err != nil {
+			t.Fatalf("stopped broker prepare retry %d: %v", retry, err)
+		}
+	}
+	broker, err = openEmbeddedRelayBrokerForOwnerV2(ctx, directory, scope, legacy, v2, 4096, &first, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close()
+	if after, err := broker.Lookup(ctx, key); err != nil || after == nil || *after != *before {
+		t.Fatalf("old backlog changed after stopped F7: %+v, %v", after, err)
+	}
+}
+
+func TestEmbeddedRelayBrokerV2QualifiedSplitReopensWithoutCapacityIncrease(t *testing.T) {
+	ctx := t.Context()
+	scope, legacy := testEmbeddedRelayBrokerConfig(t, "f")
+	total := legacy.MaxBytes
+	legacy.MaxBytes /= 2
+	v2 := legacy
+	var err error
+	v2.StreamID, err = relaypolicy.DeviceMailboxBrokerStreamV2ID(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := t.TempDir()
+	broker, err := openEmbeddedRelayBrokerForOwnerV2(ctx, store, scope, legacy, v2, 4096, nil, true, true)
+	if err != nil || !broker.V2Ready() || broker.backupMaxStoreBytes != total {
+		t.Fatalf("qualified split = %v, ready=%t", err, broker != nil && broker.V2Ready())
+	}
+	broker.Close()
+	reopened, err := openEmbeddedRelayBrokerForOwnerV2(ctx, store, scope, legacy, v2, 4096, nil, false, false)
+	if err != nil || !reopened.V2Ready() {
+		t.Fatalf("qualified restart = %v, ready=%t", err, reopened != nil && reopened.V2Ready())
+	}
+	reopened.Close()
+	if legacyOnly, err := openEmbeddedRelayBroker(ctx, store, scope, legacy, 4096, false); err == nil {
+		legacyOnly.Close()
+		t.Fatal("legacy startup ignored the activated second stream")
+	}
+	missing, err := openEmbeddedRelayBrokerForOwnerV2(ctx, store, scope, legacy, v2, 4096, nil, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := missing.jetstream.DeleteStream(ctx, v2.StreamID); err != nil {
+		t.Fatal(err)
+	}
+	missing.Close()
+	if incomplete, err := openEmbeddedRelayBrokerForOwnerV2(ctx, store, scope, legacy, v2, 4096, nil, false, false); err == nil {
+		incomplete.Close()
+		t.Fatal("qualified restart accepted a missing v2 stream")
+	}
+}
+
 func TestEmbeddedVolatileRelayBrokerLiveDeliveryAndLoss(t *testing.T) {
 	ctx := t.Context()
 	fixtureScope, budget := testEmbeddedRelayBrokerConfig(t, "b")

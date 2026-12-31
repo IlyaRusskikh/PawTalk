@@ -82,6 +82,7 @@ type windowsRelaySuspendedChild struct {
 	process               windows.ProcessInformation
 	provision, job        windows.Handle
 	stopInput             windows.Handle
+	workerOutput          windows.Handle // parent read end for an explicit one-shot worker only
 	inheritedManagerValue uint64
 	inheritedPayloadValue uint64
 	inheritedCheckpoint   [2]uint64
@@ -114,8 +115,28 @@ func createWindowsRelaySuspendedChildWithInput(exe string, command func(readHand
 func createWindowsRelaySuspendedChildWithCheckpoint(exe string, command func(readHandle windows.Handle) []string,
 	workDir string, environment *uint16, token windows.Token, descriptor *windows.SECURITY_DESCRIPTOR,
 	payload windows.Handle, service *windows.SID, managedInput bool, checkpoint *windowsRelayCheckpointLaunch) (*windowsRelaySuspendedChild, error) {
+	return createWindowsRelaySuspendedChildWithCheckpointMode(exe, command, workDir, environment,
+		token, descriptor, payload, service, managedInput, checkpoint, false)
+}
+
+// Only stopped, bounded one-shot workers need a reply. Ordinary serving
+// children retain the original NUL stdout contract.
+func createWindowsRelaySuspendedChildWithCheckpointOutput(exe string, command func(readHandle windows.Handle) []string,
+	workDir string, environment *uint16, token windows.Token, descriptor *windows.SECURITY_DESCRIPTOR,
+	payload windows.Handle, service *windows.SID, checkpoint *windowsRelayCheckpointLaunch) (*windowsRelaySuspendedChild, error) {
+	return createWindowsRelaySuspendedChildWithCheckpointMode(exe, command, workDir, environment,
+		token, descriptor, payload, service, true, checkpoint, true)
+}
+
+func createWindowsRelaySuspendedChildWithCheckpointMode(exe string, command func(readHandle windows.Handle) []string,
+	workDir string, environment *uint16, token windows.Token, descriptor *windows.SECURITY_DESCRIPTOR,
+	payload windows.Handle, service *windows.SID, managedInput bool, checkpoint *windowsRelayCheckpointLaunch,
+	captureOutput bool) (*windowsRelaySuspendedChild, error) {
 	if !filepath.IsAbs(exe) || !filepath.IsAbs(workDir) || command == nil || descriptor == nil {
 		return nil, errWindowsRelayBootstrap
+	}
+	if captureOutput && (!managedInput || checkpoint == nil || checkpoint.broker == 0) {
+		return nil, errWindowsRelayCheckpointLaunch
 	}
 	if (token != 0) != (service != nil) || (payload != 0 && !windowsRelayLaunchPayloadMatches(payload, descriptor, service)) {
 		return nil, errWindowsRelayBootstrap
@@ -247,7 +268,21 @@ func createWindowsRelaySuspendedChildWithCheckpoint(exe string, command func(rea
 		}
 		defer windows.CloseHandle(null)
 		startup.Flags = windows.STARTF_USESTDHANDLES
-		startup.StdInput, startup.StdOutput, startup.StdErr = input, null, null
+		stdout := null
+		if captureOutput {
+			var readOutput, writeOutput windows.Handle
+			if err := windows.CreatePipe(&readOutput, &writeOutput, &inherit, 0); err != nil {
+				return nil, err
+			}
+			holder.workerOutput = readOutput
+			defer windows.CloseHandle(writeOutput)
+			if err := windows.SetHandleInformation(readOutput, windows.HANDLE_FLAG_INHERIT, 0); err != nil {
+				return nil, err
+			}
+			stdout = writeOutput
+			handles = append(handles, writeOutput)
+		}
+		startup.StdInput, startup.StdOutput, startup.StdErr = input, stdout, null
 		handles = append(handles, input, null)
 	}
 	if err := attributes.Update(windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
@@ -433,6 +468,10 @@ func (child *windowsRelaySuspendedChild) resumeWithScope(pipe string, secret [32
 }
 
 func (child *windowsRelaySuspendedChild) close() {
+	if child.workerOutput != 0 {
+		windows.CloseHandle(child.workerOutput)
+		child.workerOutput = 0
+	}
 	if child.stopInput != 0 {
 		windows.CloseHandle(child.stopInput)
 		child.stopInput = 0

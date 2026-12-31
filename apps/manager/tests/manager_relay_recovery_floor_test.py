@@ -78,6 +78,50 @@ class RecoveryFloorTests(unittest.TestCase):
                 finally:
                     witness.unlink()
 
+    def test_f7_community_only_requires_schema5_aware_bridge_artifact(self):
+        self.write_floor(protocol=7)
+        old = self.archive
+        current = 'c' * 64
+        qualified = {'compose': set(), 'windows': {old, current}}
+        protocols = {'compose': {}, 'windows': {old: 6, current: 7}}
+        with (patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS', qualified),
+              patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', protocols),
+              patch.object(native.NativeRuntime, 'verify_image'),
+              patch.object(native.subprocess, 'Popen') as spawn):
+            with self.assertRaises(ValueError):
+                recovery.community_start_mode(self.control, self.state, windows=True)
+            (self.control / 'runtime.json').write_text(json.dumps({'state': self.state, 'config': {}}))
+            with self.assertRaises(ValueError):
+                native.serve(self.root)
+            spawn.assert_not_called()
+            selected = dict(self.state, windows={'sha256': current})
+            self.assertEqual(recovery.community_start_mode(self.control, selected, windows=True),
+                             'community-only')
+            self.write_floor(protocol=2)
+            (self.control / recovery.RELAY_V2_BUDGET_APPROVAL).write_bytes(b'pending F7 selection')
+            with self.assertRaises(ValueError):
+                recovery.community_start_mode(self.control, self.state, windows=True)
+            self.assertEqual(recovery.community_start_mode(self.control, selected, windows=True),
+                             'community-only')
+            (self.control / recovery.RELAY_V2_BUDGET_APPROVAL).unlink()
+            (self.control / 'relay-v2-broker-checkpoint-v1.json').write_bytes(b'retained Host checkpoint')
+            with self.assertRaises(ValueError):
+                recovery.community_start_mode(self.control, self.state, windows=True)
+
+    def test_f7_compose_community_only_rejects_old_server_image(self):
+        self.write_floor(protocol=7)
+        old = 'sha256:' + 'a' * 64
+        current = 'sha256:' + 'c' * 64
+        qualified = {'compose': {old, current}, 'windows': set()}
+        protocols = {'compose': {old: 6, current: 7}, 'windows': {}}
+        with (patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS', qualified),
+              patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', protocols)):
+            with self.assertRaises(ValueError):
+                recovery.community_start_mode(self.control, self.state, windows=False)
+            selected = dict(self.state, image=IMAGE + '@' + current)
+            self.assertEqual(recovery.community_start_mode(self.control, selected, windows=False),
+                             'community-only')
+
     def test_partial_native_host_key_directory_is_not_a_fresh_installation(self):
         key_directory = self.control / 'relay-host-authority'
         key_directory.mkdir()
@@ -205,11 +249,15 @@ class RecoveryFloorTests(unittest.TestCase):
 
     def test_community_bridge_requires_exact_separately_qualified_artifact(self):
         self.write_floor(protocol=99)
+        # A retained F7 plan is a downgrade fence, not authority to open Relay.
+        (self.control / recovery.RELAY_V2_BUDGET_APPROVAL).write_bytes(b'pending F7 plan')
         for windows in (False, True):
             with self.assertRaisesRegex(ValueError, 'protocol floor'):
                 recovery.community_start_mode(self.control, self.state, windows=windows)
         qualified = {'compose': {self.digest}, 'windows': {self.archive}}
-        with patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS', qualified):
+        protocols = {'compose': {self.digest: 7}, 'windows': {self.archive: 7}}
+        with (patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS', qualified),
+              patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', protocols)):
             for windows in (False, True):
                 self.assertEqual(recovery.community_start_mode(self.control, self.state, windows=windows),
                                  'community-only')
@@ -226,10 +274,13 @@ class RecoveryFloorTests(unittest.TestCase):
 
     def test_exact_bridge_launches_community_without_relay_authority(self):
         self.write_floor(protocol=99)
+        (self.control / recovery.RELAY_V2_BUDGET_APPROVAL).write_bytes(b'pending F7 plan')
         selected = dict(self.state, version='1.2.3')
         (self.control / 'runtime.json').write_text(json.dumps({'state': selected, 'config': {}}), encoding='utf-8')
         qualified = {'compose': {self.digest}, 'windows': {self.archive}}
-        with patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS', qualified):
+        protocols = {'compose': {self.digest: 7}, 'windows': {self.archive: 7}}
+        with (patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS', qualified),
+              patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', protocols)):
             compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
             with patch.object(runtime.subprocess, 'run') as command:
                 command.return_value.returncode = 1
@@ -361,9 +412,12 @@ class RecoveryFloorTests(unittest.TestCase):
 
     def test_windows_bridge_stops_previous_owner_before_start(self):
         self.write_floor(protocol=99)
+        (self.control / recovery.RELAY_V2_BUDGET_APPROVAL).write_bytes(b'pending F7 plan')
         qualified = {'compose': set(), 'windows': {self.archive}}
+        protocols = {'compose': {}, 'windows': {self.archive: 7}}
         windows = native.NativeRuntime(self.root)
         with (patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS', qualified),
+              patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', protocols),
               patch.object(windows, 'prepare') as prepare, patch.object(native, 'host') as host_call):
             host_call.side_effect = [SimpleNamespace(returncode=0), SimpleNamespace(returncode=1)]
             with self.assertRaisesRegex(RuntimeError, 'Unable to stop previous Relay owner'):

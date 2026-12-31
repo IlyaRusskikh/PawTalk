@@ -38,7 +38,8 @@ func inspectWindowsRelayNativeHostFloor(ctx context.Context, selectedRoot string
 	}
 	view, err := qualifyWindowsRelayNativeFloorSnapshot(snapshot)
 	if err != nil || verifyWindowsRelayProtocolMigrationEvidenceHeld(lease, dir, selectedRoot,
-		snapshot, view.floor) != nil {
+		snapshot, view.floor) != nil ||
+		view.floor.MinimumProtocol == 7 && !windowsRelayV2BudgetStartupQualified {
 		return denied, errWindowsRelayFloorInspection
 	}
 	return view, nil

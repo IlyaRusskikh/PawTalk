@@ -39,6 +39,25 @@ func startWindowsRelayManagedLaunch(ctx context.Context, plan windowsRelayVerifi
 		(plan.checkpoint != nil && !plan.checkpointLimits.valid()) {
 		return nil, errWindowsRelayLaunchPlan
 	}
+	return startWindowsRelayManagedLaunchQualified(ctx, plan)
+}
+
+// Only the internal stopped F7 physical qualification may hand an already
+// parked source to the live launch. The ordinary entry point above still
+// rejects externally supplied parked processes.
+func startWindowsRelayManagedLaunchPreverified(ctx context.Context,
+	plan windowsRelayVerifiedLaunchPlan) (*windowsRelayManagedLaunch, error) {
+	if ctx == nil || ctx.Err() != nil || !windowsRelayV2BudgetStartupQualified ||
+		!plan.f7PhysicalPrelaunch || !plan.valid() ||
+		plan.releaseCapabilities == nil || plan.releaseStartup == nil ||
+		plan.checkpoint == nil || !plan.checkpointLimits.valid() {
+		return nil, errWindowsRelayLaunchPlan
+	}
+	return startWindowsRelayManagedLaunchQualified(ctx, plan)
+}
+
+func startWindowsRelayManagedLaunchQualified(ctx context.Context,
+	plan windowsRelayVerifiedLaunchPlan) (*windowsRelayManagedLaunch, error) {
 	if plan.checkpoint != nil {
 		plan.terminal = &windowsRelayTerminalCapture{launch: plan.checkpoint, stateBinding: plan.stateBinding,
 			limits: plan.checkpointLimits, requests: make(chan windowsRelayCheckpointRequest), status: make(chan windowsRelayRuntimeStatusRequest)}

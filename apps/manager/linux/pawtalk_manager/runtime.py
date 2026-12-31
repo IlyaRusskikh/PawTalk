@@ -1167,16 +1167,92 @@ class Runtime:
             raise ValueError('Relay successor-prekey commit requires exact prepared Host authority')
         return self._run_relay_migration_worker(state, request, image, commit=True, lane='successor-prekey')
 
-    def _run_relay_migration_worker(self, state, request, image, *, commit, lane):
-        from .relay_preaccept_plan import FRAME_LIMIT
+    def run_relay_v2_budget_plan_worker(self, state, request):
+        from .release import RELAY_RECOVERY_ARTIFACTS, has_relay_successor_prekey_evidence
 
-        if lane not in ('preaccept', 'decision', 'successor-prekey'):
+        image, floor = self._relay_reset_image(state)
+        binding, head = request.get('binding'), request.get('head')
+        authority = floor['authority']
+        protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image.split('@', 1)[1], 0)
+        if (floor['minimumProtocol'] != 6 or protocol < 7 or
+                not has_relay_successor_prekey_evidence(self.control) or
+                type(binding) is not dict or type(head) is not dict or
+                binding.get('project') != state['project'] or
+                binding.get('relayId') != authority.get('relayId') or
+                binding.get('generation') != authority.get('generation') or
+                authority.get('committed') != head or
+                authority.get('pending') is not None or
+                authority.get('quarantined') is True or 'reset' in authority or
+                'genesisAvailable' in authority):
+            raise ValueError('Relay v2 budget plan requires a clean F6 Host and exact F7 Server')
+        return self._run_relay_migration_worker(state, request, image, commit=False, lane='v2-budget')
+
+    def run_relay_v2_budget_commit_worker(self, state, request):
+        from .release import RELAY_RECOVERY_ARTIFACTS, has_relay_successor_prekey_evidence
+
+        image, floor = self._relay_reset_image(state)
+        binding, head, successor = (request.get(name) for name in ('binding', 'head', 'successor'))
+        authority = floor['authority']
+        protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image.split('@', 1)[1], 0)
+        if (floor['minimumProtocol'] != 6 or protocol < 7 or
+                not has_relay_successor_prekey_evidence(self.control) or
+                type(binding) is not dict or type(head) is not dict or type(successor) is not dict or
+                binding.get('project') != state['project'] or
+                binding.get('relayId') != authority.get('relayId') or
+                binding.get('generation') != authority.get('generation') or
+                authority.get('committed') != head or authority.get('pending') != successor or
+                authority.get('quarantined') is True or 'reset' in authority or
+                'genesisAvailable' in authority):
+            raise ValueError('Relay v2 budget commit requires exact prepared F7 Host authority')
+        return self._run_relay_migration_worker(state, request, image, commit=True, lane='v2-budget')
+
+    def run_relay_v2_budget_broker_prepare_worker(self, state, request):
+        from .release import RELAY_RECOVERY_ARTIFACTS, has_relay_v2_budget_evidence
+
+        image, floor = self._relay_reset_image(state)
+        authority = floor['authority']
+        binding, head, successor = (request.get(name) for name in ('binding', 'head', 'successor'))
+        protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image.split('@', 1)[1], 0)
+        if (floor['minimumProtocol'] != 6 or protocol < 7 or
+                not has_relay_v2_budget_evidence(self.control) or
+                type(binding) is not dict or type(head) is not dict or type(successor) is not dict or
+                binding.get('project') != state['project'] or
+                binding.get('relayId') != authority.get('relayId') or
+                binding.get('generation') != authority.get('generation') or
+                authority.get('committed') != head or authority.get('pending') != successor or
+                authority.get('quarantined') is True or 'reset' in authority or
+                'genesisAvailable' in authority):
+            raise ValueError('Relay v2 budget broker requires exact prepared F7 Host authority')
+        return self._run_relay_migration_worker(state, request, image, commit=True,
+                                                lane='v2-budget', broker=True)
+
+    def run_relay_v2_budget_verify_head_worker(self, state, request):
+        image, floor = self._relay_reset_image(state)
+        authority = floor['authority']
+        binding, head = request.get('binding'), request.get('head')
+        if (floor['minimumProtocol'] != 7 or authority.get('committed') != head or
+                authority.get('pending') is not None or authority.get('quarantined') is True or
+                type(binding) is not dict or binding.get('project') != state['project'] or
+                binding.get('relayId') != authority.get('relayId') or
+                binding.get('generation') != authority.get('generation')):
+            raise ValueError('F7 stopped head requires exact finalized Host authority')
+        return self._run_relay_migration_worker(state, request, image, commit=False,
+                                                lane='v2-budget', verify_head=True)
+
+    def _run_relay_migration_worker(self, state, request, image, *, commit, lane,
+                                    verify_head=False, broker=False):
+        from .relay_preaccept_plan import FRAME_LIMIT
+        from .relay_v2_budget_wire import FRAME_LIMIT as V2_FRAME_LIMIT
+
+        if (lane not in ('preaccept', 'decision', 'successor-prekey', 'v2-budget') or
+                verify_head and (lane != 'v2-budget' or commit or broker) or
+                broker and (lane != 'v2-budget' or not commit)):
             raise ValueError('Invalid Relay migration worker lane')
 
         with self.relay_reset_daemon():
             self.assert_no_reset_worker(state)
             self._require_relay_reset_volume_offline(state, None)
-            mode = 'commit' if commit else 'plan'
+            mode = 'broker' if broker else 'verify-head' if verify_head else 'commit' if commit else 'plan'
             name = state['project'] + '-relay-' + lane + '-' + mode
             mount = 'type=volume,source=' + state['volume'] + ',target=/data,volume-nocopy'
             if not commit:
@@ -1196,7 +1272,7 @@ class Runtime:
                 child = subprocess.Popen(_docker_args('start', '-a', '-i', container_id), stdin=subprocess.PIPE,
                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, env=_docker_cli_env())
                 try:
-                    pipe = _RelayResetPipe(child, deadline, limit=FRAME_LIMIT)
+                    pipe = _RelayResetPipe(child, deadline, limit=V2_FRAME_LIMIT if lane == 'v2-budget' else FRAME_LIMIT)
                     pipe.write_frame(request)
                     child.stdin.close()
                     response = pipe.read_frame()

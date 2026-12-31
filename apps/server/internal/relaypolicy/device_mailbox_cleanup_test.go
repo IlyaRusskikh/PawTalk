@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -23,20 +25,26 @@ type deviceCleanupAbsence struct {
 var errFixturePublicationUnsettled = errors.New("fixture publication can still complete")
 
 type deviceCleanupBroker struct {
-	records        map[string]BrokerFriendRequest
-	lookups        []string
-	deletes        []deviceCleanupDelete
-	confirmed      []deviceCleanupAbsence
-	puts           uint64
-	keepOnDelete   bool
-	deleteError    error
-	lookupFailures map[int]error
-	unsettled      map[string]bool
+	records           map[string]BrokerFriendRequest
+	terminals         map[string]BrokerFriendRequest
+	keepTerminal      bool
+	retireFailureOnce bool
+	lookups           []string
+	deletes           []deviceCleanupDelete
+	confirmed         []deviceCleanupAbsence
+	puts              uint64
+	keepOnDelete      bool
+	deleteError       error
+	lookupFailures    map[int]error
+	unsettled         map[string]bool
 }
 
 func (broker *deviceCleanupBroker) ConfirmAbsent(_ context.Context, key string, expected BrokerFriendRequest) error {
 	broker.confirmed = append(broker.confirmed, deviceCleanupAbsence{key: key, expected: expected})
 	if _, exists := broker.records[key]; exists || broker.unsettled[key] {
+		return errFixturePublicationUnsettled
+	}
+	if broker.keepTerminal && broker.terminals[key] != expected {
 		return errFixturePublicationUnsettled
 	}
 	return nil
@@ -71,13 +79,38 @@ func (broker *deviceCleanupBroker) PutIfAbsent(_ context.Context, key string, ci
 
 func (broker *deviceCleanupBroker) Delete(_ context.Context, key string, sequence uint64) error {
 	broker.deletes = append(broker.deletes, deviceCleanupDelete{key: key, sequence: sequence})
-	if record, exists := broker.records[key]; !exists || record.Sequence != sequence {
+	record, exists := broker.records[key]
+	if !exists || record.Sequence != sequence {
 		return errors.New("fixture broker refused an inexact delete")
 	}
 	if !broker.keepOnDelete {
+		if broker.keepTerminal {
+			if broker.terminals == nil {
+				broker.terminals = make(map[string]BrokerFriendRequest)
+			}
+			broker.terminals[key] = record
+		}
 		delete(broker.records, key)
 	}
 	return broker.deleteError
+}
+
+func (broker *deviceCleanupBroker) RetireTerminalV2(_ context.Context, key string, expected BrokerFriendRequest) error {
+	if _, exists := broker.records[key]; exists {
+		return ErrDeviceEnvelopeBrokerConflict
+	}
+	if stored, exists := broker.terminals[key]; exists {
+		if stored != expected {
+			return ErrDeviceEnvelopeBrokerConflict
+		}
+		delete(broker.terminals, key)
+		if broker.retireFailureOnce {
+			broker.retireFailureOnce = false
+			return errFixturePublicationUnsettled
+		}
+		return nil
+	}
+	return ErrDeviceEnvelopeBrokerMissing
 }
 
 func cleanupTestPublish(t *testing.T, f deviceMailboxFixture, broker *deviceCleanupBroker, envelope DeviceEnvelope) DeviceMailboxRecord {
@@ -118,6 +151,68 @@ func reconcileCleanupTest(t *testing.T, f deviceMailboxFixture, broker *deviceCl
 	t.Helper()
 	if count, err := ReconcileDeviceMailbox(t.Context(), f.db, broker, f.scope, f.now, batch); err != nil || count != expected {
 		t.Fatalf("reconcile = %d, %v; want %d, nil", count, err, expected)
+	}
+}
+
+func TestDeviceMailboxV2CleanupRetiresPhysicalSlotWithoutLosingExactRetry(t *testing.T) {
+	f := newDeviceBrokerBudgetFixture(t)
+	provisionTestDeviceBrokerBudget(t, f, nil)
+	provisionTestDeviceBrokerSplit(t, &f)
+	f.envelope.EnvelopeID = DeviceEnvelopeV2Prefix + fmt.Sprintf("%012x", f.now.UnixMilli()) + strings.Repeat("d", 40)
+	f.envelope.ExpiresAt = f.now.Add(time.Hour)
+	broker := &deviceCleanupBroker{keepTerminal: true}
+	row := cleanupTestPublish(t, f, broker, f.envelope)
+	cleanupTestAcknowledge(t, f, row)
+	if count, err := ReconcileDeviceMailbox(t.Context(), f.db, broker, f.scope, f.now, 1); err != nil || count != 1 {
+		t.Fatalf("v2 cleanup = %d, %v", count, err)
+	}
+	if got := f.reserve(t, f.envelope, nil); got != row {
+		t.Fatalf("exact ACKed retry after physical retirement = %+v, want %+v", got, row)
+	}
+	var slots, retired, intents int
+	if err := f.db.QueryRowContext(t.Context(), `SELECT
+		(SELECT COUNT(*) FROM relay_device_mailbox_broker_slots_v2),
+		(SELECT COUNT(*) FROM relay_device_mailbox_v2_retired),
+		(SELECT COUNT(*) FROM relay_device_mailbox_v2_retire_intent)`).Scan(&slots, &retired, &intents); err != nil || slots != 0 || retired != 1 || intents != 0 {
+		t.Fatalf("v2 cleanup slots=%d retired=%d intents=%d: %v", slots, retired, intents, err)
+	}
+	if count, err := ReconcileDeviceMailbox(t.Context(), f.db, broker, f.scope, row.ExpiresAt, 1); err != nil || count != 1 {
+		t.Fatalf("v2 expiry cleanup = %d, %v", count, err)
+	}
+	var remaining int
+	if err := f.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM relay_device_mailbox`).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("expired v2 mailbox rows = %d, %v", remaining, err)
+	}
+	if err := grantTxn(t.Context(), f.db, func(tx *sql.Tx) error {
+		return CheckDeviceEnvelopeV2New(t.Context(), tx, f.scope, row.DeviceEnvelopeKey, f.now, row.ExpiresAt)
+	}); !errors.Is(err, ErrDeviceEnvelopeConflict) {
+		t.Fatalf("retired exact ID was reusable: %v", err)
+	}
+}
+
+func TestDeviceMailboxV2CleanupResumesAfterMarkerDeletionBeforeSQLFinalize(t *testing.T) {
+	f := newDeviceBrokerBudgetFixture(t)
+	provisionTestDeviceBrokerBudget(t, f, nil)
+	provisionTestDeviceBrokerSplit(t, &f)
+	f.envelope.EnvelopeID = DeviceEnvelopeV2Prefix + fmt.Sprintf("%012x", f.now.UnixMilli()) + strings.Repeat("e", 40)
+	f.envelope.ExpiresAt = f.now.Add(time.Hour)
+	broker := &deviceCleanupBroker{keepTerminal: true, retireFailureOnce: true}
+	row := cleanupTestPublish(t, f, broker, f.envelope)
+	cleanupTestAcknowledge(t, f, row)
+	if count, err := ReconcileDeviceMailbox(t.Context(), f.db, broker, f.scope, f.now, 1); count != 0 || !errors.Is(err, errFixturePublicationUnsettled) {
+		t.Fatalf("faulted v2 retirement = %d, %v", count, err)
+	}
+	var intents, slots int
+	if err := f.db.QueryRowContext(t.Context(), `SELECT
+		(SELECT COUNT(*) FROM relay_device_mailbox_v2_retire_intent),
+		(SELECT COUNT(*) FROM relay_device_mailbox_broker_slots_v2)`).Scan(&intents, &slots); err != nil || intents != 1 || slots != 1 {
+		t.Fatalf("fault lost durable intent/slot: intents=%d slots=%d err=%v", intents, slots, err)
+	}
+	if count, err := ReconcileDeviceMailbox(t.Context(), f.db, broker, f.scope, f.now, 1); count != 1 || err != nil {
+		t.Fatalf("v2 recovery after marker deletion = %d, %v", count, err)
+	}
+	if got := f.reserve(t, f.envelope, nil); got != row {
+		t.Fatalf("recovery changed exact ACKed reservation: %+v, want %+v", got, row)
 	}
 }
 

@@ -131,8 +131,8 @@ func TestWindowsRelayMigrationStartupEvidenceRequiresAppliedAdvance(t *testing.T
 	if required, valid := windowsRelayMigrationEvidenceRequirement(5, windowsRelaySuccessorPrekeyMigration); !valid || required {
 		t.Fatal("v5 startup incorrectly requires v6 marker")
 	}
-	if _, valid := windowsRelayMigrationEvidenceRequirement(7, windowsRelaySuccessorPrekeyMigration); valid {
-		t.Fatal("unqualified future protocol accepted")
+	if required, valid := windowsRelayMigrationEvidenceRequirement(7, windowsRelaySuccessorPrekeyMigration); !valid || !required {
+		t.Fatal("protocol 7 bypassed retained successor-prekey evidence")
 	}
 	marker := testWindowsRelayMigrationMarker(windowsRelayPreacceptMigration)
 	predecessor := windowsRelayMigrationFloorHead(marker.Predecessor)

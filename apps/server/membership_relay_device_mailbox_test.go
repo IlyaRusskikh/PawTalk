@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -278,6 +279,16 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 	tooLong.ExpiresAt = now.Add(time.Minute + time.Millisecond)
 	if _, err := mailbox.submit(ctx, senderBinding, senderToken, tooLong); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeUnavailable) || broker.record != nil {
 		t.Fatalf("packet bypassed the trusted queue lifetime: %v", err)
+	}
+	v2WithoutHostMigration := packet
+	v2WithoutHostMigration.EnvelopeID = relaypolicy.DeviceEnvelopeV2Prefix + fmt.Sprintf("%012x", now.UnixMilli()) + strings.Repeat("a", 40)
+	if _, err := mailbox.submit(ctx, senderBinding, senderToken, v2WithoutHostMigration); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeUnavailable) {
+		t.Fatalf("admitted v2 packet before qualified broker and Host migration: %v", err)
+	}
+	var v2Reservations int
+	if err := fixture.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM relay_device_mailbox WHERE envelope_id = ?`,
+		v2WithoutHostMigration.EnvelopeID).Scan(&v2Reservations); err != nil || v2Reservations != 0 {
+		t.Fatalf("unavailable v2 stream left %d SQL reservations: %v", v2Reservations, err)
 	}
 	broker.beforePut = func() error { return errors.New("fixture delays first broker publication") }
 	if _, err := mailbox.submit(ctx, senderBinding, senderToken, packet); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeBrokerPending) ||

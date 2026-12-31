@@ -99,6 +99,63 @@ func TestWindowsFriendDecisionV6UsesSeparateHostAndSignatureDomains(t *testing.T
 	}
 }
 
+func TestWindowsFriendDecisionV7CrossPlatformFrameVector(t *testing.T) {
+	var secret [32]byte
+	for index := range secret {
+		secret[index] = byte(index + 1)
+	}
+	binding := windowsRelayWorkerBinding{Project: "pawtalk-012345abcdef", RelayID: strings.Repeat("a", 64),
+		Generation: strings.Repeat("b", 64), RuntimeID: strings.Repeat("c", 32)}
+	request := windowsFriendDecisionObserveRequest{Version: 3, Binding: binding,
+		Scope: windowsCommunityDisclosureScope{Project: binding.Project, ServerID: strings.Repeat("d", 32),
+			CutoverDigest: strings.Repeat("e", 64), RelayID: binding.RelayID, GenerationID: binding.Generation},
+		Head: windowsRelayAuthorityHead{Revision: 10, Operation: strings.Repeat("f", 64), Digest: strings.Repeat("1", 64)},
+		Lineage: &windowsFriendDecisionLineage{
+			PredecessorHead: windowsRelayAuthorityHead{Revision: 8, Operation: strings.Repeat("2", 64), Digest: strings.Repeat("3", 64)},
+			TransitionHead:  windowsRelayAuthorityHead{Revision: 9, Operation: strings.Repeat("4", 64), Digest: strings.Repeat("5", 64)},
+			ApprovalDigest:  strings.Repeat("6", 64)},
+		RequesterID: strings.Repeat("7", 64), RequestID: strings.Repeat("8", 64),
+		FriendRequestDigest: strings.Repeat("9", 64), ClientNonce: strings.Repeat("0", 64),
+		Nonce: strings.Repeat("a", 64), IssuedAtMS: 1800000000000, ExpiresAtMS: 1800000005000}
+	requestDomain, _, _, known := windowsFriendDecisionHostDomains(3)
+	if !known {
+		t.Fatal("v7 proof domain missing")
+	}
+	proof, err := windowsRelayHostFrameMAC(secret, requestDomain, request.fields())
+	if err != nil || hex.EncodeToString(proof) != "28f7fd970f82c190434a8c4fc9e8e4a41d97b11c0e5cb71ebbafd95c7b4e6a23" {
+		t.Fatalf("v7 request MAC vector mismatch: %x, %v", proof, err)
+	}
+	request.MAC = hex.EncodeToString(proof)
+	raw, _ := json.Marshal(windowsFriendDecisionObserveEnvelope{Operation: "friend-decision-observe-v7", Request: request})
+	if _, err := decodeWindowsFriendDecisionObserve(raw, binding, secret, time.UnixMilli(request.IssuedAtMS)); err != nil {
+		t.Fatal("v7 request rejected", err)
+	}
+	decision := windowsFriendDecisionHead{RequesterID: request.RequesterID, RequestID: request.RequestID,
+		FriendRequestDigest: request.FriendRequestDigest, RecipientID: strings.Repeat("0", 64),
+		CurrentDeviceID: strings.Repeat("a", 64), Epoch: 2, HeadDigest: strings.Repeat("b", 64), Phase: "ACTIVE"}
+	artifact := windowsFriendDecisionAttestation{Schema: 3, Scope: request.Scope, Head: request.Head,
+		Lineage: request.Lineage, Decision: decision, ClientNonce: request.ClientNonce,
+		ExpiresAtMS: request.ExpiresAtMS, IssuerKeyID: strings.Repeat("c", 64), Signature: strings.Repeat("A", 86)}
+	frame, err := windowsFriendDecisionAttestationFrame(artifact)
+	frameDigest := sha256.Sum256(frame)
+	if err != nil || hex.EncodeToString(frameDigest[:]) != "22cf99fb6202772cc78044fa7af3b16c5d2a4f7adb159d2192cff62fa662a8d5" {
+		t.Fatalf("v7 attestation frame vector mismatch: %x, %v", frameDigest, err)
+	}
+	response, err := windowsFriendDecisionObserveResponse(request, artifact, secret)
+	var decoded struct {
+		MAC string `json:"mac"`
+	}
+	if err != nil || json.Unmarshal(response, &decoded) != nil ||
+		decoded.MAC != "af0d4580ebee1855eedcd8821d8797f880d7bf4bbd8eb81dd5f3d2bcac4e6704" {
+		t.Fatalf("v7 response vector mismatch: %q, %v", decoded.MAC, err)
+	}
+	request.Lineage.ApprovalDigest = strings.Repeat("d", 64)
+	changed, _ := json.Marshal(windowsFriendDecisionObserveEnvelope{Operation: "friend-decision-observe-v7", Request: request})
+	if _, err := decodeWindowsFriendDecisionObserve(changed, binding, secret, time.UnixMilli(request.IssuedAtMS)); err == nil {
+		t.Fatal("accepted changed v7 lineage under old MAC")
+	}
+}
+
 func TestWindowsFriendDecisionAttestationMatchesClientFrame(t *testing.T) {
 	_, request, secret := testWindowsFriendDecisionObserve(t)
 	decision := windowsFriendDecisionHead{RequesterID: request.RequesterID,

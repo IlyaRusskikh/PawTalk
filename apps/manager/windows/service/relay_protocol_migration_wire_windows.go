@@ -22,6 +22,7 @@ const (
 	windowsRelayPreacceptMigration       windowsRelayMigrationKind = "preaccept"
 	windowsRelayDecisionMigration        windowsRelayMigrationKind = "decision"
 	windowsRelaySuccessorPrekeyMigration windowsRelayMigrationKind = "successor-prekey"
+	windowsRelayV2BudgetMigration        windowsRelayMigrationKind = "v2-budget"
 )
 
 type windowsRelayMigrationFrame struct {
@@ -187,6 +188,8 @@ func windowsRelayMigrationVerifyHeadDomains(kind windowsRelayMigrationKind) (str
 		return "pawtalk-relay-decision-verify-head-request-v1", "pawtalk-relay-decision-verify-head-response-v1", true
 	case windowsRelaySuccessorPrekeyMigration:
 		return "pawtalk-relay-successor-prekey-verify-head-request-v1", "pawtalk-relay-successor-prekey-verify-head-response-v1", true
+	case windowsRelayV2BudgetMigration:
+		return "pawtalk-relay-v2-budget-verify-head-request-v1", "pawtalk-relay-v2-budget-verify-head-response-v1", true
 	default:
 		return "", "", false
 	}

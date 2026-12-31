@@ -1906,6 +1906,12 @@ class Controller:
         from .relay_successor_prekey_migration import establish
         return establish(self, operation)
 
+    def establish_relay_v2_budget_migration(self, policy=None, operation=None):
+        # No CLI or production activation calls this candidate. A stopped
+        # physical broker checkpoint is mandatory before Host FINALIZE.
+        from .relay_v2_budget_migration import establish
+        return establish(self, policy, operation)
+
     def stage_relay_preaccept_reset(self):
         from .relay_preaccept_reset import stage
         return stage(self)

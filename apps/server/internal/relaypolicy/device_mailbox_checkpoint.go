@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"strings"
 )
 
 // VerifyDeviceMailboxBrokerCheckpoint reconciles a private device-only broker
@@ -14,7 +15,33 @@ import (
 func VerifyDeviceMailboxBrokerCheckpoint(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
 	budget DeviceMailboxBrokerBudget, maxPayload int64,
 	lookup func(context.Context, string) (*BrokerFriendRequest, bool, error)) (uint64, error) {
-	pinned, err := InspectDeviceMailboxBrokerBudget(ctx, tx, scope, budget)
+	return verifyDeviceMailboxBrokerCheckpoint(ctx, tx, scope, budget, maxPayload, lookup, false)
+}
+
+func VerifyDeviceMailboxBrokerCheckpointV2(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	budget DeviceMailboxBrokerBudget, maxPayload int64,
+	lookup func(context.Context, string) (*BrokerFriendRequest, bool, error)) (uint64, error) {
+	return verifyDeviceMailboxBrokerCheckpoint(ctx, tx, scope, budget, maxPayload, lookup, true)
+}
+
+func verifyDeviceMailboxBrokerCheckpoint(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	budget DeviceMailboxBrokerBudget, maxPayload int64,
+	lookup func(context.Context, string) (*BrokerFriendRequest, bool, error), v2 bool) (uint64, error) {
+	var pinned bool
+	var err error
+	table := "relay_device_mailbox_broker_slots"
+	if v2 {
+		var stored DeviceMailboxBrokerBudget
+		var found bool
+		stored, _, found, err = loadDeviceMailboxBrokerBudgetV2(ctx, tx, scope)
+		if err == nil && found && stored == budget {
+			err = verifyDeviceMailboxBrokerReservationsV2(ctx, tx, scope, budget)
+			pinned = err == nil
+		}
+		table = "relay_device_mailbox_broker_slots_v2"
+	} else {
+		pinned, err = InspectDeviceMailboxBrokerBudget(ctx, tx, scope, budget)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -25,7 +52,7 @@ func VerifyDeviceMailboxBrokerCheckpoint(ctx context.Context, tx *sql.Tx, scope 
 		SELECT s.sender_id, s.sender_device_id, s.envelope_id, s.charged_bytes,
 		       m.ciphertext_bytes, m.ciphertext_digest, m.expires_at_ms, m.broker_sequence, m.recipient_id, m.recipient_device_id,
 		       a.envelope_id IS NOT NULL, r.envelope_id IS NOT NULL
-		  FROM main.relay_device_mailbox_broker_slots AS s
+		  FROM main.`+table+` AS s
 		  LEFT JOIN main.relay_device_mailbox AS m USING (relay_id,generation_id,sender_id,sender_device_id,envelope_id)
 		  LEFT JOIN main.relay_device_mailbox_ack AS a USING (relay_id,generation_id,sender_id,sender_device_id,envelope_id)
 		  LEFT JOIN main.relay_device_mailbox_released AS r USING (relay_id,generation_id,sender_id,sender_device_id,envelope_id)
@@ -48,6 +75,10 @@ func VerifyDeviceMailboxBrokerCheckpoint(ctx context.Context, tx *sql.Tx, scope 
 		}
 		if !validGrantID(key.SenderID) || !validGrantID(key.SenderDeviceID) || !validDeviceEnvelopeStorageID(key.EnvelopeID) ||
 			(acknowledged && (!sequence.Valid || sequence.Int64 <= 0)) || (released && !acknowledged) {
+			return 0, ErrDeviceMailboxJournal
+		}
+		_, shapedV2 := ParseDeviceEnvelopeV2ID(strings.TrimPrefix(key.EnvelopeID, OwnDeviceEnvelopePrefix))
+		if shapedV2 != v2 {
 			return 0, ErrDeviceMailboxJournal
 		}
 		if size.Valid && (size.Int64 <= 0 || size.Int64 > maxPayload ||

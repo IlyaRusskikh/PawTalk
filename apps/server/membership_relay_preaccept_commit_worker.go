@@ -20,6 +20,8 @@ import (
 
 const relayPreacceptCommitRequestDomain = "pawtalk-relay-preaccept-commit-request-v1"
 const relayPreacceptCommitResponseDomain = "pawtalk-relay-preaccept-commit-response-v1"
+const relayV2BudgetCommitRequestDomain = "pawtalk-relay-v2-budget-commit-request-v1"
+const relayV2BudgetCommitResponseDomain = "pawtalk-relay-v2-budget-commit-response-v1"
 
 func relayPreacceptCommitFields(frame relayPreacceptPlanFrame) []string {
 	fields := relayPreacceptPlanFields(frame)
@@ -67,6 +69,21 @@ func runRelaySuccessorPreKeyCommitWorker(ctx context.Context, dataDir string, in
 	return runRelayMigrationCommitWorker(ctx, dataDir, input, output, 6)
 }
 
+func runStandaloneRelayV2BudgetCommitWorker() error {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		return errRelayServerAuthorityMismatch
+	}
+	ctx, stop := standaloneOneShotWorkerContext()
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	return runRelayV2BudgetCommitWorker(ctx, stateDir(), os.Stdin, os.Stdout)
+}
+
+func runRelayV2BudgetCommitWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer) error {
+	return runRelayMigrationCommitWorker(ctx, dataDir, input, output, 7)
+}
+
 func runRelayDecisionCommitWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer) error {
 	return runRelayMigrationCommitWorker(ctx, dataDir, input, output, 5)
 }
@@ -76,9 +93,13 @@ func runRelayPreacceptCommitWorker(ctx context.Context, dataDir string, input io
 }
 
 func runRelayMigrationCommitWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer, target int) error {
-	reader := bufio.NewReaderSize(input, relayPreacceptPlanFrameLimit+1)
+	limit := relayPreacceptPlanFrameLimit
+	if target == 7 {
+		limit = relayV2BudgetFrameLimit
+	}
+	reader := bufio.NewReaderSize(input, limit+1)
 	line, err := reader.ReadSlice('\n')
-	if err != nil || len(line) > relayPreacceptPlanFrameLimit || ctx.Err() != nil {
+	if err != nil || len(line) > limit || ctx.Err() != nil {
 		return errRelayServerAuthorityMismatch
 	}
 	var extra [1]byte
@@ -86,8 +107,11 @@ func runRelayMigrationCommitWorker(ctx context.Context, dataDir string, input io
 		return errRelayServerAuthorityMismatch
 	}
 	payload := bytes.TrimSuffix(line, []byte{'\n'})
-	object, err := decodeRelayDenyPolicyObject(payload,
-		"version", "binding", "head", "operation", "nonce", "key", "successor", "mac")
+	keys := []string{"version", "binding", "head", "operation", "nonce", "key", "successor", "mac"}
+	if target == 7 {
+		keys = append(keys, "policy", "policyDigest")
+	}
+	object, err := decodeRelayDenyPolicyObject(payload, keys...)
 	if err != nil {
 		return err
 	}
@@ -108,6 +132,13 @@ func runRelayMigrationCommitWorker(ctx context.Context, dataDir string, input io
 		!validHexID(request.Key, 64) || !validHexID(request.MAC, 64) {
 		return errRelayServerAuthorityMismatch
 	}
+	if target == 7 {
+		if !validHexID(request.PolicyDigest, 64) || len(request.Policy) == 0 {
+			return errRelayServerAuthorityMismatch
+		}
+	} else if request.PolicyDigest != "" || len(request.Policy) != 0 {
+		return errRelayServerAuthorityMismatch
+	}
 	var secret [32]byte
 	decoded, _ := hex.DecodeString(request.Key)
 	copy(secret[:], decoded)
@@ -122,6 +153,8 @@ func runRelayMigrationCommitWorker(ctx context.Context, dataDir string, input io
 		requestDomain, responseDomain = relayDecisionCommitRequestDomain, relayDecisionCommitResponseDomain
 	} else if target == 6 {
 		requestDomain, responseDomain = relaySuccessorPreKeyCommitRequestDomain, relaySuccessorPreKeyCommitResponseDomain
+	} else if target == 7 {
+		requestDomain, responseDomain = relayV2BudgetCommitRequestDomain, relayV2BudgetCommitResponseDomain
 	} else if target != 4 {
 		return errRelayServerAuthorityMismatch
 	}
@@ -168,6 +201,13 @@ func runRelayMigrationCommitWorker(ctx context.Context, dataDir string, input io
 		return errRelayServerAuthorityMismatch
 	}
 	scope := relaypolicy.FriendCodeScope{RelayID: request.Binding.RelayID, GenerationID: request.Binding.Generation}
+	var approved relaypolicy.DeviceMailboxBudgetSplitApproval
+	if target == 7 {
+		approved, err = parseRelayV2BudgetPolicy(request.Policy, request.PolicyDigest, scope)
+		if err != nil {
+			return err
+		}
+	}
 	authority := relayAuthorityDatabase{db: db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
 	if target == 5 {
 		authority.protocol = 4
@@ -175,6 +215,9 @@ func runRelayMigrationCommitWorker(ctx context.Context, dataDir string, input io
 	} else if target == 6 {
 		authority.protocol = 5
 		err = authority.commitPreparedRelaySuccessorPreKeyMigration(ctx, request.Head, *request.Successor)
+	} else if target == 7 {
+		authority.protocol = 6
+		err = authority.commitPreparedRelayV2BudgetMigration(ctx, request.Head, *request.Successor, approved)
 	} else {
 		err = authority.commitPreparedRelayPreacceptMigration(ctx, request.Head, *request.Successor)
 	}
@@ -182,14 +225,14 @@ func runRelayMigrationCommitWorker(ctx context.Context, dataDir string, input io
 		return err
 	}
 	response := relayPreacceptPlanFrame{Version: 1, Binding: request.Binding, Head: request.Head,
-		Operation: request.Operation, Nonce: request.Nonce, Successor: request.Successor}
+		Operation: request.Operation, Nonce: request.Nonce, Successor: request.Successor, PolicyDigest: request.PolicyDigest}
 	mac, err := relayHostMAC(secret, append([]string{responseDomain}, relayPreacceptCommitFields(response)...)...)
 	if err != nil {
 		return err
 	}
 	response.MAC = hex.EncodeToString(mac)
 	encoded, err := json.Marshal(response)
-	if err != nil || len(encoded)+1 > relayPreacceptPlanFrameLimit {
+	if err != nil || len(encoded)+1 > limit {
 		return errRelayServerAuthorityMismatch
 	}
 	_, err = io.Copy(output, bytes.NewReader(append(encoded, '\n')))

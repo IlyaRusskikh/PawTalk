@@ -245,7 +245,8 @@ func Plan(raw []byte, command Command) ([]byte, error) {
 		}
 		a.Committed, a.Pending = command.Successor, nil
 	case AdvanceProtocol:
-		if (floor.MinimumProtocol != 3 && floor.MinimumProtocol != 4 && floor.MinimumProtocol != 5) ||
+		if (floor.MinimumProtocol != 3 && floor.MinimumProtocol != 4 &&
+			floor.MinimumProtocol != 5 && floor.MinimumProtocol != 6) ||
 			command.TargetProtocol != floor.MinimumProtocol+1 ||
 			a.Quarantined != nil || a.Reset != nil || a.GenesisAvailable != nil ||
 			a.Pending == nil || a.Committed != command.Head || *a.Pending != command.Successor ||

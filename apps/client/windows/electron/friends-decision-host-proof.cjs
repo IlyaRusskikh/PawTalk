@@ -15,6 +15,7 @@ const decisionFields = ['requesterId', 'requestId', 'friendRequestDigest', 'reci
   'currentDeviceId', 'epoch', 'headDigest', 'phase', 'pendingDigest', 'ackDigest', 'closedAtMs'];
 const artifactFields = ['schema', 'scope', 'head', 'decision', 'clientNonce',
   'expiresAtMs', 'issuerKeyId', 'signature'];
+const lineageFields = ['predecessorHead', 'transitionHead', 'approvalDigest'];
 
 function validScope(scope) {
   return exact(scope, scopeFields) && /^pawtalk-[a-f0-9]{12}$/.test(scope.project) &&
@@ -24,6 +25,18 @@ function validHead(head) {
   return exact(head, headFields) && Number.isSafeInteger(head.revision) && head.revision > 0 &&
     hex64(head.operation) && hex64(head.digest);
 }
+function validLineage(lineage, current) {
+  return exact(lineage, lineageFields) && validHead(lineage.predecessorHead) &&
+    validHead(lineage.transitionHead) && hex64(lineage.approvalDigest) &&
+    lineage.transitionHead.revision === lineage.predecessorHead.revision + 1 &&
+    current.revision >= lineage.transitionHead.revision;
+}
+const lineageValues = lineage => [lineage.predecessorHead, lineage.transitionHead]
+  .flatMap(head => [String(head.revision), head.operation, head.digest])
+  .concat(lineage.approvalDigest);
+const sameLineage = (left, right) => left.approvalDigest === right.approvalDigest &&
+  ['predecessorHead', 'transitionHead'].every(part => headFields.every(field =>
+    left[part][field] === right[part][field]));
 function validDecision(decision) {
   if (!exact(decision, decisionFields) || !['requesterId', 'requestId', 'friendRequestDigest',
     'recipientId', 'currentDeviceId', 'headDigest'].every(key => hex64(decision[key])) ||
@@ -48,11 +61,17 @@ function validDecision(decision) {
 // roster and all historical holders before an accept or withdraw outcome.
 function verifyFriendDecisionHostProof({ artifact, pinnedPublicKey, expectedScope,
   expectedRequesterId, expectedRequestId, expectedRequestDigest, expectedClientNonce, nowMs,
-  expectedSchema = 1 }) {
-  if (![1, 2].includes(expectedSchema) || !exact(artifact, artifactFields) || artifact.schema !== expectedSchema ||
+  expectedSchema = 1, expectedLineage }) {
+  const lineageRequired = expectedSchema === 3;
+  const expectedFields = lineageRequired ? [...artifactFields, 'lineage'] : artifactFields;
+  if (![1, 2, 3].includes(expectedSchema) || !exact(artifact, expectedFields) || artifact.schema !== expectedSchema ||
     !validScope(artifact.scope) || !validScope(expectedScope) ||
     !scopeFields.every(field => artifact.scope[field] === expectedScope[field]) ||
     !validHead(artifact.head) || !validDecision(artifact.decision) ||
+    (lineageRequired && (!validLineage(artifact.lineage, artifact.head) ||
+      !validLineage(expectedLineage, artifact.head) ||
+      !sameLineage(artifact.lineage, expectedLineage))) ||
+    (!lineageRequired && expectedLineage !== undefined) ||
     !hex64(expectedRequesterId) || !hex64(expectedRequestId) || !hex64(expectedRequestDigest) ||
     artifact.decision.requesterId !== expectedRequesterId ||
     artifact.decision.requestId !== expectedRequestId ||
@@ -68,6 +87,7 @@ function verifyFriendDecisionHostProof({ artifact, pinnedPublicKey, expectedScop
   const decision = artifact.decision;
   const frame = signatureFrame(domain(artifact.schema), ...scopeFields.map(key => artifact.scope[key]),
     String(artifact.head.revision), artifact.head.operation, artifact.head.digest,
+    ...(lineageRequired ? lineageValues(artifact.lineage) : []),
     ...decisionFields.map(key => ['epoch', 'closedAtMs'].includes(key) ? String(decision[key]) : decision[key]),
     artifact.clientNonce, String(artifact.expiresAtMs), artifact.issuerKeyId);
   try {

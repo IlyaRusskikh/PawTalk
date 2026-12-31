@@ -169,6 +169,15 @@ func parkWindowsRelaySCMSource(ctx context.Context, root string) (parked *window
 	if err != nil {
 		return nil, err
 	}
+	return parkWindowsRelaySCMSourceWithLeases(ctx, root, enrollment, fence)
+}
+
+// Takes ownership of verified, already-open enrollment and exclusive fence
+// handles. The stopped-to-parked transition can use duplicated handles from
+// the same Host operation without reopening the exclusive fence.
+func parkWindowsRelaySCMSourceWithLeases(ctx context.Context, root string,
+	enrollment, fence windows.Handle) (parked *windowsRelayParkedSource, result error) {
+	root = filepath.Clean(root)
 	var registered *mgr.Service
 	var process, pipe windows.Handle
 	launcher := executable()
@@ -178,6 +187,24 @@ func parkWindowsRelaySCMSource(ctx context.Context, root string) (parked *window
 			result = errors.Join(result, windows.CloseHandle(enrollment))
 		}
 	}()
+	if ctx == nil || ctx.Err() != nil || !filepath.IsAbs(root) ||
+		!windowsRelayExistingParkRoot(root) || enrollment == 0 || fence == 0 ||
+		!windowsRelayRetirementFence(root, fence) {
+		return nil, errWindowsRelayPark
+	}
+	service, err := windowsRelayParkServiceSID(root)
+	if err != nil {
+		return nil, err
+	}
+	system, err := localWindowsRelaySystem()
+	if err != nil {
+		return nil, err
+	}
+	if _, exact := windowsRelayFinalLaunchPath(enrollment, windowsRelayEnrollmentPath(root), false); !exact ||
+		!windowsRelaySCMFenceSecurity(enrollment, system, service) ||
+		!windowsRelaySCMFenceSecurity(fence, system, service) {
+		return nil, errWindowsRelayPark
+	}
 	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
 		return nil, err
@@ -219,6 +246,29 @@ func parkWindowsRelaySCMSource(ctx context.Context, root string) (parked *window
 	parked.registered = registered
 	parked.enrollment = enrollment
 	return parked, nil
+}
+
+// DuplicateHandle preserves the existing exclusive file object while the
+// stopped Host owner still holds its own handles. No second open of the
+// launch fence, and hence no unfenced interval, is needed.
+func parkWindowsRelaySCMSourceUnderFence(ctx context.Context, root string,
+	enrollment, fence windows.Handle) (*windowsRelayParkedSource, error) {
+	if ctx == nil || ctx.Err() != nil || enrollment == 0 || fence == 0 ||
+		!windowsRelayRetirementFence(root, fence) {
+		return nil, errWindowsRelayPark
+	}
+	current := windows.CurrentProcess()
+	var copiedEnrollment, copiedFence windows.Handle
+	if windows.DuplicateHandle(current, enrollment, current, &copiedEnrollment, 0, false,
+		windows.DUPLICATE_SAME_ACCESS) != nil {
+		return nil, errWindowsRelayPark
+	}
+	if windows.DuplicateHandle(current, fence, current, &copiedFence, 0, false,
+		windows.DUPLICATE_SAME_ACCESS) != nil {
+		windows.CloseHandle(copiedEnrollment)
+		return nil, errWindowsRelayPark
+	}
+	return parkWindowsRelaySCMSourceWithLeases(ctx, root, copiedEnrollment, copiedFence)
 }
 
 func openWindowsRelayEnrolledPark(root string, system, service *windows.SID) (windows.Handle, windows.Handle, error) {

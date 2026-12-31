@@ -119,6 +119,20 @@ func TestStoppedProtocolAdvanceRequiresPreparedExactHead(t *testing.T) {
 		t.Fatal("v6 did not carry the exact committed successor")
 	}
 	cmd.Kind = Prepare
+	cmd.TargetProtocol = 0
+	cmd.Head, cmd.Successor = state.Authority.Committed,
+		Head{Revision: 5, Operation: hex("5"), Digest: hex("6")}
+	prepared = mustPlan(t, advanced, cmd)
+	cmd.Kind = AdvanceProtocol
+	cmd.TargetProtocol = 7
+	denied(t, advanced, cmd) // No Host PREPARE.
+	advanced = mustPlan(t, prepared, cmd)
+	state, _ = Decode(advanced)
+	if state.MinimumProtocol != 7 || state.Authority.Committed != cmd.Successor || state.Authority.Pending != nil {
+		t.Fatal("v7 did not carry the exact committed successor")
+	}
+	denied(t, advanced, cmd)
+	cmd.Kind = Prepare
 	cmd.TargetProtocol = 5
 	denied(t, advanced, cmd)
 	encoded, _ := json.Marshal(Command{Kind: Finalize})

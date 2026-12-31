@@ -3,9 +3,25 @@ package relaypolicy
 import (
 	"database/sql"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
+
+func finalizeTestSplitApproval(t *testing.T, scope FriendCodeScope, a *DeviceMailboxBudgetSplitApproval) {
+	t.Helper()
+	a.QueueMaxReservations = 32
+	a.QueueMaxRetainedReservations = 32
+	a.QueueMaxReservedBytes = 8192
+	a.FirstContactBytes = 1024
+	a.TotalStoreBytes = a.MailboxBytes + a.FirstContactBytes
+	digest, err := DeviceMailboxBudgetSplitDigest(scope, *a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.DecisionDigest = digest
+}
 
 func newDeviceBrokerBudgetFixture(t *testing.T) deviceMailboxFixture {
 	t.Helper()
@@ -23,6 +39,250 @@ func newDeviceBrokerBudgetFixture(t *testing.T) deviceMailboxFixture {
 	return f
 }
 
+func TestDeviceMailboxBudgetSplitKeepsFullV1AndChargesV2Separately(t *testing.T) {
+	f := newDeviceBrokerBudgetFixture(t)
+	f.limits.DeviceBrokerBudget.MaxRecords = 1
+	provisionTestDeviceBrokerBudget(t, f, nil)
+	f.reserve(t, f.envelope, nil)
+	second := f.envelope
+	second.EnvelopeID = "ordinary-v1-over-capacity"
+	f.reserve(t, second, ErrDeviceMailboxFull)
+	v2 := second
+	v2.EnvelopeID = DeviceEnvelopeV2Prefix + fmt.Sprintf("%012x", f.now.UnixMilli()) + strings.Repeat("a", 40)
+	v2.ExpiresAt = f.now.Add(time.Hour)
+	f.reserve(t, v2, ErrDeviceEnvelopeUnavailable)
+	provisionTestDeviceBrokerSplit(t, &f)
+	correctDigest := f.limits.DeviceBrokerV2DecisionDigest
+	f.limits.DeviceBrokerV2DecisionDigest = strings.Repeat("b", 64)
+	f.reserve(t, v2, ErrDeviceMailboxJournal)
+	f.limits.DeviceBrokerV2DecisionDigest = correctDigest
+	f.reserve(t, v2, nil)
+	f.reserve(t, second, ErrDeviceMailboxFull)
+	var v1Slots, v2Slots int
+	if err := f.db.QueryRowContext(t.Context(), `SELECT
+		(SELECT COUNT(*) FROM relay_device_mailbox_broker_slots),
+		(SELECT COUNT(*) FROM relay_device_mailbox_broker_slots_v2)`).Scan(&v1Slots, &v2Slots); err != nil || v1Slots != 1 || v2Slots != 1 {
+		t.Fatalf("separate physical reservations v1=%d v2=%d: %v", v1Slots, v2Slots, err)
+	}
+	if err := grantTxn(t.Context(), f.db, func(tx *sql.Tx) error {
+		pinnedV1, err := InspectDeviceMailboxBrokerBudget(t.Context(), tx, f.scope, *f.limits.DeviceBrokerBudget)
+		if err != nil || !pinnedV1 {
+			return errors.Join(ErrDeviceMailboxJournal, err)
+		}
+		pinnedV2, err := InspectDeviceMailboxBrokerBudgetV2(t.Context(), tx, f.scope,
+			*f.limits.DeviceBrokerV2Budget, f.limits.DeviceBrokerV2DecisionDigest)
+		if err != nil || !pinnedV2 {
+			return errors.Join(ErrDeviceMailboxJournal, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDeviceMailboxBudgetSplitRejectsShrinkAndRollback(t *testing.T) {
+	f := newDeviceBrokerBudgetFixture(t)
+	provisionTestDeviceBrokerBudget(t, f, nil)
+	f.reserve(t, f.envelope, nil)
+	stream, err := DeviceMailboxBrokerStreamV2ID(f.scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2 := DeviceMailboxBrokerBudget{StreamID: stream, MaxRecords: 2, MaxBytes: 512,
+		PayloadOverheadBytes: 10, MarkerBytes: 20}
+	approval := DeviceMailboxBudgetSplitApproval{PreviousV1: *f.limits.DeviceBrokerBudget,
+		NextV1: *f.limits.DeviceBrokerBudget, V2: v2,
+		MailboxBytes: f.limits.DeviceBrokerBudget.MaxBytes + v2.MaxBytes}
+	approval.NextV1.MaxRecords = 1
+	approval.NextV1.MaxBytes = 20
+	approval.MailboxBytes = approval.NextV1.MaxBytes + v2.MaxBytes
+	if digest, err := DeviceMailboxBudgetSplitDigest(f.scope, approval); err == nil || digest != "" {
+		t.Fatal("physical v1 shrink received a Host policy digest")
+	}
+	approval.DecisionDigest = strings.Repeat("0", 64)
+	if err := grantTxn(t.Context(), f.db, func(tx *sql.Tx) error {
+		return MigrateDeviceMailboxBrokerBudgetSplit(t.Context(), tx, f.scope, approval)
+	}); !errors.Is(err, ErrDeviceEnvelopeUnavailable) {
+		t.Fatalf("shrinking below occupied charge = %v", err)
+	}
+	approval.NextV1 = approval.PreviousV1
+	approval.MailboxBytes = approval.NextV1.MaxBytes + v2.MaxBytes
+	finalizeTestSplitApproval(t, f.scope, &approval)
+	rollback := errors.New("synthetic Host commit failure")
+	if err := grantTxn(t.Context(), f.db, func(tx *sql.Tx) error {
+		if err := MigrateDeviceMailboxBrokerBudgetSplit(t.Context(), tx, f.scope, approval); err != nil {
+			return err
+		}
+		return rollback
+	}); !errors.Is(err, rollback) {
+		t.Fatalf("Host rollback = %v", err)
+	}
+	if err := grantTxn(t.Context(), f.db, func(tx *sql.Tx) error {
+		pinned, err := InspectDeviceMailboxBrokerBudget(t.Context(), tx, f.scope, approval.PreviousV1)
+		if err != nil || !pinned {
+			return errors.Join(ErrDeviceMailboxJournal, err)
+		}
+		_, _, exists, err := loadDeviceMailboxBrokerBudgetV2(t.Context(), tx, f.scope)
+		if err != nil || exists {
+			return errors.Join(ErrDeviceMailboxJournal, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDeviceMailboxBudgetSplitDetectsV2ReservationCorruption(t *testing.T) {
+	f := newDeviceBrokerBudgetFixture(t)
+	provisionTestDeviceBrokerBudget(t, f, nil)
+	provisionTestDeviceBrokerSplit(t, &f)
+	f.envelope.EnvelopeID = DeviceEnvelopeV2Prefix + fmt.Sprintf("%012x", f.now.UnixMilli()) + strings.Repeat("d", 40)
+	f.envelope.ExpiresAt = f.now.Add(time.Hour)
+	first := f.reserve(t, f.envelope, nil)
+	if got := f.reserve(t, f.envelope, nil); got != first {
+		t.Fatal("exact retry duplicated a v2 reservation")
+	}
+	if _, err := f.db.ExecContext(t.Context(), `UPDATE relay_device_mailbox_broker_slots_v2
+		SET charged_bytes=charged_bytes+1 WHERE relay_id=? AND generation_id=?`,
+		f.scope.RelayID, f.scope.GenerationID); err != nil {
+		t.Fatal(err)
+	}
+	err := grantTxn(t.Context(), f.db, func(tx *sql.Tx) error {
+		_, err := InspectDeviceMailboxBrokerBudgetV2(t.Context(), tx, f.scope,
+			*f.limits.DeviceBrokerV2Budget, f.limits.DeviceBrokerV2DecisionDigest)
+		return err
+	})
+	if !errors.Is(err, ErrDeviceMailboxJournal) {
+		t.Fatalf("corrupt v2 charge accepted: %v", err)
+	}
+	if got := f.reserve(t, f.envelope, ErrDeviceMailboxJournal); got != (DeviceMailboxRecord{}) {
+		t.Fatalf("corrupt v2 retry returned %+v", got)
+	}
+}
+
+func TestDeviceMailboxBudgetSplitRejectsLegacyPrefixCollision(t *testing.T) {
+	f := newDeviceBrokerBudgetFixture(t)
+	provisionTestDeviceBrokerBudget(t, f, nil)
+	id := DeviceEnvelopeV2Prefix + fmt.Sprintf("%012x", f.now.UnixMilli()) + strings.Repeat("e", 40)
+	if _, err := f.db.ExecContext(t.Context(), `INSERT INTO relay_device_mailbox_broker_slots
+		(relay_id,generation_id,sender_id,sender_device_id,envelope_id,charged_bytes)
+		VALUES (?,?,?,?,?,?)`, f.scope.RelayID, f.scope.GenerationID,
+		f.envelope.SenderID, f.envelope.SenderDeviceID, id, int64(20)); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := DeviceMailboxBrokerStreamV2ID(f.scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2 := DeviceMailboxBrokerBudget{StreamID: stream, MaxRecords: 2, MaxBytes: 512,
+		PayloadOverheadBytes: 10, MarkerBytes: 20}
+	approval := DeviceMailboxBudgetSplitApproval{PreviousV1: *f.limits.DeviceBrokerBudget,
+		NextV1: *f.limits.DeviceBrokerBudget, V2: v2,
+		MailboxBytes: f.limits.DeviceBrokerBudget.MaxBytes + v2.MaxBytes}
+	finalizeTestSplitApproval(t, f.scope, &approval)
+	err = grantTxn(t.Context(), f.db, func(tx *sql.Tx) error {
+		return MigrateDeviceMailboxBrokerBudgetSplit(t.Context(), tx, f.scope, approval)
+	})
+	if !errors.Is(err, ErrDeviceMailboxJournal) {
+		t.Fatalf("legacy v1 ID was reclassified: %v", err)
+	}
+}
+
+func TestDeviceMailboxBudgetSplitSchemaFiveRequiresStoppedF6Predecessor(t *testing.T) {
+	f := newDeviceBrokerBudgetFixture(t)
+	provisionTestDeviceBrokerBudget(t, f, nil)
+	stream, err := DeviceMailboxBrokerStreamV2ID(f.scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2 := DeviceMailboxBrokerBudget{StreamID: stream, MaxRecords: 2, MaxBytes: 512,
+		PayloadOverheadBytes: 10, MarkerBytes: 20}
+	approval := DeviceMailboxBudgetSplitApproval{PreviousV1: *f.limits.DeviceBrokerBudget,
+		NextV1: *f.limits.DeviceBrokerBudget, V2: v2,
+		MailboxBytes: f.limits.DeviceBrokerBudget.MaxBytes + v2.MaxBytes}
+	finalizeTestSplitApproval(t, f.scope, &approval)
+	install := func() error {
+		return grantTxn(t.Context(), f.db, func(tx *sql.Tx) error {
+			return InstallHostQualifiedDeviceMailboxBudgetSplit(t.Context(), tx, f.scope, approval)
+		})
+	}
+	if err := install(); !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("accepted schema 1 predecessor: %v", err)
+	}
+	if err := grantTxn(t.Context(), f.db, func(tx *sql.Tx) error {
+		if err := InstallFriendDecisionSuccessorPreKeySchema(t.Context(), tx); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(t.Context(), `UPDATE relay_policy_schema SET version=4 WHERE id=1`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := install(); err != nil {
+		t.Fatal(err)
+	}
+	var version int
+	if err := f.db.QueryRowContext(t.Context(), `SELECT version FROM relay_policy_schema WHERE id=1`).Scan(&version); err != nil || version != 5 {
+		t.Fatalf("split schema=%d: %v", version, err)
+	}
+	if err := install(); !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("repeated schema upgrade: %v", err)
+	}
+}
+
+func TestDeviceMailboxBudgetSplitDigestBindsLogicalAndPhysicalLimits(t *testing.T) {
+	f := newDeviceBrokerBudgetFixture(t)
+	stream, err := DeviceMailboxBrokerStreamV2ID(f.scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2 := DeviceMailboxBrokerBudget{StreamID: stream, MaxRecords: 2, MaxBytes: 512,
+		PayloadOverheadBytes: 10, MarkerBytes: 20}
+	a := DeviceMailboxBudgetSplitApproval{PreviousV1: *f.limits.DeviceBrokerBudget,
+		NextV1: *f.limits.DeviceBrokerBudget, V2: v2,
+		MailboxBytes: f.limits.DeviceBrokerBudget.MaxBytes + v2.MaxBytes}
+	finalizeTestSplitApproval(t, f.scope, &a)
+	original := a.DecisionDigest
+	a.QueueMaxReservedBytes++
+	changed, err := DeviceMailboxBudgetSplitDigest(f.scope, a)
+	if err != nil || changed == original {
+		t.Fatalf("logical capacity not committed: %s %v", changed, err)
+	}
+	provisionTestDeviceBrokerBudget(t, f, nil)
+	if err := grantTxn(t.Context(), f.db, func(tx *sql.Tx) error {
+		return MigrateDeviceMailboxBrokerBudgetSplit(t.Context(), tx, f.scope, a)
+	}); !errors.Is(err, ErrDeviceEnvelopeUnavailable) {
+		t.Fatalf("tampered signed limits accepted: %v", err)
+	}
+	a.QueueMaxRetainedReservations = a.NextV1.MaxRecords + a.V2.MaxRecords - 1
+	if _, err := DeviceMailboxBudgetSplitDigest(f.scope, a); !errors.Is(err, ErrDeviceEnvelopeUnavailable) {
+		t.Fatalf("insufficient global ledger accepted: %v", err)
+	}
+}
+
+func TestDeviceMailboxBudgetSplitDigestCrossPlatformVector(t *testing.T) {
+	scope := FriendCodeScope{RelayID: strings.Repeat("a", 64), GenerationID: strings.Repeat("b", 64)}
+	v1ID, err := DeviceMailboxBrokerStreamID(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2ID, err := DeviceMailboxBrokerStreamV2ID(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approved := DeviceMailboxBudgetSplitApproval{
+		PreviousV1:   DeviceMailboxBrokerBudget{StreamID: v1ID, MaxRecords: 12, MaxBytes: 1200, PayloadOverheadBytes: 10, MarkerBytes: 8},
+		NextV1:       DeviceMailboxBrokerBudget{StreamID: v1ID, MaxRecords: 12, MaxBytes: 1200, PayloadOverheadBytes: 10, MarkerBytes: 8},
+		V2:           DeviceMailboxBrokerBudget{StreamID: v2ID, MaxRecords: 4, MaxBytes: 400, PayloadOverheadBytes: 10, MarkerBytes: 8},
+		MailboxBytes: 1600, QueueMaxReservations: 10, QueueMaxRetainedReservations: 16,
+		QueueMaxReservedBytes: 600, FirstContactBytes: 200, TotalStoreBytes: 1800,
+	}
+	got, err := DeviceMailboxBudgetSplitDigest(scope, approved)
+	if err != nil || got != "4482e7b304968e61d41abe896b7d1669392d0b903a5938df907abfa486d38f38" {
+		t.Fatalf("F7 cross-platform digest = %s, %v", got, err)
+	}
+}
+
 func provisionTestDeviceBrokerBudget(t *testing.T, f deviceMailboxFixture, want error) {
 	t.Helper()
 	ctx := t.Context()
@@ -31,6 +291,27 @@ func provisionTestDeviceBrokerBudget(t *testing.T, f deviceMailboxFixture, want 
 	})
 	if !errors.Is(err, want) {
 		t.Fatalf("provision budget = %v, want %v", err, want)
+	}
+}
+
+func provisionTestDeviceBrokerSplit(t *testing.T, f *deviceMailboxFixture) {
+	t.Helper()
+	stream, err := DeviceMailboxBrokerStreamV2ID(f.scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2 := DeviceMailboxBrokerBudget{StreamID: stream, MaxRecords: 8, MaxBytes: 4096,
+		PayloadOverheadBytes: 10, MarkerBytes: 20}
+	f.limits.DeviceBrokerV2Budget = &v2
+	approved := DeviceMailboxBudgetSplitApproval{PreviousV1: *f.limits.DeviceBrokerBudget,
+		NextV1: *f.limits.DeviceBrokerBudget, V2: v2,
+		MailboxBytes: f.limits.DeviceBrokerBudget.MaxBytes + v2.MaxBytes}
+	finalizeTestSplitApproval(t, f.scope, &approved)
+	f.limits.DeviceBrokerV2DecisionDigest = approved.DecisionDigest
+	if err := grantTxn(t.Context(), f.db, func(tx *sql.Tx) error {
+		return MigrateDeviceMailboxBrokerBudgetSplit(t.Context(), tx, f.scope, approved)
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

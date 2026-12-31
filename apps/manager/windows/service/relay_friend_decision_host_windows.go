@@ -32,7 +32,39 @@ func windowsFriendDecisionHostDomains(version int) (string, string, string, bool
 	if version == 2 {
 		return "pawtalk-relay-friend-decision-host-observe-request-v2", "pawtalk-relay-friend-decision-host-observe-response-v2", "pawtalk-friend-decision-host-attestation-v2", true
 	}
+	if version == 3 {
+		return "pawtalk-relay-friend-decision-host-observe-request-v3", "pawtalk-relay-friend-decision-host-observe-response-v3", "pawtalk-friend-decision-host-attestation-v3", true
+	}
 	return "", "", "", false
+}
+
+type windowsFriendDecisionLineage struct {
+	PredecessorHead windowsRelayAuthorityHead `json:"predecessorHead"`
+	TransitionHead  windowsRelayAuthorityHead `json:"transitionHead"`
+	ApprovalDigest  string                    `json:"approvalDigest"`
+}
+
+func (lineage windowsFriendDecisionLineage) valid(current windowsRelayAuthorityHead) bool {
+	return lineage.PredecessorHead.valid() && lineage.TransitionHead.valid() &&
+		windowsRelayLaunchHex(lineage.ApprovalDigest, 64) &&
+		lineage.PredecessorHead.Revision < 1<<53-1 &&
+		lineage.TransitionHead.Revision == lineage.PredecessorHead.Revision+1 &&
+		lineage.TransitionHead.Operation != lineage.PredecessorHead.Operation &&
+		current.Revision >= lineage.TransitionHead.Revision
+}
+
+func (lineage windowsFriendDecisionLineage) fields() []string {
+	return []string{strconv.FormatUint(lineage.PredecessorHead.Revision, 10),
+		lineage.PredecessorHead.Operation, lineage.PredecessorHead.Digest,
+		strconv.FormatUint(lineage.TransitionHead.Revision, 10),
+		lineage.TransitionHead.Operation, lineage.TransitionHead.Digest, lineage.ApprovalDigest}
+}
+
+func windowsFriendDecisionSameLineage(a, b *windowsFriendDecisionLineage) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }
 
 type windowsFriendDecisionHead struct {
@@ -77,6 +109,7 @@ type windowsFriendDecisionObserveRequest struct {
 	Binding             windowsRelayWorkerBinding       `json:"binding"`
 	Scope               windowsCommunityDisclosureScope `json:"scope"`
 	Head                windowsRelayAuthorityHead       `json:"head"`
+	Lineage             *windowsFriendDecisionLineage   `json:"lineage,omitempty"`
 	RequesterID         string                          `json:"requesterId"`
 	RequestID           string                          `json:"requestId"`
 	FriendRequestDigest string                          `json:"friendRequestDigest"`
@@ -88,18 +121,23 @@ type windowsFriendDecisionObserveRequest struct {
 }
 
 func (request windowsFriendDecisionObserveRequest) fields() []string {
-	return []string{request.Binding.Project, request.Binding.RelayID,
+	fields := []string{request.Binding.Project, request.Binding.RelayID,
 		request.Binding.Generation, request.Binding.RuntimeID,
 		request.Scope.ServerID, request.Scope.CutoverDigest,
-		strconv.FormatUint(request.Head.Revision, 10), request.Head.Operation, request.Head.Digest,
+		strconv.FormatUint(request.Head.Revision, 10), request.Head.Operation, request.Head.Digest}
+	if request.Version == 3 && request.Lineage != nil {
+		fields = append(fields, request.Lineage.fields()...)
+	}
+	return append(fields,
 		request.RequesterID, request.RequestID, request.FriendRequestDigest,
 		request.ClientNonce, request.Nonce,
-		strconv.FormatInt(request.IssuedAtMS, 10), strconv.FormatInt(request.ExpiresAtMS, 10)}
+		strconv.FormatInt(request.IssuedAtMS, 10), strconv.FormatInt(request.ExpiresAtMS, 10))
 }
 
 func (request windowsFriendDecisionObserveRequest) valid(binding windowsRelayWorkerBinding, now int64) bool {
 	_, _, _, known := windowsFriendDecisionHostDomains(request.Version)
-	return known && request.Binding == binding &&
+	return known && (request.Version == 3 && request.Lineage != nil && request.Lineage.valid(request.Head) ||
+		request.Version != 3 && request.Lineage == nil) && request.Binding == binding &&
 		request.Scope.Project == binding.Project && request.Scope.RelayID == binding.RelayID &&
 		request.Scope.GenerationID == binding.Generation &&
 		windowsRelayLaunchHex(request.Scope.ServerID, 32) &&
@@ -127,6 +165,7 @@ func decodeWindowsFriendDecisionObserve(raw []byte, binding windowsRelayWorkerBi
 	if json.Unmarshal(raw, &envelope) != nil ||
 		(envelope.Request.Version == 1 && envelope.Operation != "friend-decision-observe") ||
 		(envelope.Request.Version == 2 && envelope.Operation != "friend-decision-observe-v6") ||
+		(envelope.Request.Version == 3 && envelope.Operation != "friend-decision-observe-v7") ||
 		!envelope.Request.valid(binding, now.UnixMilli()) {
 		return denied, errWindowsFriendDecisionHost
 	}
@@ -147,6 +186,7 @@ type windowsFriendDecisionAttestation struct {
 	Schema      int                             `json:"schema"`
 	Scope       windowsCommunityDisclosureScope `json:"scope"`
 	Head        windowsRelayAuthorityHead       `json:"head"`
+	Lineage     *windowsFriendDecisionLineage   `json:"lineage,omitempty"`
 	Decision    windowsFriendDecisionHead       `json:"decision"`
 	ClientNonce string                          `json:"clientNonce"`
 	ExpiresAtMS int64                           `json:"expiresAtMs"`
@@ -157,6 +197,8 @@ type windowsFriendDecisionAttestation struct {
 func windowsFriendDecisionAttestationFrame(artifact windowsFriendDecisionAttestation) ([]byte, error) {
 	_, _, domain, known := windowsFriendDecisionHostDomains(artifact.Schema)
 	if !known || !artifact.Head.valid() || !artifact.Decision.valid() ||
+		(artifact.Schema == 3 && (artifact.Lineage == nil || !artifact.Lineage.valid(artifact.Head)) ||
+			artifact.Schema != 3 && artifact.Lineage != nil) ||
 		!windowsRelayFloorProject.MatchString(artifact.Scope.Project) ||
 		!windowsRelayLaunchHex(artifact.Scope.ServerID, 32) ||
 		!windowsRelayLaunchHex(artifact.Scope.CutoverDigest, 64) ||
@@ -171,11 +213,15 @@ func windowsFriendDecisionAttestationFrame(artifact windowsFriendDecisionAttesta
 	fields := []string{domain,
 		artifact.Scope.Project, artifact.Scope.ServerID, artifact.Scope.CutoverDigest,
 		artifact.Scope.RelayID, artifact.Scope.GenerationID,
-		strconv.FormatUint(artifact.Head.Revision, 10), artifact.Head.Operation, artifact.Head.Digest,
+		strconv.FormatUint(artifact.Head.Revision, 10), artifact.Head.Operation, artifact.Head.Digest}
+	if artifact.Schema == 3 {
+		fields = append(fields, artifact.Lineage.fields()...)
+	}
+	fields = append(fields,
 		d.RequesterID, d.RequestID, d.FriendRequestDigest, d.RecipientID, d.CurrentDeviceID,
 		strconv.Itoa(d.Epoch), d.HeadDigest, d.Phase, d.PendingDigest, d.AckDigest,
 		strconv.FormatInt(d.ClosedAtMS, 10), artifact.ClientNonce,
-		strconv.FormatInt(artifact.ExpiresAtMS, 10), artifact.IssuerKeyID}
+		strconv.FormatInt(artifact.ExpiresAtMS, 10), artifact.IssuerKeyID)
 	frame := make([]byte, 0, 2048)
 	for _, field := range fields {
 		if len(field) > 4096 {
@@ -201,6 +247,7 @@ func signWindowsFriendDecisionAttestation(request windowsFriendDecisionObserveRe
 	public := private.Public().(ed25519.PublicKey)
 	keyID := sha256.Sum256(public)
 	artifact := windowsFriendDecisionAttestation{Schema: request.Version, Scope: request.Scope, Head: request.Head,
+		Lineage:  request.Lineage,
 		Decision: decision, ClientNonce: request.ClientNonce, ExpiresAtMS: request.ExpiresAtMS,
 		IssuerKeyID: hex.EncodeToString(keyID[:])}
 	frame, err := windowsFriendDecisionAttestationFrame(artifact)
@@ -217,6 +264,7 @@ func signWindowsFriendDecisionAttestation(request windowsFriendDecisionObserveRe
 func windowsFriendDecisionObserveResponse(request windowsFriendDecisionObserveRequest,
 	artifact windowsFriendDecisionAttestation, secret [32]byte) ([]byte, error) {
 	if secret == [32]byte{} || artifact.Scope != request.Scope || artifact.Head != request.Head ||
+		!windowsFriendDecisionSameLineage(artifact.Lineage, request.Lineage) ||
 		artifact.ClientNonce != request.ClientNonce || artifact.ExpiresAtMS != request.ExpiresAtMS {
 		return nil, errWindowsFriendDecisionHost
 	}
@@ -267,6 +315,10 @@ func (owner *windowsRelayResidentOwner) handleFriendDecisionObserveHost(ctx cont
 	if err != nil || !live() {
 		return nil, errWindowsFriendDecisionHost
 	}
+	if request.Version == 3 && !windowsRelayV2BudgetFinalizeQualified {
+		// The v7 issuer remains closed until startup physical and native gates.
+		return nil, errWindowsFriendDecisionHost
+	}
 	lease, err := acquireWindowsRelayHostOperationLock(ctx, owner.root)
 	if err != nil {
 		return nil, errWindowsFriendDecisionHost
@@ -286,6 +338,26 @@ func (owner *windowsRelayResidentOwner) handleFriendDecisionObserveHost(ctx cont
 		floor.Authority.Reset != nil || floor.Authority.GenesisAvailable != nil ||
 		floor.Authority.Committed != windowsRelayMigrationFloorHead(request.Head) {
 		return nil, errWindowsFriendDecisionHost
+	}
+	if request.Version == 3 {
+		key, err := readWindowsRelayFloorHostKey(dir, owner.root)
+		if err != nil {
+			return nil, errWindowsFriendDecisionHost
+		}
+		defer clear(key[:])
+		marker, markerErr := readWindowsRelayV2BudgetMarkerHeld(lease, key)
+		checkpoint, checkpointErr := readWindowsRelayV2BrokerCheckpointHeld(lease, key)
+		if markerErr != nil || checkpointErr != nil || marker == nil || checkpoint == nil ||
+			request.Lineage == nil ||
+			marker.Predecessor != request.Lineage.PredecessorHead ||
+			marker.Successor != request.Lineage.TransitionHead ||
+			marker.ApprovalDigest != request.Lineage.ApprovalDigest ||
+			!windowsRelayV2BudgetEvidenceInLineage(snapshot, *marker) ||
+			!windowsRelayV2BrokerCheckpointMatchesMarker(*checkpoint, *marker) ||
+			!active.consumeWindowsRelayV2BrokerStatus(binding, request.Head, checkpoint.PhysicalDigest) ||
+			active.host == nil || !active.host.matchesPinnedProcess() {
+			return nil, errWindowsFriendDecisionHost
+		}
 	}
 	policy, err := readWindowsRelayDenyPolicyDocument(lease, binding.Project,
 		binding.RelayID, binding.Generation)

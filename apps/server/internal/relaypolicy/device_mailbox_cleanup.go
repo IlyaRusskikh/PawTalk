@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"strings"
 	"sync"
 	"time"
 )
@@ -18,6 +19,11 @@ type DeviceMailboxCleanupBroker interface {
 	Lookup(ctx context.Context, key string) (*BrokerFriendRequest, error)
 	Delete(ctx context.Context, key string, sequence uint64) error
 	ConfirmAbsent(ctx context.Context, key string, expected BrokerFriendRequest) error
+}
+
+type DeviceMailboxV2RetirementBroker interface {
+	DeviceMailboxCleanupBroker
+	RetireTerminalV2(ctx context.Context, key string, expected BrokerFriendRequest) error
 }
 
 const maxDeviceMailboxCleanupBatch = 64
@@ -111,12 +117,23 @@ func mailboxCleanupCandidates(ctx context.Context, db *sql.DB, scope FriendCodeS
 		    USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
 		  LEFT JOIN relay_device_mailbox_released AS d
 		    USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+		  LEFT JOIN relay_device_mailbox_broker_slots AS s
+		    USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+		  LEFT JOIN relay_device_mailbox_broker_slots_v2 AS s2
+		    USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+		  LEFT JOIN relay_device_mailbox_v2_retired AS v
+		    USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+		  LEFT JOIN relay_device_mailbox_v2_retire_intent AS i
+		    USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
 		 WHERE m.relay_id = ? AND m.generation_id = ?
-		   AND (m.expires_at_ms <= ? OR (a.envelope_id IS NOT NULL AND d.envelope_id IS NULL))
+		   AND (m.expires_at_ms <= ? OR (a.envelope_id IS NOT NULL AND d.envelope_id IS NULL)
+		        OR (i.envelope_id IS NOT NULL)
+		        OR (s2.envelope_id IS NOT NULL AND d.envelope_id IS NOT NULL AND v.envelope_id IS NULL
+		            AND (substr(m.envelope_id, 1, 12) = ? OR substr(m.envelope_id, 1, 16) = ?)))
 		   AND (m.expires_at_ms, m.sender_id, m.sender_device_id, m.envelope_id) > (?, ?, ?, ?)
 		   AND (m.expires_at_ms, m.sender_id, m.sender_device_id, m.envelope_id) <= (?, ?, ?, ?)
 		 ORDER BY m.expires_at_ms, m.sender_id, m.sender_device_id, m.envelope_id
-		 LIMIT ?`, scope.RelayID, scope.GenerationID, now.UnixMilli(),
+		 LIMIT ?`, scope.RelayID, scope.GenerationID, now.UnixMilli(), DeviceEnvelopeV2Prefix, OwnDeviceEnvelopePrefix+DeviceEnvelopeV2Prefix,
 		after.expiresAtMS, after.SenderID, after.SenderDeviceID, after.EnvelopeID,
 		end.expiresAtMS, end.SenderID, end.SenderDeviceID, end.EnvelopeID, batch)
 	if err != nil {
@@ -136,6 +153,14 @@ func mailboxCleanupCandidates(ctx context.Context, db *sql.DB, scope FriendCodeS
 
 func reconcileMailboxRecord(ctx context.Context, db *sql.DB, broker DeviceMailboxCleanupBroker,
 	scope FriendCodeScope, now time.Time, key DeviceEnvelopeKey) (bool, error) {
+	wire := strings.TrimPrefix(key.EnvelopeID, OwnDeviceEnvelopePrefix)
+	if _, v2 := ParseDeviceEnvelopeV2ID(wire); v2 {
+		retiring, ok := broker.(DeviceMailboxV2RetirementBroker)
+		if !ok {
+			return false, ErrDeviceEnvelopeUnavailable
+		}
+		return reconcileV2MailboxRecord(ctx, db, retiring, scope, now, key)
+	}
 	row, eligible, err := loadMailboxCleanupRecord(ctx, db, scope, now, key)
 	if err != nil || !eligible {
 		return false, err

@@ -76,7 +76,7 @@ func EnsureSchema(ctx context.Context, tx *sql.Tx) error {
 	if err := tx.QueryRowContext(ctx, "SELECT version FROM main.relay_policy_schema WHERE id = 1").Scan(&version); err != nil {
 		return err
 	}
-	if version != relaySchemaVersion && version != 2 && version != 3 && version != 4 {
+	if version != relaySchemaVersion && version != 2 && version != 3 && version != 4 && version != 5 {
 		return ErrUnsupportedSchema
 	}
 	if version >= 2 {
@@ -89,8 +89,13 @@ func EnsureSchema(ctx context.Context, tx *sql.Tx) error {
 			return err
 		}
 	}
-	if version == 4 {
+	if version >= 4 {
 		if err := requireFriendDecisionSuccessorPreKeySchema(ctx, tx); err != nil {
+			return err
+		}
+	}
+	if version == 5 {
+		if err := requireDeviceMailboxV2BudgetSchema(ctx, tx); err != nil {
 			return err
 		}
 	}

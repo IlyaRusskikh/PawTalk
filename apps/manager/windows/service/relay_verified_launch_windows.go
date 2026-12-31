@@ -42,6 +42,7 @@ type windowsRelayVerifiedLaunchPlan struct {
 	terminal                   *windowsRelayTerminalCapture
 	releaseStartup             func() error
 	releaseCapabilities        func()
+	f7PhysicalPrelaunch        bool
 }
 
 func windowsRelayLaunchHex(value string, size int) bool {

@@ -479,3 +479,71 @@ CREATE TABLE IF NOT EXISTS relay_device_mailbox_broker_slots (
     PRIMARY KEY (relay_id, generation_id, sender_id, sender_device_id, envelope_id),
     FOREIGN KEY (relay_id, generation_id) REFERENCES relay_device_mailbox_broker_budget(relay_id, generation_id)
 ) STRICT;
+
+-- The second physical stream has its own Host-approved reservation ledger.
+-- Existing v1 rows and their exact replay identities stay in the original tables.
+CREATE TABLE IF NOT EXISTS relay_device_mailbox_broker_budget_v2 (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    stream_id TEXT NOT NULL UNIQUE,
+    max_records INTEGER NOT NULL CHECK (max_records > 0),
+    max_bytes INTEGER NOT NULL CHECK (max_bytes > 0),
+    payload_overhead_bytes INTEGER NOT NULL CHECK (payload_overhead_bytes > 0 AND payload_overhead_bytes < max_bytes),
+    marker_bytes INTEGER NOT NULL CHECK (marker_bytes > 0 AND marker_bytes <= max_bytes),
+    host_decision_digest TEXT NOT NULL CHECK (length(host_decision_digest) = 64),
+    PRIMARY KEY (relay_id, generation_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS relay_device_mailbox_broker_slots_v2 (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    sender_device_id TEXT NOT NULL,
+    envelope_id TEXT NOT NULL,
+    charged_bytes INTEGER NOT NULL CHECK (charged_bytes > 0),
+    PRIMARY KEY (relay_id, generation_id, sender_id, sender_device_id, envelope_id),
+    FOREIGN KEY (relay_id, generation_id) REFERENCES relay_device_mailbox_broker_budget_v2(relay_id, generation_id)
+) STRICT;
+
+-- v2 IDs use one opaque wire shape for all application events. After a
+-- terminal broker record is physically retired, exact IDs remain blocked by
+-- these compact entries until the maximum possible client replay horizon.
+CREATE TABLE IF NOT EXISTS relay_device_mailbox_v2_replay_floor (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    sender_device_id TEXT NOT NULL,
+    issued_floor_ms INTEGER NOT NULL CHECK (issued_floor_ms >= 0),
+    PRIMARY KEY (relay_id, generation_id, sender_id, sender_device_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS relay_device_mailbox_v2_retired (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    sender_device_id TEXT NOT NULL,
+    envelope_id TEXT NOT NULL,
+    issued_at_ms INTEGER NOT NULL CHECK (issued_at_ms > 0),
+    PRIMARY KEY (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+) STRICT;
+
+-- PREPARED survives the gap between a durable SQL decision and deleting the
+-- exact terminal marker in the independent v2 JetStream store.
+CREATE TABLE IF NOT EXISTS relay_device_mailbox_v2_retire_intent (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    sender_device_id TEXT NOT NULL,
+    envelope_id TEXT NOT NULL,
+    ciphertext_bytes INTEGER NOT NULL CHECK (ciphertext_bytes > 0),
+    ciphertext_digest BLOB NOT NULL CHECK (length(ciphertext_digest) = 32),
+    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > 0),
+    broker_sequence INTEGER NOT NULL CHECK (broker_sequence >= 0),
+    PRIMARY KEY (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS relay_device_mailbox_v2_retired_issued
+    ON relay_device_mailbox_v2_retired(relay_id, generation_id, sender_id, sender_device_id, issued_at_ms);
+
+CREATE INDEX IF NOT EXISTS relay_device_mailbox_v2_retired_sweep
+    ON relay_device_mailbox_v2_retired(relay_id, generation_id, issued_at_ms, sender_id, sender_device_id);

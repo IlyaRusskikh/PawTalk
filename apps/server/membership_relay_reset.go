@@ -13,20 +13,29 @@ import (
 // Order follows foreign keys. Removing the old singleton last keeps the scope
 // available throughout the transaction. Broker data lives outside these tables.
 const (
-	relayDeviceMailboxRouteTable    = "relay_device_mailbox_route_revision"
-	relayClosureControlTable        = "relay_closure_control"
-	relayDirectRoutePermissionTable = "relay_direct_route_permissions"
-	relayOwnDevicePermissionTable   = "relay_own_device_permissions"
-	relaySignalIdentityTable        = "relay_signal_identities"
-	relayDeviceMailboxTable         = "relay_device_mailbox"
-	relayDeviceMailboxAckTable      = "relay_device_mailbox_ack"
-	relayDeviceMailboxReleasedTable = "relay_device_mailbox_released"
-	relayDeviceMailboxSlotsTable    = "relay_device_mailbox_broker_slots"
-	relayDeviceMailboxBudgetTable   = "relay_device_mailbox_broker_budget"
-	relayFriendDecisionHeadsTable   = "relay_friend_decision_heads"
-	relayFriendDecisionPreKeysTable = "relay_friend_decision_successor_prekeys"
-	relayDirectPairPredecessorTable = "relay_direct_pair_predecessors"
-	relayDirectPairReauthTable      = "relay_direct_pair_reauthorizations"
+	relayDeviceMailboxRouteTable           = "relay_device_mailbox_route_revision"
+	relayClosureControlTable               = "relay_closure_control"
+	relayDirectRoutePermissionTable        = "relay_direct_route_permissions"
+	relayOwnDevicePermissionTable          = "relay_own_device_permissions"
+	relaySignalIdentityTable               = "relay_signal_identities"
+	relayDeviceMailboxTable                = "relay_device_mailbox"
+	relayDeviceMailboxAckTable             = "relay_device_mailbox_ack"
+	relayDeviceMailboxReleasedTable        = "relay_device_mailbox_released"
+	relayDeviceMailboxSlotsTable           = "relay_device_mailbox_broker_slots"
+	relayDeviceMailboxBudgetTable          = "relay_device_mailbox_broker_budget"
+	relayDeviceMailboxV2SlotsTable         = "relay_device_mailbox_broker_slots_v2"
+	relayDeviceMailboxV2BudgetTable        = "relay_device_mailbox_broker_budget_v2"
+	relayDeviceMailboxV2FloorTable         = "relay_device_mailbox_v2_replay_floor"
+	relayDeviceMailboxV2RetiredTable       = "relay_device_mailbox_v2_retired"
+	relayFriendDecisionHeadsTable          = "relay_friend_decision_heads"
+	relayFriendDecisionPreKeysTable        = "relay_friend_decision_successor_prekeys"
+	relayFriendDecisionFencesTable         = relaypolicy.FriendDecisionEventFenceTable
+	relayFriendDecisionPinsTable           = relaypolicy.FriendDecisionRosterPinsTable
+	relayFriendDecisionRefsTable           = relaypolicy.FriendDecisionRosterRefsTable
+	relayFriendDecisionEvidenceBudgetTable = relaypolicy.FriendDecisionEvidenceBudgetTable
+	relayDeviceMailboxV2IntentTable        = "relay_device_mailbox_v2_retire_intent"
+	relayDirectPairPredecessorTable        = "relay_direct_pair_predecessors"
+	relayDirectPairReauthTable             = "relay_direct_pair_reauthorizations"
 )
 
 var relayOptionalMailboxTables = []string{
@@ -78,7 +87,12 @@ var relayOptionalMailboxTables = []string{
 	relaypolicy.SignalPreKeyPublicationTable,
 	relayFriendDecisionHeadsTable,
 	relayFriendDecisionPreKeysTable,
+	relayFriendDecisionFencesTable,
+	relayFriendDecisionRefsTable, relayFriendDecisionPinsTable,
+	relayFriendDecisionEvidenceBudgetTable,
 	relayDeviceMailboxSlotsTable, relayDeviceMailboxBudgetTable,
+	relayDeviceMailboxV2SlotsTable, relayDeviceMailboxV2BudgetTable,
+	relayDeviceMailboxV2IntentTable, relayDeviceMailboxV2RetiredTable, relayDeviceMailboxV2FloorTable,
 	relaypolicy.FirstContactBrokerBudgetTable,
 	relayDeviceMailboxReleasedTable, relayDeviceMailboxAckTable, relayDeviceMailboxTable,
 }
@@ -132,8 +146,16 @@ var relayResetTables = []string{
 	relaypolicy.SignalPreKeyPublicationTable,
 	relayFriendDecisionHeadsTable,
 	relayFriendDecisionPreKeysTable,
+	relayFriendDecisionFencesTable,
+	relayFriendDecisionRefsTable, relayFriendDecisionPinsTable,
+	relayFriendDecisionEvidenceBudgetTable,
 	relayDeviceMailboxSlotsTable,
 	relayDeviceMailboxBudgetTable,
+	relayDeviceMailboxV2SlotsTable,
+	relayDeviceMailboxV2BudgetTable,
+	relayDeviceMailboxV2RetiredTable,
+	relayDeviceMailboxV2IntentTable,
+	relayDeviceMailboxV2FloorTable,
 	relaypolicy.FirstContactBrokerBudgetTable,
 	relayDeviceMailboxReleasedTable,
 	relayDeviceMailboxAckTable,
@@ -196,8 +218,16 @@ var relayScopedResetTables = []string{
 	relaypolicy.SignalPreKeyPublicationTable,
 	relayFriendDecisionHeadsTable,
 	relayFriendDecisionPreKeysTable,
+	relayFriendDecisionFencesTable,
+	relayFriendDecisionRefsTable, relayFriendDecisionPinsTable,
+	relayFriendDecisionEvidenceBudgetTable,
 	relayDeviceMailboxSlotsTable,
 	relayDeviceMailboxBudgetTable,
+	relayDeviceMailboxV2SlotsTable,
+	relayDeviceMailboxV2BudgetTable,
+	relayDeviceMailboxV2RetiredTable,
+	relayDeviceMailboxV2IntentTable,
+	relayDeviceMailboxV2FloorTable,
 	relaypolicy.FirstContactBrokerBudgetTable,
 	relayDeviceMailboxReleasedTable,
 	relayDeviceMailboxAckTable,

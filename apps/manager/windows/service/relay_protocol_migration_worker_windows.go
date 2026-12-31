@@ -138,6 +138,8 @@ func runWindowsRelayStoppedMigrationVerifyHead(ctx context.Context,
 		argument = "relay-decision-verify-head-worker"
 	case windowsRelaySuccessorPrekeyMigration:
 		argument = "relay-successor-prekey-verify-head-worker"
+	case windowsRelayV2BudgetMigration:
+		argument = "relay-v2-budget-verify-head-worker"
 	default:
 		return errWindowsRelayProtocolMigrationWorker
 	}

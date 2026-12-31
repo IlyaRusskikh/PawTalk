@@ -29,35 +29,56 @@ func friendDecisionHostVersion(protocol int) (int, string, string, string, strin
 		return 2, "pawtalk-relay-friend-decision-host-observe-request-v2",
 			"pawtalk-relay-friend-decision-host-observe-response-v2",
 			"pawtalk-friend-decision-host-attestation-v2", "friend-decision-observe-v6", nil
+	case 7:
+		return 3, "pawtalk-relay-friend-decision-host-observe-request-v3",
+			"pawtalk-relay-friend-decision-host-observe-response-v3",
+			"pawtalk-friend-decision-host-attestation-v3", "friend-decision-observe-v7", nil
 	default:
 		return 0, "", "", "", "", errFriendDecisionHostClient
 	}
 }
 
+// The retained Host lineage, not a Client-supplied label, binds a historical
+// F6 decision head to the stopped F7 transition and the current CLEAN7 head.
+type relayFriendDecisionHostLineage struct {
+	PredecessorHead relayHostAuthorityHead `json:"predecessorHead"`
+	TransitionHead  relayHostAuthorityHead `json:"transitionHead"`
+	ApprovalDigest  string                 `json:"approvalDigest"`
+}
+
+func (lineage *relayFriendDecisionHostLineage) valid(current relayHostAuthorityHead) bool {
+	return lineage != nil && lineage.PredecessorHead.valid() && lineage.TransitionHead.valid() &&
+		validHexID(lineage.ApprovalDigest, 64) &&
+		lineage.TransitionHead.Revision == lineage.PredecessorHead.Revision+1 &&
+		current.Revision >= lineage.TransitionHead.Revision
+}
+
 type relayFriendDecisionHostRequest struct {
-	Version             int                          `json:"version"`
-	Binding             relayHostBinding             `json:"binding"`
-	Scope               relayCommunityAuthorityScope `json:"scope"`
-	Head                relayHostAuthorityHead       `json:"head"`
-	RequesterID         string                       `json:"requesterId"`
-	RequestID           string                       `json:"requestId"`
-	FriendRequestDigest string                       `json:"friendRequestDigest"`
-	ClientNonce         string                       `json:"clientNonce"`
-	Nonce               string                       `json:"nonce"`
-	IssuedAtMS          int64                        `json:"issuedAtMs"`
-	ExpiresAtMS         int64                        `json:"expiresAtMs"`
-	MAC                 string                       `json:"mac"`
+	Version             int                             `json:"version"`
+	Binding             relayHostBinding                `json:"binding"`
+	Scope               relayCommunityAuthorityScope    `json:"scope"`
+	Head                relayHostAuthorityHead          `json:"head"`
+	Lineage             *relayFriendDecisionHostLineage `json:"lineage,omitempty"`
+	RequesterID         string                          `json:"requesterId"`
+	RequestID           string                          `json:"requestId"`
+	FriendRequestDigest string                          `json:"friendRequestDigest"`
+	ClientNonce         string                          `json:"clientNonce"`
+	Nonce               string                          `json:"nonce"`
+	IssuedAtMS          int64                           `json:"issuedAtMs"`
+	ExpiresAtMS         int64                           `json:"expiresAtMs"`
+	MAC                 string                          `json:"mac"`
 }
 
 type relayFriendDecisionHostAttestation struct {
-	Schema      int                          `json:"schema"`
-	Scope       relayCommunityAuthorityScope `json:"scope"`
-	Head        relayHostAuthorityHead       `json:"head"`
-	Decision    friendDecisionVerifyHead     `json:"decision"`
-	ClientNonce string                       `json:"clientNonce"`
-	ExpiresAtMS int64                        `json:"expiresAtMs"`
-	IssuerKeyID string                       `json:"issuerKeyId"`
-	Signature   string                       `json:"signature"`
+	Schema      int                             `json:"schema"`
+	Scope       relayCommunityAuthorityScope    `json:"scope"`
+	Head        relayHostAuthorityHead          `json:"head"`
+	Lineage     *relayFriendDecisionHostLineage `json:"lineage,omitempty"`
+	Decision    friendDecisionVerifyHead        `json:"decision"`
+	ClientNonce string                          `json:"clientNonce"`
+	ExpiresAtMS int64                           `json:"expiresAtMs"`
+	IssuerKeyID string                          `json:"issuerKeyId"`
+	Signature   string                          `json:"signature"`
 }
 
 type relayFriendDecisionHostResponse struct {
@@ -68,7 +89,9 @@ type relayFriendDecisionHostResponse struct {
 }
 
 func (request relayFriendDecisionHostRequest) valid() bool {
-	return (request.Version == 1 || request.Version == 2) && request.Binding.valid() && request.Scope.valid() && request.Head.valid() &&
+	lineageValid := request.Lineage == nil && (request.Version == 1 || request.Version == 2) ||
+		request.Version == 3 && request.Lineage.valid(request.Head)
+	return lineageValid && request.Binding.valid() && request.Scope.valid() && request.Head.valid() &&
 		request.Binding.Project == request.Scope.Project && request.Binding.RelayID == request.Scope.RelayID &&
 		request.Binding.Generation == request.Scope.GenerationID &&
 		validHexID(request.RequesterID, 64) && validHexID(request.RequestID, 64) &&
@@ -80,11 +103,21 @@ func (request relayFriendDecisionHostRequest) valid() bool {
 }
 
 func (request relayFriendDecisionHostRequest) fields() []string {
-	return []string{request.Binding.Project, request.Binding.RelayID, request.Binding.Generation,
+	fields := []string{request.Binding.Project, request.Binding.RelayID, request.Binding.Generation,
 		request.Binding.RuntimeID, request.Scope.ServerID, request.Scope.CutoverDigest,
-		strconv.FormatInt(request.Head.Revision, 10), request.Head.Operation, request.Head.Digest,
-		request.RequesterID, request.RequestID, request.FriendRequestDigest, request.ClientNonce,
-		request.Nonce, strconv.FormatInt(request.IssuedAtMS, 10), strconv.FormatInt(request.ExpiresAtMS, 10)}
+		strconv.FormatInt(request.Head.Revision, 10), request.Head.Operation, request.Head.Digest}
+	if request.Version == 3 && request.Lineage != nil {
+		fields = append(fields, request.Lineage.fields()...)
+	}
+	return append(fields, request.RequesterID, request.RequestID, request.FriendRequestDigest, request.ClientNonce,
+		request.Nonce, strconv.FormatInt(request.IssuedAtMS, 10), strconv.FormatInt(request.ExpiresAtMS, 10))
+}
+
+func (lineage relayFriendDecisionHostLineage) fields() []string {
+	return []string{strconv.FormatInt(lineage.PredecessorHead.Revision, 10),
+		lineage.PredecessorHead.Operation, lineage.PredecessorHead.Digest,
+		strconv.FormatInt(lineage.TransitionHead.Revision, 10),
+		lineage.TransitionHead.Operation, lineage.TransitionHead.Digest, lineage.ApprovalDigest}
 }
 
 func (request relayFriendDecisionHostRequest) mac(secret [32]byte, signature string) ([]byte, error) {
@@ -104,7 +137,9 @@ func (request relayFriendDecisionHostRequest) mac(secret [32]byte, signature str
 
 func (artifact relayFriendDecisionHostAttestation) frame() ([]byte, error) {
 	decision := artifact.Decision
-	if (artifact.Schema != 1 && artifact.Schema != 2) || !artifact.Scope.valid() || !artifact.Head.valid() ||
+	lineageValid := artifact.Lineage == nil && (artifact.Schema == 1 || artifact.Schema == 2) ||
+		artifact.Schema == 3 && artifact.Lineage.valid(artifact.Head)
+	if !lineageValid || !artifact.Scope.valid() || !artifact.Head.valid() ||
 		!validHexID(artifact.ClientNonce, 64) || !validHexID(artifact.IssuerKeyID, 64) ||
 		artifact.ExpiresAtMS < 1 || artifact.ExpiresAtMS > relayHostSafeInteger ||
 		!validFriendDecisionSnapshot(relaypolicy.FriendDecisionHead{RequesterID: decision.RequesterID,
@@ -122,14 +157,19 @@ func (artifact relayFriendDecisionHostAttestation) frame() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return signatureFrame(domain,
+	fields := []string{
 		artifact.Scope.Project, artifact.Scope.ServerID, artifact.Scope.CutoverDigest,
 		artifact.Scope.RelayID, artifact.Scope.GenerationID, strconv.FormatInt(artifact.Head.Revision, 10),
-		artifact.Head.Operation, artifact.Head.Digest, decision.RequesterID, decision.RequestID,
+		artifact.Head.Operation, artifact.Head.Digest}
+	if artifact.Schema == 3 {
+		fields = append(fields, artifact.Lineage.fields()...)
+	}
+	fields = append(fields, decision.RequesterID, decision.RequestID,
 		decision.FriendRequestDigest, decision.RecipientID, decision.CurrentDeviceID,
 		strconv.Itoa(decision.Epoch), decision.HeadDigest, decision.Phase,
 		decision.PendingDigest, decision.AckDigest, strconv.FormatInt(decision.ClosedAtMS, 10),
 		artifact.ClientNonce, strconv.FormatInt(artifact.ExpiresAtMS, 10), artifact.IssuerKeyID)
+	return signatureFrame(append([]string{domain}, fields...)...)
 }
 
 func (artifact relayFriendDecisionHostAttestation) verifySignature(public ed25519.PublicKey) bool {
@@ -152,6 +192,7 @@ func (request relayFriendDecisionHostRequest) verifyResponse(secret [32]byte,
 	if !request.valid() || response.Version != request.Version || response.Nonce != request.Nonce ||
 		artifact.Schema != request.Version ||
 		artifact.Scope != request.Scope || artifact.Head != request.Head ||
+		!friendDecisionLineageEqual(artifact.Lineage, request.Lineage) ||
 		artifact.Decision.RequesterID != request.RequesterID ||
 		artifact.Decision.RequestID != request.RequestID ||
 		artifact.Decision.FriendRequestDigest != request.FriendRequestDigest ||
@@ -172,6 +213,13 @@ func (request relayFriendDecisionHostRequest) verifyResponse(secret [32]byte,
 	return err == nil && hmac.Equal(want, got)
 }
 
+func friendDecisionLineageEqual(left, right *relayFriendDecisionHostLineage) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	return *left == *right
+}
+
 func decodeFriendDecisionHostResponse(raw []byte) (relayFriendDecisionHostResponse, error) {
 	var denied relayFriendDecisionHostResponse
 	if len(raw) == 0 || len(raw) > 4096 {
@@ -181,8 +229,19 @@ func decodeFriendDecisionHostResponse(raw []byte) (relayFriendDecisionHostRespon
 	if err != nil {
 		return denied, errFriendDecisionHostClient
 	}
-	inner, err := decodeRelayDenyPolicyObject(outer["attestation"], "schema", "scope", "head", "decision",
-		"clientNonce", "expiresAtMs", "issuerKeyId", "signature")
+	var version struct {
+		Schema int `json:"schema"`
+	}
+	if json.Unmarshal(outer["attestation"], &version) != nil {
+		return denied, errFriendDecisionHostClient
+	}
+	fields := []string{"schema", "scope", "head", "decision", "clientNonce", "expiresAtMs", "issuerKeyId", "signature"}
+	if version.Schema == 3 {
+		fields = append(fields, "lineage")
+	} else if version.Schema != 1 && version.Schema != 2 {
+		return denied, errFriendDecisionHostClient
+	}
+	inner, err := decodeRelayDenyPolicyObject(outer["attestation"], fields...)
 	if err != nil {
 		return denied, errFriendDecisionHostClient
 	}
@@ -191,6 +250,17 @@ func decodeFriendDecisionHostResponse(raw []byte) (relayFriendDecisionHostRespon
 	}
 	if _, err = decodeRelayDenyPolicyObject(inner["head"], "revision", "operation", "digest"); err != nil {
 		return denied, errFriendDecisionHostClient
+	}
+	if version.Schema == 3 {
+		lineage, err := decodeRelayDenyPolicyObject(inner["lineage"], "predecessorHead", "transitionHead", "approvalDigest")
+		if err != nil {
+			return denied, errFriendDecisionHostClient
+		}
+		for _, key := range []string{"predecessorHead", "transitionHead"} {
+			if _, err = decodeRelayDenyPolicyObject(lineage[key], "revision", "operation", "digest"); err != nil {
+				return denied, errFriendDecisionHostClient
+			}
+		}
 	}
 	if _, err = decodeRelayDenyPolicyObject(inner["decision"], "requesterId", "requestId", "friendRequestDigest",
 		"recipientId", "currentDeviceId", "epoch", "headDigest", "phase", "pendingDigest",

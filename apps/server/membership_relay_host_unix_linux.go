@@ -71,6 +71,10 @@ func (transport relayHostUnixTransport) exchangeCommunityDisclosureHost(ctx cont
 	return transport.exchangeFrame(ctx, wire)
 }
 
+func (transport relayHostUnixTransport) exchangeRelayV2BrokerStatus(ctx context.Context, wire []byte) ([]byte, error) {
+	return transport.exchangeFrame(ctx, wire)
+}
+
 func (transport relayHostUnixTransport) exchangeFrame(ctx context.Context, body []byte) ([]byte, error) {
 	if !filepath.IsAbs(transport.path) || !transport.validPeerPolicy() || len(body) == 0 || len(body) > relayHostUnixFrameLimit {
 		return nil, errRelayHostObservationDenied

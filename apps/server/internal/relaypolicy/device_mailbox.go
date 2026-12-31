@@ -97,7 +97,9 @@ func ReserveDeviceEnvelopeChecked(ctx context.Context, tx *sql.Tx, scope FriendC
 	if err := checkDeviceMailboxGrants(ctx, tx, nowMS, record); err != nil {
 		return DeviceMailboxRecord{}, err
 	}
-	budget, charge, err := checkDeviceMailboxBrokerBudget(ctx, tx, scope, limits.DeviceBrokerBudget, size)
+	budget, charge, err := checkDeviceMailboxBrokerBudget(ctx, tx, scope,
+		envelope.DeviceEnvelopeKey, limits.DeviceBrokerBudget, limits.DeviceBrokerV2Budget,
+		limits.DeviceBrokerV2DecisionDigest, size)
 	if err != nil {
 		return DeviceMailboxRecord{}, err
 	}
@@ -111,6 +113,12 @@ func ReserveDeviceEnvelopeChecked(ctx context.Context, tx *sql.Tx, scope FriendC
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return DeviceMailboxRecord{}, err
+	}
+	wire := strings.TrimPrefix(envelope.EnvelopeID, OwnDeviceEnvelopePrefix)
+	if strings.HasPrefix(wire, DeviceEnvelopeV2Prefix) {
+		if err := CheckDeviceEnvelopeV2New(ctx, tx, scope, envelope.DeviceEnvelopeKey, now, envelope.ExpiresAt); err != nil {
+			return DeviceMailboxRecord{}, err
+		}
 	}
 	slot, err := deviceMailboxBrokerSlot(ctx, tx, scope, envelope.DeviceEnvelopeKey)
 	if err != nil {
@@ -194,16 +202,34 @@ func lookupDeviceEnvelope(ctx context.Context, tx *sql.Tx, scope FriendCodeScope
 	err := tx.QueryRowContext(ctx, `
 		SELECT recipient_id, recipient_device_id, sender_grant_id, recipient_grant_id, ciphertext_bytes,
 		       ciphertext_digest, expires_at_ms, COALESCE(broker_sequence, 0),
-		       CASE WHEN b.stream_id IS NULL THEN s.charged_bytes IS NULL
+		       CASE WHEN substr(m.envelope_id,1,12)=? OR substr(m.envelope_id,1,16)=? THEN
+		                 b2.stream_id IS NOT NULL AND ciphertext_bytes <= b2.max_bytes - b2.payload_overhead_bytes
+		                 AND (s2.charged_bytes IS max(ciphertext_bytes + b2.payload_overhead_bytes, b2.marker_bytes)
+		                      OR (s2.charged_bytes IS NULL AND v.envelope_id IS NOT NULL
+		                          AND a.envelope_id IS NOT NULL AND r.envelope_id IS NOT NULL))
+		                 AND s.charged_bytes IS NULL
+		            WHEN b.stream_id IS NULL THEN s.charged_bytes IS NULL
 		            ELSE ciphertext_bytes <= b.max_bytes - b.payload_overhead_bytes
-		                 AND s.charged_bytes IS max(ciphertext_bytes + b.payload_overhead_bytes, b.marker_bytes)
+		                 AND (s.charged_bytes IS max(ciphertext_bytes + b.payload_overhead_bytes, b.marker_bytes)
+		                      OR (s.charged_bytes IS NULL AND v.envelope_id IS NOT NULL
+		                          AND a.envelope_id IS NOT NULL AND r.envelope_id IS NOT NULL))
 		       END
 		FROM main.relay_device_mailbox AS m
 		LEFT JOIN main.relay_device_mailbox_broker_budget AS b USING (relay_id, generation_id)
+		LEFT JOIN main.relay_device_mailbox_broker_budget_v2 AS b2 USING (relay_id, generation_id)
 		LEFT JOIN main.relay_device_mailbox_broker_slots AS s
+		   USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+		LEFT JOIN main.relay_device_mailbox_broker_slots_v2 AS s2
+		   USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+		LEFT JOIN main.relay_device_mailbox_v2_retired AS v
+		   USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+		LEFT JOIN main.relay_device_mailbox_ack AS a
+		   USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+		LEFT JOIN main.relay_device_mailbox_released AS r
 		   USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
 		WHERE m.relay_id = ? AND m.generation_id = ? AND sender_id = ? AND sender_device_id = ? AND envelope_id = ?
 		  AND (? = '' OR (recipient_id = ? AND recipient_device_id = ?))`,
+		DeviceEnvelopeV2Prefix, OwnDeviceEnvelopePrefix+DeviceEnvelopeV2Prefix,
 		scope.RelayID, scope.GenerationID, address.SenderID, address.SenderDeviceID, address.EnvelopeID,
 		address.RecipientID, address.RecipientID, address.RecipientDeviceID).Scan(
 		&record.RecipientID, &record.RecipientDeviceID, &record.SenderGrantID, &record.RecipientGrantID,

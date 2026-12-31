@@ -16,6 +16,10 @@ var (
 type FriendRequestQueueLimits struct {
 	// DeviceBrokerBudget applies only to the device mailbox.
 	DeviceBrokerBudget *DeviceMailboxBrokerBudget
+	// DeviceBrokerV2Budget is set only after an exact Host-qualified split.
+	DeviceBrokerV2Budget *DeviceMailboxBrokerBudget
+	// DeviceBrokerV2DecisionDigest must match the pinned Host transition.
+	DeviceBrokerV2DecisionDigest string
 	// MaxRetainedReservations caps durable metadata, including released receipts. Zero uses MaxReservations.
 	MaxRetainedReservations int64
 	MaxEnvelopeBytes        int64
