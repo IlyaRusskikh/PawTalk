@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -118,18 +119,43 @@ func (mailbox relayDeviceMailbox) issueFriendDecisionSuccessorControl(ctx contex
 			expiry.After(now.Add(mailbox.opaqueFriendLimits.MaxLifetime)) {
 			return relaypolicy.ErrOpaqueFriendDenied
 		}
-		var prior int
-		err = tx.QueryRowContext(ctx, `SELECT 1 FROM main.relay_friend_opaque_capabilities
-			WHERE relay_id=? AND generation_id=? AND secret_digest=? AND request_id=?
-			AND sender_id=? AND sender_device_id=? AND sender_grant_id=?
-			AND recipient_id=? AND recipient_device_id=? AND recipient_grant_id=?
-			AND expires_at_ms=? AND revoked_at_ms=0`, scope.RelayID, scope.GenerationID,
-			secretDigest[:], requestID, requesterID, originalDevice, originalGrant,
-			current.RecipientID, transfer.ToDeviceID, successorGrant, expiry.UnixMilli()).Scan(&prior)
-		if err == nil {
-			return errRelaySuccessorControlUnchanged
+		// One active bearer per exact request/device pair. A caller cannot
+		// consume every future handoff slot by repeatedly issuing new secrets
+		// for the same signed transfer. Revocation is a generation tombstone.
+		rows, err := tx.QueryContext(ctx, `SELECT secret_digest,expires_at_ms,revoked_at_ms
+			FROM main.relay_friend_opaque_capabilities
+			WHERE relay_id=? AND generation_id=? AND request_id=?
+			AND sender_id=? AND sender_device_id=? AND recipient_id=? AND recipient_device_id=?`,
+			scope.RelayID, scope.GenerationID, requestID, requesterID, originalDevice,
+			current.RecipientID, transfer.ToDeviceID)
+		if err != nil {
+			return err
 		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		for rows.Next() {
+			var existingDigest []byte
+			var existingExpiry, revokedMS int64
+			if err := rows.Scan(&existingDigest, &existingExpiry, &revokedMS); err != nil {
+				rows.Close()
+				return err
+			}
+			if revokedMS != 0 {
+				rows.Close()
+				return relaypolicy.ErrOpaqueFriendDenied
+			}
+			if existingExpiry > now.UnixMilli() {
+				exactRetry := bytes.Equal(existingDigest, secretDigest[:]) && existingExpiry == expiry.UnixMilli()
+				rows.Close()
+				if exactRetry {
+					return errRelaySuccessorControlUnchanged
+				}
+				return relaypolicy.ErrOpaqueFriendDenied
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
 			return err
 		}
 		if !gate.runtime.matchesHostObservation(gate.project, observation.head, observation) {

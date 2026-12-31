@@ -385,6 +385,12 @@ func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int) {
 					ExpiresAtMS int64 `json:"expiresAtMs"`
 				}
 				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, issue), http.StatusOK, &issued)
+				newBearer := map[string]any{"op": "issueFriendDecisionSuccessorControl",
+					"requesterId": commitment.RequesterID, "requestId": requestID,
+					"decisionTransfer": transfer, "decisionAck": ack,
+					"opaqueBearer": base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x73}, 32)),
+					"expiresAtMs":  eventExpiry}
+				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, newBearer), http.StatusForbidden, nil)
 				if issued.ExpiresAtMS != eventExpiry {
 					t.Fatal("successor control expiry changed")
 				}
