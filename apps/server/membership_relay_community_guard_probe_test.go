@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 )
@@ -19,6 +20,12 @@ func TestCommunityDisclosureGuardProbeClosesWithDrainDirtyAndUnregister(t *testi
 	if !ok || got != head || runtime != strings.Repeat("7", 32) || !validHexID(instance, 64) {
 		t.Fatal("live guard unavailable")
 	}
+	guard.mu.Lock() // BeforeCommit holds this across Host PREPARE/FINALIZE.
+	if _, _, _, _, ok := probe.snapshot(); ok {
+		guard.mu.Unlock()
+		t.Fatal("busy guard answered a Host challenge")
+	}
+	guard.mu.Unlock()
 	live = false
 	if _, _, _, _, ok := probe.snapshot(); ok {
 		t.Fatal("draining guard still available")
@@ -34,5 +41,29 @@ func TestCommunityDisclosureGuardProbeClosesWithDrainDirtyAndUnregister(t *testi
 	}
 	if probe.enable(guard, strings.Repeat("8", 32)) {
 		t.Fatal("dirty guard re-enabled")
+	}
+}
+
+func TestCommunityGuardStatusOfferBindsFreshNonceAndDomain(t *testing.T) {
+	var first, second [33]byte
+	first[0], second[0], first[1], second[1] = relayCommunityGuardLiveOffer, relayCommunityGuardLiveOffer, 1, 2
+	if offer, ok := relayRuntimeStatusOffer(first[:]); !ok || offer != relayCommunityGuardLiveOffer {
+		t.Fatal("guard offer rejected")
+	}
+	secret := [32]byte{1}
+	binding := relayHostBinding{Project: "pawtalk-012345abcdef", RelayID: strings.Repeat("1", 64), Generation: strings.Repeat("2", 64), RuntimeID: strings.Repeat("3", 32)}
+	head := relayHostAuthorityHead{Revision: 1, Operation: strings.Repeat("4", 64), Digest: strings.Repeat("5", 64)}
+	body := []byte(`{"scope":"guard"}`)
+	a, err := relayRuntimeStatusMAC(secret, binding, head, relayCommunityGuardLiveOffer, first[:], body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := relayRuntimeStatusMAC(secret, binding, head, relayCommunityGuardLiveOffer, second[:], body)
+	if err != nil || bytes.Equal(a, b) {
+		t.Fatal("guard nonce replay had same MAC")
+	}
+	c, err := relayRuntimeStatusMAC(secret, binding, head, relayOperationsOffer, first[:], body)
+	if err != nil || bytes.Equal(a, c) {
+		t.Fatal("guard MAC reused operations domain")
 	}
 }

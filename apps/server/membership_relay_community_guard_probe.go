@@ -25,7 +25,9 @@ func (probe *communityDisclosureGuardProbe) enable(guard *communityDisclosureLed
 	if probe.guard != nil || probe.live == nil {
 		return false
 	}
-	guard.mu.Lock()
+	if !guard.mu.TryLock() {
+		return false
+	}
 	allowed := !guard.dirty && guard.expected.valid()
 	guard.mu.Unlock()
 	if !allowed {
@@ -56,7 +58,12 @@ func (probe *communityDisclosureGuardProbe) snapshot() (relayCommunityAuthorityS
 		return deniedScope, deniedHead, "", "", false
 	}
 	guard := probe.guard
-	guard.mu.Lock()
+	// The Host may hold its operation lock while issuing this challenge.
+	// A mutation holds guard.mu through Host PREPARE/FINALIZE; waiting here
+	// would invert those locks. A busy guard is unavailable, never "clean".
+	if !guard.mu.TryLock() {
+		return deniedScope, deniedHead, "", "", false
+	}
 	defer guard.mu.Unlock()
 	if guard.dirty || !guard.expected.valid() || !validHexID(probe.instance, 64) || !validHexID(probe.runtimeID, 32) {
 		return deniedScope, deniedHead, "", "", false

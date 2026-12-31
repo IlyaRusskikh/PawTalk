@@ -15,6 +15,16 @@ func windowsCommunityGuardLiveInstance(raw []byte, record windowsCommunityDisclo
 	if len(raw) == 0 || len(raw) > windowsRelayRuntimeStatusLimit || rejectDuplicateJSON(raw) != nil || record.Committed == nil {
 		return ""
 	}
+	if !windowsRelayMigrationExactObject(raw, "binding", "stateBinding", "head", "sample") {
+		return ""
+	}
+	var shape struct {
+		Sample json.RawMessage `json:"sample"`
+	}
+	if json.Unmarshal(raw, &shape) != nil || !windowsRelayMigrationExactObject(shape.Sample,
+		"scope", "head", "runtimeId", "instance") {
+		return ""
+	}
 	var envelope struct {
 		Binding windowsRelayWorkerBinding `json:"binding"`
 		Sample  struct {

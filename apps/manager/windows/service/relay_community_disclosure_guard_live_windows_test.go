@@ -22,13 +22,20 @@ func TestWindowsCommunityGuardLiveSampleRequiresExactRuntimeAndHead(t *testing.T
 	}{scope, head, binding.RuntimeID, strings.Repeat("8", 64)}
 	encode := func() []byte {
 		raw, _ := json.Marshal(struct {
-			Binding windowsRelayWorkerBinding `json:"binding"`
-			Sample  any                       `json:"sample"`
-		}{binding, sample})
+			Binding      windowsRelayWorkerBinding `json:"binding"`
+			StateBinding string                    `json:"stateBinding"`
+			Head         any                       `json:"head"`
+			Sample       any                       `json:"sample"`
+		}{binding, strings.Repeat("b", 64), map[string]any{"revision": 1, "operation": strings.Repeat("c", 64), "digest": strings.Repeat("d", 64)}, sample})
 		return raw
 	}
 	if got := windowsCommunityGuardLiveInstance(encode(), record, binding); got != sample.Instance {
 		t.Fatal("current guard sample rejected")
+	}
+	unknown := append([]byte(nil), encode()...)
+	unknown = append(unknown[:len(unknown)-1], []byte(`,"unknown":true}`)...)
+	if windowsCommunityGuardLiveInstance(unknown, record, binding) != "" {
+		t.Fatal("unknown status field accepted")
 	}
 	sample.RuntimeID = strings.Repeat("9", 32)
 	if got := windowsCommunityGuardLiveInstance(encode(), record, binding); got != "" {

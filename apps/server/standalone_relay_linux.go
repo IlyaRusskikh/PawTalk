@@ -96,6 +96,13 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 			log.Printf("Friend decision Host observation unavailable: %v", scopeErr)
 		}
 	}
+	// The Linux Host has no authenticated live-guard challenge for its public
+	// bundle yet. Do not initialize a disclosure runtime whose SQL snapshot
+	// could look valid after this process unregisters its writer guard.
+	const linuxCommunityGuardLiveQualified = false
+	if !linuxCommunityGuardLiveQualified {
+		return handler, release, nil
+	}
 	plan, present, err := configuredCommunityDisclosureLaunchPlan(binding)
 	if err != nil || !present || verifyCommunityDisclosureLaunchScope(ctx, store.db, plan.Scope) != nil {
 		return handler, release, nil
