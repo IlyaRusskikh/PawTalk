@@ -671,6 +671,29 @@ class RecoveryFloorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Invalid Windows Relay migration marker'):
             relay_host_worker._windows_migration_marker_locked(holder, state, floor, authority)
 
+    def test_windows_migration_intents_are_one_way_protocol_evidence(self):
+        provisioned = self.control / recovery.RELAY_PROVISIONED_FILE
+        provisioned.write_text(json.dumps({'schema': 1, 'project': self.project}), encoding='utf-8')
+        authority = {'relayId': 'c' * 64, 'generation': 'd' * 64, 'pending': None,
+                     'committed': {'revision': 2, 'operation': 'e' * 64, 'digest': 'f' * 64}}
+        self.write_floor(protocol=4, schema=2, authority=authority)
+        with self.assertRaisesRegex(ValueError, 'pre-accept Host migration is incomplete'):
+            recovery.read_relay_recovery_floor(self.control)
+        preaccept = self.control / 'relay-preaccept-migration-v1.json'
+        preaccept.write_bytes(b'partial Windows intent')
+        self.assertTrue(recovery.has_relay_preaccept_evidence(self.control))
+        self.assertEqual(recovery.read_relay_recovery_floor(self.control)['minimumProtocol'], 4)
+        self.write_floor(protocol=5, schema=2, authority=authority)
+        with self.assertRaisesRegex(ValueError, 'decision-head Host migration is incomplete'):
+            recovery.read_relay_recovery_floor(self.control)
+        decision = self.control / 'relay-decision-migration-v1.json'
+        decision.write_bytes(b'partial Windows intent')
+        self.assertTrue(recovery.has_relay_decision_evidence(self.control))
+        self.assertEqual(recovery.read_relay_recovery_floor(self.control)['minimumProtocol'], 5)
+        decision.unlink()
+        with self.assertRaisesRegex(ValueError, 'decision-head Host migration is incomplete'):
+            recovery.read_relay_recovery_floor(self.control)
+
     def test_prelaunch_refuses_legacy_windows_plan_before_qualifying_executables(self):
         manager = controller.Controller(self.root, runtime=native.NativeRuntime(self.root))
         state = self.state | {'identity': '4' * 64, 'version': '0.16.1'}

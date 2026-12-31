@@ -160,22 +160,27 @@ def has_relay_deny_policy_evidence(directory):
 
 
 def has_relay_preaccept_evidence(directory):
-    # This marker is a one-way launch fence, never a proof of v4 authority.
+    # Either platform's retained intent is a one-way launch fence, never a
+    # proof of v4 authority. The Windows Host verifies its intent MAC.
     # A partial migration must not resurrect the v3 projection or issuer.
-    try:
-        (directory / RELAY_PREACCEPT_MARKER).lstat()
-    except FileNotFoundError:
-        return False
-    return True
+    for name in (RELAY_PREACCEPT_MARKER, 'relay-preaccept-migration-v1.json'):
+        try:
+            (directory / name).lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
 
 
 def has_relay_decision_evidence(directory):
     # Presence of a partial v5 intent is an irreversible launch fence.
-    try:
-        (directory / RELAY_DECISION_MARKER).lstat()
-    except FileNotFoundError:
-        return False
-    return True
+    for name in (RELAY_DECISION_MARKER, 'relay-decision-migration-v1.json'):
+        try:
+            (directory / name).lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
 
 
 def has_relay_capacity_evidence(directory):
