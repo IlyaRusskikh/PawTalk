@@ -30,9 +30,10 @@ func readFriendEventFencePinnedHolders(ctx context.Context, tx *sql.Tx,
 		AND p.profile_id=r.profile_id AND p.roster_head=r.roster_head
 		WHERE r.relay_id=? AND r.generation_id=? AND r.requester_id=?
 		AND r.request_id=? AND r.event_digest=? AND r.profile_id=?
+		AND r.decision_epoch<=?
 		ORDER BY r.decision_epoch,r.device_id,r.roster_head LIMIT 290`,
 		scope.RelayID, scope.GenerationID, fence.RequesterID, fence.RequestID,
-		fence.EventDigest, fence.RecipientID)
+		fence.EventDigest, fence.RecipientID, fence.DecisionEpoch)
 	if err != nil {
 		return nil, errFriendEventFenceEvidence
 	}

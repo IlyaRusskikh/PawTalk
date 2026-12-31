@@ -316,13 +316,41 @@ func TestFriendEventFencePinnedHoldersRequireSignedProtectedRoster(t *testing.T)
 		IntentJSON: string(transferJSON), RequesterAckJSON: string(ackJSON),
 		ConfirmationJSON: string(confirmationJSON)}
 	edge.ProofDigest = edge.CanonicalProofDigest(scope)
+	original.Version = 1
+	requestFrame, err := signatureFrame("pawtalk-friends-preaccept-request-commitment-v1",
+		original.RelayID, original.GenerationID, original.RequestID, original.RequestDigest,
+		original.RequesterID, original.RequesterRoot, original.RecipientID,
+		original.RecipientDeviceID, strconv.FormatInt(original.ExpiresAtMS, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestSignature := ed25519.Sign(requesterRoot, requestFrame)
+	original.Signature = base64.RawURLEncoding.EncodeToString(requestSignature)
+	rawOriginal, _ := json.Marshal(original)
+	requestHash := sha256.New()
+	_, _ = requestHash.Write(requestFrame)
+	_, _ = requestHash.Write(requestSignature)
+	verifiedOriginalDigest := hex.EncodeToString(requestHash.Sum(nil))
 	write, err = db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := write.ExecContext(ctx, `CREATE TABLE main.relay_friend_request_addresses (
+		relay_id TEXT NOT NULL,generation_id TEXT NOT NULL,requester_id TEXT NOT NULL,
+		request_id TEXT NOT NULL,recipient_id TEXT NOT NULL,recipient_device_id TEXT NOT NULL,
+		requester_device_id TEXT NOT NULL,requester_grant_id TEXT NOT NULL,
+		sender_signal_proof TEXT NOT NULL,
+		PRIMARY KEY(relay_id,generation_id,requester_id,request_id)) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := write.ExecContext(ctx, `INSERT INTO main.relay_friend_request_addresses VALUES(?,?,?,?,?,?,?,?,?)`,
+		scope.RelayID, scope.GenerationID, fence.RequesterID, fence.RequestID,
+		fence.RecipientID, device.DeviceID, requesterDevice.DeviceID, "grant_1", "{}"); err != nil {
+		t.Fatal(err)
+	}
 	pendingHead := base
-	pendingHead.Epoch, pendingHead.Phase, pendingHead.HeadDigest = 0, "PENDING", strings.Repeat("7", 64)
-	if err := relaypolicy.InsertFriendDecisionPending(ctx, write, scope, pendingHead, "{}"); err != nil {
+	pendingHead.Epoch, pendingHead.Phase, pendingHead.HeadDigest = 0, "PENDING", verifiedOriginalDigest
+	if err := relaypolicy.InsertFriendDecisionPending(ctx, write, scope, pendingHead, string(rawOriginal)); err != nil {
 		t.Fatal(err)
 	}
 	if err := relaypolicy.ConfirmFriendDecisionGenesis(ctx, write, scope, pendingHead, base.HeadDigest); err != nil {
@@ -344,6 +372,53 @@ func TestFriendEventFencePinnedHoldersRequireSignedProtectedRoster(t *testing.T)
 		toDevice.DeviceID, edge.SuccessorHead); err != nil {
 		t.Fatal(err)
 	}
+	protectedFence := fence
+	protectedFence.DecisionHeadDigest = transfer.Predecessor
+	protectedFence.PredecessorHeadDigest = verifiedOriginalDigest
+	protectedFence.DecisionOriginProtocol, protectedFence.DecisionEpoch = 6, 1
+	protectedFence.AudienceCount, protectedFence.ReceiptCount = 1, 0
+	protectedFence.Phase, protectedFence.CommittedAtMS = "PENDING", 0
+	protectedFence.ReceiptsRoot = relaypolicy.EmptyFriendDecisionEventReceiptsRoot
+	audienceJSON, _ := json.Marshal([]string{device.DeviceID})
+	protectedFence.AudienceDigest = friendEventFenceHash(
+		"pawtalk-friends-preaccept-event-fence-audience-v1\x00", audienceJSON)
+	exactScope := friendEventFenceScope{RelayID: scope.RelayID, GenerationID: scope.GenerationID,
+		RequesterProfileID: fence.RequesterID, RequesterDeviceID: requesterDevice.DeviceID,
+		RecipientProfileID: fence.RecipientID, RequestID: fence.RequestID,
+		RequestDigest: fence.RequestDigest, DecisionEpoch: 1,
+		DecisionHeadDigest: transfer.Predecessor, EventDigest: fence.EventDigest,
+		AudienceDigest: protectedFence.AudienceDigest}
+	protectedFence.ScopeDigest = friendEventFenceHash(
+		"pawtalk-friends-preaccept-event-fence-scope-v1\x00", friendEventFenceScopeJSON(exactScope))
+	requesterCommitment := friendEventFenceRequesterCommitment{Version: 1,
+		ScopeDigest: protectedFence.ScopeDigest, EventDigest: fence.EventDigest,
+		AudienceDigest:     protectedFence.AudienceDigest,
+		DecisionHeadDigest: protectedFence.DecisionHeadDigest,
+		RequesterDeviceID:  requesterDevice.DeviceID,
+		IssuedAtMS:         1800000004000, ExpiresAtMS: 1800000010000}
+	commitmentFrame, err := signatureFrame("pawtalk-friends-preaccept-event-fence-requester-v1", "1",
+		requesterCommitment.ScopeDigest, requesterCommitment.EventDigest,
+		requesterCommitment.AudienceDigest, requesterCommitment.DecisionHeadDigest,
+		requesterCommitment.RequesterDeviceID,
+		strconv.FormatInt(requesterCommitment.IssuedAtMS, 10),
+		strconv.FormatInt(requesterCommitment.ExpiresAtMS, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requesterCommitment.Signature = base64.RawURLEncoding.EncodeToString(
+		ed25519.Sign(requesterWriter, commitmentFrame))
+	protectedChain := mixed
+	protectedChain.Transfers = []friendEventFenceTypedTransfer{}
+	protectedChainJSON, _ := json.Marshal(protectedChain)
+	protectedEvidence := friendEventFenceEvidence{Version: 1,
+		RequesterCommitment: requesterCommitment,
+		DecisionChain:       protectedChainJSON,
+		Holders:             []friendEventFenceHolder{{DeviceID: device.DeviceID, DeviceKey: device.DeviceKey}}}
+	protectedEvidenceJSON, _ := json.Marshal(protectedEvidence)
+	protectedFence.EvidenceJSON = string(protectedEvidenceJSON)
+	if err := relaypolicy.InsertFriendDecisionEventFence(ctx, write, scope, protectedFence); err != nil {
+		t.Fatal(err)
+	}
 	if err := write.Commit(); err != nil {
 		t.Fatal(err)
 	}
@@ -358,7 +433,22 @@ func TestFriendEventFencePinnedHoldersRequireSignedProtectedRoster(t *testing.T)
 	}
 	frozen := fence
 	frozen.DecisionHeadDigest, frozen.DecisionOriginProtocol = transfer.Predecessor, 6
-	frozen.DecisionEpoch = 1
+	frozen.DecisionEpoch, frozen.AudienceCount = 1, 1
+	frozenHolders, err := readFriendEventFencePinnedHolders(ctx, read, scope, frozen)
+	if err != nil || len(frozenHolders) != 1 || frozenHolders[0].DeviceID != device.DeviceID {
+		t.Fatal("late handoff changed frozen audience", err)
+	}
+	protected, err := inspectFriendEventFenceProtectedRead(ctx, read, scope,
+		fence.RequesterID, fence.RequestID, fence.EventDigest, time.UnixMilli(1800000005000))
+	if err != nil || protected.Phase != "PENDING" ||
+		protected.FrozenHeadDigest != transfer.Predecessor ||
+		protected.CurrentHeadDigest != edge.SuccessorHead {
+		t.Fatal("signed protected Host read rejected", err, protected)
+	}
+	if _, err := inspectFriendEventFenceProtectedRead(ctx, read, scope,
+		fence.RequesterID, fence.RequestID, fence.EventDigest, time.UnixMilli(1800000011000)); err == nil {
+		t.Fatal("expired PENDING event accepted")
+	}
 	if !verifyFriendEventFenceLineageToCurrent(ctx, read, scope, frozen, original, current) {
 		t.Fatal("signed protected lineage to current head rejected")
 	}
@@ -366,6 +456,52 @@ func TestFriendEventFencePinnedHoldersRequireSignedProtectedRoster(t *testing.T)
 	broken.HeadDigest = strings.Repeat("0", 64)
 	if verifyFriendEventFenceLineageToCurrent(ctx, read, scope, frozen, original, broken) {
 		t.Fatal("wrong current Host head accepted through lineage")
+	}
+	_ = read.Rollback()
+	closedFence := protectedFence
+	closedFence.Phase, closedFence.CommittedAtMS = "CLOSED", 1800000010001
+	write, err = db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := relaypolicy.AdvanceFriendDecisionEventFence(ctx, write, scope,
+		protectedFence, closedFence); err != nil {
+		t.Fatal(err)
+	}
+	if err := write.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	read, err = db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedRead, err := inspectFriendEventFenceProtectedRead(ctx, read, scope,
+		fence.RequesterID, fence.RequestID, fence.EventDigest, time.UnixMilli(1800000011000))
+	if err != nil || closedRead.Phase != "CLOSED" || closedRead.ReceiptsRoot != protectedFence.ReceiptsRoot {
+		t.Fatal("expired CLOSED tombstone lost static proof", err, closedRead)
+	}
+	_ = read.Rollback()
+	write, err = db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := relaypolicy.InsertFriendDecisionRosterPin(ctx, write, scope,
+		relaypolicy.FriendDecisionRosterPin{RequesterID: fence.RequesterID,
+			RequestID: fence.RequestID, EventDigest: fence.EventDigest,
+			ProfileID: fence.RecipientID, DeviceID: toDevice.DeviceID,
+			DeviceKey: toDevice.DeviceKey, RosterHead: verified.head,
+			RosterProofJSON: string(encoded), OriginProtocol: 7, DecisionEpoch: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := write.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	read, err = db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readFriendEventFencePinnedHolders(ctx, read, scope, frozen); err == nil {
+		t.Fatal("forged same-epoch audience expansion accepted")
 	}
 	_ = read.Rollback()
 	if _, err := db.ExecContext(ctx, `DELETE FROM relay_friend_decision_lineage`); err != nil {
