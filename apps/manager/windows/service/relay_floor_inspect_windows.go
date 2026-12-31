@@ -36,7 +36,12 @@ func inspectWindowsRelayNativeHostFloor(ctx context.Context, selectedRoot string
 	if err != nil || ctx.Err() != nil {
 		return denied, errors.Join(errWindowsRelayFloorInspection, err, ctx.Err())
 	}
-	return qualifyWindowsRelayNativeFloorSnapshot(snapshot)
+	view, err := qualifyWindowsRelayNativeFloorSnapshot(snapshot)
+	if err != nil || verifyWindowsRelayProtocolMigrationEvidenceHeld(lease, dir, selectedRoot,
+		snapshot, view.floor) != nil {
+		return denied, errWindowsRelayFloorInspection
+	}
+	return view, nil
 }
 
 func qualifyWindowsRelayNativeFloorSnapshot(snapshot windowsRelayFloorSnapshot) (windowsRelayNativeFloorView, error) {

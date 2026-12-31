@@ -4,12 +4,14 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"golang.org/x/sys/windows"
+	"pawtalk/manager-host/relayfloor"
 )
 
 func testWindowsRelayMigrationMarker(kind windowsRelayMigrationKind) windowsRelayProtocolMigrationMarker {
@@ -84,5 +86,45 @@ func TestWindowsRelayMigrationMarkerWriteNeverReplacesIntent(t *testing.T) {
 	read, err = readWindowsRelayProtocolMigrationMarkerHeld(lease, windowsRelayPreacceptMigration, key)
 	if err != nil || read == nil || read.Successor.Digest == marker.Successor.Digest {
 		t.Fatal("failed replacement changed retained marker")
+	}
+}
+
+func TestWindowsRelayMigrationStartupEvidenceRequiresAppliedAdvance(t *testing.T) {
+	marker := testWindowsRelayMigrationMarker(windowsRelayPreacceptMigration)
+	predecessor := windowsRelayMigrationFloorHead(marker.Predecessor)
+	successor := windowsRelayMigrationFloorHead(marker.Successor)
+	floor := relayfloor.Floor{Schema: 2, Project: marker.Project, MinimumProtocol: 3,
+		Authority: relayfloor.Authority{RelayID: marker.RelayID,
+			Generation: marker.Generation, Committed: predecessor, Pending: &successor}}
+	before, err := json.Marshal(floor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := relayfloor.Command{Kind: relayfloor.AdvanceProtocol, Project: marker.Project,
+		RelayID: marker.RelayID, Generation: marker.Generation,
+		Head: predecessor, Successor: successor, TargetProtocol: 4}
+	after, err := relayfloor.Plan(before, command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	operation, err := windowsRelayMigrationHostOperation(marker, "advance")
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent := windowsRelayFloorLineageRecord{Phase: "INTENT", Operation: operation,
+		Command: &command, BeforeRaw: before, AfterRaw: after}
+	if windowsRelayMigrationEvidenceInLineage(windowsRelayFloorSnapshot{
+		records: []windowsRelayFloorLineageRecord{intent}}, marker) {
+		t.Fatal("dangling Host intent counted as completed migration")
+	}
+	applied := windowsRelayFloorLineageRecord{Phase: "APPLIED", Operation: operation}
+	snapshot := windowsRelayFloorSnapshot{raw: after,
+		records: []windowsRelayFloorLineageRecord{intent, applied}, state: windowsRelayFloorClean}
+	if !windowsRelayMigrationEvidenceInLineage(snapshot, marker) {
+		t.Fatal("exact completed Host ADVANCE not found")
+	}
+	marker.Successor.Digest = strings.Repeat("f", 64)
+	if windowsRelayMigrationEvidenceInLineage(snapshot, marker) {
+		t.Fatal("foreign signed marker accepted against Host lineage")
 	}
 }

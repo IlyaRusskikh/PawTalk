@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strconv"
 
+	"pawtalk/manager-host/relayfloor"
+
 	"golang.org/x/sys/windows"
 )
 
@@ -168,6 +170,68 @@ func saveWindowsRelayProtocolMigrationMarkerHeld(lease *windowsRelayHostOperatio
 		windowsRelayMigrationMarkerLimit, windowsRelayFloorControlSecurity, true)
 	if err != nil || !hmac.Equal(actual, raw) {
 		return errWindowsRelayProtocolMigrationMarker
+	}
+	return nil
+}
+
+func windowsRelayMigrationEvidenceInLineage(snapshot windowsRelayFloorSnapshot,
+	marker windowsRelayProtocolMigrationMarker) bool {
+	_, target, known := windowsRelayMigrationTarget(marker.Kind)
+	operation, err := windowsRelayMigrationHostOperation(marker, "advance")
+	if !known || err != nil {
+		return false
+	}
+	command := relayfloor.Command{Kind: relayfloor.AdvanceProtocol, Project: marker.Project,
+		RelayID: marker.RelayID, Generation: marker.Generation,
+		Head:      windowsRelayMigrationFloorHead(marker.Predecessor),
+		Successor: windowsRelayMigrationFloorHead(marker.Successor), TargetProtocol: target}
+	for index := 0; index+1 < len(snapshot.records); index++ {
+		intent, applied := snapshot.records[index], snapshot.records[index+1]
+		if intent.Phase != "INTENT" || intent.Operation != operation || intent.Command == nil ||
+			*intent.Command != command || applied.Phase != "APPLIED" || applied.Operation != operation {
+			continue
+		}
+		floor, err := relayfloor.Decode(intent.AfterRaw)
+		if err == nil && floor.MinimumProtocol == target && floor.Project == marker.Project &&
+			floor.Authority.RelayID == marker.RelayID && floor.Authority.Generation == marker.Generation &&
+			floor.Authority.Committed == command.Successor && floor.Authority.Pending == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// The retained intent is a negative startup fence until its exact Host
+// ADVANCE exists in authenticated lineage. Later authority changes may move
+// the current head; they do not erase the migration proof.
+func verifyWindowsRelayProtocolMigrationEvidenceHeld(lease *windowsRelayHostOperationLease,
+	dir *windowsRelayFloorDirectory, selectedRoot string,
+	snapshot windowsRelayFloorSnapshot, floor relayfloor.Floor) error {
+	if lease == nil || dir == nil || snapshot.state != windowsRelayFloorClean ||
+		floor.MinimumProtocol < 3 || floor.MinimumProtocol > 5 {
+		return errWindowsRelayProtocolMigrationMarker
+	}
+	key, err := readWindowsRelayFloorHostKey(dir, selectedRoot)
+	if err != nil {
+		return errWindowsRelayProtocolMigrationMarker
+	}
+	defer clear(key[:])
+	for _, kind := range []windowsRelayMigrationKind{windowsRelayPreacceptMigration, windowsRelayDecisionMigration} {
+		marker, err := readWindowsRelayProtocolMigrationMarkerHeld(lease, kind, key)
+		if err != nil {
+			return errWindowsRelayProtocolMigrationMarker
+		}
+		_, target, _ := windowsRelayMigrationTarget(kind)
+		if floor.MinimumProtocol >= target {
+			if marker == nil || marker.Project != floor.Project ||
+				marker.RelayID != floor.Authority.RelayID ||
+				marker.Generation != floor.Authority.Generation ||
+				!windowsRelayMigrationEvidenceInLineage(snapshot, *marker) {
+				return errWindowsRelayProtocolMigrationMarker
+			}
+		} else if marker != nil {
+			return errWindowsRelayProtocolMigrationMarker
+		}
 	}
 	return nil
 }
