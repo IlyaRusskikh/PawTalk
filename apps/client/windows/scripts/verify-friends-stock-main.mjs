@@ -152,7 +152,8 @@ try {
     const observed = await evaluate(`(async () => ({
       access: await window.desktop.getFriendsSystemAccess(),
       identityDenied: await window.desktop.getFriendsIdentity().then(() => false, () => true),
-      historyDenied: await window.desktop.listFriendsConversations().then(() => false, () => true),
+      historyDenied: await window.desktop.listFriendsConversations().then(
+        value => value?.status === 'locked' && Object.keys(value).length === 1, () => true),
       settingsDenied: await window.desktop.getPawLockSettings().then(() => false, () => true),
       unlockResult: await window.desktop.unlockPaw(),
       accessAfterUnlock: await window.desktop.getFriendsSystemAccess(),
