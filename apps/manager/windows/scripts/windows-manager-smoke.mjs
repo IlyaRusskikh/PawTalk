@@ -7,6 +7,7 @@ import {createServer} from 'vite';
 import path from 'node:path';
 import os from 'node:os';
 import { managerSourceFiles } from '../../../../tooling/build/manager-layout.mjs';
+import { buildB38InstalledQAServer } from './build-b38-qa-server.mjs';
 const root=path.resolve(import.meta.dirname,'../../../..');
 if(process.platform!=='win32')throw Error('Windows smoke requires Windows');
 const directory=await mkdtemp(path.join(os.tmpdir(),'pawtalk-windows-manager-'));
@@ -23,7 +24,10 @@ try{
   await writeFile(path.join(directory,`${component}-${version}.json`),JSON.stringify({keyId:'test',payload:payload.toString('base64'),signature:sign(null,payload,privateKeys[component]).toString('base64')}));
  }
  const version=(await readFile(path.join(root,'apps/server/VERSION'),'utf8')).trim();
- const archive=await readFile(process.env.PAWTALK_WINDOWS_SERVER_ZIP || path.join(root,`release/server/PawTalk.Server.${version}.windows-x64.zip`));
+ const ordinaryArchive=process.env.PAWTALK_WINDOWS_SERVER_ZIP || path.join(root,`release/server/PawTalk.Server.${version}.windows-x64.zip`);
+ const archive=process.argv.includes('--friends-managed-e2e')
+  ? await buildB38InstalledQAServer({root,directory,ordinaryArchive})
+  : await readFile(ordinaryArchive);
  for(const v of ['0.9.0','0.9.1','0.9.2']){
   const name=`PawTalk.Server.${v}.windows-x64.zip`;
   await writeFile(path.join(directory,name),archive);

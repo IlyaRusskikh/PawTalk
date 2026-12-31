@@ -255,7 +255,7 @@ def await_managed_relay_open(phase, expected_revision, community_status, command
 
 def verify_managed_friends_clients(relay_id, generation, cutover_digest, community_status, command,
                                    database, base_command_revision, operator_device_id, project,
-                                   service_pid, server_name):
+                                   service_pid, server_name, community_server_id):
     def relay_health(phase):
         return run_client('relay-health', phase=phase, cutoverDigest=cutover_digest)
 
@@ -274,6 +274,50 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         assert re.fullmatch(r'[a-f0-9]{64}', observed['profileId'])
         profile_ids.append(observed['profileId'])
     assert profile_ids[0] != profile_ids[1], 'Installed Friends profiles share an identity'
+    scope = {'project': project, 'serverId': community_server_id,
+             'cutoverDigest': cutover_digest, 'relayId': relay_id,
+             'generationId': generation}
+    assert re.fullmatch(r'pawtalk-[a-f0-9]{12}', project)
+    assert re.fullmatch(r'[a-f0-9]{32}', community_server_id)
+    arm_input = json.dumps({'action': 'arm', 'scope': scope}, separators=(',', ':')).encode()
+    armed = subprocess.run(command+['relay-community-disclosure-arm-native', str(root)],
+                           input=arm_input, capture_output=True, timeout=30)
+    assert armed.returncode == 0, 'Installed independent Community Host arm failed'
+    armed_state = json.loads(armed.stdout)
+    assert armed_state['phase'] == 'ARMED' and armed_state['scope'] == scope
+    prior_pid = service_pid()
+    stopped = subprocess.run(['sc.exe', 'stop', server_name], capture_output=True, timeout=30)
+    assert stopped.returncode == 0, 'Community Host arm did not stop the pinned Server'
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        try:
+            candidate_pid = service_pid()
+        except AssertionError:
+            candidate_pid = 0
+        if candidate_pid not in (0, prior_pid):
+            break
+        time.sleep(1)
+    else:
+        raise AssertionError('Community Host arm did not start a successor Server')
+    await_managed_relay_open('independent Community Host genesis', None, community_status,
+                             command, database, minimum_revision=base_command_revision)
+    exported = subprocess.run(command+['relay-community-disclosure-bundle-native', str(root)],
+                              capture_output=True, timeout=30)
+    assert exported.returncode == 0, 'Installed Community Host bundle unavailable after genesis'
+    host_bundle = exported.stdout.decode().strip()
+    parsed_bundle = json.loads(host_bundle)
+    assert parsed_bundle['scope'] == scope and parsed_bundle['issuerKeyId'] == armed_state['issuerKeyId']
+    assert re.fullmatch(r'[a-f0-9]{64}', parsed_bundle['issuerKeyId'])
+    community_invitations = []
+    for index in (1, 2):
+        issued = run_client('community-invite', cutoverDigest=cutover_digest,
+                            phase=f'installed-community-invite-{index}',
+                            includeInvitationForInstalledQA=True)
+        assert issued['serverId'] == community_server_id
+        community_invitations.append(issued['invitation'])
+        await_managed_relay_open(f'installed Community invitation {index}', None,
+                                 community_status, command, database,
+                                 minimum_revision=base_command_revision)
     admissions = []
     # The base is the already confirmed initial Manager invitation. Each new
     # invitation requires at least one DRAIN/OPEN pair; concurrent Host work
@@ -303,7 +347,11 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
     payload = {'managed': True, 'installed': str(installed), 'profiles': list(map(str, profiles)),
                'invitations': invitations, 'relayId': relay_id, 'generationId': generation,
                'origin': admissions[0]['relayInvitation']['origin'],
-               'fingerprint': admissions[0]['relayInvitation']['tlsFingerprint']}
+               'fingerprint': admissions[0]['relayInvitation']['tlsFingerprint'],
+               'communityServerId': community_server_id,
+               'communityInvitations': community_invitations,
+               'communityHostBundle': host_bundle,
+               'communityHostFingerprint': parsed_bundle['issuerKeyId']}
     barrier = fixtures/'friends-managed-admission-barrier'
     barrier.mkdir()
     payload['barrierDir'] = str(barrier)
@@ -355,6 +403,12 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                 time.sleep(0.25)
             raise AssertionError(f'Installed {kind} was not durably published on Relay: {last!r}')
 
+        for index in (1, 2):
+            wait_for_client_barrier(f'community-joined-{index}', timeout=180)
+            expected_revision = await_managed_relay_open(f'installed Community join {index}', None,
+                                                         community_status, command, database,
+                                                         minimum_revision=expected_revision)
+            (barrier/f'continue-community-{index}').write_text('ready')
         for index in (1, 2):
             marker = wait_for_client_barrier(f'grant-committed-{index}', f'admission-rejected-{index}')
             if marker.name == f'admission-rejected-{index}':
@@ -492,6 +546,23 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         # Leave room for the Client's bounded two-window receipt retry and
         # its own failure report before declaring the managed barrier lost.
         wait_for_client_barrier('text-received', timeout=300)
+        expected_revision = await_managed_relay_open('before installed Community disclosure', None,
+                                                     community_status, command, database,
+                                                     minimum_revision=expected_revision)
+        (barrier/'continue-b38-start').write_text('ready')
+        for index in (1, 2):
+            wait_for_client_barrier(f'b38-consent-{index}', timeout=180)
+            expected_revision = await_managed_relay_open(f'installed Community consent {index}', None,
+                                                         community_status, command, database,
+                                                         minimum_revision=expected_revision)
+            (barrier/f'continue-b38-consent-{index}').write_text('ready')
+        for index in (1, 2):
+            wait_for_client_barrier(f'b38-card-{index}', timeout=180)
+        wait_for_client_barrier('b38-revoked', timeout=180)
+        expected_revision = await_managed_relay_open('installed Community revoke', None,
+                                                     community_status, command, database,
+                                                     minimum_revision=expected_revision)
+        (barrier/'continue-b38-revoked').write_text('ready')
         expected_revision = await_managed_relay_open('before installed attachment send', None,
                                                      community_status, command, database,
                                                      minimum_revision=expected_revision)
@@ -1639,7 +1710,8 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     if friends_managed_e2e:
         verify_managed_friends_clients(relay_id, generation, cutover_digest, community_status, command,
                                        database, previous_capacity_revision+4, operator_device_id,
-                                       installed['project'], service_pid, server_name)
+                                       installed['project'], service_pid, server_name,
+                                       invitation['serverId'])
     else:
         next_target = secrets.token_hex(32)
         second = run_client('relay-invite', targetProfileId=next_target, cutoverDigest=cutover_digest)

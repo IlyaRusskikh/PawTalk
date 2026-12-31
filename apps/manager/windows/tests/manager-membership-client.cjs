@@ -31,6 +31,24 @@ app.whenReady().then(async()=>{
   await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,JSON.stringify(observation),{mode:0o600});
   app.exit(0);return;
  }
+ if(input.mode==='community-invite'){
+  assert.equal(process.env.GITHUB_ACTIONS,'true');
+  assert.equal(process.env.CI,'true');
+  assert.equal(process.env.PAWTALK_FRIENDS_MANAGED_RELAY_E2E,'1');
+  assert.match(input.cutoverDigest,/^[a-f0-9]{64}$/);
+  const record=(await client.registry())[0];assert.ok(record);
+  const connection=await client.openStoredProtectedRuntime(record.serverId);
+  assert.equal(connection.cutoverDigest,input.cutoverDigest);
+  const state=await client.readProtectedRuntimeState(connection);
+  assert.equal(state.apiProtocolVersion,3);
+  assert.equal(state.canManageChannels,true);
+  const issued=await client.createProtectedInvite(connection,{maxUses:1});
+  assert.equal(typeof issued?.link,'string');
+  assert.ok(issued.link.length>0&&issued.link.length<4096);
+  await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,
+   JSON.stringify({serverId:record.serverId,invitation:issued.link}),{mode:0o600});
+  app.exit(0);return;
+ }
  if(input.mode==='relay-invite'||input.mode==='relay-health'){
   assert.match(input.cutoverDigest,/^[a-f0-9]{64}$/);
   if(input.mode==='relay-invite')assert.match(input.targetProfileId,/^[a-f0-9]{64}$/);

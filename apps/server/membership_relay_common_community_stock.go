@@ -5,10 +5,6 @@ import (
 	"crypto/ed25519"
 )
 
-// Production activation requires installed Windows/Linux Host issuer, Client
-// pinning and rollback qualification on the exact candidate bytes.
-const relayStockCommonCommunityNativeQualified = false
-
 func attachCommonCommunityHostIssuer(handler *relayMailboxHTTPHandler,
 	client communityDisclosureHostRuntimeClient, encodedPublic string, qualified bool) error {
 	if !qualified || encodedPublic == "" {

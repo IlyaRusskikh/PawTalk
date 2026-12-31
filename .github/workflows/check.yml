@@ -359,12 +359,12 @@ jobs:
         if: inputs.ear23_native_cutover_scm_qa && !inputs.friends_managed_e2e && steps.scope.outputs.host == 'true' && matrix.runner == 'windows-2025'
         run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-native-cutover-scm --ear23-native-restart-scm
         timeout-minutes: 25
-      - name: Verify two installed Friends clients on native managed Relay
+      - name: Verify two installed Friends clients and B38 on native managed Relay
         if: inputs.component == 'manager' && inputs.friends_managed_e2e && inputs.ear23_native_cutover_scm_qa && matrix.runner == 'windows-2025'
         env:
           PAWTALK_FRIENDS_STOCK_QA: qualified-native-candidate
         run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-native-cutover-scm --ear23-native-restart-scm --friends-managed-e2e
-        timeout-minutes: 35
+        timeout-minutes: 55
       - name: Verify standalone Manager TUI bootstrap
         if: steps.scope.outputs.manager == 'true' && !(inputs.component == 'manager' && inputs.ear23_native_cutover_scm_qa)
         run: |

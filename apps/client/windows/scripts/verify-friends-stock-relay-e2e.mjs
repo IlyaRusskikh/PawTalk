@@ -17,6 +17,7 @@ assert.equal(process.env.CI, 'true');
 assert.equal(process.env.PAWTALK_FRIENDS_STOCK_QA, 'qualified-native-candidate');
 assert.equal(process.env.PAWTALK_FRIENDS_STOCK_RELAY_E2E, '1');
 const input = JSON.parse(readFileSync(0, 'utf8'));
+const require = createRequire(import.meta.url);
 assert.equal(input.profiles.length, 2);
 assert.notEqual(input.profiles[0], input.profiles[1]);
 assert.ok(input.installed && input.profiles.every(path.isAbsolute));
@@ -24,6 +25,15 @@ const managed = input.managed === true;
 const publicationProbe = managed ? null : new URL(input.publicationProbe);
 if (managed) {
   assert.equal(input.invitations?.length, 2);
+  assert.equal(input.communityInvitations?.length, 2);
+  assert.match(input.communityServerId ?? '', /^[a-f0-9]{32}$/u);
+  assert.match(input.communityHostFingerprint ?? '', /^[a-f0-9]{64}$/u);
+  const { parseCommonCommunityHostBundle } = require('../electron/friends-common-community-host-pin.cjs');
+  const host = parseCommonCommunityHostBundle(input.communityHostBundle);
+  assert.equal(host.scope.serverId, input.communityServerId);
+  assert.equal(host.scope.relayId, input.relayId);
+  assert.equal(host.scope.generationId, input.generationId);
+  assert.equal(host.issuerKeyId, input.communityHostFingerprint);
   assert.ok(path.isAbsolute(input.barrierDir ?? ''), 'Managed QA requires a local admission barrier');
   assert.match(input.relayId ?? '', /^[a-f0-9]{64}$/u);
   assert.match(input.generationId ?? '', /^[a-f0-9]{64}$/u);
@@ -31,7 +41,6 @@ if (managed) {
   assert.equal(publicationProbe.protocol, 'http:');
   assert.equal(publicationProbe.hostname, '127.0.0.1');
 }
-const require = createRequire(import.meta.url);
 const { MembershipClient } = require('../electron/membership-client.cjs');
 const { createProtectedRelayOperatorActions } = require('../electron/protected-relay-operator-ipc.cjs');
 const { createPinnedFixtureFetch } = require('./protected-fixture-fetch.cjs');
@@ -524,6 +533,19 @@ try {
     assert.deepEqual(await client.call('readFriendsCommonCommunityCard', peerId, '{}'),
       { status: 'unavailable' }, 'Installed Community card appeared without a Host proof');
   }
+  if (managed) {
+    for (const [index, client] of clients.entries()) {
+      const joined = await client.evaluate(`window.desktop.membership('join', ${JSON.stringify({
+        address: input.communityInvitations[index], nickname: `B38 QA ${index + 1}`,
+        deviceLabel: `B38 QA Windows ${index + 1}` })})`);
+      assert.equal(joined?.ok, true, 'Installed API 3 Community join failed');
+      assert.equal(joined.value?.serverId, input.communityServerId);
+      assert.equal(joined.value?.apiProtocolVersion, 3);
+      writeFileSync(path.join(input.barrierDir, `community-joined-${index + 1}`), 'joined', { flag: 'wx' });
+      await eventually(() => existsSync(path.join(input.barrierDir, `continue-community-${index + 1}`)),
+        Boolean, `managed Relay reopen after Community join ${index + 1}`, 270_000);
+    }
+  }
   for (const [index, client] of clients.entries()) {
     const invitation = await issueAdmission(client.identity.profileId);
     const preview = await client.call('friendsRelayInvitationPreview', invitation);
@@ -897,6 +919,47 @@ try {
   }
   if (managed) {
     writeFileSync(path.join(input.barrierDir, 'text-received'), 'ready', { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'continue-b38-start')), Boolean,
+      'managed Host disclosure bootstrap after ordinary text', 120_000);
+    for (const [index, client] of clients.entries()) {
+      const peerId = clients[1 - index].identity.profileId;
+      const pinned = await client.call('installFriendsCommonCommunityHostPin', peerId,
+        input.communityHostBundle, input.communityHostFingerprint);
+      assert.deepEqual(pinned,
+        { status: 'ready', issuerKeyId: input.communityHostFingerprint },
+        'Installed Community Host pin was not accepted from independent Manager export');
+    }
+    for (const [index, client] of clients.entries()) {
+      const peerId = clients[1 - index].identity.profileId;
+      const result = await client.callWithConfirmation('activateFriendsCommonCommunity',
+        peerId, input.communityHostBundle);
+      assert.ok(['waiting', 'waiting-peer'].includes(result?.status),
+        `Installed Community consent ${index + 1} was not recorded: ${JSON.stringify(result)}`);
+      writeFileSync(path.join(input.barrierDir, `b38-consent-${index + 1}`), result.status, { flag: 'wx' });
+      await eventually(() => existsSync(path.join(input.barrierDir, `continue-b38-consent-${index + 1}`)),
+        Boolean, `managed Host reopen after Community consent ${index + 1}`, 120_000);
+    }
+    for (const [index, client] of clients.entries()) {
+      const peerId = clients[1 - index].identity.profileId;
+      const card = await eventually(() => client.call('readFriendsCommonCommunityCard',
+        peerId, input.communityHostBundle), result => result?.status === 'ready',
+      `installed Community card ${index + 1}`, 120_000);
+      assert.equal(card.status, 'ready');
+      writeFileSync(path.join(input.barrierDir, `b38-card-${index + 1}`), 'ready', { flag: 'wx' });
+    }
+    const revoked = await clients[0].callWithConfirmation('revokeFriendsCommonCommunity',
+      clients[1].identity.profileId, input.communityHostBundle);
+    assert.equal(revoked?.status, 'revoked', 'Installed Community revoke remained local or ambiguous');
+    writeFileSync(path.join(input.barrierDir, 'b38-revoked'), 'revoked', { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'continue-b38-revoked')), Boolean,
+      'managed Host reopen after Community revoke', 120_000);
+    for (const [index, client] of clients.entries()) {
+      const peerId = clients[1 - index].identity.profileId;
+      const card = await eventually(() => client.call('readFriendsCommonCommunityCard',
+        peerId, input.communityHostBundle), result => result?.status === 'unavailable',
+      `installed Community revoke closes card ${index + 1}`, 120_000);
+      assert.equal(card.status, 'unavailable');
+    }
     await eventually(() => existsSync(path.join(input.barrierDir, 'continue-attachment-send')), Boolean,
       'managed Relay reopen before attachment', 120_000);
   }
@@ -1086,6 +1149,14 @@ try {
       row.textContent?.trim() === ${JSON.stringify(message)})`), Boolean,
   'authenticated text rendered in installed Friends conversation', 30_000);
   if (managed) {
+    for (const [index, client] of clients.entries()) {
+      assert.deepEqual(await client.call('readFriendsCommonCommunityAvailability'), { status: 'ready' },
+        'Installed B38 QA lane was lost after SQLCipher reopen');
+      const card = await client.call('readFriendsCommonCommunityCard',
+        clients[1 - index].identity.profileId, input.communityHostBundle);
+      assert.equal(card?.status, 'unavailable',
+        'Installed Community revoke was resurrected after SQLCipher reopen');
+    }
     writeFileSync(path.join(input.barrierDir, 'clients-reopened'), 'ready', { flag: 'wx' });
     await eventually(() => existsSync(path.join(input.barrierDir, 'continue-post-reopen-send')), Boolean,
       'managed Relay recovery after installed Client restart', 600_000);
@@ -1164,6 +1235,7 @@ try {
     attachmentQualified: true, attachmentReopenQualified: true,
     pendingPreviewIPCQualified: !managed, pendingPreviewUIQualified: !managed,
     renderedConversationUIQualified: true, postReopenDeliveryQualified: true,
+    sharedCommunityInstalledConsentCardRevokeQualified: managed,
     sharedCommunityQACapabilityQualified: true, sharedCommunityDisclosureQualified: false,
     managedRelayRestartQualified: managed, managedRelayQualified: managed }));
 } finally {
