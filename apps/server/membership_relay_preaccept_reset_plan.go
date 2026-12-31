@@ -15,6 +15,21 @@ const relayPreacceptResetPlanMaxBytes = 12_000_000
 // This command has no volume mount and never writes an authority or payload.
 func planRelayPreacceptResetFromHostRows(ctx context.Context, scope relaypolicy.FriendCodeScope,
 	operation, policyDigest string, input io.Reader) (relayHostAuthorityHead, error) {
+	return planRelayProtectedResetFromHostRows(ctx, scope, operation, policyDigest, input, 4)
+}
+
+// F5 uses the same canonical Host ban projection as F4, but a distinct
+// decision-head schema and authority digest. Planning never opens the room.
+func planRelayDecisionResetFromHostRows(ctx context.Context, scope relaypolicy.FriendCodeScope,
+	operation, policyDigest string, input io.Reader) (relayHostAuthorityHead, error) {
+	return planRelayProtectedResetFromHostRows(ctx, scope, operation, policyDigest, input, 5)
+}
+
+func planRelayProtectedResetFromHostRows(ctx context.Context, scope relaypolicy.FriendCodeScope,
+	operation, policyDigest string, input io.Reader, protocol int) (relayHostAuthorityHead, error) {
+	if protocol != 4 && protocol != 5 {
+		return relayHostAuthorityHead{}, errRelayDenyPolicyWire
+	}
 	if input == nil || !validHexID(policyDigest, 64) {
 		return relayHostAuthorityHead{}, errRelayDenyPolicyWire
 	}
@@ -53,5 +68,5 @@ func planRelayPreacceptResetFromHostRows(ctx context.Context, scope relaypolicy.
 	if err != nil || !bytes.Equal(raw, want) {
 		return relayHostAuthorityHead{}, errRelayDenyPolicyWire
 	}
-	return planRelayDenyPolicyGenesisForProtocol(ctx, scope, operation, digest, rows, 4)
+	return planRelayDenyPolicyGenesisForProtocol(ctx, scope, operation, digest, rows, protocol)
 }
