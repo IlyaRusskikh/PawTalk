@@ -27,7 +27,8 @@ func TestFriendEventFencePinnedHoldersRequireSignedProtectedRoster(t *testing.T)
 	scope := relaypolicy.FriendCodeScope{RelayID: strings.Repeat("a", 64), GenerationID: strings.Repeat("b", 64)}
 	root := ed25519.NewKeyFromSeed(bytesRepeated(0x33, 32))
 	writer := ed25519.NewKeyFromSeed(bytesRepeated(0x44, 32))
-	proof := signTestRelayRoster(t, root, writer, verifiedRelayRoster{}, time.UnixMilli(1800000000000))
+	successor := ed25519.NewKeyFromSeed(bytesRepeated(0x77, 32))
+	proof := signTestRelayRoster(t, root, writer, verifiedRelayRoster{}, time.UnixMilli(1800000000000), successor)
 	verified := verifiedTestRelayRoster(t, proof)
 	requesterRoot := ed25519.NewKeyFromSeed(bytesRepeated(0x55, 32))
 	requesterWriter := ed25519.NewKeyFromSeed(bytesRepeated(0x66, 32))
@@ -144,6 +145,22 @@ func TestFriendEventFencePinnedHoldersRequireSignedProtectedRoster(t *testing.T)
 		strings.Repeat("7", 64), chainJSON, holders) {
 		t.Fatal("signed historical F6 genesis rejected after expiry")
 	}
+	mixed := friendEventFenceMixedChain{Version: 2, Scope: genesis.Scope,
+		Genesis:   friendEventFenceTypedProof{OriginProtocol: 6, Proof: genesisJSON},
+		Transfers: []friendEventFenceTypedTransfer{},
+		Pending:   json.RawMessage("null"), Closure: json.RawMessage("null")}
+	mixedJSON, _ := json.Marshal(mixed)
+	fence.PredecessorHeadDigest = strings.Repeat("7", 64)
+	if !verifyFriendEventFenceMixedChain(ctx, read, scope, fence, original,
+		strings.Repeat("7", 64), mixedJSON, holders) {
+		t.Fatal("typed F6 genesis rejected inside mixed chain")
+	}
+	mixed.Genesis.OriginProtocol = 7
+	wrongMixedJSON, _ := json.Marshal(mixed)
+	if verifyFriendEventFenceMixedChain(ctx, read, scope, fence, original,
+		strings.Repeat("7", 64), wrongMixedJSON, holders) {
+		t.Fatal("F6 genesis relabeled as F7")
+	}
 	changed := genesis
 	changed.Signature = base64.RawURLEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
 	changedJSON, _ := json.Marshal(changed)
@@ -164,6 +181,107 @@ func TestFriendEventFencePinnedHoldersRequireSignedProtectedRoster(t *testing.T)
 	if verifyFriendEventFenceHistoricalF6Chain(ctx, read, scope, wrongHead, original,
 		strings.Repeat("7", 64), chainJSON, holders) {
 		t.Fatal("wrong Host decision head accepted")
+	}
+	_ = read.Rollback()
+	toDevice := relayRosterDevice{DeviceID: publicKeyID(successor.Public().(ed25519.PublicKey)),
+		DeviceKey: base64.RawURLEncoding.EncodeToString(successor.Public().(ed25519.PublicKey))}
+	write, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := relaypolicy.InsertFriendDecisionRosterPin(ctx, write, scope,
+		relaypolicy.FriendDecisionRosterPin{RequesterID: fence.RequesterID,
+			RequestID: fence.RequestID, EventDigest: fence.EventDigest,
+			ProfileID: fence.RecipientID, DeviceID: toDevice.DeviceID,
+			DeviceKey: toDevice.DeviceKey, RosterHead: verified.head,
+			RosterProofJSON: string(encoded), OriginProtocol: 7, DecisionEpoch: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := write.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	transfer := relayFriendDecisionV7Transfer{Version: 2, OriginProtocol: 7,
+		PredecessorProtocol: 6, Scope: genesis.Scope,
+		FromEpoch: 1, ToEpoch: 2, FromDeviceID: device.DeviceID,
+		ToDeviceID: toDevice.DeviceID, ToDeviceKey: toDevice.DeviceKey,
+		RosterHead: verified.head, Predecessor: fence.DecisionHeadDigest,
+		IssuedAtMS: 1800000001000, ExpiresAtMS: 1800000600000}
+	frame, err := relayFriendDecisionV7Frame("transfer", 6, string(scopeJSON), "1", "2",
+		transfer.FromDeviceID, transfer.ToDeviceID, transfer.ToDeviceKey, transfer.RosterHead,
+		transfer.Predecessor, strconv.FormatInt(transfer.IssuedAtMS, 10),
+		strconv.FormatInt(transfer.ExpiresAtMS, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	transfer.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(writer, frame))
+	transferJSON, _ := json.Marshal(transfer)
+	transferHash := sha256.Sum256(transferJSON)
+	transferDigest := hex.EncodeToString(transferHash[:])
+	ack := relayFriendDecisionV7RequesterAck{Version: 2, OriginProtocol: 7,
+		PredecessorProtocol: 6, Kind: "handoff-ack", RequestID: fence.RequestID,
+		RequestDigest: fence.RequestDigest, IntentDigest: transferDigest,
+		FromEpoch: 1, ToEpoch: 2, FromDeviceID: transfer.FromDeviceID,
+		ToDeviceID: transfer.ToDeviceID, Predecessor: transfer.Predecessor,
+		IssuedAtMS: 1800000002000}
+	frame, err = relayFriendDecisionV7AckFrame(6, ack.RequestID, ack.RequestDigest,
+		ack.IntentDigest, "1", "2", ack.FromDeviceID, ack.ToDeviceID, ack.Predecessor,
+		strconv.FormatInt(ack.IssuedAtMS, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(requesterRoot, frame))
+	ackJSON, _ := json.Marshal(ack)
+	ackHash := sha256.Sum256(ackJSON)
+	confirmation := relayFriendDecisionV7Confirmation{Version: 2, OriginProtocol: 7,
+		PredecessorProtocol: 6, Scope: genesis.Scope, TransferDigest: transferDigest,
+		RequesterAckDigest: hex.EncodeToString(ackHash[:]), DeviceID: toDevice.DeviceID,
+		IssuedAtMS: 1800000003000}
+	frame, err = relayFriendDecisionV7Frame("confirm", 6, string(scopeJSON),
+		confirmation.TransferDigest, confirmation.RequesterAckDigest, confirmation.DeviceID,
+		strconv.FormatInt(confirmation.IssuedAtMS, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	confirmation.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(successor, frame))
+	confirmationJSON, _ := json.Marshal(confirmation)
+	confirmedHash := sha256.Sum256(confirmationJSON)
+	mixed.Genesis.OriginProtocol = 6
+	mixed.Transfers = []friendEventFenceTypedTransfer{{OriginProtocol: 7,
+		Intent: transferJSON, RequesterAck: ackJSON, Confirmation: confirmationJSON}}
+	mixedJSON, _ = json.Marshal(mixed)
+	fence.PredecessorHeadDigest = transfer.Predecessor
+	fence.DecisionHeadDigest = hex.EncodeToString(confirmedHash[:])
+	fence.DecisionOriginProtocol, fence.DecisionEpoch, fence.AudienceCount = 7, 2, 2
+	read, err = db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	twoHolders, err := readFriendEventFencePinnedHolders(ctx, read, scope, fence)
+	if err != nil || len(twoHolders) != 2 || !verifyFriendEventFenceMixedChain(ctx, read,
+		scope, fence, original, strings.Repeat("7", 64), mixedJSON, twoHolders) {
+		t.Fatal("signed F6 to F7 handoff rejected", err)
+	}
+	mixed.Transfers[0].OriginProtocol = 6
+	wrongMixedJSON, _ = json.Marshal(mixed)
+	if verifyFriendEventFenceMixedChain(ctx, read, scope, fence, original,
+		strings.Repeat("7", 64), wrongMixedJSON, twoHolders) {
+		t.Fatal("typed F7 transfer relabeled as F6")
+	}
+	mixed.Transfers[0].OriginProtocol = 7
+	transfer.PredecessorProtocol = 7
+	wrongTransferJSON, _ := json.Marshal(transfer)
+	mixed.Transfers[0].Intent = wrongTransferJSON
+	wrongMixedJSON, _ = json.Marshal(mixed)
+	if verifyFriendEventFenceMixedChain(ctx, read, scope, fence, original,
+		strings.Repeat("7", 64), wrongMixedJSON, twoHolders) {
+		t.Fatal("F6 predecessor accepted with F7 signature domain")
+	}
+	mixed.Transfers[0].Intent = transferJSON
+	wrongHead = fence
+	wrongHead.PredecessorHeadDigest = strings.Repeat("0", 64)
+	if verifyFriendEventFenceMixedChain(ctx, read, scope, wrongHead, original,
+		strings.Repeat("7", 64), mixedJSON, twoHolders) {
+		t.Fatal("wrong protected predecessor accepted")
 	}
 	_ = read.Rollback()
 	if _, err := db.ExecContext(ctx, `UPDATE relay_friend_decision_roster_pins

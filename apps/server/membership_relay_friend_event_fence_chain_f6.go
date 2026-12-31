@@ -28,10 +28,10 @@ type friendEventFenceF6Chain struct {
 
 func readFriendEventFencePinnedRoster(ctx context.Context, tx *sql.Tx,
 	scope relaypolicy.FriendCodeScope, fence relaypolicy.FriendDecisionEventFence,
-	profileID, rosterHead string, epoch int) (storedRelayRoster, error) {
+	profileID, rosterHead string, epoch, originProtocol int) (storedRelayRoster, error) {
 	var denied storedRelayRoster
 	if tx == nil || !validHexID(profileID, 64) || !validHexID(rosterHead, 64) ||
-		epoch < 1 || epoch > 17 {
+		epoch < 1 || epoch > 17 || (originProtocol != 6 && originProtocol != 7) {
 		return denied, errFriendEventFenceEvidence
 	}
 	var encoded string
@@ -42,9 +42,9 @@ func readFriendEventFencePinnedRoster(ctx context.Context, tx *sql.Tx,
 		AND p.profile_id=r.profile_id AND p.roster_head=r.roster_head
 		WHERE r.relay_id=? AND r.generation_id=? AND r.requester_id=? AND r.request_id=?
 		AND r.event_digest=? AND r.profile_id=? AND r.roster_head=?
-		AND r.decision_epoch=? AND r.origin_protocol=6 LIMIT 1`,
+		AND r.decision_epoch=? AND r.origin_protocol=? LIMIT 1`,
 		scope.RelayID, scope.GenerationID, fence.RequesterID, fence.RequestID,
-		fence.EventDigest, profileID, rosterHead, epoch).Scan(&encoded)
+		fence.EventDigest, profileID, rosterHead, epoch, originProtocol).Scan(&encoded)
 	if err != nil || len(encoded) < 2 || len(encoded) > relayRosterProofLimit {
 		return denied, errFriendEventFenceEvidence
 	}
@@ -98,7 +98,7 @@ func verifyFriendEventFenceHistoricalF6Chain(ctx context.Context, tx *sql.Tx,
 		return false
 	}
 	roster, err := readFriendEventFencePinnedRoster(ctx, tx, scope, fence,
-		fence.RecipientID, genesis.RosterHead, 1)
+		fence.RecipientID, genesis.RosterHead, 1, 6)
 	if err != nil {
 		return false
 	}
@@ -127,7 +127,7 @@ func verifyFriendEventFenceHistoricalF6Chain(ctx context.Context, tx *sql.Tx,
 			return false
 		}
 		roster, err := readFriendEventFencePinnedRoster(ctx, tx, scope, fence,
-			fence.RecipientID, intent.RosterHead, intent.ToEpoch)
+			fence.RecipientID, intent.RosterHead, intent.ToEpoch, 6)
 		if err != nil {
 			return false
 		}
