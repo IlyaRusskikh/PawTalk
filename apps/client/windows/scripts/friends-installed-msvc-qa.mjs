@@ -144,6 +144,7 @@ if (process.env.PAWTALK_INSTALLED_QA_FIXTURE === '1') {
     'dm-qualified-attachment-preview-relay-native.cjs',
     'ear17-notification-activation-native.cjs',
     'ear16-hello-installed-native.cjs',
+    'dm-typing-go-native.cjs',
     'qa-dispatch-smoke.cjs',
   ]);
   const matches = process.argv.slice(1).filter(arg =>
@@ -345,9 +346,28 @@ const integration = spawnSync('go', [
 if (integration.error) throw integration.error;
 assert.equal(integration.status, 0, `Installed QA native Relay fixture failed:\n${integration.stdout}\n${integration.stderr}`);
 assert.match(integration.stdout, /--- PASS: TestRelayQualifiedAttachmentPreviewElectronNativeHTTPS/);
+// Reuse the same unpublished installed bytes for a two-profile native typing
+// lane against the real pinned Go HTTPS Relay. The production mux and Client
+// flags remain closed; this qualifies only the installed native composition.
+const typingIntegration = spawnSync('go', [
+  'test', '-run', '^TestRelayTypingNativeTwoProfilesPinnedGoHTTPS$', '-count=1', '-v', '.',
+], {
+  cwd: path.join(root, 'apps/server'), windowsHide: true, timeout: 420000,
+  env: friendsStockProbeEnv(process.env, {
+    PAWTALK_TEST_SIGNAL_RELAY_ELECTRON: exe,
+    PAWTALK_INSTALLED_QA_FIXTURE: '1',
+    PAWTALK_TEST_LIBSIGNAL_PACKAGE: installedSignalPackage,
+    PAWTALK_TEST_DM_STORAGE_NATIVE: path.join(installedResources, 'pawtalk_dm_storage.node'),
+  }),
+  encoding: 'utf8', maxBuffer: 8 * 1024 * 1024,
+});
+if (typingIntegration.error) throw typingIntegration.error;
+assert.equal(typingIntegration.status, 0,
+  `Installed QA native typing fixture failed:\n${typingIntegration.stdout}\n${typingIntegration.stderr}`);
+assert.match(typingIntegration.stdout, /--- PASS: TestRelayTypingNativeTwoProfilesPinnedGoHTTPS/);
 const report = { result: 'INSTALLED_QA_NATIVE_PASS', sourceHead, electron: '45.2.1',
   installerSha256: await digest(installer), nativeSha256: hashes,
-  work, installed, nativeRelayFixture: true, stockFriendsWindows: false,
+  work, installed, nativeRelayFixture: true, nativeTypingFixture: true, stockFriendsWindows: false,
   noProductionActivation: true,
   ...(ear16Report && { ear16: { installedNativePrompt: ear16Report,
     lockLifecycle: 'not-tested', productionActivation: false } }),

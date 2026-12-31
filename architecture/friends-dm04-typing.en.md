@@ -1,5 +1,7 @@
 # DM-04 live typing: blocked transport gate
 
+The installed QA flow now includes a separate two-profile typing test against the real Go Relay over pinned HTTPS, using the same unpublished installed Electron, libsignal and SQLCipher bytes as the attachment check. It covers pulse delivery, isolation of the ordinary Signal session, a lost Relay response, durable budget use, restart, process termination and inspection for plaintext storage. This new installed check has not run on the exact SHA yet; it does not activate stock typing or exercise Main/UI and the full adversarial matrix. Main now wires the protected ordinary-delivery priority probe together with any future typing enablement. `enableLiveTyping` remains `false`.
+
 ## Current isolated qualification slice
 
 The separate `typing-session-v1` now binds the conversation as well as the

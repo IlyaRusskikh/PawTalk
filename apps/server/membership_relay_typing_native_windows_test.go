@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -18,8 +19,44 @@ import (
 // typing lane. The Client fixture uses independent native SQLCipher profiles.
 // This does not open the production typing gate or replace installed testing.
 func TestRelayTypingNativeTwoProfilesPinnedGoHTTPS(t *testing.T) {
-	electron := nativeRelayElectron(t)
+	electron := nativeTypingRelayElectron(t)
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", electron, false, "", "typing")
+}
+
+func nativeTypingRelayElectron(t *testing.T) string {
+	t.Helper()
+	if os.Getenv("PAWTALK_INSTALLED_QA_FIXTURE") != "1" {
+		return nativeRelayElectron(t)
+	}
+	electron := os.Getenv("PAWTALK_TEST_SIGNAL_RELAY_ELECTRON")
+	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" || !filepath.IsAbs(electron) {
+		t.Fatal("Installed typing qualification requires Windows x64 Electron")
+	}
+	for _, key := range []string{"PAWTALK_TEST_SIGNAL_RELAY_ELECTRON", "PAWTALK_TEST_DM_STORAGE_NATIVE"} {
+		location := os.Getenv(key)
+		if !filepath.IsAbs(location) {
+			t.Fatalf("%s requires an absolute path", key)
+		}
+		if _, err := os.Stat(location); err != nil {
+			t.Fatalf("%s: %v", key, err)
+		}
+	}
+	// Go cannot stat inside Electron's ASAR, while the installed Electron can
+	// require the pinned JS package there. Bind that virtual path to this exact
+	// installed executable and verify the physical archive exists.
+	archive := filepath.Join(filepath.Dir(electron), "resources", "app.asar")
+	if filepath.Clean(os.Getenv("PAWTALK_TEST_DM_STORAGE_NATIVE")) !=
+		filepath.Join(filepath.Dir(electron), "resources", "pawtalk_dm_storage.node") {
+		t.Fatal("Installed typing qualification requires its own SQLCipher addon")
+	}
+	expected := filepath.Join(archive, "node_modules", "@signalapp", "libsignal-client")
+	if filepath.Clean(os.Getenv("PAWTALK_TEST_LIBSIGNAL_PACKAGE")) != expected {
+		t.Fatal("Installed typing qualification requires its own ASAR libsignal package")
+	}
+	if info, err := os.Stat(archive); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		t.Fatalf("Installed typing ASAR unavailable: %v", err)
+	}
+	return electron
 }
 
 func runRelayTypingElectronNativeHTTPS(t *testing.T, ctx context.Context, electron string, fixture map[string]any) {

@@ -552,6 +552,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   let typingBridge;
   const history = createFriendsHistoryService({
     readIdentity: () => identity.getMessagingIdentity(),
+    enableTypingPriorityCandidate: enableLiveTyping,
     enablePeerClosureControl,
     signLifecycleClosure: (entry, requireCurrent) => relayDevice.signLifecycleClosure(entry,
       { rosters: rosterReader, requireCurrent }),
