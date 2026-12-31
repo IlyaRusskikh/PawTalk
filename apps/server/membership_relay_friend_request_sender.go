@@ -116,7 +116,7 @@ func (mailbox relayDeviceMailbox) friendRequestSender(ctx context.Context, bindi
 		if err != nil {
 			return err
 		}
-		if gate.authority.protocol == 5 {
+		if gate.authority.protocol >= 5 {
 			head, raw, err := relaypolicy.ReadFriendDecisionCommitment(ctx, tx, scope, senderID, requestID)
 			if err != nil || head.Phase != "PENDING" || head.RecipientID != session.Claim.ProfileID ||
 				head.CurrentDeviceID != session.Claim.DeviceID || head.RequesterID != senderID {

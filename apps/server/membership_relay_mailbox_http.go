@@ -637,7 +637,7 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		}
 		if request.op == "finish" && handler.preacceptControlHTTPEnabled() {
 			w.Header().Set("PawTalk-Preaccept-Control", "1")
-			if handler.mailbox.gate.authority.protocol == 5 {
+			if handler.mailbox.gate.authority.protocol >= 5 {
 				w.Header().Set("PawTalk-Decision-Head", "1")
 			}
 		}

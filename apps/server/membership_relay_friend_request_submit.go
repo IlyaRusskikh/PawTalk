@@ -51,7 +51,7 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 	if addressed != (mailbox.signalPreKeys != nil) || (addressed && !validHexID(input.RecipientDeviceID, 64)) {
 		return relayFriendRequestAccepted{}, errRelaySessionDenied
 	}
-	decisionHead := mailbox.gate.authority.protocol == 5
+	decisionHead := mailbox.gate.authority.protocol >= 5
 	if (decisionHead && addressed) != (len(input.RequestCommitment) != 0) {
 		return relayFriendRequestAccepted{}, errRelaySessionDenied
 	}
