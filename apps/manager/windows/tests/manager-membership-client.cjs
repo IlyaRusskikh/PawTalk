@@ -49,6 +49,21 @@ app.whenReady().then(async()=>{
    JSON.stringify({serverId:record.serverId,invitation:issued.link}),{mode:0o600});
   app.exit(0);return;
  }
+ if(input.mode==='protected-identity'){
+  assert.equal(process.env.GITHUB_ACTIONS,'true');
+  assert.equal(process.env.CI,'true');
+  assert.equal(process.env.PAWTALK_FRIENDS_MANAGED_RELAY_E2E,'1');
+  assert.match(input.cutoverDigest,/^[a-f0-9]{64}$/);
+  const record=(await client.registry())[0];assert.ok(record);
+  const connection=await client.openStoredProtectedRuntime(record.serverId);
+  assert.equal(connection.cutoverDigest,input.cutoverDigest);
+  const state=await client.readProtectedRuntimeState(connection);
+  assert.equal(state.apiProtocolVersion,3);
+  assert.equal(state.canManageChannels,true);
+  await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,
+   JSON.stringify({serverId:record.serverId}),{mode:0o600});
+  console.log('PASS native OS-protected API 3 Client: protected-identity');app.exit(0);return;
+ }
  if(input.mode==='relay-invite'||input.mode==='relay-health'){
   assert.match(input.cutoverDigest,/^[a-f0-9]{64}$/);
   if(input.mode==='relay-invite')assert.match(input.targetProfileId,/^[a-f0-9]{64}$/);

@@ -1354,8 +1354,8 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
         # Arm only the independent disclosure journal while the first pinned
         # Server is live. The already required successor restart below installs
         # its genesis guard and then performs the normal P2/C2 reopen.
-        owner = run_client('verify')
         cutover_digest = controller.state()['protectedRuntime']['cutoverDigest']
+        owner = run_client('protected-identity', cutoverDigest=cutover_digest)
         disclosure_scope = {'project': installed['project'], 'serverId': owner['serverId'],
                             'cutoverDigest': cutover_digest, 'relayId': relay_id,
                             'generationId': generation}
