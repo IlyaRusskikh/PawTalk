@@ -1693,6 +1693,30 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         return true;
       }, 128, beforeSend, operationSignal, withSend);
     },
+    async claimFriendDecisionSuccessorPreKey(input, { signal: operationSignal, beforeSend, withSend } = {}) {
+      if (!supportsDecisionHead || !(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
+      if (!isShape(input, ['requesterId', 'requestId', 'decisionTransfer', 'decisionAck']) ||
+          input.requesterId !== selected.profileId || !hex(input.requestId) ||
+          !isShape(input.decisionTransfer?.scope, ['localProfileId', 'peerProfileId', 'requestId', 'requestDigest']) ||
+          input.decisionTransfer.scope.peerProfileId !== selected.profileId ||
+          input.decisionTransfer.scope.requestId !== input.requestId ||
+          !hex(input.decisionTransfer?.toDeviceId) ||
+          !isShape(input.decisionAck, ['version', 'kind', 'requestId', 'requestDigest', 'intentDigest',
+            'fromEpoch', 'toEpoch', 'fromDeviceId', 'toDeviceId', 'predecessor', 'issuedAtMs', 'signature']) ||
+          input.decisionAck.requestId !== input.requestId ||
+          input.decisionAck.toDeviceId !== input.decisionTransfer.toDeviceId ||
+          !validSendGuards(beforeSend, withSend)) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'claimFriendDecisionSuccessorPreKey', ...input }), reply => {
+        if (!isShape(reply, ['proof'])) throw mailboxError('PROTOCOL');
+        const proof = parseFriendsSignalPreKeyProof(reply.proof);
+        if (!proof || proof.relayId !== selected.relayId || proof.generationId !== selected.generationId ||
+            proof.profileId !== input.decisionTransfer.scope.localProfileId ||
+            proof.deviceId !== input.decisionTransfer.toDeviceId) throw mailboxError('PROTOCOL');
+        // The sender must still verify the signed publication against the
+        // current recipient roster before protected Signal initialization.
+        return proof;
+      }, maxControlBytes, beforeSend, operationSignal, withSend);
+    },
     async confirmFriendDecisionTransfer(input, { signal: operationSignal, beforeSend, withSend } = {}) {
       if (!supportsDecisionHead || !(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
       if (!isShape(input, ['requesterId', 'requestId', 'decisionTransfer', 'decisionAck', 'decisionConfirmation']) ||

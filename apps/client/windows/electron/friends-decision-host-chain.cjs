@@ -10,11 +10,12 @@ const digest = value => createHash('sha256').update(JSON.stringify(value)).diges
 // original signed Client handoff chain, and the checkpoint outside SQLCipher.
 // Audience closure and live roster/grant still require separate verification.
 function matchFriendDecisionHostChain({ artifact, request, record,
-  pinnedPublicKey, expectedScope, expectedClientNonce, nowMs }) {
+  pinnedPublicKey, expectedScope, expectedClientNonce, expectedHostSchema = 1, nowMs }) {
   try {
     if (!verifyFriendDecisionHostProof({ artifact, pinnedPublicKey, expectedScope,
           expectedRequesterId: request?.senderProfileId, expectedRequestId: request?.requestId,
-          expectedRequestDigest: request?.requestDigest, expectedClientNonce, nowMs })) return null;
+          expectedRequestDigest: request?.requestDigest, expectedClientNonce,
+          expectedSchema: expectedHostSchema, nowMs })) return null;
     const chain = inspectShadowDecisionChainForRequest({ request, record });
     const head = artifact.decision;
     if (!chain || head.recipientId !== request.recipientProfileId ||

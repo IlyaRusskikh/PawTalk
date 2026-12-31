@@ -342,6 +342,12 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			len(request.decisionAckRaw) < 2 || len(request.decisionAckRaw) > 2048 {
 			return request, errRelaySessionDenied
 		}
+	case "claimFriendDecisionSuccessorPreKey":
+		expected = []string{"requesterId", "requestId", "decisionTransfer", "decisionAck"}
+		if len(request.decisionTransferRaw) < 2 || len(request.decisionTransferRaw) > 2048 ||
+			len(request.decisionAckRaw) < 2 || len(request.decisionAckRaw) > 2048 {
+			return request, errRelaySessionDenied
+		}
 	case "confirmFriendDecisionTransfer":
 		expected = []string{"requesterId", "requestId", "decisionTransfer", "decisionAck", "decisionConfirmation"}
 		if len(request.decisionTransferRaw) < 2 || len(request.decisionTransferRaw) > 2048 ||
@@ -667,7 +673,7 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		}
 		if request.op == "finish" && handler.mailbox.friendDecisionHostObserve != nil &&
 			len(handler.mailbox.friendDecisionHostKey) == 32 && handler.mailbox.gate != nil &&
-			handler.mailbox.gate.authority.protocol == 5 {
+			(handler.mailbox.gate.authority.protocol == 5 || handler.mailbox.gate.authority.protocol == 6) {
 			w.Header().Set("PawTalk-Friend-Decision-Host-Observe", "1")
 		}
 		if request.op == "finish" && handler.mailbox.readReceiptCapabilityHTTPEnabled() {
@@ -1062,6 +1068,15 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 			return err
 		}
 		return reply(map[string]bool{"ok": true})
+	}
+	if request.op == "claimFriendDecisionSuccessorPreKey" {
+		return mailbox.claimFriendDecisionSuccessorPreKey(ctx, binding, credential,
+			request.requesterID, request.requestID, request.decisionTransferRaw, request.decisionAckRaw,
+			func(handoff context.Context, proof relaySignalPreKeyProof) error {
+				return relayMailboxHandoff(handoff, controller, func() error {
+					return reply(struct { Proof relaySignalPreKeyProof `json:"proof"` }{Proof: proof})
+				})
+			})
 	}
 	if request.op == "confirmFriendDecisionTransfer" {
 		if err := mailbox.confirmFriendDecisionTransfer(ctx, binding, credential,

@@ -23,7 +23,15 @@ import (
 // This exercises Host-v5 reservation and authenticated TLS metadata handoff.
 // The ciphertext is opaque fixture data; native Signal validation is separate.
 func TestFriendRequestCommitmentLivePinnedHostV5HTTPS(t *testing.T) {
-	runOpaqueFriendHTTPWorldWithProtocol(t, "shorten", nil, nil, true, 5,
+	runFriendRequestCommitmentLivePinnedHost(t, 5)
+}
+
+func TestFriendRequestCommitmentLivePinnedHostV6SuccessorClaimHTTPS(t *testing.T) {
+	runFriendRequestCommitmentLivePinnedHost(t, 6)
+}
+
+func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int) {
+	runOpaqueFriendHTTPWorldWithProtocol(t, "shorten", nil, nil, true, protocol,
 		func(mailbox relayDeviceMailbox, fixture *relayDirectRouteTestFixture) {
 			ctx := t.Context()
 			scope := fixture.scope
@@ -313,6 +321,52 @@ func TestFriendRequestCommitmentLivePinnedHostV5HTTPS(t *testing.T) {
 				t.Fatal(err)
 			}
 			ackDigest := sha256.Sum256(ackRaw)
+			var successorPeer *relayAttachmentHTTPTestPeer
+			if protocol == 6 {
+				successorPeer = dial(ctx)
+				defer successorPeer.connection.Close()
+				signInRelayAttachmentHTTPTestPeer(t, ctx, successorPeer, base, commitment.RecipientID,
+					transfer.ToDeviceID, relayRequestReceive, successor.device, "")
+				keyBytes := base64.RawURLEncoding.EncodeToString(append([]byte{5}, bytes.Repeat([]byte{7}, 32)...))
+				pqBytes := base64.RawURLEncoding.EncodeToString(append([]byte{8}, bytes.Repeat([]byte{7}, 1568)...))
+				signalSignature := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 64))
+				published := relaySignalPreKeyProof{Version: 1, RelayID: scope.RelayID, GenerationID: scope.GenerationID,
+					ProfileID: commitment.RecipientID, DeviceID: transfer.ToDeviceID, RosterHead: recipientRoster.head,
+					ExpiresAtMS: fixture.now.Add(12 * time.Second).UnixMilli(), RegistrationID: 7,
+					SignalPublicKey: keyBytes, SignedPreKeyID: 7, SignedPreKeyPublic: keyBytes,
+					SignedPreKeySignature: signalSignature, ECPreKeyID: 41, ECPreKeyPublic: keyBytes,
+					PQPreKeyID: 42, PQPreKeyPublic: pqBytes, PQPreKeySignature: signalSignature,
+					Classification: "ordinary"}
+				preKeyFrame, err := relaySignalPreKeyFrame(published)
+				if err != nil {
+					t.Fatal(err)
+				}
+				published.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(successor.device, preKeyFrame))
+				readRelayAttachmentHTTPTestResponse(t, successorPeer.post(t, ctx,
+					map[string]any{"op": "publishPreKey", "proof": published}), http.StatusOK, nil)
+				claimBody := map[string]any{"op": "claimFriendDecisionSuccessorPreKey",
+					"requesterId": commitment.RequesterID, "requestId": requestID,
+					"decisionTransfer": transfer, "decisionAck": ack}
+				readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, claimBody), http.StatusForbidden, nil)
+				var claimed struct {
+					Proof relaySignalPreKeyProof `json:"proof"`
+				}
+				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, claimBody), http.StatusOK, &claimed)
+				if claimed.Proof != published {
+					t.Fatal("F6 successor claim returned a different one-time publication")
+				}
+				var retry struct {
+					Proof relaySignalPreKeyProof `json:"proof"`
+				}
+				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, claimBody), http.StatusOK, &retry)
+				if retry.Proof != published {
+					t.Fatal("F6 exact retry changed publication")
+				}
+				badClaim := map[string]any{"op": "claimFriendDecisionSuccessorPreKey",
+					"requesterId": commitment.RequesterID, "requestId": requestID,
+					"decisionTransfer": transfer, "decisionAck": signAck(wrongAck)}
+				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, badClaim), http.StatusForbidden, nil)
+			}
 			confirmation := relayFriendDecisionTransferConfirmation{Version: 1, Scope: genesis.Scope,
 				TransferDigest: head.PendingDigest, RequesterAckDigest: hex.EncodeToString(ackDigest[:]),
 				DeviceID: transfer.ToDeviceID, IssuedAtMS: fixture.now.UnixMilli()}
@@ -327,10 +381,12 @@ func TestFriendRequestCommitmentLivePinnedHostV5HTTPS(t *testing.T) {
 				"requestId": requestID, "decisionTransfer": transfer, "decisionAck": ack,
 				"decisionConfirmation": confirmation}
 			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, confirmBody), http.StatusForbidden, nil)
-			successorPeer := dial(ctx)
-			defer successorPeer.connection.Close()
-			signInRelayAttachmentHTTPTestPeer(t, ctx, successorPeer, base, commitment.RecipientID,
-				transfer.ToDeviceID, relayRequestReceive, successor.device, "")
+			if successorPeer == nil {
+				successorPeer = dial(ctx)
+				defer successorPeer.connection.Close()
+				signInRelayAttachmentHTTPTestPeer(t, ctx, successorPeer, base, commitment.RecipientID,
+					transfer.ToDeviceID, relayRequestReceive, successor.device, "")
+			}
 			wrongConfirmation := confirmation
 			wrongConfirmation.RequesterAckDigest = strings.Repeat("f", 64)
 			wrongFrame, err = signatureFrame("pawtalk-friends-preaccept-decision-v1", "confirm",
@@ -356,6 +412,12 @@ func TestFriendRequestCommitmentLivePinnedHostV5HTTPS(t *testing.T) {
 			if err != nil || marshalErr != nil || head.Phase != "ACTIVE" || head.Epoch != 2 ||
 				head.CurrentDeviceID != transfer.ToDeviceID || head.HeadDigest != hex.EncodeToString(confirmDigest[:]) {
 				t.Fatalf("successor did not become Host-pinned holder: %+v %v %v", head, err, marshalErr)
+			}
+			if protocol == 6 {
+				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, map[string]any{
+					"op": "claimFriendDecisionSuccessorPreKey", "requesterId": commitment.RequesterID,
+					"requestId": requestID, "decisionTransfer": transfer, "decisionAck": ack,
+				}), http.StatusForbidden, nil)
 			}
 			if _, err := mailbox.gate.change(ctx, strings.Repeat("b", 64), func(ctx context.Context, tx *sql.Tx) error {
 				_, err := relaypolicy.RevokeGrantLineage(ctx, tx, fixture.now, fixture.permission.RecipientGrantID)

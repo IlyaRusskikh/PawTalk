@@ -3,7 +3,7 @@
 const { createHash, createPublicKey, verify } = require('node:crypto');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
 
-const domain = 'pawtalk-friend-decision-host-attestation-v1';
+const domain = schema => `pawtalk-friend-decision-host-attestation-v${schema}`;
 const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
 const hex32 = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
 const hex64 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -47,8 +47,9 @@ function validDecision(decision) {
 // verify the signed Client chain, independent monotone pin, exact current
 // roster and all historical holders before an accept or withdraw outcome.
 function verifyFriendDecisionHostProof({ artifact, pinnedPublicKey, expectedScope,
-  expectedRequesterId, expectedRequestId, expectedRequestDigest, expectedClientNonce, nowMs }) {
-  if (!exact(artifact, artifactFields) || artifact.schema !== 1 ||
+  expectedRequesterId, expectedRequestId, expectedRequestDigest, expectedClientNonce, nowMs,
+  expectedSchema = 1 }) {
+  if (![1, 2].includes(expectedSchema) || !exact(artifact, artifactFields) || artifact.schema !== expectedSchema ||
     !validScope(artifact.scope) || !validScope(expectedScope) ||
     !scopeFields.every(field => artifact.scope[field] === expectedScope[field]) ||
     !validHead(artifact.head) || !validDecision(artifact.decision) ||
@@ -65,7 +66,7 @@ function verifyFriendDecisionHostProof({ artifact, pinnedPublicKey, expectedScop
   const signature = Buffer.from(artifact.signature, 'base64url');
   if (signature.length !== 64 || signature.toString('base64url') !== artifact.signature) return false;
   const decision = artifact.decision;
-  const frame = signatureFrame(domain, ...scopeFields.map(key => artifact.scope[key]),
+  const frame = signatureFrame(domain(artifact.schema), ...scopeFields.map(key => artifact.scope[key]),
     String(artifact.head.revision), artifact.head.operation, artifact.head.digest,
     ...decisionFields.map(key => ['epoch', 'closedAtMs'].includes(key) ? String(decision[key]) : decision[key]),
     artifact.clientNonce, String(artifact.expiresAtMs), artifact.issuerKeyId);

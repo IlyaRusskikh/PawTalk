@@ -33,6 +33,16 @@ test('decision Host proof binds the pinned issuer, exact request, nonce and full
     expectedRequesterId: decision.requesterId, expectedRequestId: decision.requestId,
     expectedRequestDigest: decision.friendRequestDigest, expectedClientNonce: artifact.clientNonce, nowMs: 1000 };
   assert.equal(verifyFriendDecisionHostProof(input), true);
+  const v6 = { ...artifact, schema: 2, signature: sign(null,
+    signatureFrame('pawtalk-friend-decision-host-attestation-v2',
+      scope.project, scope.serverId, scope.cutoverDigest, scope.relayId, scope.generationId,
+      '12', artifact.head.operation, artifact.head.digest, decision.requesterId, decision.requestId,
+      decision.friendRequestDigest, decision.recipientId, decision.currentDeviceId, '2',
+      decision.headDigest, decision.phase, decision.pendingDigest, decision.ackDigest, '0',
+      artifact.clientNonce, '2000', artifact.issuerKeyId), privateKey).toString('base64url') };
+  assert.equal(verifyFriendDecisionHostProof({ ...input, artifact: v6, expectedSchema: 2 }), true);
+  assert.equal(verifyFriendDecisionHostProof({ ...input, artifact: v6 }), false, 'F5 cannot accept F6 artifact');
+  assert.equal(verifyFriendDecisionHostProof({ ...input, expectedSchema: 2 }), false, 'F6 cannot accept F5 artifact');
   assert.equal(verifyFriendDecisionHostProof({ ...input, nowMs: 2000 }), false);
   assert.equal(verifyFriendDecisionHostProof({ ...input, expectedClientNonce: repeat('0') }), false);
   assert.equal(verifyFriendDecisionHostProof({ ...input, pinnedPublicKey: Buffer.alloc(32) }), false);

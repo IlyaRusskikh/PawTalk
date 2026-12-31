@@ -219,7 +219,7 @@ func verifyRelayFriendDecisionTransfer(raw json.RawMessage, current relaypolicy.
 // the requester ACK and the successor's signed confirmation are both checked.
 func (mailbox relayDeviceMailbox) beginFriendDecisionTransfer(ctx context.Context, binding [32]byte,
 	credential, requesterID, requestID string, raw json.RawMessage) error {
-	if mailbox.gate == nil || mailbox.gate.authority.protocol != 5 || mailbox.friendRequests == nil ||
+	if mailbox.gate == nil || (mailbox.gate.authority.protocol != 5 && mailbox.gate.authority.protocol != 6) || mailbox.friendRequests == nil ||
 		mailbox.signalPreKeys == nil || binding == [32]byte{} || !validHexID(requesterID, 64) ||
 		!validHexID(requestID, 64) {
 		return errRelaySessionDenied
@@ -291,7 +291,7 @@ var errRelayFriendDecisionAckAlreadyCommitted = errors.New("friend decision requ
 // root signature covers the same Host-pinned transfer that the recipient saw.
 func (mailbox relayDeviceMailbox) acknowledgeFriendDecisionTransfer(ctx context.Context, binding [32]byte,
 	credential, requesterID, requestID string, transferRaw, ackRaw json.RawMessage) error {
-	if mailbox.gate == nil || mailbox.gate.authority.protocol != 5 || mailbox.friendRequests == nil ||
+	if mailbox.gate == nil || (mailbox.gate.authority.protocol != 5 && mailbox.gate.authority.protocol != 6) || mailbox.friendRequests == nil ||
 		mailbox.signalPreKeys == nil || binding == [32]byte{} || !validHexID(requesterID, 64) ||
 		!validHexID(requestID, 64) {
 		return errRelaySessionDenied
@@ -376,7 +376,7 @@ var errRelayFriendDecisionConfirmationAlreadyCommitted = errors.New("friend deci
 // requester ACK. The original request grant and author must remain current.
 func (mailbox relayDeviceMailbox) confirmFriendDecisionTransfer(ctx context.Context, binding [32]byte,
 	credential, requesterID, requestID string, transferRaw, ackRaw, confirmationRaw json.RawMessage) error {
-	if mailbox.gate == nil || mailbox.gate.authority.protocol != 5 || mailbox.friendRequests == nil ||
+	if mailbox.gate == nil || (mailbox.gate.authority.protocol != 5 && mailbox.gate.authority.protocol != 6) || mailbox.friendRequests == nil ||
 		mailbox.signalPreKeys == nil || binding == [32]byte{} || !validHexID(requesterID, 64) ||
 		!validHexID(requestID, 64) {
 		return errRelaySessionDenied

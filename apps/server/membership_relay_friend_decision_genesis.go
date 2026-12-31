@@ -104,7 +104,7 @@ func verifyRelayFriendDecisionGenesis(raw json.RawMessage, pending relaypolicy.F
 // holder. This ledger transition does not issue any ordinary DM route.
 func (mailbox relayDeviceMailbox) confirmFriendDecisionGenesis(ctx context.Context, binding [32]byte,
 	credential, requesterID, requestID string, raw json.RawMessage) error {
-	if mailbox.gate == nil || mailbox.gate.authority.protocol != 5 || mailbox.friendRequests == nil ||
+	if mailbox.gate == nil || (mailbox.gate.authority.protocol != 5 && mailbox.gate.authority.protocol != 6) || mailbox.friendRequests == nil ||
 		mailbox.signalPreKeys == nil || binding == [32]byte{} || !validHexID(requesterID, 64) ||
 		!validHexID(requestID, 64) {
 		return errRelaySessionDenied

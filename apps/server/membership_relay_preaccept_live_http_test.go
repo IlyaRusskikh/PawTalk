@@ -182,7 +182,7 @@ func runOpaqueFriendHTTPWorldWithProtocol(t *testing.T, kind string, packet, rec
 	}
 	host.confirmed = planned
 	publisher.gate.authority.protocol = 4
-	if protocol == 5 {
+	if protocol >= 5 {
 		tx = fixture.tx(t)
 		decision, err := publisher.gate.authority.planRelayDecisionHeadMigration(ctx, tx, planned, strings.Repeat("f", 64))
 		if err != nil {
@@ -196,6 +196,21 @@ func runOpaqueFriendHTTPWorldWithProtocol(t *testing.T, kind string, packet, rec
 		}
 		host.confirmed = decision
 		publisher.gate.authority.protocol = 5
+		if protocol == 6 {
+			tx = fixture.tx(t)
+			successor, err := publisher.gate.authority.planRelaySuccessorPreKeyMigration(ctx, tx, decision, strings.Repeat("6", 64))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			if err := publisher.gate.authority.commitPreparedRelaySuccessorPreKeyMigration(ctx, decision, successor); err != nil {
+				t.Fatal(err)
+			}
+			host.confirmed = successor
+			publisher.gate.authority.protocol = 6
+		}
 	}
 	sender, recipient := fixture.permission.SenderID, fixture.permission.RecipientID
 	publisher.gate.runtime = fixture.runtime(t, relayRosterSessionAuthority(func(_ context.Context, _ membershipIdentityQuery,

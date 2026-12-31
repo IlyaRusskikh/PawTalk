@@ -178,7 +178,21 @@ func selectUnclaimedSignalPreKey(ctx context.Context, tx *sql.Tx, scope FriendCo
 			)`
 		}
 	}
-	err := tx.QueryRowContext(ctx, `
+	// F6 successor continuations consume the same one-time publication pool.
+	// Older databases have no successor table, so keep their query unchanged.
+	present, err := signalPreKeyClaimTablePresent(ctx, tx, FriendDecisionSuccessorPreKeyTable)
+	if err != nil {
+		return row, err
+	}
+	if present {
+		scopedExclusions += ` AND NOT EXISTS (
+			SELECT 1 FROM main.relay_friend_decision_successor_prekeys c
+			WHERE c.relay_id=p.relay_id AND c.generation_id=p.generation_id
+			  AND c.successor_device_id=p.device_id
+			  AND (c.ec_prekey_id=p.ec_prekey_id OR c.pq_prekey_id=p.pq_prekey_id)
+		)`
+	}
+	err = tx.QueryRowContext(ctx, `
 		SELECT p.ec_prekey_id, p.pq_prekey_id, p.expires_at_ms, p.proof
 		FROM main.relay_signal_prekey_publications p
 		WHERE p.relay_id=? AND p.generation_id=? AND p.profile_id=? AND p.device_id=?

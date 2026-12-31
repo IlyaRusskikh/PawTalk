@@ -5809,6 +5809,34 @@ test('ordinary prekey claim sends the exact request and permits waiting on the p
   assert.deepEqual(relay.counts(), { connects: 1, tlsOpened: 1, signingCalls: 1, maxActive: 1 });
 });
 
+test('successor continuation claim is exact requester-only and remains separate from ordinary DM', async t => {
+  const proof = claimedPreKeyProof();
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op !== 'claimFriendDecisionSuccessorPreKey') return false;
+    reply(response, 200, { proof });
+    return true;
+  }, undefined, { scopes: 1, relayStorageHeader: 'persistent', preacceptEventsHeader: '1',
+    preacceptControlHeader: '1', decisionHeadHeader: '1' });
+  const mailbox = await relay.open();
+  const requestId = hexId('7');
+  const transfer = { scope: { localProfileId: proof.profileId,
+    peerProfileId: relay.expected.profileId, requestId, requestDigest: hexId('8') },
+  toDeviceId: proof.deviceId };
+  const ack = { version: 1, kind: 'handoff-ack', requestId,
+    requestDigest: transfer.scope.requestDigest, intentDigest: hexId('9'), fromEpoch: 1,
+    toEpoch: 2, fromDeviceId: hexId('a'), toDeviceId: proof.deviceId,
+    predecessor: hexId('b'), issuedAtMs: 1000,
+    signature: Buffer.alloc(64, 3).toString('base64url') };
+  const input = { requesterId: relay.expected.profileId, requestId,
+    decisionTransfer: transfer, decisionAck: ack };
+  assert.deepEqual(await mailbox.claimFriendDecisionSuccessorPreKey(input), proof);
+  assert.deepEqual(relay.seen.at(-1), { op: 'claimFriendDecisionSuccessorPreKey', ...input });
+  await assert.rejects(mailbox.claimFriendDecisionSuccessorPreKey({ ...input,
+    decisionAck: { ...ack, toDeviceId: hexId('f') } }), invalid);
+  const legacy = await fixture(t, undefined, undefined, { scopes: 1 });
+  await assert.rejects((await legacy.open()).claimFriendDecisionSuccessorPreKey(input), denied);
+});
+
 test('ordinary prekey claim can retry after a canonical busy response on the pinned socket', async t => {
   let claims = 0;
   const relay = await fixture(t, (input, response, reply) => {
