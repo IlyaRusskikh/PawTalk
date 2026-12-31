@@ -131,3 +131,46 @@ func TestFriendDecisionV7TransferAckConfirmationRequireTypedPredecessor(t *testi
 		t.Fatal("changed confirmation protocol accepted")
 	}
 }
+
+func TestFriendDecisionV7ClosureRequiresTypedPredecessor(t *testing.T) {
+	now := time.UnixMilli(1800000000000)
+	root := ed25519.NewKeyFromSeed(bytesRepeated(0x11, 32))
+	holder := ed25519.NewKeyFromSeed(bytesRepeated(0x22, 32))
+	verified := verifiedTestRelayRoster(t, signTestRelayRoster(t, root, holder,
+		verifiedRelayRoster{}, now))
+	roster := storedRelayRoster{verifiedRelayRoster: verified}
+	current := relaypolicy.FriendDecisionHead{RequesterID: strings.Repeat("1", 64),
+		RequestID: strings.Repeat("2", 64), RequestDigest: strings.Repeat("3", 64),
+		RecipientID: verified.profileID, CurrentDeviceID: publicKeyID(holder.Public().(ed25519.PublicKey)),
+		Epoch: 1, HeadDigest: strings.Repeat("4", 64), Phase: "ACTIVE"}
+	proof := relayFriendDecisionV7Closure{Version: 2, OriginProtocol: 7,
+		PredecessorProtocol: 6, Scope: relayFriendDecisionGenesisScope{
+			LocalProfileID: current.RecipientID, PeerProfileID: current.RequesterID,
+			RequestID: current.RequestID, RequestDigest: current.RequestDigest},
+		Epoch: 1, DeviceID: current.CurrentDeviceID, Predecessor: current.HeadDigest,
+		IssuedAtMS: now.UnixMilli()}
+	scope, _ := json.Marshal([]string{proof.Scope.LocalProfileID, proof.Scope.PeerProfileID,
+		proof.Scope.RequestID, proof.Scope.RequestDigest})
+	frame, err := relayFriendDecisionV7Frame("close", 6, string(scope), "1",
+		proof.DeviceID, proof.Predecessor, strconv.FormatInt(proof.IssuedAtMS, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(holder, frame))
+	raw, _ := json.Marshal(proof)
+	if _, err := verifyFriendDecisionV7Closure(raw, current, roster, 6,
+		now.UnixMilli(), now.Add(time.Minute).UnixMilli()); err != nil {
+		t.Fatal("typed F7 close rejected", err)
+	}
+	proof.PredecessorProtocol = 7
+	wrong, _ := json.Marshal(proof)
+	if _, err := verifyFriendDecisionV7Closure(wrong, current, roster, 7,
+		now.UnixMilli(), now.Add(time.Minute).UnixMilli()); err == nil {
+		t.Fatal("F6 predecessor signature accepted under F7 frame")
+	}
+	current.Phase = "CLOSED"
+	if _, err := verifyFriendDecisionV7Closure(raw, current, roster, 6,
+		now.UnixMilli(), now.Add(time.Minute).UnixMilli()); err == nil {
+		t.Fatal("closed decision accepted another close")
+	}
+}

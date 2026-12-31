@@ -121,6 +121,72 @@ type relayFriendDecisionV7Confirmation struct {
 	Signature           string                          `json:"signature"`
 }
 
+type relayFriendDecisionV7Closure struct {
+	Version             int                             `json:"version"`
+	OriginProtocol      int                             `json:"originProtocol"`
+	PredecessorProtocol int                             `json:"predecessorProtocol"`
+	Scope               relayFriendDecisionGenesisScope `json:"scope"`
+	Epoch               int                             `json:"epoch"`
+	DeviceID            string                          `json:"deviceId"`
+	Predecessor         string                          `json:"predecessor"`
+	IssuedAtMS          int64                           `json:"issuedAtMs"`
+	Signature           string                          `json:"signature"`
+}
+
+func verifyFriendDecisionV7Closure(raw json.RawMessage, current relaypolicy.FriendDecisionHead,
+	roster storedRelayRoster, predecessorProtocol int, nowMS, untilMS int64) (string, error) {
+	if len(raw) < 2 || len(raw) > 2048 || (predecessorProtocol != 6 && predecessorProtocol != 7) ||
+		current.Phase != "ACTIVE" || current.Epoch < 1 || current.Epoch > 17 ||
+		current.PendingDigest != "" || current.AckDigest != "" || current.ClosedAtMS != 0 ||
+		roster.quarantined || nowMS <= 0 || nowMS >= untilMS {
+		return "", errRelaySessionDenied
+	}
+	object, err := decodeRelayDenyPolicyObject(raw, "version", "originProtocol", "predecessorProtocol",
+		"scope", "epoch", "deviceId", "predecessor", "issuedAtMs", "signature")
+	if err != nil {
+		return "", errRelaySessionDenied
+	}
+	if _, err := decodeRelayDenyPolicyObject(object["scope"], "localProfileId", "peerProfileId",
+		"requestId", "requestDigest"); err != nil {
+		return "", errRelaySessionDenied
+	}
+	var proof relayFriendDecisionV7Closure
+	if json.Unmarshal(raw, &proof) != nil || proof.Version != 2 || proof.OriginProtocol != 7 ||
+		proof.PredecessorProtocol != predecessorProtocol ||
+		proof.Scope != (relayFriendDecisionGenesisScope{LocalProfileID: current.RecipientID,
+			PeerProfileID: current.RequesterID, RequestID: current.RequestID,
+			RequestDigest: current.RequestDigest}) ||
+		proof.Epoch != current.Epoch || proof.DeviceID != current.CurrentDeviceID ||
+		proof.Predecessor != current.HeadDigest || proof.IssuedAtMS <= 0 ||
+		proof.IssuedAtMS > nowMS || proof.IssuedAtMS >= untilMS {
+		return "", errRelaySessionDenied
+	}
+	canonical, err := json.Marshal(proof)
+	if err != nil || !bytes.Equal(canonical, raw) {
+		return "", errRelaySessionDenied
+	}
+	index := slices.IndexFunc(roster.proof.Record.Devices, func(device relayRosterDevice) bool {
+		return device.DeviceID == proof.DeviceID
+	})
+	if index < 0 || roster.head == "" {
+		return "", errRelaySessionDenied
+	}
+	key, err := friendEventFencePublicKey(roster.proof.Record.Devices[index].DeviceKey, proof.DeviceID)
+	if err != nil {
+		return "", errRelaySessionDenied
+	}
+	scopeJSON, _ := json.Marshal([]string{proof.Scope.LocalProfileID, proof.Scope.PeerProfileID,
+		proof.Scope.RequestID, proof.Scope.RequestDigest})
+	frame, err := relayFriendDecisionV7Frame("close", predecessorProtocol, string(scopeJSON),
+		strconv.Itoa(proof.Epoch), proof.DeviceID, proof.Predecessor,
+		strconv.FormatInt(proof.IssuedAtMS, 10))
+	if err != nil || !friendEventFenceVerifySignature(key, frame, proof.Signature) {
+		return "", errRelaySessionDenied
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
 func verifyFriendDecisionV7Transfer(raw json.RawMessage, current relaypolicy.FriendDecisionHead,
 	roster storedRelayRoster, predecessorProtocol int, nowMS, untilMS int64,
 ) (relayFriendDecisionV7Transfer, string, error) {
