@@ -33,7 +33,7 @@ async function observeFriendDecisionHostChain({ artifact, request, record, check
     // a pending acceptance. A pending transfer has no confirmed successor yet.
     const historicalHolderDeviceIds = [...new Set([record.genesis.holderDeviceId,
       ...record.transfers.map(entry => entry.intent.toDeviceId)])].sort();
-    if (historicalHolderDeviceIds.length !== chain.epoch ||
+    if (historicalHolderDeviceIds.length > chain.epoch ||
         !historicalHolderDeviceIds.includes(chain.holderDeviceId)) return null;
     return Object.freeze({ matched: true, epoch: chain.epoch, phase: chain.phase,
       holderDeviceId: chain.holderDeviceId, historicalHolderDeviceIds: Object.freeze(historicalHolderDeviceIds),
