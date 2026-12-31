@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { extractFile, listPackage, statFile, uncache } from '@electron/asar';
 import { requireInstalledMainForeground } from './friends-stock-main-foreground.mjs';
@@ -301,7 +301,7 @@ async function launch(packageDir, profile, action, id, direct) {
     const accessDeadline = Date.now() + 30000;
     do {
       access = await evaluate(pageSocket, 'window.desktop?.getFriendsSystemAccess?.().catch(e => String(e))');
-      if (access === 'available') break;
+      if (access === 'available' || action === 'paw-locked' && access === 'paw-locked') break;
       await new Promise(resolve => setTimeout(resolve, 100));
     } while (Date.now() < accessDeadline);
     // Older builds predate Paw Lock and may report system access available even
@@ -326,7 +326,7 @@ async function launch(packageDir, profile, action, id, direct) {
           : error?.message?.startsWith('Main inspector unavailable:') ? 'main-endpoint-unavailable'
             : 'runtime-exception' }));
     }
-    if (action !== 'denied') assert.equal(access, 'available', `Friends system access unavailable: ${access}; ` +
+    if (action !== 'denied' && action !== 'paw-locked') assert.equal(access, 'available', `Friends system access unavailable: ${access}; ` +
       JSON.stringify({ policy: stderr.split(/\r?\n/).filter(line => line.includes('EAR14_POLICY ')).slice(-4),
         legacyProbe }));
     const identity = await evaluate(pageSocket, action === 'create'
@@ -334,6 +334,23 @@ async function launch(packageDir, profile, action, id, direct) {
       : 'window.desktop.getFriendsIdentity().then(v=>({ok:true,id:v?.profileId}),e=>({ok:false,error:String(e)}))');
     if (action === 'create') assert.match(identity.id ?? '', /^[a-f0-9]{64}$/);
     else if (action === 'read') assert.deepEqual(identity, { ok: true, id });
+    if (action === 'paw-locked') {
+      assert.equal(access, 'paw-locked', 'Enabled Paw Lock opened without qualified Windows Hello');
+      assert.equal(identity.ok, false, 'Locked installed Client exposed its Friends identity');
+      assert.match(identity.error ?? '', /PAW_ACCESS_CLOSED/);
+      const community = await main(`(async()=>{
+        const req=process.mainModule.require.bind(process.mainModule);
+        const path=req('node:path'); const {app,safeStorage}=req('electron');
+        const {CredentialStore}=req(path.join(app.getAppPath(),'apps/client/windows/electron/credentials.cjs'));
+        const store=new CredentialStore(path.join(app.getPath('userData'),'credentials'),{
+          isEncryptionAvailable:()=>safeStorage.isAsyncEncryptionAvailable(),
+          encryptString:value=>safeStorage.encryptStringAsync(value),
+          decryptString:async bytes=>(await safeStorage.decryptStringAsync(bytes)).result});
+        return await store.load(${JSON.stringify(communityOrigin)},{required:true});
+      })()`);
+      assert.equal(community, 'ear14 synthetic Community credential');
+      return { identity, access, operations: { community: true, storage: false } };
+    }
     if (action === 'create') {
       const afterCreate = await evaluate(pageSocket,
         'window.desktop.getFriendsSystemAccess().catch(e => String(e))');
@@ -442,6 +459,13 @@ try {
   assert.equal(kind(directRoot), 'direct'); assert.equal(kind(directStorage), 'direct');
   const directMarker = await readFile(markerFile(directProfile, direct.identity.id));
   assert.equal(kind(directMarker), 'direct');
+  // This restrictive policy is injected only into the disposable installed QA
+  // profile. The real enablement path still requires an interactive Hello result.
+  const directPawSetting = path.join(directProfile, 'paw-lock', `${direct.identity.id}.json`);
+  const directOffSetting = await readFile(directPawSetting);
+  await writeFile(directPawSetting, JSON.stringify({ version: 1, profileId: direct.identity.id,
+    setting: 'on', idleMinutes: 5 }));
+  const directOnSetting = await readFile(directPawSetting);
   stage('legacy-downgrade');
   await install(old, installation, work); stage('legacy-reinstalled'); await verifyInstalled(installation, old);
   stage('legacy-read-on-legacy');
@@ -464,6 +488,14 @@ try {
   assert.equal(await shaFile(databaseFile(directProfile, direct.identity.id)), directDb);
   stage('direct-reinstall');
   await install(current, installation, work); stage('direct-reinstalled'); await verifyInstalled(installation, current);
+  stage('direct-paw-lock-after-rollback');
+  const lockedAfterRollback = await launch(installation, directProfile, 'paw-locked', direct.identity.id, true);
+  assert.deepEqual(lockedAfterRollback.operations, { community: true, storage: false });
+  assert.deepEqual(await readFile(directPawSetting), directOnSetting,
+    'Installed rollback cycle changed the enabled Paw policy');
+  assert.deepEqual(await readFile(rootFile(directProfile)), directRoot);
+  assert.deepEqual(await readFile(markerFile(directProfile, direct.identity.id)), directMarker);
+  await writeFile(directPawSetting, directOffSetting);
   stage('direct-reopen');
   const reopened = await launch(installation, directProfile, 'read', direct.identity.id, true);
   assert.equal(reopened.identity.ok, true); assert.deepEqual(reopened.operations, { community: true, storage: true });
@@ -476,7 +508,8 @@ try {
     oldInstallerSha256: old.installerSha256, newInstallerSha256: current.installerSha256,
     oldSource: old.sourceHead, newSource: current.sourceHead,
     installed: true, legacyPreserved: true, directDeniedOnDowngrade: true,
-    directReopened: true, communityPreserved: true, storageKeyQualified: true }));
+    directReopened: true, pawLockPreservedAcrossRollback: true,
+    communityPreserved: true, storageKeyQualified: true }));
 } finally {
   assert.equal(path.dirname(work), process.env.RUNNER_TEMP);
   assert.match(path.basename(work), /^pawtalk-ear14-installed-[a-f0-9]{8}-/);

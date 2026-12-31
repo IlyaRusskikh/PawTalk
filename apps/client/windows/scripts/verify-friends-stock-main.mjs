@@ -18,7 +18,7 @@ const packageDir = path.resolve(process.argv[2] ?? '');
 const profile = path.resolve(process.argv[3] ?? '');
 const phase = process.argv[4] ?? 'initialize';
 assert.ok(packageDir && profile && path.dirname(profile) !== profile);
-assert.ok(['initialize', 'reopen'].includes(phase), 'Unknown installed Friends verification phase');
+assert.ok(['initialize', 'reopen', 'paw-locked'].includes(phase), 'Unknown installed Friends verification phase');
 const env = friendsStockProbeEnv(process.env);
 delete env.ELECTRON_RUN_AS_NODE;
 delete env.PAWTALK_DEV_URL;
@@ -117,8 +117,10 @@ try {
     throw new Error(`${error.message}: ${JSON.stringify({ state, mainStderr: stderr })}`);
   }
   try {
-    await until('window.desktop.getFriendsSystemAccess().then(state => state === "available")', 'Friends staged access');
-    await until('window.desktop.getFriendsIdentity().then(()=>true,()=>false)', 'Friends staged IPC');
+    const expectedAccess = phase === 'paw-locked' ? 'paw-locked' : 'available';
+    await until(`window.desktop.getFriendsSystemAccess().then(state => state === ${JSON.stringify(expectedAccess)})`,
+      'Friends staged access');
+    if (phase !== 'paw-locked') await until('window.desktop.getFriendsIdentity().then(()=>true,()=>false)', 'Friends staged IPC');
   } catch (error) {
     const state = await evaluate('(async () => ({ access: await window.desktop.getFriendsSystemAccess(), ' +
       'nativeActive: await window.desktop.windowActive(), documentVisible: document.visibilityState, ' +
@@ -143,7 +145,27 @@ try {
     assert.equal(observed.profileIdVisible, true);
     return observed;
   }
-  if (phase === 'reopen') {
+  if (phase === 'paw-locked') {
+    assert.match(process.argv[5] ?? '', /^[a-f0-9]{64}$/u);
+    await until('Boolean(document.querySelector(".friends-access-gate")) && ' +
+      '!document.querySelector(".friends-workspace")', 'rendered Paw access gate');
+    const observed = await evaluate(`(async () => ({
+      access: await window.desktop.getFriendsSystemAccess(),
+      identityDenied: await window.desktop.getFriendsIdentity().then(() => false, () => true),
+      historyDenied: await window.desktop.listFriendsConversations().then(() => false, () => true),
+      settingsDenied: await window.desktop.getPawLockSettings().then(() => false, () => true),
+      unlockResult: await window.desktop.unlockPaw(),
+      accessAfterUnlock: await window.desktop.getFriendsSystemAccess(),
+      privateWorkspace: !!document.querySelector('.friends-workspace'),
+      accessGate: !!document.querySelector('.friends-access-gate'),
+      communityPreload: typeof window.desktop.capabilities === 'function'
+    }))()`);
+    assert.deepEqual(observed, { access: 'paw-locked', identityDenied: true,
+      historyDenied: true, settingsDenied: true, unlockResult: 'unavailable',
+      accessAfterUnlock: 'paw-locked', privateWorkspace: false, accessGate: true, communityPreload: true });
+    console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_PAW_LOCKED_PASS',
+      profileId: process.argv[5], ...observed }));
+  } else if (phase === 'reopen') {
     assert.match(process.argv[5] ?? '', /^[a-f0-9]{64}$/u);
     await until(`window.desktop.getFriendsIdentity().then(identity => identity?.profileId === ${JSON.stringify(process.argv[5])})`,
       'Friends root after restart');

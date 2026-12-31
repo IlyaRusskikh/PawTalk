@@ -169,6 +169,31 @@ for (const [phase, marker] of [
       'Second installed Friends marker container changed on reopen');
   }
 }
+// Exercise the installed Main fail-closed path with a restrictive policy while
+// this QA candidate has no qualified Hello module. This disposable policy is
+// test input, not a substitute for an interactive Hello enablement check.
+const pawSettingFile = path.join(work, 'profile', 'paw-lock', `${initialProfileId}.json`);
+const offSettingBytes = await readFile(pawSettingFile);
+const rootBeforePawLock = await protectedContainer(rootCredentialFile);
+const markerBeforePawLock = await protectedContainer(markerCredentialFile(initialProfileId));
+try {
+  await writeFile(pawSettingFile, JSON.stringify({ version: 1, profileId: initialProfileId,
+    setting: 'on', idleMinutes: 5 }));
+  const lockedCheck = spawnSync(process.execPath,
+    [path.join(root, 'apps/client/windows/scripts/verify-friends-stock-main.mjs'), installed,
+      path.join(work, 'profile'), 'paw-locked', initialProfileId], {
+      cwd: root, encoding: 'utf8', windowsHide: true, timeout: 120000, maxBuffer: 1024 * 1024,
+    });
+  if (lockedCheck.error) throw lockedCheck.error;
+  assert.equal(lockedCheck.status, 0, `Installed Paw Lock fallback failed: ${lockedCheck.stderr}`);
+  assert.equal(JSON.parse(lockedCheck.stdout.trim()).result, 'FRIENDS_STOCK_INSTALLED_PAW_LOCKED_PASS');
+  assert.deepEqual(await protectedContainer(rootCredentialFile), rootBeforePawLock,
+    'Unavailable Hello changed the Friends root');
+  assert.deepEqual(await protectedContainer(markerCredentialFile(initialProfileId)), markerBeforePawLock,
+    'Unavailable Hello changed the Paw profile marker');
+} finally {
+  await writeFile(pawSettingFile, offSettingBytes);
+}
 // Reuse the two independently initialized installed profiles for the full
 // stock Main/preload ↔ protected Go Relay ↔ embedded JetStream path. The alias
 // exists only on this disposable hosted Windows runner; it is not evidence of
