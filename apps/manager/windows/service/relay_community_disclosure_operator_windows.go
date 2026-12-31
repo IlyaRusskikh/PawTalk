@@ -319,48 +319,63 @@ func (owner *windowsRelayResidentOwner) armCommunityDisclosure(ctx context.Conte
 // verified CLEAN Host runtime. Client imports this bundle through an operator
 // controlled path, never from an untrusted Relay HTTP response.
 func (owner *windowsRelayResidentOwner) communityDisclosureBundle(ctx context.Context) ([]byte, error) {
-	if owner == nil || ctx == nil || ctx.Err() != nil || owner.life.Err() != nil {
+	bundle, reason := owner.communityDisclosureBundleWithReason(ctx)
+	if reason != "" {
 		return nil, errWindowsCommunityDisclosureOperator
+	}
+	return bundle, nil
+}
+
+func (owner *windowsRelayResidentOwner) communityDisclosureBundleWithReason(ctx context.Context) ([]byte, windowsCommunityDisclosureBundleReason) {
+	if owner == nil || ctx == nil || ctx.Err() != nil || owner.life.Err() != nil {
+		return nil, windowsCommunityDisclosureBundleHostUnavailable
 	}
 	active := owner.communityCurrent.Load()
 	if active == nil || !active.live() || !active.plan.native {
-		return nil, errWindowsCommunityDisclosureOperator
+		return nil, windowsCommunityDisclosureBundleRuntimeUnavailable
 	}
 	lease, err := acquireWindowsRelayHostOperationLock(ctx, owner.root)
 	if err != nil {
-		return nil, errWindowsCommunityDisclosureOperator
+		return nil, windowsCommunityDisclosureBundleHostUnavailable
 	}
 	defer lease.close()
 	identity, err := localWindowsRelaySystem()
 	if err != nil {
-		return nil, errWindowsCommunityDisclosureOperator
+		return nil, windowsCommunityDisclosureBundleHostUnavailable
 	}
 	journal, err := newWindowsCommunityDisclosureJournal(lease.control, identity)
 	if err != nil {
-		return nil, errWindowsCommunityDisclosureOperator
+		return nil, windowsCommunityDisclosureBundleHostUnavailable
 	}
 	record, err := journal.read()
-	if err != nil || record.Phase != "clean" || record.Committed == nil ||
-		record.RuntimeID != active.plan.binding.RuntimeID ||
-		record.Scope.Project != active.plan.binding.Project ||
-		record.Scope.RelayID != active.plan.binding.RelayID ||
-		record.Scope.GenerationID != active.plan.binding.Generation ||
-		active.verifyDisclosureProjection(ctx, record.Scope, *record.Committed) != nil || !active.live() {
-		return nil, errWindowsCommunityDisclosureOperator
+	if err != nil {
+		return nil, windowsCommunityDisclosureBundleHostUnavailable
+	}
+	if reason := windowsCommunityDisclosureBundleStateReason(record, active.plan.binding); reason != "" {
+		return nil, reason
+	}
+	if active.verifyDisclosureProjection(ctx, record.Scope, *record.Committed) != nil {
+		return nil, windowsCommunityDisclosureBundleProjectionFailed
+	}
+	if !active.live() || ctx.Err() != nil {
+		return nil, windowsCommunityDisclosureBundleRuntimeUnavailable
 	}
 	seed, err := windowsCommunityDisclosureReadIssuer(lease.control, identity)
 	if err != nil {
-		return nil, errWindowsCommunityDisclosureOperator
+		return nil, windowsCommunityDisclosureBundleIssuerFailed
 	}
 	defer clear(seed)
 	private := ed25519.NewKeyFromSeed(seed)
 	public := bytes.Clone(private.Public().(ed25519.PublicKey))
 	clear(private)
 	bundle, err := windowsCommunityDisclosurePublicBundle(record.Scope, public)
-	if err != nil || !active.live() || ctx.Err() != nil {
-		return nil, errWindowsCommunityDisclosureOperator
+	if err != nil {
+		return nil, windowsCommunityDisclosureBundleIssuerFailed
 	}
-	return bundle, nil
+	if !active.live() || ctx.Err() != nil {
+		return nil, windowsCommunityDisclosureBundleRuntimeUnavailable
+	}
+	return bundle, ""
 }
 
 func windowsCommunityDisclosurePublicBundle(scope windowsCommunityDisclosureScope,

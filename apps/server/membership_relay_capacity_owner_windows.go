@@ -93,6 +93,7 @@ func windowsRelayCapacityOwnerFactory(store *membershipStore,
 			if err != nil {
 				// The independent disclosure lane is quarantined. The ordinary
 				// installed Relay remains available under its own Host policy.
+				log.Print("B38_GUARD_UNAVAILABLE")
 				return handler, release, nil
 			}
 			client := communityDisclosureHostRuntimeClient{scope: session.disclosureScope,
@@ -100,7 +101,7 @@ func windowsRelayCapacityOwnerFactory(store *membershipStore,
 				clock: time.Now, exchange: session.client.exchangeFrame}
 			if err := attachCommonCommunityHostIssuer(handler, client,
 				session.disclosureIssuerPublicKey, relayStockCommonCommunityNativeQualified); err != nil {
-				log.Printf("Community disclosure Host issuer unavailable: %v", err)
+				log.Print("B38_ISSUER_ATTACH_FAILED")
 			}
 			return handler, func() {
 				release()
@@ -120,18 +121,22 @@ func openWindowsCommunityDisclosureOwnerGuard(ctx context.Context, store *member
 	if ctx == nil || ctx.Err() != nil || store == nil || store.db == nil || session == nil ||
 		!session.native || session.client == nil || !session.client.discovery.current() ||
 		session.secret == [32]byte{} || !session.binding.valid() {
+		log.Print("B38_GUARD_PREREQUISITE_FAILED")
 		return nil, errCommunityDisclosureHead
 	}
 	tx, err := store.db.BeginTx(ctx, nil)
 	if err != nil {
+		log.Print("B38_GUARD_SQL_BEGIN_FAILED")
 		return nil, errCommunityDisclosureHead
 	}
 	defer tx.Rollback()
 	scope, err := windowsCommunityDisclosureInstalledScope(ctx, tx, session.binding)
 	if err != nil {
+		log.Print("B38_GUARD_SCOPE_FAILED")
 		return nil, err
 	}
 	if err := tx.Rollback(); err != nil {
+		log.Print("B38_GUARD_SQL_CLOSE_FAILED")
 		return nil, errCommunityDisclosureHead
 	}
 	session.disclosureScope = scope
@@ -139,19 +144,33 @@ func openWindowsCommunityDisclosureOwnerGuard(ctx context.Context, store *member
 		secret: session.secret, clock: time.Now, exchange: session.client.exchangeFrame}
 	if session.disclosureMigrationOperationID != "" {
 		if session.disclosure != nil {
+			log.Print("B38_GUARD_MIGRATION_CONFLICT")
 			return nil, errCommunityDisclosureHead
 		}
-		return migrateCommunityDisclosureConsentUnderHost(ctx, store.db, scope,
+		closeGuard, err := migrateCommunityDisclosureConsentUnderHost(ctx, store.db, scope,
 			session.disclosureMigrationOperationID, client)
+		if err != nil {
+			log.Print("B38_GUARD_MIGRATION_FAILED")
+		}
+		return closeGuard, err
 	}
 	if session.disclosure != nil {
 		if session.disclosure.Scope != scope || session.disclosure.OperationID == nil {
+			log.Print("B38_GUARD_GENESIS_SCOPE_FAILED")
 			return nil, errCommunityDisclosureHead
 		}
-		return installCommunityDisclosureGenesisUnderGuard(ctx, store.db, scope,
+		closeGuard, err := installCommunityDisclosureGenesisUnderGuard(ctx, store.db, scope,
 			*session.disclosure.OperationID, client)
+		if err != nil {
+			log.Print("B38_GUARD_GENESIS_FAILED")
+		}
+		return closeGuard, err
 	}
-	return openCommunityDisclosureGuard(ctx, store.db, scope, client)
+	closeGuard, err := openCommunityDisclosureGuard(ctx, store.db, scope, client)
+	if err != nil {
+		log.Print("B38_GUARD_REOPEN_FAILED")
+	}
+	return closeGuard, err
 }
 
 func windowsCommunityDisclosureInstalledScope(ctx context.Context, tx *sql.Tx,

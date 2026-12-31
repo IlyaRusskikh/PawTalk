@@ -35,6 +35,60 @@ func TestWindowsCommunityDisclosureBundleIsStrictIndependentPin(t *testing.T) {
 	}
 }
 
+func TestWindowsCommunityDisclosureBundleReasonsAreBoundedAndRedacted(t *testing.T) {
+	if got := (*windowsRelayResidentOwner)(nil).communityDisclosureBundleDiagnostic(t.Context());
+		string(got) != string(windowsCommunityDisclosureBundleFailure(windowsCommunityDisclosureBundleHostUnavailable)) {
+		t.Fatal("missing Host returned an unbounded or successful bundle")
+	}
+	binding := windowsRelayWorkerBinding{Project: "pawtalk-012345abcdef",
+		RelayID: strings.Repeat("3", 64), Generation: strings.Repeat("4", 64),
+		RuntimeID: strings.Repeat("5", 32)}
+	scope := windowsCommunityDisclosureScope{Project: binding.Project, ServerID: strings.Repeat("1", 32),
+		CutoverDigest: strings.Repeat("2", 64), RelayID: binding.RelayID,
+		GenerationID: binding.Generation}
+	head := &windowsCommunityDisclosureHead{Sequence: 1, OperationID: strings.Repeat("6", 64),
+		AuthorityDigest: strings.Repeat("7", 64)}
+	record := windowsCommunityDisclosureRecord{Phase: "armed", Scope: scope}
+	if got := windowsCommunityDisclosureBundleStateReason(record, binding); got != windowsCommunityDisclosureBundleArmed {
+		t.Fatalf("armed phase hidden or accepted: %s", got)
+	}
+	record.Phase, record.Committed, record.RuntimeID = "clean", head, strings.Repeat("8", 32)
+	if got := windowsCommunityDisclosureBundleStateReason(record, binding); got != windowsCommunityDisclosureBundleRuntimeMismatch {
+		t.Fatalf("clean runtime mismatch hidden or accepted: %s", got)
+	}
+	record.RuntimeID = binding.RuntimeID
+	if got := windowsCommunityDisclosureBundleStateReason(record, binding); got != "" {
+		t.Fatalf("valid clean phase rejected: %s", got)
+	}
+	record.Scope.GenerationID = strings.Repeat("9", 64)
+	if got := windowsCommunityDisclosureBundleStateReason(record, binding); got != windowsCommunityDisclosureBundleScopeMismatch {
+		t.Fatalf("foreign generation accepted: %s", got)
+	}
+	for _, reason := range windowsCommunityDisclosureBundleHostReasons {
+		wire := windowsCommunityDisclosureBundleFailure(reason)
+		if len(wire) == 0 || strings.Contains(string(wire), scope.ServerID) ||
+			strings.Contains(string(wire), scope.CutoverDigest) || strings.Contains(string(wire), binding.RelayID) {
+			t.Fatalf("diagnostic exposed scope for %s", reason)
+		}
+		if bundle, got := windowsCommunityDisclosureBundleCLIResult(string(wire)); bundle != "" || got != reason {
+			t.Fatalf("diagnostic became a successful bundle: %s", reason)
+		}
+	}
+	if bundle, reason := windowsCommunityDisclosureBundleCLIResult(`{"status":"unavailable","reason":"B38_BUNDLE_ARMED","scope":"secret"}`); bundle != "" || reason != windowsCommunityDisclosureBundleInvalidResponse {
+		t.Fatal("diagnostic with added fields was accepted")
+	}
+	seed := make([]byte, ed25519.SeedSize)
+	seed[0] = 7
+	valid, err := windowsCommunityDisclosurePublicBundle(scope,
+		ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bundle, reason := windowsCommunityDisclosureBundleCLIResult(string(valid)); bundle != string(valid) || reason != "" {
+		t.Fatal("unchanged valid public bundle was rejected")
+	}
+}
+
 func TestWindowsCommunityDisclosureArmRequiresExactElevatedCommand(t *testing.T) {
 	command := windowsCommunityDisclosureArmCommand{Action: "arm",
 		Scope: windowsCommunityDisclosureScope{Project: "pawtalk-012345abcdef", ServerID: strings.Repeat("1", 32),

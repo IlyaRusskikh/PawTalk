@@ -912,8 +912,12 @@ func main() {
 	} else if len(args) == 2 && args[0] == "relay-community-disclosure-bundle-native" {
 		var result string
 		result, err = requestWindowsRelayRecoveryAction(args[1], windowsRelayReadCommunityDisclosureBundle, "")
-		if err == nil {
-			_, err = fmt.Fprintln(os.Stdout, result)
+		if err != nil {
+			err = errors.New(string(windowsCommunityDisclosureBundleTransportFailed))
+		} else if bundle, reason := windowsCommunityDisclosureBundleCLIResult(result); reason != "" {
+			err = errors.New(string(reason))
+		} else {
+			_, err = fmt.Fprintln(os.Stdout, bundle)
 		}
 	} else if len(args) == 2 && (args[0] == "relay-preaccept-migrate-native" ||
 		args[0] == "relay-decision-migrate-native" || args[0] == "relay-successor-prekey-migrate-native") {

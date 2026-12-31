@@ -191,8 +191,7 @@ func (owner *windowsRelayResidentOwner) openRecoveryPipe(ctx context.Context, sy
 					})
 					return result
 				}, func(ctx context.Context, _ string) []byte {
-					result, _ := owner.communityDisclosureBundle(ctx)
-					return result
+					return owner.communityDisclosureBundleDiagnostic(ctx)
 				}, func(ctx context.Context, _ string) []byte {
 					return owner.migrateStoppedRelayProtocolResult(ctx, windowsRelayPreacceptMigration,
 						func() bool { return windowsRelayPipeTokenAllowed(pipe, windowsRelayRecoveryOperatorToken) })
