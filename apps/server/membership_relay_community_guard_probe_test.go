@@ -2,8 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCommunityDisclosureGuardProbeClosesWithDrainDirtyAndUnregister(t *testing.T) {
@@ -65,5 +69,50 @@ func TestCommunityGuardStatusOfferBindsFreshNonceAndDomain(t *testing.T) {
 	c, err := relayRuntimeStatusMAC(secret, binding, head, relayOperationsOffer, first[:], body)
 	if err != nil || bytes.Equal(a, c) {
 		t.Fatal("guard MAC reused operations domain")
+	}
+}
+
+func TestCommunityGuardStatusOfferRejectsBusyGuardBeforeSQLiteRead(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	scope := relayCommunityAuthorityScope{Project: "pawtalk-012345abcdef", ServerID: strings.Repeat("1", 32),
+		CutoverDigest: strings.Repeat("2", 64), RelayID: strings.Repeat("3", 64), GenerationID: strings.Repeat("4", 64)}
+	head := relayCommunityAuthorityHead{Sequence: 1, OperationID: strings.Repeat("5", 64), AuthorityDigest: strings.Repeat("6", 64)}
+	guard := &communityDisclosureLedgerGuard{scope: scope, expected: head}
+	probe := &communityDisclosureGuardProbe{live: func() bool { return true }}
+	if !probe.enable(guard, strings.Repeat("7", 32)) {
+		t.Fatal("guard not enabled")
+	}
+	guard.mu.Lock() // A writer holds this while waiting for Host PREPARE/FINALIZE.
+	defer guard.mu.Unlock()
+	challenge := make([]byte, 33)
+	challenge[0], challenge[1] = relayCommunityGuardLiveOffer, 1
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, _, err := collectRelayPrivateStatusReply(ctx, relayDeviceMailbox{
+			gate:                     &relayAuthorityGate{authority: relayAuthorityDatabase{db: db}},
+			communityDisclosureProbe: probe,
+		}, nil, challenge, func() bool { return true })
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if !errors.Is(err, errRelayHostObservationDenied) {
+			t.Fatalf("busy guard returned %v", err)
+		}
+	case <-time.After(750 * time.Millisecond):
+		t.Fatal("status blocked on SQLite while writer held guard and Host lock")
 	}
 }

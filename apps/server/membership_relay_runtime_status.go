@@ -129,12 +129,17 @@ func collectRelayPrivateStatusReply(ctx context.Context, mailbox relayDeviceMail
 		if gate == nil || gate.authority.db == nil || !samePeer() {
 			return head, nil, errRelayHostObservationDenied
 		}
+		scope, current, runtimeID, instance, ok := mailbox.communityDisclosureProbe.snapshot()
+		if !ok || !samePeer() {
+			return head, nil, errRelayHostObservationDenied
+		}
 		currentF, err := gate.authority.readStartupHead(sample)
 		if err != nil {
 			return head, nil, err
 		}
-		scope, current, runtimeID, instance, ok := mailbox.communityDisclosureProbe.snapshot()
-		if !ok || !samePeer() {
+		confirmedScope, confirmedHead, confirmedRuntime, confirmedInstance, currentGuard := mailbox.communityDisclosureProbe.snapshot()
+		if !currentGuard || confirmedScope != scope || confirmedHead != current ||
+			confirmedRuntime != runtimeID || confirmedInstance != instance || !samePeer() {
 			return head, nil, errRelayHostObservationDenied
 		}
 		raw, err := json.Marshal(struct {
