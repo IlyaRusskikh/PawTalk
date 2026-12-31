@@ -17,7 +17,7 @@ func windowsRelayResetOfferProtocolMatches(protocol int, head relayfloor.Head, o
 	if protocol == 3 {
 		return offer.ResetProtocol == 0 && offer.PreviousHead == nil
 	}
-	return (protocol == 4 || protocol == 5) && offer.ResetProtocol == protocol &&
+	return (protocol >= 4 && protocol <= 6) && offer.ResetProtocol == protocol &&
 		offer.PreviousHead != nil && offer.PreviousHead.valid() && offer.PreviousHead.floor() == head
 }
 

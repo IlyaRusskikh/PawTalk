@@ -28,7 +28,7 @@ type windowsRelayProtectedResetScope struct {
 }
 
 func (scope windowsRelayProtectedResetScope) valid() bool {
-	return (scope.Protocol == 0 || scope.Protocol == 3 || scope.Protocol == 4 || scope.Protocol == 5) && windowsRelayFloorProject.MatchString(scope.Project) &&
+	return (scope.Protocol == 0 || scope.Protocol == 3 || scope.Protocol == 4 || scope.Protocol == 5 || scope.Protocol == 6) && windowsRelayFloorProject.MatchString(scope.Project) &&
 		windowsRelayLaunchHex(scope.RelayID, 64) &&
 		windowsRelayLaunchHex(scope.PreviousGeneration, 64) &&
 		windowsRelayLaunchHex(scope.Generation, 64) && scope.Generation != scope.PreviousGeneration &&
@@ -46,7 +46,7 @@ func (scope windowsRelayProtectedResetScope) operation(kind relayfloor.Kind) (st
 	fields = append(fields, scope.PreviousHead.fields()...)
 	fields = append(fields, scope.Head.fields()...)
 	domain := "pawtalk/windows/native-relay-protected-reset-operation/v1"
-	if scope.Protocol == 4 || scope.Protocol == 5 {
+	if scope.Protocol >= 4 && scope.Protocol <= 6 {
 		domain = "pawtalk/windows/native-relay-protected-reset-operation/v2"
 		fields = append(fields, strconv.Itoa(scope.Protocol))
 	}

@@ -29,6 +29,8 @@ func windowsRelayMigrationTarget(kind windowsRelayMigrationKind) (int, int, bool
 		return 3, 4, true
 	case windowsRelayDecisionMigration:
 		return 4, 5, true
+	case windowsRelaySuccessorPrekeyMigration:
+		return 5, 6, true
 	default:
 		return 0, 0, false
 	}

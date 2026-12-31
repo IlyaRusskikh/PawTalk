@@ -16,6 +16,21 @@ import (
 
 const windowsRelayMigrationTestRole = "PAWTALK_TEST_WINDOWS_RELAY_MIGRATION_WORKER"
 
+func TestWindowsSuccessorPrekeyWorkerCommandsAreDistinct(t *testing.T) {
+	if got, ok := windowsRelayMigrationWorkerArgument(windowsRelaySuccessorPrekeyMigration, false); !ok || got != "relay-successor-prekey-plan-worker" {
+		t.Fatal("v6 plan worker unavailable")
+	}
+	if got, ok := windowsRelayMigrationWorkerArgument(windowsRelaySuccessorPrekeyMigration, true); !ok || got != "relay-successor-prekey-commit-worker" {
+		t.Fatal("v6 commit worker unavailable")
+	}
+	for _, kind := range []windowsRelayMigrationKind{windowsRelayPreacceptMigration, windowsRelayDecisionMigration} {
+		plan, _ := windowsRelayMigrationWorkerArgument(kind, false)
+		if plan == "relay-successor-prekey-plan-worker" {
+			t.Fatal("v6 plan command reused")
+		}
+	}
+}
+
 func TestWindowsRelayMigrationWorkerFixture(t *testing.T) {
 	role := os.Getenv(windowsRelayMigrationTestRole)
 	if role == "" {

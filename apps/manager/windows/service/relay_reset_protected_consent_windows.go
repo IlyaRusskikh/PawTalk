@@ -106,7 +106,7 @@ func prepareWindowsRelayProtectedResetConsentHeld(ctx context.Context, lease *wi
 	consent := windowsRelayResetConsent{Schema: 1, Project: plan.Project, Volume: plan.Volume, Image: image,
 		PreviousRelayID: plan.RelayID, PreviousGeneration: plan.Generation, RelayID: plan.RelayID,
 		Generation: generation, RestoreOperation: offer.RestoreOperation}
-	if offer.ResetProtocol == 4 || offer.ResetProtocol == 5 {
+	if offer.ResetProtocol >= 4 && offer.ResetProtocol <= 6 {
 		consent.Schema, consent.ResetProtocol = 2, offer.ResetProtocol
 		consent.PreviousHead = offer.PreviousHead
 	}
@@ -168,7 +168,7 @@ func deriveWindowsRelayProtectedResetHead(ctx context.Context, root string,
 	mode := "relay-genesis-plan"
 	args := []string{"serve", mode, plan.RelayID, generation, operation}
 	var rowsRaw []byte
-	if offer.ResetProtocol == 4 || offer.ResetProtocol == 5 {
+	if offer.ResetProtocol >= 4 && offer.ResetProtocol <= 6 {
 		if len(held) != 1 || held[0] == nil || held[0].file == 0 || offer.PreviousHead == nil {
 			return denied, errWindowsRelayProtectedReset
 		}
@@ -188,6 +188,8 @@ func deriveWindowsRelayProtectedResetHead(ctx context.Context, root string,
 		}
 		if offer.ResetProtocol == 4 {
 			mode = "relay-preaccept-reset-plan"
+		} else if offer.ResetProtocol == 6 {
+			mode = "relay-successor-prekey-reset-plan"
 		} else {
 			mode = "relay-decision-reset-plan"
 		}

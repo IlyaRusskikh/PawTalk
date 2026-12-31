@@ -108,7 +108,7 @@ func TestWindowsProtectedResetResumeRequiresMatchingHostAndPolicyPhase(t *testin
 
 func TestWindowsProtectedResetAdvancedProtocolCrashPhases(t *testing.T) {
 	key, marker, raw, old, digest := testWindowsRelayDenyPolicyFixture(t)
-	for _, protocol := range []int{4, 5} {
+	for _, protocol := range []int{4, 5, 6} {
 		t.Run(string(rune('0'+protocol)), func(t *testing.T) {
 			scope := windowsRelayProtectedResetScope{Protocol: protocol,
 				Project: "pawtalk-" + strings.Repeat("a", 12), RelayID: strings.Repeat("b", 64),

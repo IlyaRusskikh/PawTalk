@@ -104,7 +104,7 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyTransition
 		return nil, errWindowsRelayCapacityDenyPolicy
 	}
 	floor, err := relayfloor.Decode(snapshot.raw)
-	if err != nil || floor.MinimumProtocol < 3 || floor.MinimumProtocol > 5 ||
+	if err != nil || floor.MinimumProtocol < 3 || floor.MinimumProtocol > 6 ||
 		floor.Project != request.Project ||
 		floor.Authority.RelayID != request.RelayID || floor.Authority.Generation != request.Generation ||
 		floor.Authority.GenesisAvailable != nil || floor.Authority.Quarantined != nil || floor.Authority.Reset != nil {

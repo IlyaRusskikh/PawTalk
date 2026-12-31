@@ -19,8 +19,9 @@ const windowsRelayMigrationFrameLimit = 4096
 type windowsRelayMigrationKind string
 
 const (
-	windowsRelayPreacceptMigration windowsRelayMigrationKind = "preaccept"
-	windowsRelayDecisionMigration  windowsRelayMigrationKind = "decision"
+	windowsRelayPreacceptMigration       windowsRelayMigrationKind = "preaccept"
+	windowsRelayDecisionMigration        windowsRelayMigrationKind = "decision"
+	windowsRelaySuccessorPrekeyMigration windowsRelayMigrationKind = "successor-prekey"
 )
 
 type windowsRelayMigrationFrame struct {
@@ -46,6 +47,11 @@ func windowsRelayMigrationDomains(kind windowsRelayMigrationKind, commit bool) (
 			return "pawtalk-relay-decision-head-commit-request-v1", "pawtalk-relay-decision-head-commit-response-v1", true
 		}
 		return "pawtalk-relay-decision-head-plan-request-v1", "pawtalk-relay-decision-head-plan-response-v1", true
+	case windowsRelaySuccessorPrekeyMigration:
+		if commit {
+			return "pawtalk-relay-successor-prekey-commit-request-v1", "pawtalk-relay-successor-prekey-commit-response-v1", true
+		}
+		return "pawtalk-relay-successor-prekey-plan-request-v1", "pawtalk-relay-successor-prekey-plan-response-v1", true
 	default:
 		return "", "", false
 	}
@@ -179,6 +185,8 @@ func windowsRelayMigrationVerifyHeadDomains(kind windowsRelayMigrationKind) (str
 		return "pawtalk-relay-preaccept-verify-head-request-v1", "pawtalk-relay-preaccept-verify-head-response-v1", true
 	case windowsRelayDecisionMigration:
 		return "pawtalk-relay-decision-verify-head-request-v1", "pawtalk-relay-decision-verify-head-response-v1", true
+	case windowsRelaySuccessorPrekeyMigration:
+		return "pawtalk-relay-successor-prekey-verify-head-request-v1", "pawtalk-relay-successor-prekey-verify-head-response-v1", true
 	default:
 		return "", "", false
 	}

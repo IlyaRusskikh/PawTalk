@@ -203,7 +203,7 @@ func readWindowsRelayResetOffer(input io.Writer, output io.Reader, request windo
 	var offer windowsRelayResetOffer
 	if err != nil || len(room) != 2 || json.Unmarshal(enc, &offer) != nil ||
 		(len(fields) == 6 && (offer.ResetProtocol != 0 || offer.PreviousHead != nil)) ||
-		(len(fields) == 8 && ((offer.ResetProtocol != 4 && offer.ResetProtocol != 5) ||
+		(len(fields) == 8 && ((offer.ResetProtocol < 4 || offer.ResetProtocol > 6) ||
 			offer.PreviousHead == nil || !offer.PreviousHead.valid())) ||
 		!windowsRelayPlanString(fields["restoreOperation"], &offer.RestoreOperation) ||
 		!windowsRelayLaunchHex(offer.Proposal, 64) || !windowsRelayLaunchHex(offer.PreviousGeneration, 64) ||

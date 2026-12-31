@@ -114,4 +114,7 @@ func TestWindowsRelayMigrationPolicyPendingIsExact(t *testing.T) {
 	if source, target, ok := windowsRelayMigrationTarget(windowsRelayDecisionMigration); !ok || source != 4 || target != 5 {
 		t.Fatal("decision protocol boundary changed")
 	}
+	if source, target, ok := windowsRelayMigrationTarget(windowsRelaySuccessorPrekeyMigration); !ok || source != 5 || target != 6 {
+		t.Fatal("successor prekey protocol boundary changed")
+	}
 }

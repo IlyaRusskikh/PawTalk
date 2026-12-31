@@ -41,6 +41,8 @@ func windowsRelayProtocolMarkerFilename(kind windowsRelayMigrationKind) (string,
 		return "relay-preaccept-migration-v1.json", true
 	case windowsRelayDecisionMigration:
 		return "relay-decision-migration-v1.json", true
+	case windowsRelaySuccessorPrekeyMigration:
+		return "relay-successor-prekey-migration-v1.json", true
 	default:
 		return "", false
 	}
@@ -204,7 +206,7 @@ func windowsRelayMigrationEvidenceInLineage(snapshot windowsRelayFloorSnapshot,
 func windowsRelayMigrationEvidenceRequirement(protocol int,
 	kind windowsRelayMigrationKind) (bool, bool) {
 	_, target, known := windowsRelayMigrationTarget(kind)
-	return protocol >= target, known && protocol >= 1 && protocol <= 5
+	return protocol >= target, known && protocol >= 1 && protocol <= 6
 }
 
 // The retained intent is a negative startup fence until its exact Host
@@ -214,7 +216,7 @@ func verifyWindowsRelayProtocolMigrationEvidenceHeld(lease *windowsRelayHostOper
 	dir *windowsRelayFloorDirectory, selectedRoot string,
 	snapshot windowsRelayFloorSnapshot, floor relayfloor.Floor) error {
 	if lease == nil || dir == nil || snapshot.state != windowsRelayFloorClean ||
-		floor.MinimumProtocol < 1 || floor.MinimumProtocol > 5 {
+		floor.MinimumProtocol < 1 || floor.MinimumProtocol > 6 {
 		return errWindowsRelayProtocolMigrationMarker
 	}
 	key, err := readWindowsRelayFloorHostKey(dir, selectedRoot)
@@ -222,7 +224,7 @@ func verifyWindowsRelayProtocolMigrationEvidenceHeld(lease *windowsRelayHostOper
 		return errWindowsRelayProtocolMigrationMarker
 	}
 	defer clear(key[:])
-	for _, kind := range []windowsRelayMigrationKind{windowsRelayPreacceptMigration, windowsRelayDecisionMigration} {
+	for _, kind := range []windowsRelayMigrationKind{windowsRelayPreacceptMigration, windowsRelayDecisionMigration, windowsRelaySuccessorPrekeyMigration} {
 		marker, err := readWindowsRelayProtocolMigrationMarkerHeld(lease, kind, key)
 		if err != nil {
 			return errWindowsRelayProtocolMigrationMarker

@@ -57,6 +57,27 @@ func TestWindowsRelayMigrationMarkerBindsExactIntent(t *testing.T) {
 	}
 }
 
+func TestWindowsSuccessorPrekeyMigrationMarkerCannotMasqueradeAsDecision(t *testing.T) {
+	key := [32]byte{1, 2, 3}
+	marker := testWindowsRelayMigrationMarker(windowsRelaySuccessorPrekeyMigration)
+	raw, err := encodeWindowsRelayProtocolMigrationMarker(marker, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := decodeWindowsRelayProtocolMigrationMarker(raw, key)
+	if err != nil || decoded.Kind != marker.Kind || decoded.Successor != marker.Successor || decoded.MAC == "" {
+		t.Fatal("v6 marker rejected", err)
+	}
+	changed := marker
+	changed.Kind = windowsRelayDecisionMigration
+	if _, err := decodeWindowsRelayProtocolMigrationMarker(raw, [32]byte{9}); err == nil {
+		t.Fatal("foreign Host key accepted v6 marker")
+	}
+	if changed.Kind == decoded.Kind {
+		t.Fatal("v6 marker reused v5 purpose")
+	}
+}
+
 func TestWindowsRelayMigrationMarkerWriteNeverReplacesIntent(t *testing.T) {
 	if _, err := localWindowsRelaySystem(); err != nil {
 		t.Skip("requires installed LocalSystem Manager and protected NTFS control directory")
@@ -104,7 +125,13 @@ func TestWindowsRelayMigrationStartupEvidenceRequiresAppliedAdvance(t *testing.T
 	if required, valid := windowsRelayMigrationEvidenceRequirement(5, windowsRelayDecisionMigration); !valid || !required {
 		t.Fatal("v5 startup has no decision marker gate")
 	}
-	if _, valid := windowsRelayMigrationEvidenceRequirement(6, windowsRelayDecisionMigration); valid {
+	if required, valid := windowsRelayMigrationEvidenceRequirement(6, windowsRelaySuccessorPrekeyMigration); !valid || !required {
+		t.Fatal("v6 startup has no successor prekey marker gate")
+	}
+	if required, valid := windowsRelayMigrationEvidenceRequirement(5, windowsRelaySuccessorPrekeyMigration); !valid || required {
+		t.Fatal("v5 startup incorrectly requires v6 marker")
+	}
+	if _, valid := windowsRelayMigrationEvidenceRequirement(7, windowsRelaySuccessorPrekeyMigration); valid {
 		t.Fatal("unqualified future protocol accepted")
 	}
 	marker := testWindowsRelayMigrationMarker(windowsRelayPreacceptMigration)

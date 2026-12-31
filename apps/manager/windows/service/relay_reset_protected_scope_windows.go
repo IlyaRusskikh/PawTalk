@@ -56,7 +56,7 @@ func (record windowsRelayProtectedResetRecord) scope(runtimeID string) (windowsR
 			return windowsRelayProtectedResetScope{}, errWindowsRelayProtectedReset
 		}
 		scope.Protocol = 3
-	} else if record.Schema == 2 && (record.ResetProtocol == 4 || record.ResetProtocol == 5) {
+	} else if record.Schema == 2 && record.ResetProtocol >= 4 && record.ResetProtocol <= 6 {
 		scope.Protocol = record.ResetProtocol
 	} else {
 		return windowsRelayProtectedResetScope{}, errWindowsRelayProtectedReset
@@ -184,7 +184,7 @@ func writeWindowsRelayProtectedResetRecordHeld(ctx context.Context, lease *windo
 		Head: windowsRelayDenyTransitionHead{Revision: uint64(consent.Head.Revision),
 			Operation: consent.Head.Operation, Digest: consent.Head.Digest},
 		PolicyDigest: digest, Proposal: offer.Proposal, Request: request, Offer: offer}
-	if offer.ResetProtocol == 4 || offer.ResetProtocol == 5 {
+	if offer.ResetProtocol >= 4 && offer.ResetProtocol <= 6 {
 		record.Schema, record.ResetProtocol = 2, offer.ResetProtocol
 	}
 	scope, err := record.scope(strings.Repeat("0", 32))

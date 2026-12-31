@@ -77,7 +77,7 @@ func encodeWindowsRelayProtectedResetBootstrap(config windowsRelayProtectedReset
 	if !windowsRelayLaunchHex(config.Binding.RelayID, 64) || !windowsRelayLaunchHex(config.Binding.Generation, 64) ||
 		!windowsRelayLaunchHex(config.Binding.RuntimeID, 32) || !windowsRelayLaunchHex(config.Nonce, 64) ||
 		!windowsRelayLaunchHex(config.Key, 64) || !windowsRelayLaunchHex(config.RetirementDigest, 64) ||
-		(config.DenyPolicy.Protocol != 3 && config.DenyPolicy.Protocol != 4 && config.DenyPolicy.Protocol != 5) ||
+		(config.DenyPolicy.Protocol < 3 || config.DenyPolicy.Protocol > 6) ||
 		!config.DenyPolicy.PreviousHead.valid() ||
 		!windowsRelayLaunchHex(config.DenyPolicy.PolicyDigest, 64) || !config.Head.valid() {
 		return nil, errWindowsRelayProtectedReset

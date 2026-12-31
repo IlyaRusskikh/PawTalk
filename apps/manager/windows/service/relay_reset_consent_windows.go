@@ -167,7 +167,7 @@ func windowsRelayResetConsentProtocolMatches(consent windowsRelayResetConsent,
 		return consent.Schema == 1 && consent.ResetProtocol == 0 && consent.PreviousHead == nil &&
 			offer.PreviousHead == nil && fields["resetProtocol"] == nil && fields["previousHead"] == nil
 	}
-	return (offer.ResetProtocol == 4 || offer.ResetProtocol == 5) && consent.Schema == 2 &&
+	return (offer.ResetProtocol >= 4 && offer.ResetProtocol <= 6) && consent.Schema == 2 &&
 		consent.ResetProtocol == offer.ResetProtocol && offer.PreviousHead != nil &&
 		consent.PreviousHead != nil && *consent.PreviousHead == *offer.PreviousHead &&
 		windowsRelayResetExactObject(fields["previousHead"], "revision", "operation", "digest") &&

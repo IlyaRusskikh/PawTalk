@@ -66,6 +66,11 @@ func windowsRelayMigrationWorkerArgument(kind windowsRelayMigrationKind, commit 
 			return "relay-decision-commit-worker", true
 		}
 		return "relay-decision-plan-worker", true
+	case windowsRelaySuccessorPrekeyMigration:
+		if commit {
+			return "relay-successor-prekey-commit-worker", true
+		}
+		return "relay-successor-prekey-plan-worker", true
 	default:
 		return "", false
 	}
@@ -131,6 +136,8 @@ func runWindowsRelayStoppedMigrationVerifyHead(ctx context.Context,
 		argument = "relay-preaccept-verify-head-worker"
 	case windowsRelayDecisionMigration:
 		argument = "relay-decision-verify-head-worker"
+	case windowsRelaySuccessorPrekeyMigration:
+		argument = "relay-successor-prekey-verify-head-worker"
 	default:
 		return errWindowsRelayProtocolMigrationWorker
 	}

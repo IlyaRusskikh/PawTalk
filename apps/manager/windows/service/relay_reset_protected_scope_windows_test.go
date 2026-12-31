@@ -81,7 +81,7 @@ func TestWindowsProtectedResetRecordBindsConsentAndPolicy(t *testing.T) {
 	if _, err := decodeWindowsRelayProtectedResetRecord(raw, consentRaw, strings.Repeat("b", 32)); err != nil {
 		t.Fatal(err)
 	}
-	for _, protocol := range []int{4, 5} {
+	for _, protocol := range []int{4, 5, 6} {
 		advancedConsent := consent
 		advancedConsent.Schema = 2
 		advancedConsent.ResetProtocol = protocol

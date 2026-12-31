@@ -87,7 +87,7 @@ func TestWindowsProtectedResetSchema2PythonGoWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, protocol := range []string{"4", "5"} {
+	for _, protocol := range []string{"4", "5", "6"} {
 		t.Run(protocol, func(t *testing.T) {
 			root := t.TempDir()
 			if resolved, err := filepath.EvalSymlinks(root); err == nil {

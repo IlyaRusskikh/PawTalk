@@ -916,10 +916,12 @@ func main() {
 			_, err = fmt.Fprintln(os.Stdout, result)
 		}
 	} else if len(args) == 2 && (args[0] == "relay-preaccept-migrate-native" ||
-		args[0] == "relay-decision-migrate-native") {
+		args[0] == "relay-decision-migrate-native" || args[0] == "relay-successor-prekey-migrate-native") {
 		action := windowsRelayMigratePreaccept
 		if args[0] == "relay-decision-migrate-native" {
 			action = windowsRelayMigrateDecision
+		} else if args[0] == "relay-successor-prekey-migrate-native" {
+			action = windowsRelayMigrateSuccessorPrekey
 		}
 		var result string
 		result, err = requestWindowsRelayRecoveryAction(args[1], action, "")
