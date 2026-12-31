@@ -259,15 +259,21 @@ def community_bundle_reason(stderr):
     match = re.search(rb'\bB38_BUNDLE_[A-Z_]{1,40}\b', stderr[:512])
     return match.group().decode('ascii') if match else 'UNCLASSIFIED'
 
-def community_guard_codes():
+def community_guard_codes(since_offset=None):
     server_log = root/'var/log/pawtalk/server.log'
     try:
         with server_log.open('rb') as stream:
             length = stream.seek(0, 2)
-            stream.seek(max(0, length-65536))
-            recent = stream.read(65536)
+            if since_offset is None:
+                stream.seek(max(0, length-65536))
+                recent = stream.read(65536)
+            else:
+                if length < since_offset or length-since_offset > 65536:
+                    return ['B38_GUARD_LOG_UNAVAILABLE']
+                stream.seek(since_offset)
+                recent = stream.read(length-since_offset)
     except OSError:
-        return []
+        return ['B38_GUARD_LOG_UNAVAILABLE'] if since_offset is not None else []
     return [code.decode('ascii') for code in
             re.findall(rb'\bB38_(?:GUARD|ISSUER)_[A-Z_]{1,40}\b', recent)][-8:]
 
@@ -1635,6 +1641,8 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     current_assignment = json.loads(shown.stdout)
     assert current_assignment['deviceId'] == operator_device_id
     assert current_assignment['scopes'] == []
+    refresh_log = root/'var/log/pawtalk/server.log'
+    refresh_guard_log_offset = refresh_log.stat().st_size if friends_managed_e2e else None
     assigned = subprocess.run(operator_entry+['set', operator_device_id,
                             '--runtime', current_assignment['runtimeId'],
                             '--binding', current_assignment['binding'],
@@ -1711,11 +1719,15 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
         # lost begin/end response cannot be misattributed to that mutation.
         refreshed_bundle = subprocess.run(command+['relay-community-disclosure-bundle-native', str(root)],
                                           capture_output=True, timeout=30)
-        assert refreshed_bundle.returncode == 0, (
+        refresh_guard_codes = community_guard_codes(refresh_guard_log_offset)
+        assert (refreshed_bundle.returncode == 0 and
+                refresh_guard_codes.count('B38_GUARD_CLOSE_SUCCEEDED') == 1 and
+                'B38_GUARD_CLOSE_FAILED' not in refresh_guard_codes and
+                'B38_GUARD_LOG_UNAVAILABLE' not in refresh_guard_codes), (
             'Installed Community Host bundle unavailable after same-process F refresh: '
             f'beforeRefresh={pre_invite_bundle_result!r}, '
             f'afterRefresh={(refreshed_bundle.returncode, community_bundle_reason(refreshed_bundle.stderr))!r}, '
-            f'serverCodes={community_guard_codes()!r}')
+            f'refreshGuardCodes={refresh_guard_codes!r}')
     after_set = subprocess.run(operator_entry+['show', operator_device_id], capture_output=True, timeout=30)
     stale = subprocess.run(operator_entry+['set', operator_device_id,
                            '--runtime', current_assignment['runtimeId'],

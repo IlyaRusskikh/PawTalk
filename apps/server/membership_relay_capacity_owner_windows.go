@@ -117,6 +117,8 @@ func windowsRelayCapacityOwnerFactory(store *membershipStore,
 				release()
 				if err := closeGuard(context.Background()); err != nil {
 					log.Print("B38_GUARD_CLOSE_FAILED")
+				} else {
+					log.Print("B38_GUARD_CLOSE_SUCCEEDED")
 				}
 			}, nil
 		}, nil
