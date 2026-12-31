@@ -182,6 +182,32 @@ func installCommunityDisclosureGenesisUnderGuard(ctx context.Context, db *sql.DB
 	return closeCommunityDisclosureGuard(db, scope, client, guard, unregister, probe), nil
 }
 
+// An authenticated launch intent can outlive the first successful activation
+// while the same Server process refreshes its Relay owner. Existing disclosure
+// objects must be reopened against the independent Host head, never created
+// again. Even a partial schema takes the reopen path and fails closed.
+func openOrInstallCommunityDisclosureGuard(ctx context.Context, db *sql.DB,
+	scope relayCommunityAuthorityScope, operationID string, client communityDisclosureHostRuntimeClient,
+	probes ...*communityDisclosureGuardProbe,
+) (func(context.Context) error, error) {
+	if ctx == nil || ctx.Err() != nil || db == nil || !scope.valid() || client.scope != scope ||
+		!validHexID(operationID, 64) || len(probes) > 1 {
+		return nil, errCommunityDisclosureHead
+	}
+	var count int64
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM main.sqlite_schema
+		WHERE lower(name) GLOB 'community_disclosure_*'`).Scan(&count); err != nil {
+		return nil, errors.Join(errCommunityDisclosureHead, err)
+	}
+	if count != 0 {
+		return openCommunityDisclosureGuard(ctx, db, scope, client, probes...)
+	}
+	// A stale intent after local rollback may reach SQLite genesis, but Host
+	// activate still requires its independently retained armed operation. Any
+	// refusal quarantines disclosure; ordinary Community remains available.
+	return installCommunityDisclosureGenesisUnderGuard(ctx, db, scope, operationID, client, probes...)
+}
+
 func closeCommunityDisclosureGuard(db *sql.DB, scope relayCommunityAuthorityScope,
 	client communityDisclosureHostRuntimeClient, guard *communityDisclosureLedgerGuard,
 	unregister func(), probe *communityDisclosureGuardProbe,

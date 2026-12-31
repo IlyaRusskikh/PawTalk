@@ -200,3 +200,133 @@ func TestCommunityDisclosureGenesisRegistersMainWriterBeforeHostActivation(t *te
 		})
 	}
 }
+
+func TestCommunityDisclosureLaunchIntentReopensAfterRefresh(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	store := fixture.runtime.store
+	scope := relayCommunityAuthorityScope{Project: "pawtalk-012345abcdef", ServerID: fixture.runtime.serverID,
+		CutoverDigest: fixture.runtime.cutoverDigest, RelayID: fixture.scope.RelayID,
+		GenerationID: fixture.scope.GenerationID}
+	operationID := strings.Repeat("d", 64)
+	var secret [32]byte
+	secret[0] = 9
+	var actions []string
+	var committed relayCommunityAuthorityHead
+	var activeRuntime string
+	armed := true
+	client := communityDisclosureHostRuntimeClient{scope: scope, runtimeID: strings.Repeat("b", 32),
+		secret: secret, clock: time.Now}
+	client.exchange = func(_ context.Context, wire []byte) ([]byte, error) {
+		var envelope struct {
+			Request relayCommunityHostRequest `json:"request"`
+		}
+		if json.Unmarshal(wire, &envelope) != nil || envelope.Request.Scope != scope {
+			return nil, errors.New("wrong Host request")
+		}
+		request := envelope.Request
+		actions = append(actions, request.Action)
+		switch request.Action {
+		case "activate":
+			if !armed || request.Head == nil || request.Head.OperationID != operationID {
+				return nil, errors.New("Host genesis not armed")
+			}
+			committed, activeRuntime, armed = *request.Head, request.RuntimeID, false
+		case "beginRuntime":
+			if armed || activeRuntime != "" || request.Head == nil || *request.Head != committed {
+				return nil, errors.New("Host head or runtime changed")
+			}
+			activeRuntime = request.RuntimeID
+		case "endRuntime":
+			if activeRuntime != request.RuntimeID || request.Committed == nil || *request.Committed != committed {
+				return nil, errors.New("Host runtime not current")
+			}
+			activeRuntime = ""
+		default:
+			return nil, errors.New("unexpected Host action")
+		}
+		mac, err := request.mac(secret, true)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(relayCommunityHostResponse{Schema: 2, Action: request.Action,
+			Nonce: request.Nonce, MAC: hex.EncodeToString(mac)})
+	}
+	initial, err := openOrInstallCommunityDisclosureGuard(t.Context(), store.db, scope, operationID, client)
+	if err != nil || initial == nil {
+		t.Fatalf("initial Host activation: %v", err)
+	}
+	foreign := client
+	foreign.runtimeID = strings.Repeat("c", 32)
+	if _, err := openOrInstallCommunityDisclosureGuard(t.Context(), store.db, scope, operationID, foreign); err == nil {
+		t.Fatal("foreign runtime opened while first guard active")
+	}
+	if err := initial(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	refreshed, err := openOrInstallCommunityDisclosureGuard(t.Context(), store.db, scope, operationID, client)
+	if err != nil || refreshed == nil {
+		t.Fatalf("same-process owner refresh failed: %v", err)
+	}
+	if err := refreshed(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(actions, ",") != "activate,beginRuntime,beginRuntime,endRuntime,beginRuntime,endRuntime" {
+		t.Fatalf("unexpected Host lifecycle: %v", actions)
+	}
+	// A restored valid old SQLite head cannot override a newer Host head.
+	committed.Sequence++
+	if _, err := openOrInstallCommunityDisclosureGuard(t.Context(), store.db, scope, operationID, client); err == nil {
+		t.Fatal("old local head reopened against newer Host head")
+	}
+	if actions[len(actions)-1] != "beginRuntime" {
+		t.Fatalf("stale intent attempted genesis instead of Host recheck: %v", actions)
+	}
+}
+
+func TestCommunityDisclosurePartialSchemaCannotRetryGenesis(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	store := fixture.runtime.store
+	scope := relayCommunityAuthorityScope{Project: "pawtalk-012345abcdef", ServerID: fixture.runtime.serverID,
+		CutoverDigest: fixture.runtime.cutoverDigest, RelayID: fixture.scope.RelayID,
+		GenerationID: fixture.scope.GenerationID}
+	if _, err := store.db.ExecContext(t.Context(), `CREATE TABLE community_disclosure_partial(id INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	client := communityDisclosureHostRuntimeClient{scope: scope, runtimeID: strings.Repeat("b", 32),
+		exchange: func(context.Context, []byte) ([]byte, error) {
+			called = true
+			return nil, errors.New("unexpected Host request")
+		}}
+	if _, err := openOrInstallCommunityDisclosureGuard(t.Context(), store.db, scope, strings.Repeat("d", 64), client); err == nil || called {
+		t.Fatalf("partial schema attempted Host activation: err=%v called=%v", err, called)
+	}
+	var count int
+	if err := store.db.QueryRowContext(t.Context(), `SELECT count(*) FROM main.sqlite_schema WHERE name='community_disclosure_authority'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("partial schema was extended into a new head: count=%d err=%v", count, err)
+	}
+}
+
+func TestCommunityDisclosureStaleLaunchIntentCannotRearmAfterRollback(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	store := fixture.runtime.store
+	scope := relayCommunityAuthorityScope{Project: "pawtalk-012345abcdef", ServerID: fixture.runtime.serverID,
+		CutoverDigest: fixture.runtime.cutoverDigest, RelayID: fixture.scope.RelayID,
+		GenerationID: fixture.scope.GenerationID}
+	var calls int
+	var secret [32]byte
+	secret[0] = 9
+	client := communityDisclosureHostRuntimeClient{scope: scope, runtimeID: strings.Repeat("b", 32),
+		secret: secret, clock: time.Now,
+		exchange: func(context.Context, []byte) ([]byte, error) {
+			calls++
+			return nil, errors.New("Host activation intent was already consumed")
+		}}
+	if _, err := openOrInstallCommunityDisclosureGuard(t.Context(), store.db, scope, strings.Repeat("d", 64), client); err == nil || calls == 0 {
+		t.Fatalf("stale intent activated disclosure: err=%v calls=%d", err, calls)
+	}
+	// The failed optional genesis must not block ordinary Community storage.
+	if _, err := store.db.ExecContext(t.Context(), `CREATE TABLE community_after_disclosure_refusal(id INTEGER)`); err != nil {
+		t.Fatalf("Community unavailable after refused Host activation: %v", err)
+	}
+}

@@ -169,7 +169,7 @@ func openWindowsCommunityDisclosureOwnerGuard(ctx context.Context, store *member
 			log.Print("B38_GUARD_GENESIS_SCOPE_FAILED")
 			return nil, errCommunityDisclosureHead
 		}
-		closeGuard, err := installCommunityDisclosureGenesisUnderGuard(ctx, store.db, scope,
+		closeGuard, err := openOrInstallCommunityDisclosureGuard(ctx, store.db, scope,
 			*session.disclosure.OperationID, client, probe)
 		if err != nil {
 			switch {
