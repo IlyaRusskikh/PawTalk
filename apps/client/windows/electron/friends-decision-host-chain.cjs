@@ -9,11 +9,10 @@ const digest = value => createHash('sha256').update(JSON.stringify(value)).diges
 // Reconcile three independently protected views: Host-signed v5 authority,
 // original signed Client handoff chain, and the checkpoint outside SQLCipher.
 // Audience closure and live roster/grant still require separate verification.
-async function observeFriendDecisionHostChain({ artifact, request, record, checkpoint,
+function matchFriendDecisionHostChain({ artifact, request, record,
   pinnedPublicKey, expectedScope, expectedClientNonce, nowMs }) {
   try {
-    if (typeof checkpoint?.observe !== 'function' ||
-        !verifyFriendDecisionHostProof({ artifact, pinnedPublicKey, expectedScope,
+    if (!verifyFriendDecisionHostProof({ artifact, pinnedPublicKey, expectedScope,
           expectedRequesterId: request?.senderProfileId, expectedRequestId: request?.requestId,
           expectedRequestDigest: request?.requestDigest, expectedClientNonce, nowMs })) return null;
     const chain = inspectShadowDecisionChainForRequest({ request, record });
@@ -25,10 +24,6 @@ async function observeFriendDecisionHostChain({ artifact, request, record, check
     if (head.pendingDigest !== (pending ? digest(pending) : '') ||
         head.ackDigest !== (record.pending?.requesterAck ? digest(record.pending.requesterAck) : '') ||
         (chain.phase === 'closed') !== (head.closedAtMs > 0)) return null;
-    const observed = await checkpoint.observe({ request, record });
-    if (observed?.decision !== 'observed' || observed.epoch !== chain.epoch ||
-        observed.phase !== chain.phase || observed.head !== chain.head ||
-        observed.authoritative !== false) return null;
     // Every confirmed transfer leaves a former holder that may still retain
     // a pending acceptance. A pending transfer has no confirmed successor yet.
     const historicalHolderDeviceIds = [...new Set([record.genesis.holderDeviceId,
@@ -41,4 +36,15 @@ async function observeFriendDecisionHostChain({ artifact, request, record, check
   } catch { return null; }
 }
 
-module.exports = { observeFriendDecisionHostChain };
+async function observeFriendDecisionHostChain(input) {
+  const matched = matchFriendDecisionHostChain(input);
+  if (!matched || typeof input?.checkpoint?.observe !== 'function') return null;
+  try {
+    const observed = await input.checkpoint.observe({ request: input.request, record: input.record });
+    return observed?.decision === 'observed' && observed.epoch === matched.epoch &&
+      observed.phase === matched.phase && observed.head === matched.head &&
+      observed.authoritative === false ? matched : null;
+  } catch { return null; }
+}
+
+module.exports = { observeFriendDecisionHostChain, matchFriendDecisionHostChain };

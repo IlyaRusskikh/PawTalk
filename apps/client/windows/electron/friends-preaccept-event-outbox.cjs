@@ -10,7 +10,7 @@ const { verifyVersionedRequest } = require('./friends-request-versioned.cjs');
 const { verifyPreacceptWithdrawalV2 } = require('./friends-preaccept-withdraw-v2.cjs');
 const { verifyDeadlineRevision } = require('./friends-preaccept-deadline-prototype.cjs');
 const { encodeEvent, eventPlaintextBytes } = require('./friends-preaccept-event-frame.cjs');
-const { observeFriendDecisionHostChain } = require('./friends-decision-host-chain.cjs');
+const { observeFriendDecisionHostChain, matchFriendDecisionHostChain } = require('./friends-decision-host-chain.cjs');
 
 // DMTransactionalState limits namespaces to 32 chars and keys to 400 chars.
 // No stock Client has written these gated records under the earlier names.
@@ -168,16 +168,17 @@ async function stagePreacceptEvent({ storage, scope, logicalId, kind, proof, req
   const original = tick(at) && await verifiedProof(requestProof, proof, kind, scope, at,
     verifySenderDevice, verifyRecipientDevice);
   if (!original || !requireCurrent()) return { status: 'unavailable' };
-  const historicalAudience = async atMs => {
+  const historicalAudience = async (atMs, pin) => {
     if (original.version !== 2) return true;
     if (!hostDecision) return targets.length === 1 &&
       targets[0].deviceId === original.recipientDeviceId;
-    const observed = await observeFriendDecisionHostChain({ ...hostDecision, request: original, nowMs: atMs });
+    const input = { ...hostDecision, request: original, nowMs: atMs };
+    const observed = pin ? await observeFriendDecisionHostChain(input) : matchFriendDecisionHostChain(input);
     return observed?.matched === true && observed.phase === 'active' &&
       observed.historicalHolderDeviceIds.length === targets.length &&
       observed.historicalHolderDeviceIds.every((id, index) => id === targets[index].deviceId);
   };
-  if (!await historicalAudience(at)) return { status: 'unavailable' };
+  if (!await historicalAudience(at, true)) return { status: 'unavailable' };
   const expiresAtMs = original.expiresAtMs;
   if (at >= expiresAtMs) return { status: 'unavailable' };
   const pairs = new FriendsPairStore({ storage, localProfileId: scope.localProfileId });
@@ -192,7 +193,7 @@ async function stagePreacceptEvent({ storage, scope, logicalId, kind, proof, req
     const retained = await readFriendsRelationshipRequestFromTransaction(tx, {
       localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId, requestId: scope.requestId,
     });
-    if (!row || snapshot.pair.blocked || !await historicalAudience(now()) ||
+    if (!row || snapshot.pair.blocked || !await historicalAudience(now(), false) ||
         !await verifiedProof(requestProof, proof, kind, scope, now(),
       verifySenderDevice, verifyRecipientDevice)) {
       return { status: 'unavailable' };

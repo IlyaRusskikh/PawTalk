@@ -6,7 +6,7 @@ import { signatureFrame } from '../../../../shared/framing.mjs';
 
 const require = createRequire(import.meta.url);
 const { verifyFriendDecisionHostProof } = require('../electron/friends-decision-host-proof.cjs');
-const { observeFriendDecisionHostChain } = require('../electron/friends-decision-host-chain.cjs');
+const { observeFriendDecisionHostChain, matchFriendDecisionHostChain } = require('../electron/friends-decision-host-chain.cjs');
 const { prepareShadowDecisionFrame } = require('../electron/friends-preaccept-decision-authority-prototype.cjs');
 const { FriendsPreacceptDecisionCheckpoint } = require('../electron/friends-preaccept-decision-checkpoint.cjs');
 const repeat = (char, length = 64) => char.repeat(length);
@@ -97,6 +97,15 @@ test('fresh Host head must match signed holder chain and protected checkpoint', 
   assert.deepEqual(await observeFriendDecisionHostChain(input), { matched: true, epoch: 1,
     phase: 'active', holderDeviceId: holderID, historicalHolderDeviceIds: [holderID],
     head: headDigest, authoritative: false });
+  assert.equal(matchFriendDecisionHostChain(input)?.authoritative, false);
+  // A crash after the independent pin and before a SQLCipher transaction
+  // commits must not promote the request or make exact retry ambiguous.
+  const reopened = new FriendsPreacceptDecisionCheckpoint({
+    load: async key => data.get(key) ?? null,
+    save: async (key, value) => { data.set(key, value); },
+  });
+  assert.deepEqual(await observeFriendDecisionHostChain({ ...input, checkpoint: reopened }),
+    await observeFriendDecisionHostChain(input));
   assert.equal(await observeFriendDecisionHostChain({ ...input, request: { ...request,
     version: 1 } }), null);
   assert.equal(await observeFriendDecisionHostChain({ ...input, record: { ...record,
