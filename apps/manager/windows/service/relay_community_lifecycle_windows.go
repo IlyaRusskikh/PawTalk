@@ -141,6 +141,7 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 	if plan.native {
 		session.disclosure = owner.armedCommunityDisclosureBootPlan(ctx, active)
 		session.disclosureIssuerKey = owner.communityDisclosureLaunchKey(ctx, active)
+		session.friendDecisionIssuerKey = owner.friendDecisionLaunchKey(ctx, active)
 		if session.disclosureIssuerKey != "" {
 			session.disclosureMigrationID = owner.communityDisclosureMigrationForLaunch(ctx, active)
 		}

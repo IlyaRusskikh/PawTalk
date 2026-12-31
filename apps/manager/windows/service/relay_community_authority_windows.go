@@ -21,36 +21,37 @@ var errWindowsRelayCommunityAuthority = errors.New("ordinary Community Relay aut
 // The session key belongs to this exact pinned SCM child and worker lifetime.
 // It is the existing authority transport secret, never the Host witness key.
 type windowsRelayCommunityAuthoritySession struct {
-	mu                    sync.Mutex
-	runtimeID             string
-	binding               windowsRelayWorkerBinding
-	genesis               string
-	native                bool
-	disclosure            *windowsCommunityDisclosureBootPlan
-	disclosureIssuerKey   string
-	disclosureMigrationID string
-	secret                [32]byte
-	issued                bool
-	capacityNonce         string
-	capacityObservedNonce string
-	capacityIssued        time.Time
-	capacityObserved      []byte // RAM only; never authorizes OPEN or reset.
-	capacitySequence      uint64
-	capacitySeenAt        time.Time
-	capacityChanged       chan struct{}
-	capacitySnapshot      atomic.Pointer[windowsRelayCapacitySignedSnapshot]
-	capacityWitness       atomic.Pointer[windowsRelayCapacityWitness]
-	populatedSnapshot     atomic.Pointer[windowsRelayCapacityPopulatedSnapshot]
-	policySnapshot        atomic.Pointer[windowsRelayCapacityPolicySnapshot]
-	planRouteStage        atomic.Uint32
-	resourceRouteStage    atomic.Uint32
-	denyTransitionStage   atomic.Uint32
-	denyCapabilityStage   atomic.Uint32
-	schemaNonce           string
-	schemaDigest          string
-	schemaIssued          time.Time
-	schemaInFlight        bool
-	exchange              func(context.Context, []byte, func() bool) ([]byte, error)
+	mu                      sync.Mutex
+	runtimeID               string
+	binding                 windowsRelayWorkerBinding
+	genesis                 string
+	native                  bool
+	disclosure              *windowsCommunityDisclosureBootPlan
+	disclosureIssuerKey     string
+	friendDecisionIssuerKey string
+	disclosureMigrationID   string
+	secret                  [32]byte
+	issued                  bool
+	capacityNonce           string
+	capacityObservedNonce   string
+	capacityIssued          time.Time
+	capacityObserved        []byte // RAM only; never authorizes OPEN or reset.
+	capacitySequence        uint64
+	capacitySeenAt          time.Time
+	capacityChanged         chan struct{}
+	capacitySnapshot        atomic.Pointer[windowsRelayCapacitySignedSnapshot]
+	capacityWitness         atomic.Pointer[windowsRelayCapacityWitness]
+	populatedSnapshot       atomic.Pointer[windowsRelayCapacityPopulatedSnapshot]
+	policySnapshot          atomic.Pointer[windowsRelayCapacityPolicySnapshot]
+	planRouteStage          atomic.Uint32
+	resourceRouteStage      atomic.Uint32
+	denyTransitionStage     atomic.Uint32
+	denyCapabilityStage     atomic.Uint32
+	schemaNonce             string
+	schemaDigest            string
+	schemaIssued            time.Time
+	schemaInFlight          bool
+	exchange                func(context.Context, []byte, func() bool) ([]byte, error)
 }
 
 const windowsRelayCapacityObservationDomain = "pawtalk/windows/ordinary-capacity-observation/v1\x00"
@@ -233,6 +234,7 @@ func (session *windowsRelayCommunityAuthoritySession) clear() {
 		defer session.mu.Unlock()
 		clear(session.secret[:])
 		session.disclosureIssuerKey = ""
+		session.friendDecisionIssuerKey = ""
 		session.disclosureMigrationID = ""
 		clear(session.capacityObserved)
 		session.capacityObserved = nil
@@ -282,10 +284,11 @@ func (session *windowsRelayCommunityAuthoritySession) handle(ctx context.Context
 			Secret                                  string                              `json:"secret"`
 			CommunityDisclosure                     *windowsCommunityDisclosureBootPlan `json:"communityDisclosure,omitempty"`
 			CommunityDisclosureIssuerPublicKey      string                              `json:"communityDisclosureIssuerPublicKey,omitempty"`
+			FriendDecisionIssuerPublicKey           string                              `json:"friendDecisionIssuerPublicKey,omitempty"`
 			CommunityDisclosureMigrationOperationID string                              `json:"communityDisclosureMigrationOperationId,omitempty"`
 		}{version, session.runtimeID, session.binding, session.genesis, session.native,
 			hex.EncodeToString(session.secret[:]), session.disclosure,
-			session.disclosureIssuerKey, session.disclosureMigrationID})
+			session.disclosureIssuerKey, session.friendDecisionIssuerKey, session.disclosureMigrationID})
 		if err != nil || !live() {
 			return nil, errWindowsRelayCommunityAuthority
 		}
