@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -441,16 +443,82 @@ func requireEmptyRelayResetTables(ctx context.Context, tx *sql.Tx) error {
 }
 
 func verifyRelayResetWriteBoundary(ctx context.Context, tx *sql.Tx) error {
-	return verifyRelayWriteBoundary(ctx, tx, relayResetTables, false)
+	present, err := relayResetTableExists(ctx, tx, "relay_policy_schema")
+	if err != nil {
+		return err
+	}
+	if !present {
+		return verifyRelayWriteBoundary(ctx, tx, relayResetTables, false)
+	}
+	var schema int
+	if err := tx.QueryRowContext(ctx, `SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&schema); err != nil {
+		return err
+	}
+	if schema != 5 {
+		return verifyRelayWriteBoundary(ctx, tx, relayResetTables, false)
+	}
+	// These exact schema-5 triggers charge Host-approved evidence and require
+	// an append-only handoff edge. Other triggers remain a reset blocker.
+	trusted := map[string]struct{ table, sha256 string }{
+		"relay_friend_fence_charge_insert": {relayFriendDecisionFencesTable, "b2041d5393d56ff2941f529b279d40c21f233648bdc701fcf6e0c0977fa961e3"},
+		"relay_friend_fence_charge_update": {relayFriendDecisionFencesTable, "0b6df6355f6614d9ab8aa6da9c1a04d9c66ac941408dd93c9908599fb87c10fc"},
+		"relay_friend_lineage_charge":      {relayFriendDecisionLineageTable, "5c644f523dd7e8ce0427fbfe38fa7392cac3b2060d283ec0d49bad45b3b90494"},
+		"relay_friend_lineage_no_update":   {relayFriendDecisionLineageTable, "fc07a4a0612c56e8e0578ebcf45733dfb16a7566a90cd57d0410180456e4fe36"},
+		"relay_friend_lineage_required":    {relayFriendDecisionHeadsTable, "dc660d4082a360e24b200f76cd1ac630c7db35eb680cf025468dffa67ef5242c"},
+		"relay_friend_roster_pin_charge":   {relayFriendDecisionPinsTable, "9d3faec8f07b4546006b5dd88ae3c1af5b7e479d0bb2704cd7f4c2be9136f262"},
+		"relay_friend_roster_ref_charge":   {relayFriendDecisionRefsTable, "7edfbd1c9e44d8f284e369b040e9f64ad6d954f1379d85d2333e59cbee34bb3e"},
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT name,tbl_name,sql FROM main.sqlite_schema WHERE type='trigger'`)
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]bool, len(trusted))
+	for rows.Next() {
+		var name, table, statement string
+		if rows.Scan(&name, &table, &statement) != nil {
+			_ = rows.Close()
+			return errRelayServerAuthorityMismatch
+		}
+		expected, ok := trusted[name]
+		sum := sha256.Sum256([]byte(statement))
+		if !ok || seen[name] || table != expected.table || fmt.Sprintf("%x", sum) != expected.sha256 {
+			_ = rows.Close()
+			return errRelayServerAuthorityMismatch
+		}
+		seen[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if len(seen) != len(trusted) {
+		return errRelayServerAuthorityMismatch
+	}
+	allowed := make([]string, 0, len(trusted))
+	for name := range trusted {
+		allowed = append(allowed, name)
+	}
+	slices.Sort(allowed)
+	return verifyRelayWriteBoundaryWithAllowed(ctx, tx, relayResetTables, false, allowed)
 }
 
 func verifyRelayWriteBoundary(ctx context.Context, tx *sql.Tx, tables []string, updates bool) error {
+	return verifyRelayWriteBoundaryWithAllowed(ctx, tx, tables, updates, nil)
+}
+
+func verifyRelayWriteBoundaryWithAllowed(ctx context.Context, tx *sql.Tx, tables []string,
+	updates bool, allowed []string) error {
 	// Only callers with fixed internal identifiers specify this list.
 	names := "'" + strings.Join(tables, "','") + "'"
+	allowClause := ""
+	if len(allowed) > 0 {
+		allowClause = " AND name COLLATE NOCASE NOT IN ('" + strings.Join(allowed, "','") + "')"
+	}
 	var unsafe bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM main.sqlite_schema WHERE type='trigger'
-			AND tbl_name COLLATE NOCASE IN ('relay_policy_schema',`+names+`)
+			AND tbl_name COLLATE NOCASE IN ('relay_policy_schema',`+names+`)`+allowClause+`
 		UNION ALL
 		SELECT 1 FROM temp.sqlite_schema
 			WHERE (type IN ('table','view') AND name COLLATE NOCASE IN ('relay_policy_schema',`+names+`))
