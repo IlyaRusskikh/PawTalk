@@ -106,7 +106,7 @@ func windowsRelayCapacityOwnerFactory(store *membershipStore,
 			return handler, func() {
 				release()
 				if err := closeGuard(context.Background()); err != nil {
-					log.Printf("Community disclosure Windows Host runtime close failed: %v", err)
+					log.Print("B38_GUARD_CLOSE_FAILED")
 				}
 			}, nil
 		}, nil
