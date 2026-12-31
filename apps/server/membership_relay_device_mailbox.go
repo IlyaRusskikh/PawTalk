@@ -35,6 +35,7 @@ type relayDeviceBroker interface {
 }
 
 type relayDeviceMailbox struct {
+	communityDisclosureProbe   *communityDisclosureGuardProbe
 	gate                       *relayAuthorityGate
 	qualifiedCapacity          *relayCapacitySnapshot
 	broker                     relayDeviceBroker

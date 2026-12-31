@@ -38,8 +38,11 @@ var (
 // route until this returns. This function does not create the SQLite genesis
 // head, provision an issuer key, or enable the public route.
 func openCommunityDisclosureGuard(ctx context.Context, db *sql.DB, scope relayCommunityAuthorityScope,
-	client communityDisclosureHostRuntimeClient,
+	client communityDisclosureHostRuntimeClient, probes ...*communityDisclosureGuardProbe,
 ) (func(context.Context) error, error) {
+	if len(probes) > 1 {
+		return nil, errCommunityDisclosureHead
+	}
 	if db == nil || !scope.valid() || client.scope != scope || ctx.Err() != nil {
 		return nil, errCommunityDisclosureHead
 	}
@@ -82,7 +85,16 @@ func openCommunityDisclosureGuard(ctx context.Context, db *sql.DB, scope relayCo
 		unregister()
 		return nil, errors.Join(errCommunityDisclosureHead, errCommunityDisclosureOpenSQLClose, err)
 	}
-	return closeCommunityDisclosureGuard(db, scope, client, guard, unregister), nil
+	var probe *communityDisclosureGuardProbe
+	if len(probes) == 1 {
+		probe = probes[0]
+	}
+	if probe != nil && !probe.enable(guard, client.runtimeID) {
+		guard.UnobservedCommit(errCommunityDisclosureHead)
+		unregister()
+		return nil, errCommunityDisclosureHead
+	}
+	return closeCommunityDisclosureGuard(db, scope, client, guard, unregister, probe), nil
 }
 
 // installCommunityDisclosureGenesisUnderGuard is run by the main Server
@@ -92,7 +104,11 @@ func openCommunityDisclosureGuard(ctx context.Context, db *sql.DB, scope relayCo
 // Host activation leaves disclosure off and requires explicit recovery.
 func installCommunityDisclosureGenesisUnderGuard(ctx context.Context, db *sql.DB,
 	scope relayCommunityAuthorityScope, operationID string, client communityDisclosureHostRuntimeClient,
+	probes ...*communityDisclosureGuardProbe,
 ) (func(context.Context) error, error) {
+	if len(probes) > 1 {
+		return nil, errCommunityDisclosureHead
+	}
 	if db == nil || !scope.valid() || client.scope != scope ||
 		!validHexID(operationID, 64) || ctx.Err() != nil {
 		return nil, errCommunityDisclosureHead
@@ -154,17 +170,27 @@ func installCommunityDisclosureGenesisUnderGuard(ctx context.Context, db *sql.DB
 		unregister()
 		return nil, errors.Join(errCommunityDisclosureHead, errCommunityDisclosureGenesisConfirm, err)
 	}
-	return closeCommunityDisclosureGuard(db, scope, client, guard, unregister), nil
+	var probe *communityDisclosureGuardProbe
+	if len(probes) == 1 {
+		probe = probes[0]
+	}
+	if probe != nil && !probe.enable(guard, client.runtimeID) {
+		guard.UnobservedCommit(errCommunityDisclosureHead)
+		unregister()
+		return nil, errCommunityDisclosureGenesisConfirm
+	}
+	return closeCommunityDisclosureGuard(db, scope, client, guard, unregister, probe), nil
 }
 
 func closeCommunityDisclosureGuard(db *sql.DB, scope relayCommunityAuthorityScope,
 	client communityDisclosureHostRuntimeClient, guard *communityDisclosureLedgerGuard,
-	unregister func(),
+	unregister func(), probe *communityDisclosureGuardProbe,
 ) func(context.Context) error {
 	var once sync.Once
 	var closeErr error
 	return func(_ context.Context) error {
 		once.Do(func() {
+			probe.disable()
 			// The HTTP owner must already be drained. Keep the guard installed
 			// until the Host verifies the committed head and records closure.
 			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

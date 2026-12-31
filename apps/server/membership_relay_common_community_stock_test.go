@@ -84,6 +84,31 @@ func TestStockCommonCommunityIssuerNeedsNativeQualification(t *testing.T) {
 	if err != nil || !artifact.verifySignature(public) || artifact.Head != head {
 		t.Fatalf("qualified fixture failed exact Host exchange: %+v %v", artifact, err)
 	}
+	guard := &communityDisclosureLedgerGuard{scope: scope, expected: head}
+	live := true
+	probe := &communityDisclosureGuardProbe{live: func() bool { return live }}
+	if !probe.enable(guard, client.runtimeID) {
+		t.Fatal("guard probe could not open")
+	}
+	guarded := newHandler()
+	if err := attachCommonCommunityHostIssuer(guarded, client, encodedPublic, true, probe); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := guarded.mailbox.commonCommunityHostObserve(t.Context(), head,
+		strings.Repeat("7", 64), strings.Repeat("8", 64), now.Add(4*time.Second).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	live = false
+	if _, err := guarded.mailbox.commonCommunityHostObserve(t.Context(), head,
+		strings.Repeat("7", 64), strings.Repeat("8", 64), now.Add(4*time.Second).UnixMilli()); err == nil {
+		t.Fatal("draining guard still issued Community proof")
+	}
+	live = true
+	probe.disable()
+	if _, err := guarded.mailbox.commonCommunityHostObserve(t.Context(), head,
+		strings.Repeat("7", 64), strings.Repeat("8", 64), now.Add(4*time.Second).UnixMilli()); err == nil {
+		t.Fatal("unregistered guard still issued Community proof")
+	}
 	for _, candidate := range []struct {
 		name   string
 		client communityDisclosureHostRuntimeClient

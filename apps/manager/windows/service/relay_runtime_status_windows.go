@@ -27,6 +27,7 @@ const (
 	windowsRelayInventoryObservation
 	windowsRelayIntakeObservation
 	windowsRelayOperatorObservation
+	windowsRelayCommunityGuardObservation
 )
 
 func validWindowsRelayInventoryCursor(cursor string) bool {
@@ -171,6 +172,9 @@ func observeWindowsRelayChildRuntime(ctx context.Context, host *windowsRelayHost
 	case windowsRelayInventoryObservation:
 		extended[0] = 4
 		domain = "pawtalk-relay-grant-inventory-reply-v1"
+	case windowsRelayCommunityGuardObservation:
+		extended[0] = 7
+		domain = "pawtalk-community-disclosure-guard-live-reply-v1"
 	default:
 		return nil
 	}

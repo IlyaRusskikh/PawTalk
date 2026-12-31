@@ -19,8 +19,9 @@ import (
 func windowsRelayCapacityOwnerFactory(store *membershipStore,
 	session *relayWindowsOrdinaryAuthoritySession, launch *relayCapacityLaunchPlan,
 	resources relayWindowsTransferredResources, stateBinding, root, room string,
-	requirePaused func(relayHostBinding) error, checkpoint *windowsRelayCheckpoint) (func(relayCapacitySnapshot) (standaloneRelayOwner, error), error) {
-	if store == nil || store.db == nil || session == nil || session.client == nil ||
+	requirePaused func(relayHostBinding) error, checkpoint *windowsRelayCheckpoint,
+	lifecycles ...*relayLifecycleHTTP) (func(relayCapacitySnapshot) (standaloneRelayOwner, error), error) {
+	if len(lifecycles) != 1 || lifecycles[0] == nil || store == nil || store.db == nil || session == nil || session.client == nil ||
 		launch == nil || requirePaused == nil || checkpoint == nil || !checkpoint.reusable ||
 		checkpoint.stream == nil || checkpoint.stage == nil || session.secret == [32]byte{} ||
 		session.genesis != "" || !session.binding.valid() ||
@@ -59,6 +60,13 @@ func windowsRelayCapacityOwnerFactory(store *membershipStore,
 			return nil, errRelayCapacityLifecycle
 		}
 		policy.managedInactivityRecovery = inactivityRecovery
+		probe := &communityDisclosureGuardProbe{live: func() bool {
+			lifecycle := lifecycles[0]
+			lifecycle.mu.Lock()
+			defer lifecycle.mu.Unlock()
+			return lifecycle.active != nil && !lifecycle.managedClosed && !lifecycle.managedDraining
+		}}
+		policy.communityDisclosureProbe = probe
 		return func(ctx context.Context, writer *membershipStore, roomDir string) (*relayMailboxHTTPHandler, func(), error) {
 			if ctx == nil || ctx.Err() != nil || writer != store || roomDir != room ||
 				validateRelayWindowsTransferredResources(session, resources, root, room, stateBinding) != nil {
@@ -90,7 +98,7 @@ func windowsRelayCapacityOwnerFactory(store *membershipStore,
 				// not stop Community or the ordinary authorized Relay routes.
 				log.Printf("Friend decision Windows Host issuer unavailable: %v", err)
 			}
-			closeGuard, err := openWindowsCommunityDisclosureOwnerGuard(ctx, writer, session)
+			closeGuard, err := openWindowsCommunityDisclosureOwnerGuard(ctx, writer, session, probe)
 			if err != nil {
 				// The independent disclosure lane is quarantined. The ordinary
 				// installed Relay remains available under its own Host policy.
@@ -101,10 +109,11 @@ func windowsRelayCapacityOwnerFactory(store *membershipStore,
 				runtimeID: session.binding.RuntimeID, secret: session.secret,
 				clock: time.Now, exchange: session.client.exchangeFrame}
 			if err := attachCommonCommunityHostIssuer(handler, client,
-				session.disclosureIssuerPublicKey, relayStockCommonCommunityNativeQualified); err != nil {
+				session.disclosureIssuerPublicKey, relayStockCommonCommunityNativeQualified, probe); err != nil {
 				log.Print("B38_ISSUER_ATTACH_FAILED")
 			}
 			return handler, func() {
+				probe.disable()
 				release()
 				if err := closeGuard(context.Background()); err != nil {
 					log.Print("B38_GUARD_CLOSE_FAILED")
@@ -118,7 +127,7 @@ func windowsRelayCapacityOwnerFactory(store *membershipStore,
 // writer to the independent disclosure journal. An existing clean Host record
 // is required; this path never self-arms or creates a genesis authority head.
 func openWindowsCommunityDisclosureOwnerGuard(ctx context.Context, store *membershipStore,
-	session *relayWindowsOrdinaryAuthoritySession) (func(context.Context) error, error) {
+	session *relayWindowsOrdinaryAuthoritySession, probe *communityDisclosureGuardProbe) (func(context.Context) error, error) {
 	if ctx == nil || ctx.Err() != nil || store == nil || store.db == nil || session == nil ||
 		!session.native || session.client == nil || !session.client.discovery.current() ||
 		session.secret == [32]byte{} || !session.binding.valid() {
@@ -149,7 +158,7 @@ func openWindowsCommunityDisclosureOwnerGuard(ctx context.Context, store *member
 			return nil, errCommunityDisclosureHead
 		}
 		closeGuard, err := migrateCommunityDisclosureConsentUnderHost(ctx, store.db, scope,
-			session.disclosureMigrationOperationID, client)
+			session.disclosureMigrationOperationID, client, probe)
 		if err != nil {
 			log.Print("B38_GUARD_MIGRATION_FAILED")
 		}
@@ -161,7 +170,7 @@ func openWindowsCommunityDisclosureOwnerGuard(ctx context.Context, store *member
 			return nil, errCommunityDisclosureHead
 		}
 		closeGuard, err := installCommunityDisclosureGenesisUnderGuard(ctx, store.db, scope,
-			*session.disclosure.OperationID, client)
+			*session.disclosure.OperationID, client, probe)
 		if err != nil {
 			switch {
 			case errors.Is(err, errCommunityDisclosureGenesisCommit):
@@ -176,7 +185,7 @@ func openWindowsCommunityDisclosureOwnerGuard(ctx context.Context, store *member
 		}
 		return closeGuard, err
 	}
-	closeGuard, err := openCommunityDisclosureGuard(ctx, store.db, scope, client)
+	closeGuard, err := openCommunityDisclosureGuard(ctx, store.db, scope, client, probe)
 	if err != nil {
 		switch {
 		case errors.Is(err, errCommunityDisclosureOpenHead):

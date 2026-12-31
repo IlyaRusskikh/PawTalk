@@ -47,6 +47,7 @@ type standaloneRelayPolicy struct {
 	// refresh. It cannot publish a replacement owner until that prefix has
 	// been committed under a fresh Host observation.
 	managedInactivityRecovery *relayManagedInactivityRecovery
+	communityDisclosureProbe  *communityDisclosureGuardProbe
 }
 
 // The managed route is closed before its owner is released. If Host proof is
@@ -383,6 +384,7 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 		friendRequests: policy.friendRequest, signalPreKeys: policy.signalPreKeys, directConsent: consent,
 		qualifiedCapacity: policy.qualifiedCapacity,
 	}
+	mailbox.communityDisclosureProbe = policy.communityDisclosureProbe
 	if policy.enrollment != nil {
 		mailbox.admissionCapacity = &policy.enrollment.admission.Capacity
 	}

@@ -10,6 +10,28 @@ import (
 	"encoding/json"
 )
 
+func windowsCommunityGuardLiveInstance(raw []byte, record windowsCommunityDisclosureRecord,
+	binding windowsRelayWorkerBinding) string {
+	if len(raw) == 0 || len(raw) > windowsRelayRuntimeStatusLimit || rejectDuplicateJSON(raw) != nil || record.Committed == nil {
+		return ""
+	}
+	var envelope struct {
+		Binding windowsRelayWorkerBinding `json:"binding"`
+		Sample  struct {
+			Scope     windowsCommunityDisclosureScope `json:"scope"`
+			Head      windowsCommunityDisclosureHead  `json:"head"`
+			RuntimeID string                          `json:"runtimeId"`
+			Instance  string                          `json:"instance"`
+		} `json:"sample"`
+	}
+	if json.Unmarshal(raw, &envelope) != nil || envelope.Binding != binding ||
+		envelope.Sample.Scope != record.Scope || envelope.Sample.Head != *record.Committed ||
+		envelope.Sample.RuntimeID != binding.RuntimeID || !windowsRelayLaunchHex(envelope.Sample.Instance, 64) {
+		return ""
+	}
+	return envelope.Sample.Instance
+}
+
 // These fixed codes are the complete diagnostic surface of the private
 // operator bundle action. They never include a scope, path, key, or worker
 // error. The ordinary Relay and Community authorization paths are unchanged.

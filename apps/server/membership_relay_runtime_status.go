@@ -17,6 +17,7 @@ const relayRuntimeStatusLimit = 4096
 const relayRuntimeStatusSampleLimit = time.Second
 const relayRuntimeStatusSessionLimit = 200 * time.Millisecond
 const relayRuntimeStatusDiskOffer byte = 2
+const relayCommunityGuardLiveOffer byte = 7
 
 type relayRuntimeMetric struct {
 	Value int64  `json:"value"`
@@ -50,7 +51,7 @@ func relayRuntimeStatusOffer(challenge []byte) (byte, bool) {
 	case 32:
 		return 0, [32]byte(challenge) != ([32]byte{})
 	case 33:
-		return challenge[0], (challenge[0] == relayRuntimeStatusDiskOffer || challenge[0] == relayOperationsOffer) &&
+		return challenge[0], (challenge[0] == relayRuntimeStatusDiskOffer || challenge[0] == relayOperationsOffer || challenge[0] == relayCommunityGuardLiveOffer) &&
 			[32]byte(challenge[1:]) != ([32]byte{})
 	default:
 		return 0, false
@@ -65,6 +66,8 @@ func relayRuntimeStatusMAC(secret [32]byte, binding relayHostBinding, head relay
 		domain = "pawtalk-relay-operations-reply-v1"
 	case relayGrantInventoryOffer:
 		domain = "pawtalk-relay-grant-inventory-reply-v1"
+	case relayCommunityGuardLiveOffer:
+		domain = "pawtalk-community-disclosure-guard-live-reply-v1"
 	}
 	return relayHostMAC(secret, domain, binding.Project, binding.RelayID,
 		binding.Generation, binding.RuntimeID, strconv.FormatInt(head.Revision, 10), head.Operation, head.Digest,
@@ -121,6 +124,34 @@ func collectRelayPrivateStatusReply(ctx context.Context, mailbox relayDeviceMail
 			return frame(held, observation, raw, err)
 		})
 		return head, response, err
+	}
+	if offer == relayCommunityGuardLiveOffer {
+		if gate == nil || gate.authority.db == nil || !samePeer() {
+			return head, nil, errRelayHostObservationDenied
+		}
+		currentF, err := gate.authority.readStartupHead(sample)
+		if err != nil {
+			return head, nil, err
+		}
+		scope, current, runtimeID, instance, ok := mailbox.communityDisclosureProbe.snapshot()
+		if !ok || !samePeer() {
+			return head, nil, errRelayHostObservationDenied
+		}
+		raw, err := json.Marshal(struct {
+			Scope     relayCommunityAuthorityScope `json:"scope"`
+			Head      relayCommunityAuthorityHead  `json:"head"`
+			RuntimeID string                       `json:"runtimeId"`
+			Instance  string                       `json:"instance"`
+		}{scope, current, runtimeID, instance})
+		if err != nil || sample.Err() != nil || !samePeer() {
+			return head, nil, errRelayHostObservationDenied
+		}
+		mac, err := relayRuntimeStatusMAC(gate.secret, gate.runtime.hostBinding(gate.project), currentF,
+			offer, challenge, raw)
+		if err != nil {
+			return head, nil, err
+		}
+		return currentF, append(mac, raw...), nil
 	}
 	err := collectRelayRuntimeStatus(sample, mailbox, broker, func(held context.Context, observation verifiedRelayHostObservation, snapshot relayRuntimeStatus) error {
 		raw, err := gate.marshalRelayRuntimeStatus(offer, snapshot)

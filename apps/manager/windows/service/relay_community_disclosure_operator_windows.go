@@ -354,8 +354,18 @@ func (owner *windowsRelayResidentOwner) communityDisclosureBundleWithReason(ctx 
 	if reason := windowsCommunityDisclosureBundleStateReason(record, active.plan.binding); reason != "" {
 		return nil, reason
 	}
+	first := windowsCommunityGuardLiveInstance(owner.observeNativeCommunityRuntime(ctx,
+		windowsRelayCommunityGuardObservation, ""), record, active.plan.binding)
+	if first == "" {
+		return nil, windowsCommunityDisclosureBundleRuntimeUnavailable
+	}
 	if active.verifyDisclosureProjection(ctx, record.Scope, *record.Committed) != nil {
 		return nil, windowsCommunityDisclosureBundleProjectionFailed
+	}
+	second := windowsCommunityGuardLiveInstance(owner.observeNativeCommunityRuntime(ctx,
+		windowsRelayCommunityGuardObservation, ""), record, active.plan.binding)
+	if second == "" || second != first {
+		return nil, windowsCommunityDisclosureBundleRuntimeUnavailable
 	}
 	if !active.live() || ctx.Err() != nil {
 		return nil, windowsCommunityDisclosureBundleRuntimeUnavailable

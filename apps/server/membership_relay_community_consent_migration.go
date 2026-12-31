@@ -11,7 +11,7 @@ import (
 // Any failure after Host PREPARE leaves disclosure closed for explicit repair.
 func migrateCommunityDisclosureConsentUnderHost(ctx context.Context, db *sql.DB,
 	scope relayCommunityAuthorityScope, operationID string,
-	client communityDisclosureHostRuntimeClient) (func(context.Context) error, error) {
+	client communityDisclosureHostRuntimeClient, probes ...*communityDisclosureGuardProbe) (func(context.Context) error, error) {
 	if db == nil || !scope.valid() || client.scope != scope || !validHexID(operationID, 64) || ctx.Err() != nil {
 		return nil, errCommunityDisclosureHead
 	}
@@ -79,7 +79,7 @@ func migrateCommunityDisclosureConsentUnderHost(ctx context.Context, db *sql.DB,
 	if err := client.end(ctx, successor); err != nil {
 		return nil, errors.Join(errCommunityDisclosureHead, err)
 	}
-	return openCommunityDisclosureGuard(ctx, db, scope, client)
+	return openCommunityDisclosureGuard(ctx, db, scope, client, probes...)
 }
 
 func installCommunityDisclosureConsentMigrationSchema(ctx context.Context, tx *sql.Tx) error {

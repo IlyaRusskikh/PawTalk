@@ -53,7 +53,7 @@ func runWindowsRelayCapacityManaged(ctx context.Context, runtime *protectedRunti
 	checkpoint.reusable = true
 	defer checkpoint.close()
 	owner, err := windowsRelayCapacityOwnerFactory(store, session, launch, resources,
-		stateBinding, root, room, requirePaused, checkpoint)
+		stateBinding, root, room, requirePaused, checkpoint, lifecycle)
 	if err != nil {
 		return errRelayCapacityLifecycle
 	}
