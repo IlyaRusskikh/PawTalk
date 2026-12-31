@@ -99,6 +99,10 @@ func (edge FriendDecisionLineage) proofDigest(scope FriendCodeScope) string {
 	return decisionProofSHA(string(encoded))
 }
 
+func (edge FriendDecisionLineage) CanonicalProofDigest(scope FriendCodeScope) string {
+	return edge.proofDigest(scope)
+}
+
 func InstallFriendDecisionLineageSchema(ctx context.Context, tx *sql.Tx) error {
 	if tx == nil {
 		return ErrUnsupportedSchema
@@ -201,4 +205,30 @@ func InsertFriendDecisionLineage(ctx context.Context, tx *sql.Tx, scope FriendCo
 	// An exact duplicate during an uncommitted TRANSFERRING state is a safe
 	// retry. A confirmed head is likewise read-only; the caller checks it.
 	return nil
+}
+
+func ReadFriendDecisionLineage(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	requesterID, requestID string, fromEpoch int) (FriendDecisionLineage, error) {
+	var edge FriendDecisionLineage
+	if tx == nil || !scope.valid() || !validDecisionHex(requesterID) ||
+		!validDecisionHex(requestID) || fromEpoch < 1 || fromEpoch >= 17 {
+		return edge, ErrFriendDecisionLineageDenied
+	}
+	err := tx.QueryRowContext(ctx, `SELECT request_digest,recipient_id,from_epoch,to_epoch,
+		predecessor_head,successor_head,origin_protocol,predecessor_protocol,
+		transfer_digest,requester_ack_digest,confirmation_digest,roster_head,
+		intent_json,requester_ack_json,confirmation_json,proof_digest
+		FROM main.relay_friend_decision_lineage WHERE relay_id=? AND generation_id=?
+		AND requester_id=? AND request_id=? AND from_epoch=?`, scope.RelayID,
+		scope.GenerationID, requesterID, requestID, fromEpoch).Scan(
+		&edge.RequestDigest, &edge.RecipientID, &edge.FromEpoch, &edge.ToEpoch,
+		&edge.PredecessorHead, &edge.SuccessorHead, &edge.OriginProtocol,
+		&edge.PredecessorProtocol, &edge.TransferDigest, &edge.RequesterAckDigest,
+		&edge.ConfirmationDigest, &edge.RosterHead, &edge.IntentJSON,
+		&edge.RequesterAckJSON, &edge.ConfirmationJSON, &edge.ProofDigest)
+	edge.RequesterID, edge.RequestID = requesterID, requestID
+	if err != nil || !edge.valid(scope) {
+		return FriendDecisionLineage{}, ErrFriendDecisionLineageDenied
+	}
+	return edge, nil
 }

@@ -302,6 +302,83 @@ func TestFriendEventFencePinnedHoldersRequireSignedProtectedRoster(t *testing.T)
 		t.Fatal("wrong protected predecessor accepted")
 	}
 	_ = read.Rollback()
+	base := relaypolicy.FriendDecisionHead{RequesterID: fence.RequesterID,
+		RequestID: fence.RequestID, RequestDigest: fence.RequestDigest,
+		RecipientID: fence.RecipientID, CurrentDeviceID: device.DeviceID,
+		Epoch: 1, HeadDigest: transfer.Predecessor, Phase: "ACTIVE"}
+	edge := relaypolicy.FriendDecisionLineage{RequesterID: fence.RequesterID,
+		RequestID: fence.RequestID, RequestDigest: fence.RequestDigest,
+		RecipientID: fence.RecipientID, FromEpoch: 1, ToEpoch: 2,
+		PredecessorHead: transfer.Predecessor, SuccessorHead: fence.DecisionHeadDigest,
+		OriginProtocol: 7, PredecessorProtocol: 6, TransferDigest: transferDigest,
+		RequesterAckDigest: confirmation.RequesterAckDigest,
+		ConfirmationDigest: fence.DecisionHeadDigest, RosterHead: verified.head,
+		IntentJSON: string(transferJSON), RequesterAckJSON: string(ackJSON),
+		ConfirmationJSON: string(confirmationJSON)}
+	edge.ProofDigest = edge.CanonicalProofDigest(scope)
+	write, err = db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendingHead := base
+	pendingHead.Epoch, pendingHead.Phase, pendingHead.HeadDigest = 0, "PENDING", strings.Repeat("7", 64)
+	if err := relaypolicy.InsertFriendDecisionPending(ctx, write, scope, pendingHead, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if err := relaypolicy.ConfirmFriendDecisionGenesis(ctx, write, scope, pendingHead, base.HeadDigest); err != nil {
+		t.Fatal(err)
+	}
+	if err := relaypolicy.BeginFriendDecisionTransfer(ctx, write, scope, base, transferDigest); err != nil {
+		t.Fatal(err)
+	}
+	base.Phase, base.PendingDigest = "TRANSFERRING", transferDigest
+	if err := relaypolicy.RecordFriendDecisionAck(ctx, write, scope, base,
+		confirmation.RequesterAckDigest); err != nil {
+		t.Fatal(err)
+	}
+	base.AckDigest = confirmation.RequesterAckDigest
+	if err := relaypolicy.InsertFriendDecisionLineage(ctx, write, scope, edge); err != nil {
+		t.Fatal(err)
+	}
+	if err := relaypolicy.ConfirmFriendDecisionTransfer(ctx, write, scope, base,
+		toDevice.DeviceID, edge.SuccessorHead); err != nil {
+		t.Fatal(err)
+	}
+	if err := write.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	read, err = db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, _, err := relaypolicy.ReadFriendDecisionCommitment(ctx, read, scope,
+		fence.RequesterID, fence.RequestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen := fence
+	frozen.DecisionHeadDigest, frozen.DecisionOriginProtocol = transfer.Predecessor, 6
+	frozen.DecisionEpoch = 1
+	if !verifyFriendEventFenceLineageToCurrent(ctx, read, scope, frozen, original, current) {
+		t.Fatal("signed protected lineage to current head rejected")
+	}
+	broken := current
+	broken.HeadDigest = strings.Repeat("0", 64)
+	if verifyFriendEventFenceLineageToCurrent(ctx, read, scope, frozen, original, broken) {
+		t.Fatal("wrong current Host head accepted through lineage")
+	}
+	_ = read.Rollback()
+	if _, err := db.ExecContext(ctx, `DELETE FROM relay_friend_decision_lineage`); err != nil {
+		t.Fatal(err)
+	}
+	read, err = db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verifyFriendEventFenceLineageToCurrent(ctx, read, scope, frozen, original, current) {
+		t.Fatal("missing Host-projected lineage accepted")
+	}
+	_ = read.Rollback()
 	if _, err := db.ExecContext(ctx, `UPDATE relay_friend_decision_roster_pins
 		SET roster_proof_json='{"version":2}'`); err != nil {
 		t.Fatal(err)
