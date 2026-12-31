@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from 'node:crypto';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 
@@ -26,6 +26,18 @@ test('opaque fence digest vector stays stable for the Go verifier', () => {
   assert.equal(eventDigest, 'a7a3f197a6f46cf8be4d66cab42f6b174642273abf7065ce99e5aec661b4ee14');
   assert.equal(audienceDigest, '29e24bacb8731e567588c36c0a317964795d19dd825d83477e8b303d6c861353');
   assert.equal(scopeDigest, '2b7a3f9e13395420007fe6bc5431bfde75a41774bf3233f8f9beeaf284eff9a5');
+  const privateKey = createPrivateKey({ format: 'der', type: 'pkcs8',
+    key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'),
+      Buffer.alloc(32, 0x11)]) });
+  const deviceKey = createPublicKey(privateKey).export({ format: 'jwk' }).x;
+  const recipientDeviceId = createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex');
+  assert.equal(recipientDeviceId, '10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d');
+  const prepared = prepareOpaqueFenceReceipt({ version: 1, scopeDigest, recipientDeviceId,
+    eventId: id(20), receiptId: id(30), issuedAtMs: 1800000000000, expiresAtMs: 1800000010000 });
+  assert.equal(createHash('sha256').update(prepared.frame).digest('hex'),
+    'a42bf99c68a9005ffec0fd1f193fbba5eb54911b6d82aa9d0f78cf2e954db294');
+  assert.equal(sign(null, prepared.frame, privateKey).toString('base64url'),
+    'vCvjnp9WdPMW79YeLaHJRrbUI0m8iNxz9st7KeRwh2K-scyH9UBs0q_VaHLNLXeFghcJk-4frDvIRyzKlwaGAg');
 });
 
 test('opaque F7 fence binds exact historical audience and signed application receipts without type in public wire', () => {
@@ -64,6 +76,8 @@ test('opaque F7 fence binds exact historical audience and signed application rec
   assert.equal(root, opaqueFenceReceiptsRoot([...receipts].reverse(), audience, check));
   assert.equal(opaqueFenceReceiptsRoot(receipts.slice(0, 1), audience, check), null);
   assert.equal(opaqueFenceReceiptsRoot([receipts[0], receipts[0]], audience, check), null);
+  assert.equal(opaqueFenceReceiptsRoot([receipts[0],
+    { ...receipts[1], eventId: receipts[0].eventId }], audience, () => true), null);
   assert.equal(opaqueFenceReceiptsRoot(receipts.map((receipt, index) => index ?
     { ...receipt, scopeDigest: id(9) } : receipt), audience, check), null);
   assert.equal(opaqueFenceReceiptsRoot(receipts, audience,

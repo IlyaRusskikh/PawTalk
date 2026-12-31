@@ -78,8 +78,15 @@ function opaqueFenceReceiptsRoot(receipts, audience, check) {
       new Set(audience).size !== audience.length || typeof check !== 'function') return null;
   const sorted = [...receipts].sort((a, b) => a.recipientDeviceId.localeCompare(b.recipientDeviceId));
   const holderIds = [...audience].sort();
+  const eventIds = new Set();
+  const receiptIds = new Set();
   for (let index = 0; index < sorted.length; index++) {
-    if (sorted[index]?.recipientDeviceId !== holderIds[index] || !check(sorted[index])) return null;
+    const receipt = sorted[index];
+    if (receipt?.recipientDeviceId !== holderIds[index] || !hex(receipt.eventId) ||
+        !hex(receipt.receiptId) || eventIds.has(receipt.eventId) ||
+        receiptIds.has(receipt.receiptId) || !check(receipt)) return null;
+    eventIds.add(receipt.eventId);
+    receiptIds.add(receipt.receiptId);
   }
   return hash(receiptsDomain, sorted);
 }
