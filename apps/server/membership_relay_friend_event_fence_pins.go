@@ -103,34 +103,43 @@ func readFriendEventFencePinnedRequester(ctx context.Context, tx *sql.Tx,
 		AND p.profile_id=r.profile_id AND p.roster_head=r.roster_head
 		WHERE r.relay_id=? AND r.generation_id=? AND r.requester_id=?
 		AND r.request_id=? AND r.event_digest=? AND r.profile_id=? AND r.device_id=?
-		LIMIT 2`, scope.RelayID, scope.GenerationID, fence.RequesterID, fence.RequestID,
+		LIMIT 18`, scope.RelayID, scope.GenerationID, fence.RequesterID, fence.RequestID,
 		fence.EventDigest, fence.RequesterID, fence.RequesterDeviceID)
 	if err != nil {
 		return "", errFriendEventFenceEvidence
 	}
 	defer rows.Close()
 	var key string
-	if !rows.Next() {
-		return "", errFriendEventFenceEvidence
+	count := 0
+	for rows.Next() {
+		count++
+		if count > 17 {
+			return "", errFriendEventFenceEvidence
+		}
+		var candidate, head, encoded string
+		if rows.Scan(&candidate, &head, &encoded) != nil ||
+			len(encoded) < 2 || len(encoded) > relayRosterProofLimit ||
+			(key != "" && key != candidate) {
+			return "", errFriendEventFenceEvidence
+		}
+		var proof relayRosterProof
+		if json.Unmarshal([]byte(encoded), &proof) != nil {
+			return "", errFriendEventFenceEvidence
+		}
+		canonical, err := json.Marshal(proof)
+		if err != nil || !bytes.Equal(canonical, []byte(encoded)) {
+			return "", errFriendEventFenceEvidence
+		}
+		verified, err := verifyRelayRoster(proof)
+		if err != nil || verified.profileID != fence.RequesterID || verified.head != head ||
+			!slices.ContainsFunc(proof.Record.Devices, func(entry relayRosterDevice) bool {
+				return entry.DeviceID == fence.RequesterDeviceID && entry.DeviceKey == candidate
+			}) {
+			return "", errFriendEventFenceEvidence
+		}
+		key = candidate
 	}
-	var head, encoded string
-	if rows.Scan(&key, &head, &encoded) != nil || rows.Next() || rows.Err() != nil ||
-		len(encoded) < 2 || len(encoded) > relayRosterProofLimit {
-		return "", errFriendEventFenceEvidence
-	}
-	var proof relayRosterProof
-	if json.Unmarshal([]byte(encoded), &proof) != nil {
-		return "", errFriendEventFenceEvidence
-	}
-	canonical, err := json.Marshal(proof)
-	if err != nil || !bytes.Equal(canonical, []byte(encoded)) {
-		return "", errFriendEventFenceEvidence
-	}
-	verified, err := verifyRelayRoster(proof)
-	if err != nil || verified.profileID != fence.RequesterID || verified.head != head ||
-		!slices.ContainsFunc(proof.Record.Devices, func(entry relayRosterDevice) bool {
-			return entry.DeviceID == fence.RequesterDeviceID && entry.DeviceKey == key
-		}) {
+	if rows.Err() != nil || count == 0 {
 		return "", errFriendEventFenceEvidence
 	}
 	return key, nil

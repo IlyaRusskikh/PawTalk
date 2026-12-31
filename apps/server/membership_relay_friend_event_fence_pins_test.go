@@ -203,6 +203,14 @@ func TestFriendEventFencePinnedHoldersRequireSignedProtectedRoster(t *testing.T)
 			RosterProofJSON: string(encoded), OriginProtocol: 7, DecisionEpoch: 2}); err != nil {
 		t.Fatal(err)
 	}
+	if err := relaypolicy.InsertFriendDecisionRosterPin(ctx, write, scope,
+		relaypolicy.FriendDecisionRosterPin{RequesterID: fence.RequesterID,
+			RequestID: fence.RequestID, EventDigest: fence.EventDigest,
+			ProfileID: fence.RequesterID, DeviceID: requesterDevice.DeviceID,
+			DeviceKey: requesterDevice.DeviceKey, RosterHead: verifiedRequester.head,
+			RosterProofJSON: string(requesterEncoded), OriginProtocol: 7, DecisionEpoch: 2}); err != nil {
+		t.Fatal(err)
+	}
 	if err := write.Commit(); err != nil {
 		t.Fatal(err)
 	}
@@ -263,6 +271,10 @@ func TestFriendEventFencePinnedHoldersRequireSignedProtectedRoster(t *testing.T)
 		t.Fatal(err)
 	}
 	twoHolders, err := readFriendEventFencePinnedHolders(ctx, read, scope, fence)
+	requesterKey, requesterErr := readFriendEventFencePinnedRequester(ctx, read, scope, fence)
+	if requesterErr != nil || requesterKey != requesterDevice.DeviceKey {
+		t.Fatal("same requester key under a second signed epoch rejected", requesterErr)
+	}
 	if err != nil || len(twoHolders) != 2 || !verifyFriendEventFenceMixedChain(ctx, read,
 		scope, fence, original, strings.Repeat("7", 64), mixedJSON, twoHolders) {
 		t.Fatal("signed F6 to F7 handoff rejected", err)
