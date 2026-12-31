@@ -70,8 +70,12 @@ func validFriendDecisionSnapshot(head relaypolicy.FriendDecisionHead) bool {
 }
 
 func verifyFriendDecisionSnapshot(ctx context.Context, path string, raw []byte) (friendDecisionVerifyReceipt, error) {
+	return verifyFriendDecisionSnapshotProtocol(ctx, path, raw, 5)
+}
+
+func verifyFriendDecisionSnapshotProtocol(ctx context.Context, path string, raw []byte, protocol int) (friendDecisionVerifyReceipt, error) {
 	var denied friendDecisionVerifyReceipt
-	if ctx.Err() != nil || len(raw) == 0 || len(raw) > 2048 || path == "" {
+	if (protocol != 5 && protocol != 6) || ctx.Err() != nil || len(raw) == 0 || len(raw) > 2048 || path == "" {
 		return denied, errFriendDecisionVerifyWorker
 	}
 	object, err := decodeRelayDenyPolicyObject(raw, "scope", "head", "requesterId", "requestId", "friendRequestDigest", "clientNonce", "nonce")
@@ -105,7 +109,7 @@ func verifyFriendDecisionSnapshot(ctx context.Context, path string, raw []byte) 
 		return denied, errFriendDecisionVerifyWorker
 	}
 	scope := relaypolicy.FriendCodeScope{RelayID: request.Scope.RelayID, GenerationID: request.Scope.GenerationID}
-	authority := relayAuthorityDatabase{db: db, scope: scope, maxRows: relayStartupMaxAuthorityRows, protocol: 5}
+	authority := relayAuthorityDatabase{db: db, scope: scope, maxRows: relayStartupMaxAuthorityRows, protocol: protocol}
 	observed, err := authority.current(ctx, tx)
 	if err != nil || observed != request.Head {
 		return denied, errFriendDecisionVerifyWorker
@@ -115,7 +119,7 @@ func verifyFriendDecisionSnapshot(ctx context.Context, path string, raw []byte) 
 		tx.Commit() != nil || ctx.Err() != nil {
 		return denied, errFriendDecisionVerifyWorker
 	}
-	return friendDecisionVerifyReceipt{Schema: 1, Nonce: request.Nonce, ClientNonce: request.ClientNonce,
+	return friendDecisionVerifyReceipt{Schema: protocol - 4, Nonce: request.Nonce, ClientNonce: request.ClientNonce,
 		Head: observed, Decision: friendDecisionVerifyHead{RequesterID: decision.RequesterID, RequestID: decision.RequestID,
 			FriendRequestDigest: decision.RequestDigest, RecipientID: decision.RecipientID,
 			CurrentDeviceID: decision.CurrentDeviceID, Epoch: decision.Epoch, HeadDigest: decision.HeadDigest,
@@ -124,13 +128,17 @@ func verifyFriendDecisionSnapshot(ctx context.Context, path string, raw []byte) 
 }
 
 func runFriendDecisionVerifyWorker() error {
+	return runFriendDecisionVerifyWorkerProtocol(5)
+}
+
+func runFriendDecisionVerifyWorkerProtocol(protocol int) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 2049))
 	if err != nil || len(raw) > 2048 {
 		return errFriendDecisionVerifyWorker
 	}
-	receipt, err := verifyFriendDecisionSnapshot(ctx, filepath.Join(stateDir(), membershipDatabaseFile), bytes.TrimSpace(raw))
+	receipt, err := verifyFriendDecisionSnapshotProtocol(ctx, filepath.Join(stateDir(), membershipDatabaseFile), bytes.TrimSpace(raw), protocol)
 	if err != nil {
 		return err
 	}

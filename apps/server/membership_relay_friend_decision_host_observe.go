@@ -15,7 +15,7 @@ import (
 func (mailbox relayDeviceMailbox) observeFriendDecisionHost(ctx context.Context, binding [32]byte,
 	credential, requesterID, requestID, requestDigest, clientNonce string,
 	send func(context.Context, relayFriendDecisionHostAttestation) error) error {
-	if mailbox.gate == nil || mailbox.gate.authority.protocol != 5 || mailbox.friendRequests == nil ||
+	if mailbox.gate == nil || (mailbox.gate.authority.protocol != 5 && mailbox.gate.authority.protocol != 6) || mailbox.friendRequests == nil ||
 		mailbox.friendDecisionHostObserve == nil || len(mailbox.friendDecisionHostKey) != 32 ||
 		binding == [32]byte{} || send == nil || !validHexID(requesterID, 64) ||
 		!validHexID(requestID, 64) || !validHexID(requestDigest, 64) || !validHexID(clientNonce, 64) {
@@ -99,7 +99,7 @@ func (mailbox relayDeviceMailbox) observeFriendDecisionHost(ctx context.Context,
 	if err != nil {
 		return errRelaySessionDenied
 	}
-	if artifact.Scope != scope || artifact.Head != observation.head ||
+	if artifact.Schema != gate.authority.protocol-4 || artifact.Scope != scope || artifact.Head != observation.head ||
 		artifact.Decision.RequesterID != requesterID || artifact.Decision.RequestID != requestID ||
 		artifact.Decision.FriendRequestDigest != requestDigest || artifact.ClientNonce != clientNonce ||
 		!artifact.verifySignature(mailbox.friendDecisionHostKey) ||

@@ -62,7 +62,8 @@ func friendDecisionInstalledScope(ctx context.Context, db *sql.DB,
 func attachFriendDecisionHostIssuer(handler *relayMailboxHTTPHandler, binding relayHostBinding,
 	scope relayCommunityAuthorityScope, secret [32]byte, public ed25519.PublicKey,
 	clock func() time.Time, exchange exchangeCommunityDisclosureHost) error {
-	if handler == nil || handler.mailbox.gate == nil || handler.mailbox.gate.authority.protocol != 5 ||
+	if handler == nil || handler.mailbox.gate == nil ||
+		(handler.mailbox.gate.authority.protocol != 5 && handler.mailbox.gate.authority.protocol != 6) ||
 		!binding.valid() || !scope.valid() || scope.Project != binding.Project ||
 		scope.RelayID != binding.RelayID || scope.GenerationID != binding.Generation ||
 		handler.mailbox.gate.project != binding.Project || secret == [32]byte{} ||
@@ -73,8 +74,8 @@ func attachFriendDecisionHostIssuer(handler *relayMailboxHTTPHandler, binding re
 	handler.mailbox.friendDecisionHostKey = append(ed25519.PublicKey(nil), public...)
 	handler.mailbox.friendDecisionHostObserve = func(ctx context.Context, head relayHostAuthorityHead,
 		requesterID, requestID, digest, nonce string) (relayFriendDecisionHostAttestation, error) {
-		return queryFriendDecisionHostObserve(ctx, binding, scope, head, requesterID, requestID,
-			digest, nonce, secret, public, clock, exchange)
+		return queryFriendDecisionHostObserveProtocol(ctx, binding, scope, head, requesterID, requestID,
+			digest, nonce, secret, public, clock, exchange, handler.mailbox.gate.authority.protocol)
 	}
 	return nil
 }

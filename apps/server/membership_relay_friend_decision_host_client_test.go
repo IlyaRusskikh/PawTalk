@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
@@ -181,5 +182,63 @@ func TestFriendDecisionHostPythonMACVector(t *testing.T) {
 		if err != nil || hex.EncodeToString(mac) != entry.expected {
 			t.Fatalf("Linux Host MAC vector changed: %x %v", mac, err)
 		}
+	}
+}
+
+func TestFriendDecisionHostV6UsesSeparateSignedAndMACDomains(t *testing.T) {
+	var secret [32]byte
+	secret[0] = 7
+	binding := relayHostBinding{Project: "pawtalk-012345abcdef", RelayID: strings.Repeat("a", 64),
+		Generation: strings.Repeat("b", 64), RuntimeID: strings.Repeat("c", 32)}
+	scope := relayCommunityAuthorityScope{Project: binding.Project, ServerID: strings.Repeat("d", 32),
+		CutoverDigest: strings.Repeat("e", 64), RelayID: binding.RelayID, GenerationID: binding.Generation}
+	head := relayHostAuthorityHead{Revision: 8, Operation: strings.Repeat("f", 64), Digest: strings.Repeat("1", 64)}
+	private := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, 32))
+	public := private.Public().(ed25519.PublicKey)
+	now := time.UnixMilli(1_800_000_000_000)
+	requester, requestID, digest, clientNonce := strings.Repeat("2", 64), strings.Repeat("3", 64),
+		strings.Repeat("4", 64), strings.Repeat("5", 64)
+	exchange := func(_ context.Context, wire []byte) ([]byte, error) {
+		var envelope struct {
+			Operation string                         `json:"operation"`
+			Request   relayFriendDecisionHostRequest `json:"request"`
+		}
+		if json.Unmarshal(wire, &envelope) != nil || envelope.Operation != "friend-decision-observe-v6" ||
+			envelope.Request.Version != 2 {
+			t.Fatal("v6 Host operation downgraded")
+		}
+		request := envelope.Request
+		artifact := relayFriendDecisionHostAttestation{Schema: 2, Scope: scope, Head: head,
+			Decision: friendDecisionVerifyHead{RequesterID: requester, RequestID: requestID,
+				FriendRequestDigest: digest, RecipientID: strings.Repeat("6", 64),
+				CurrentDeviceID: strings.Repeat("7", 64), Epoch: 1,
+				HeadDigest: strings.Repeat("8", 64), Phase: "ACTIVE"},
+			ClientNonce: clientNonce, ExpiresAtMS: request.ExpiresAtMS,
+			IssuerKeyID: publicKeyID(public)}
+		frame, err := artifact.frame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		artifact.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(private, frame))
+		mac, err := request.mac(secret, artifact.Signature)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response := relayFriendDecisionHostResponse{Version: 2, Nonce: request.Nonce,
+			Attestation: artifact, MAC: hex.EncodeToString(mac)}
+		if !request.verifyResponse(secret, public, response, now.UnixMilli()) {
+			t.Fatal("v6 proof refused")
+		}
+		response.Attestation.Schema = 1
+		if request.verifyResponse(secret, public, response, now.UnixMilli()) {
+			t.Fatal("v5 artifact accepted by v6")
+		}
+		response.Attestation = artifact
+		return json.Marshal(response)
+	}
+	if _, err := queryFriendDecisionHostObserveProtocol(t.Context(), binding, scope, head,
+		requester, requestID, digest, clientNonce, secret, public,
+		func() time.Time { return now }, exchange, 6); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -118,3 +118,89 @@ func TestFriendDecisionVerifyWorkerRequiresPinnedV5ProjectionAndExactRequest(t *
 	}
 	verify(false)
 }
+
+func TestFriendDecisionVerifyWorkerV6RefusesV5Projection(t *testing.T) {
+	ctx := t.Context()
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	authority := fixture.gate.authority
+	predecessor := fixture.initial
+	for protocol, operation := range map[int]string{4: "d", 5: "e", 6: "f"} {
+		tx, err := authority.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var next relayHostAuthorityHead
+		switch protocol {
+		case 4:
+			next, err = authority.planRelayPreacceptMigration(ctx, tx, predecessor, strings.Repeat(operation, 64))
+		case 5:
+			next, err = authority.planRelayDecisionHeadMigration(ctx, tx, predecessor, strings.Repeat(operation, 64))
+		case 6:
+			next, err = authority.planRelaySuccessorPreKeyMigration(ctx, tx, predecessor, strings.Repeat(operation, 64))
+		}
+		_ = tx.Rollback()
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch protocol {
+		case 4:
+			err = authority.commitPreparedRelayPreacceptMigration(ctx, predecessor, next)
+		case 5:
+			err = authority.commitPreparedRelayDecisionHeadMigration(ctx, predecessor, next)
+		case 6:
+			err = authority.commitPreparedRelaySuccessorPreKeyMigration(ctx, predecessor, next)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		predecessor = next
+		authority.protocol = protocol
+	}
+	requester, requestID, digest := strings.Repeat("1", 64), strings.Repeat("2", 64), strings.Repeat("3", 64)
+	decision := relaypolicy.FriendDecisionHead{RequesterID: requester, RequestID: requestID,
+		RequestDigest: digest, RecipientID: strings.Repeat("4", 64),
+		CurrentDeviceID: strings.Repeat("5", 64), HeadDigest: strings.Repeat("6", 64), Phase: "PENDING"}
+	tx, err := authority.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := relaypolicy.InsertFriendDecisionPending(ctx, tx, fixture.scope, decision, `{}`); err != nil {
+		t.Fatal(err)
+	}
+	projection, err := authority.authorityDigest(ctx, tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := relayHostAuthorityHead{Revision: predecessor.Revision + 1,
+		Operation: strings.Repeat("7", 64), Digest: projection}
+	if _, err := tx.ExecContext(ctx, `UPDATE main.relay_server_authority SET revision=?,operation=?,digest=? WHERE id=1`,
+		current.Revision, current.Operation, current.Digest); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var databaseSeq int
+	var databaseName, path string
+	if err := authority.db.QueryRowContext(ctx, `PRAGMA database_list`).Scan(&databaseSeq, &databaseName, &path); err != nil {
+		t.Fatal(err)
+	}
+	request := friendDecisionVerifyRequest{Scope: relayCommunityAuthorityScope{Project: fixture.gate.project,
+		ServerID: fixture.runtime.serverID, CutoverDigest: fixture.runtime.cutoverDigest,
+		RelayID: fixture.scope.RelayID, GenerationID: fixture.scope.GenerationID}, Head: current,
+		RequesterID: requester, RequestID: requestID, FriendRequestDigest: digest,
+		ClientNonce: strings.Repeat("8", 64), Nonce: strings.Repeat("9", 64)}
+	raw, _ := json.Marshal(request)
+	if receipt, err := verifyFriendDecisionSnapshotProtocol(ctx, path, raw, 6); err != nil ||
+		receipt.Schema != 2 || receipt.Head != current || receipt.Decision.RequestID != requestID {
+		t.Fatalf("F6 read denied: %+v %v", receipt, err)
+	}
+	if _, err := verifyFriendDecisionSnapshotProtocol(ctx, path, raw, 5); err == nil {
+		t.Fatal("F5 worker accepted F6 projection")
+	}
+	request.Head = predecessor
+	raw, _ = json.Marshal(request)
+	if _, err := verifyFriendDecisionSnapshotProtocol(ctx, path, raw, 6); err == nil {
+		t.Fatal("stale Host F6 head accepted")
+	}
+}

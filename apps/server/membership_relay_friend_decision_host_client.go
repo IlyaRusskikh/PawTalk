@@ -20,6 +20,20 @@ const friendDecisionHostRequestDomain = "pawtalk-relay-friend-decision-host-obse
 const friendDecisionHostResponseDomain = "pawtalk-relay-friend-decision-host-observe-response-v1"
 const friendDecisionHostAttestationDomain = "pawtalk-friend-decision-host-attestation-v1"
 
+func friendDecisionHostVersion(protocol int) (int, string, string, string, string, error) {
+	switch protocol {
+	case 5:
+		return 1, friendDecisionHostRequestDomain, friendDecisionHostResponseDomain,
+			friendDecisionHostAttestationDomain, "friend-decision-observe", nil
+	case 6:
+		return 2, "pawtalk-relay-friend-decision-host-observe-request-v2",
+			"pawtalk-relay-friend-decision-host-observe-response-v2",
+			"pawtalk-friend-decision-host-attestation-v2", "friend-decision-observe-v6", nil
+	default:
+		return 0, "", "", "", "", errFriendDecisionHostClient
+	}
+}
+
 type relayFriendDecisionHostRequest struct {
 	Version             int                          `json:"version"`
 	Binding             relayHostBinding             `json:"binding"`
@@ -54,7 +68,7 @@ type relayFriendDecisionHostResponse struct {
 }
 
 func (request relayFriendDecisionHostRequest) valid() bool {
-	return request.Version == 1 && request.Binding.valid() && request.Scope.valid() && request.Head.valid() &&
+	return (request.Version == 1 || request.Version == 2) && request.Binding.valid() && request.Scope.valid() && request.Head.valid() &&
 		request.Binding.Project == request.Scope.Project && request.Binding.RelayID == request.Scope.RelayID &&
 		request.Binding.Generation == request.Scope.GenerationID &&
 		validHexID(request.RequesterID, 64) && validHexID(request.RequestID, 64) &&
@@ -78,15 +92,19 @@ func (request relayFriendDecisionHostRequest) mac(secret [32]byte, signature str
 		return nil, errFriendDecisionHostClient
 	}
 	fields := request.fields()
-	if signature == "" {
-		return relayHostMAC(secret, append([]string{friendDecisionHostRequestDomain}, fields...)...)
+	_, requestDomain, responseDomain, _, _, err := friendDecisionHostVersion(request.Version + 4)
+	if err != nil {
+		return nil, err
 	}
-	return relayHostMAC(secret, append([]string{friendDecisionHostResponseDomain}, append(fields, signature)...)...)
+	if signature == "" {
+		return relayHostMAC(secret, append([]string{requestDomain}, fields...)...)
+	}
+	return relayHostMAC(secret, append([]string{responseDomain}, append(fields, signature)...)...)
 }
 
 func (artifact relayFriendDecisionHostAttestation) frame() ([]byte, error) {
 	decision := artifact.Decision
-	if artifact.Schema != 1 || !artifact.Scope.valid() || !artifact.Head.valid() ||
+	if (artifact.Schema != 1 && artifact.Schema != 2) || !artifact.Scope.valid() || !artifact.Head.valid() ||
 		!validHexID(artifact.ClientNonce, 64) || !validHexID(artifact.IssuerKeyID, 64) ||
 		artifact.ExpiresAtMS < 1 || artifact.ExpiresAtMS > relayHostSafeInteger ||
 		!validFriendDecisionSnapshot(relaypolicy.FriendDecisionHead{RequesterID: decision.RequesterID,
@@ -100,7 +118,11 @@ func (artifact relayFriendDecisionHostAttestation) frame() ([]byte, error) {
 		!validHexID(decision.CurrentDeviceID, 64) || !validHexID(decision.HeadDigest, 64) {
 		return nil, errFriendDecisionHostClient
 	}
-	return signatureFrame(friendDecisionHostAttestationDomain,
+	_, _, _, domain, _, err := friendDecisionHostVersion(artifact.Schema + 4)
+	if err != nil {
+		return nil, err
+	}
+	return signatureFrame(domain,
 		artifact.Scope.Project, artifact.Scope.ServerID, artifact.Scope.CutoverDigest,
 		artifact.Scope.RelayID, artifact.Scope.GenerationID, strconv.FormatInt(artifact.Head.Revision, 10),
 		artifact.Head.Operation, artifact.Head.Digest, decision.RequesterID, decision.RequestID,
@@ -127,7 +149,8 @@ func (artifact relayFriendDecisionHostAttestation) verifySignature(public ed2551
 func (request relayFriendDecisionHostRequest) verifyResponse(secret [32]byte,
 	public ed25519.PublicKey, response relayFriendDecisionHostResponse, nowMS int64) bool {
 	artifact := response.Attestation
-	if !request.valid() || response.Version != 1 || response.Nonce != request.Nonce ||
+	if !request.valid() || response.Version != request.Version || response.Nonce != request.Nonce ||
+		artifact.Schema != request.Version ||
 		artifact.Scope != request.Scope || artifact.Head != request.Head ||
 		artifact.Decision.RequesterID != request.RequesterID ||
 		artifact.Decision.RequestID != request.RequestID ||
@@ -184,8 +207,17 @@ func queryFriendDecisionHostObserve(ctx context.Context, binding relayHostBindin
 	head relayHostAuthorityHead, requesterID, requestID, requestDigest, clientNonce string,
 	secret [32]byte, public ed25519.PublicKey, clock func() time.Time,
 	exchange exchangeCommunityDisclosureHost) (relayFriendDecisionHostAttestation, error) {
+	return queryFriendDecisionHostObserveProtocol(ctx, binding, scope, head, requesterID, requestID,
+		requestDigest, clientNonce, secret, public, clock, exchange, 5)
+}
+
+func queryFriendDecisionHostObserveProtocol(ctx context.Context, binding relayHostBinding, scope relayCommunityAuthorityScope,
+	head relayHostAuthorityHead, requesterID, requestID, requestDigest, clientNonce string,
+	secret [32]byte, public ed25519.PublicKey, clock func() time.Time,
+	exchange exchangeCommunityDisclosureHost, protocol int) (relayFriendDecisionHostAttestation, error) {
 	var denied relayFriendDecisionHostAttestation
-	if ctx.Err() != nil || clock == nil || exchange == nil || len(public) != ed25519.PublicKeySize {
+	version, _, _, _, operation, versionErr := friendDecisionHostVersion(protocol)
+	if versionErr != nil || ctx.Err() != nil || clock == nil || exchange == nil || len(public) != ed25519.PublicKeySize {
 		return denied, errFriendDecisionHostClient
 	}
 	issued := clock().UnixMilli()
@@ -196,7 +228,7 @@ func queryFriendDecisionHostObserve(ctx context.Context, binding relayHostBindin
 	if err != nil {
 		return denied, errFriendDecisionHostClient
 	}
-	request := relayFriendDecisionHostRequest{Version: 1, Binding: binding, Scope: scope, Head: head,
+	request := relayFriendDecisionHostRequest{Version: version, Binding: binding, Scope: scope, Head: head,
 		RequesterID: requesterID, RequestID: requestID, FriendRequestDigest: requestDigest,
 		ClientNonce: clientNonce, Nonce: nonce, IssuedAtMS: issued,
 		ExpiresAtMS: issued + relayHostObservationMaxMillis}
@@ -208,7 +240,7 @@ func queryFriendDecisionHostObserve(ctx context.Context, binding relayHostBindin
 	wire, err := json.Marshal(struct {
 		Operation string                         `json:"operation"`
 		Request   relayFriendDecisionHostRequest `json:"request"`
-	}{Operation: "friend-decision-observe", Request: request})
+	}{Operation: operation, Request: request})
 	if err != nil {
 		return denied, errFriendDecisionHostClient
 	}
