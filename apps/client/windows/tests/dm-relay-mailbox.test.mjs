@@ -803,7 +803,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
     refreshedConsentReceiptHeader, alternateConsentHeader, alternateConsentRosterHeader, alternateConsentLookupHeader,
     readReceiptCapabilityHeader, fileGalleryCapabilityHeader, candidateConsentHeader, ownDeviceHeader, relayStorageHeader,
     sessionMaxAgeHeader, sessionReleaseHeader, preacceptEventsHeader, preacceptControlHeader,
-    decisionHeadHeader, directConsentTTLHeader,
+    decisionHeadHeader, decisionHostHeader, directConsentTTLHeader,
     temporaryOwnDeviceConsentHeader, temporarySiblingRosterHeader, temporarySiblingReactivationHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
@@ -874,6 +874,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(preacceptEventsHeader !== undefined && { 'PawTalk-Preaccept-Events': preacceptEventsHeader }),
             ...(preacceptControlHeader !== undefined && { 'PawTalk-Preaccept-Control': preacceptControlHeader }),
             ...(decisionHeadHeader !== undefined && { 'PawTalk-Decision-Head': decisionHeadHeader }),
+            ...(decisionHostHeader !== undefined && { 'PawTalk-Friend-Decision-Host-Observe': decisionHostHeader }),
             ...(attachmentHeader !== undefined && { 'PawTalk-Attachments': attachmentHeader }),
             ...(ownDeviceHeader !== undefined && { 'PawTalk-Own-Device-Sync': ownDeviceHeader }),
             ...(resumeHeader !== undefined && { 'PawTalk-Attachment-Resume': resumeHeader }),
@@ -2157,6 +2158,29 @@ test('qualified decision-head Relay requires and sends the exact request commitm
   const legacy = await unqualified.open();
   assert.equal(legacy.supportsDecisionHead, false);
   await assert.rejects(legacy.submitDeviceFriendRequest({ ...submission, requestCommitment: commitment }), invalid);
+});
+
+test('decision Host observation is gated and returns an untrusted exact artifact', async t => {
+  const input = { requesterId: friendReference.senderId, requestId: friendReference.requestId,
+    digest: hexId('a'), clientNonce: hexId('b') };
+  const artifact = { schema: 1, scope: {}, head: {}, decision: {}, clientNonce: input.clientNonce,
+    expiresAtMs: 2000, issuerKeyId: hexId('c'), signature: 'unverified' };
+  const relay = await fixture(t, (sent, response, reply) => {
+    if (sent.op !== 'observeFriendDecisionHost') return false;
+    reply(response, 200, { hostAttestation: artifact });
+    return true;
+  }, undefined, { scopes: 2, relayStorageHeader: 'persistent', preacceptEventsHeader: '1',
+    preacceptControlHeader: '1', decisionHeadHeader: '1', decisionHostHeader: '1' });
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsDecisionHost, true);
+  assert.deepEqual(await mailbox.observeFriendDecisionHost(input), artifact);
+  assert.deepEqual(relay.seen.at(-1), { op: 'observeFriendDecisionHost', ...input });
+  await assert.rejects(mailbox.observeFriendDecisionHost({ ...input, clientNonce: 'bad' }), invalid);
+  const unqualified = await fixture(t, undefined, undefined, { scopes: 2,
+    decisionHostHeader: '1' });
+  const legacy = await unqualified.open();
+  assert.equal(legacy.supportsDecisionHost, false);
+  await assert.rejects(legacy.observeFriendDecisionHost(input), denied);
 });
 
 test('decision genesis uses only the qualified exact recipient mailbox', async t => {

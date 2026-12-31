@@ -715,6 +715,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsPreacceptEvents = false;
   let supportsPreacceptControl = false;
   let supportsDecisionHead = false;
+  let supportsDecisionHost = false;
   let supportsDirectConsent = false;
   let supportsDirectConsentTTL = false;
   let supportsClosureControl = false;
@@ -818,6 +819,9 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsDecisionHead = supportsPreacceptControl &&
               response.headersDistinct['pawtalk-decision-head']?.length === 1 &&
               response.headersDistinct['pawtalk-decision-head'][0] === '1';
+            supportsDecisionHost = supportsDecisionHead &&
+              response.headersDistinct['pawtalk-friend-decision-host-observe']?.length === 1 &&
+              response.headersDistinct['pawtalk-friend-decision-host-observe'][0] === '1';
             const consent = response.headersDistinct['pawtalk-direct-consent'];
             supportsDirectConsent = consent?.length === 1 && consent[0] === '1';
             const consentTTL = response.headersDistinct['pawtalk-direct-consent-ttl'];
@@ -1311,6 +1315,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsPreacceptEvents() { return !lifetime.signal.aborted && supportsPreacceptEvents; },
     get supportsPreacceptControl() { return !lifetime.signal.aborted && supportsPreacceptControl; },
     get supportsDecisionHead() { return !lifetime.signal.aborted && supportsDecisionHead; },
+    get supportsDecisionHost() { return !lifetime.signal.aborted && supportsDecisionHost; },
     get supportsDirectConsent() { return supportsDirectConsent; },
     get supportsDirectConsentTTL() { return supportsDirectConsentTTL; },
     get supportsClosureControl() { return supportsClosureControl; },
@@ -1637,6 +1642,22 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         if (!isShape(reply, ['ok']) || reply.ok !== true) throw mailboxError('PROTOCOL');
         return true;
       }, 128, beforeSend, operationSignal, withSend);
+    },
+    async observeFriendDecisionHost(input, { signal: operationSignal, beforeSend, withSend } = {}) {
+      if (!supportsDecisionHost || !(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
+      if (!isShape(input, ['requesterId', 'requestId', 'digest', 'clientNonce']) ||
+          !hex(input.requesterId) || input.requesterId === selected.profileId ||
+          !hex(input.requestId) || !hex(input.digest) || !hex(input.clientNonce) ||
+          !validSendGuards(beforeSend, withSend)) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'observeFriendDecisionHost', ...input }), reply => {
+        if (!isShape(reply, ['hostAttestation']) ||
+            !isShape(reply.hostAttestation, ['schema', 'scope', 'head', 'decision',
+              'clientNonce', 'expiresAtMs', 'issuerKeyId', 'signature']) ||
+            reply.hostAttestation.clientNonce !== input.clientNonce) throw mailboxError('PROTOCOL');
+        // The caller must verify the Host signature against an independently
+        // installed key, the signed holder chain and the protected checkpoint.
+        return reply.hostAttestation;
+      }, 4096, beforeSend, operationSignal, withSend);
     },
     async beginFriendDecisionTransfer(input, { signal: operationSignal, beforeSend, withSend } = {}) {
       if (!supportsDecisionHead || !(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');

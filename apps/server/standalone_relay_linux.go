@@ -84,6 +84,18 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 	if err != nil {
 		return nil, nil, err
 	}
+	if issuer, present, keyErr := configuredFriendDecisionIssuer(); keyErr != nil {
+		log.Printf("Friend decision Host issuer unavailable: %v", keyErr)
+	} else if present {
+		scope, scopeErr := friendDecisionInstalledScope(ctx, store.db, binding)
+		if scopeErr == nil {
+			scopeErr = attachFriendDecisionHostIssuer(handler, binding, scope, secret,
+				issuer, time.Now, transport.exchangeCommunityDisclosureHost)
+		}
+		if scopeErr != nil {
+			log.Printf("Friend decision Host observation unavailable: %v", scopeErr)
+		}
+	}
 	plan, present, err := configuredCommunityDisclosureLaunchPlan(binding)
 	if err != nil || !present || verifyCommunityDisclosureLaunchScope(ctx, store.db, plan.Scope) != nil {
 		return handler, release, nil

@@ -1,0 +1,226 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/hmac"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"time"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+var errFriendDecisionHostClient = errors.New("friend decision Host observation unavailable")
+
+const friendDecisionHostRequestDomain = "pawtalk-relay-friend-decision-host-observe-request-v1"
+const friendDecisionHostResponseDomain = "pawtalk-relay-friend-decision-host-observe-response-v1"
+const friendDecisionHostAttestationDomain = "pawtalk-friend-decision-host-attestation-v1"
+
+type relayFriendDecisionHostRequest struct {
+	Version             int                          `json:"version"`
+	Binding             relayHostBinding             `json:"binding"`
+	Scope               relayCommunityAuthorityScope `json:"scope"`
+	Head                relayHostAuthorityHead       `json:"head"`
+	RequesterID         string                       `json:"requesterId"`
+	RequestID           string                       `json:"requestId"`
+	FriendRequestDigest string                       `json:"friendRequestDigest"`
+	ClientNonce         string                       `json:"clientNonce"`
+	Nonce               string                       `json:"nonce"`
+	IssuedAtMS          int64                        `json:"issuedAtMs"`
+	ExpiresAtMS         int64                        `json:"expiresAtMs"`
+	MAC                 string                       `json:"mac"`
+}
+
+type relayFriendDecisionHostAttestation struct {
+	Schema      int                          `json:"schema"`
+	Scope       relayCommunityAuthorityScope `json:"scope"`
+	Head        relayHostAuthorityHead       `json:"head"`
+	Decision    friendDecisionVerifyHead     `json:"decision"`
+	ClientNonce string                       `json:"clientNonce"`
+	ExpiresAtMS int64                        `json:"expiresAtMs"`
+	IssuerKeyID string                       `json:"issuerKeyId"`
+	Signature   string                       `json:"signature"`
+}
+
+type relayFriendDecisionHostResponse struct {
+	Version     int                                `json:"version"`
+	Nonce       string                             `json:"nonce"`
+	Attestation relayFriendDecisionHostAttestation `json:"attestation"`
+	MAC         string                             `json:"mac"`
+}
+
+func (request relayFriendDecisionHostRequest) valid() bool {
+	return request.Version == 1 && request.Binding.valid() && request.Scope.valid() && request.Head.valid() &&
+		request.Binding.Project == request.Scope.Project && request.Binding.RelayID == request.Scope.RelayID &&
+		request.Binding.Generation == request.Scope.GenerationID &&
+		validHexID(request.RequesterID, 64) && validHexID(request.RequestID, 64) &&
+		validHexID(request.FriendRequestDigest, 64) && validHexID(request.ClientNonce, 64) &&
+		validHexID(request.Nonce, 64) && request.IssuedAtMS > 0 &&
+		request.ExpiresAtMS > request.IssuedAtMS &&
+		request.ExpiresAtMS-request.IssuedAtMS <= relayHostObservationMaxMillis &&
+		request.ExpiresAtMS <= relayHostSafeInteger
+}
+
+func (request relayFriendDecisionHostRequest) fields() []string {
+	return []string{request.Binding.Project, request.Binding.RelayID, request.Binding.Generation,
+		request.Binding.RuntimeID, request.Scope.ServerID, request.Scope.CutoverDigest,
+		strconv.FormatInt(request.Head.Revision, 10), request.Head.Operation, request.Head.Digest,
+		request.RequesterID, request.RequestID, request.FriendRequestDigest, request.ClientNonce,
+		request.Nonce, strconv.FormatInt(request.IssuedAtMS, 10), strconv.FormatInt(request.ExpiresAtMS, 10)}
+}
+
+func (request relayFriendDecisionHostRequest) mac(secret [32]byte, signature string) ([]byte, error) {
+	if secret == [32]byte{} || !request.valid() {
+		return nil, errFriendDecisionHostClient
+	}
+	fields := request.fields()
+	if signature == "" {
+		return relayHostMAC(secret, append([]string{friendDecisionHostRequestDomain}, fields...)...)
+	}
+	return relayHostMAC(secret, append([]string{friendDecisionHostResponseDomain}, append(fields, signature)...)...)
+}
+
+func (artifact relayFriendDecisionHostAttestation) frame() ([]byte, error) {
+	decision := artifact.Decision
+	if artifact.Schema != 1 || !artifact.Scope.valid() || !artifact.Head.valid() ||
+		!validHexID(artifact.ClientNonce, 64) || !validHexID(artifact.IssuerKeyID, 64) ||
+		artifact.ExpiresAtMS < 1 || artifact.ExpiresAtMS > relayHostSafeInteger ||
+		!validFriendDecisionSnapshot(relaypolicy.FriendDecisionHead{RequesterID: decision.RequesterID,
+			RequestID: decision.RequestID, RequestDigest: decision.FriendRequestDigest,
+			RecipientID: decision.RecipientID, CurrentDeviceID: decision.CurrentDeviceID,
+			Epoch: decision.Epoch, HeadDigest: decision.HeadDigest, Phase: decision.Phase,
+			PendingDigest: decision.PendingDigest, AckDigest: decision.AckDigest,
+			ClosedAtMS: decision.ClosedAtMS}) ||
+		!validHexID(decision.RequesterID, 64) || !validHexID(decision.RequestID, 64) ||
+		!validHexID(decision.FriendRequestDigest, 64) || !validHexID(decision.RecipientID, 64) ||
+		!validHexID(decision.CurrentDeviceID, 64) || !validHexID(decision.HeadDigest, 64) {
+		return nil, errFriendDecisionHostClient
+	}
+	return signatureFrame(friendDecisionHostAttestationDomain,
+		artifact.Scope.Project, artifact.Scope.ServerID, artifact.Scope.CutoverDigest,
+		artifact.Scope.RelayID, artifact.Scope.GenerationID, strconv.FormatInt(artifact.Head.Revision, 10),
+		artifact.Head.Operation, artifact.Head.Digest, decision.RequesterID, decision.RequestID,
+		decision.FriendRequestDigest, decision.RecipientID, decision.CurrentDeviceID,
+		strconv.Itoa(decision.Epoch), decision.HeadDigest, decision.Phase,
+		decision.PendingDigest, decision.AckDigest, strconv.FormatInt(decision.ClosedAtMS, 10),
+		artifact.ClientNonce, strconv.FormatInt(artifact.ExpiresAtMS, 10), artifact.IssuerKeyID)
+}
+
+func (artifact relayFriendDecisionHostAttestation) verifySignature(public ed25519.PublicKey) bool {
+	if len(public) != ed25519.PublicKeySize || artifact.IssuerKeyID != publicKeyID(public) {
+		return false
+	}
+	frame, err := artifact.frame()
+	if err != nil {
+		return false
+	}
+	signature, err := base64.RawURLEncoding.Strict().DecodeString(artifact.Signature)
+	return err == nil && len(signature) == ed25519.SignatureSize &&
+		base64.RawURLEncoding.EncodeToString(signature) == artifact.Signature &&
+		ed25519.Verify(public, frame, signature)
+}
+
+func (request relayFriendDecisionHostRequest) verifyResponse(secret [32]byte,
+	public ed25519.PublicKey, response relayFriendDecisionHostResponse, nowMS int64) bool {
+	artifact := response.Attestation
+	if !request.valid() || response.Version != 1 || response.Nonce != request.Nonce ||
+		artifact.Scope != request.Scope || artifact.Head != request.Head ||
+		artifact.Decision.RequesterID != request.RequesterID ||
+		artifact.Decision.RequestID != request.RequestID ||
+		artifact.Decision.FriendRequestDigest != request.FriendRequestDigest ||
+		artifact.ClientNonce != request.ClientNonce || artifact.ExpiresAtMS != request.ExpiresAtMS ||
+		nowMS < request.IssuedAtMS || nowMS >= request.ExpiresAtMS ||
+		len(public) != ed25519.PublicKeySize || artifact.IssuerKeyID != publicKeyID(public) ||
+		!validHexID(response.MAC, 64) {
+		return false
+	}
+	if !artifact.verifySignature(public) {
+		return false
+	}
+	want, err := request.mac(secret, artifact.Signature)
+	if err != nil {
+		return false
+	}
+	got, err := hex.DecodeString(response.MAC)
+	return err == nil && hmac.Equal(want, got)
+}
+
+func decodeFriendDecisionHostResponse(raw []byte) (relayFriendDecisionHostResponse, error) {
+	var denied relayFriendDecisionHostResponse
+	if len(raw) == 0 || len(raw) > 4096 {
+		return denied, errFriendDecisionHostClient
+	}
+	outer, err := decodeRelayDenyPolicyObject(raw, "version", "nonce", "attestation", "mac")
+	if err != nil {
+		return denied, errFriendDecisionHostClient
+	}
+	inner, err := decodeRelayDenyPolicyObject(outer["attestation"], "schema", "scope", "head", "decision",
+		"clientNonce", "expiresAtMs", "issuerKeyId", "signature")
+	if err != nil {
+		return denied, errFriendDecisionHostClient
+	}
+	if _, err = decodeRelayDenyPolicyObject(inner["scope"], "project", "serverId", "cutoverDigest", "relayId", "generationId"); err != nil {
+		return denied, errFriendDecisionHostClient
+	}
+	if _, err = decodeRelayDenyPolicyObject(inner["head"], "revision", "operation", "digest"); err != nil {
+		return denied, errFriendDecisionHostClient
+	}
+	if _, err = decodeRelayDenyPolicyObject(inner["decision"], "requesterId", "requestId", "friendRequestDigest",
+		"recipientId", "currentDeviceId", "epoch", "headDigest", "phase", "pendingDigest",
+		"ackDigest", "closedAtMs"); err != nil {
+		return denied, errFriendDecisionHostClient
+	}
+	if json.Unmarshal(raw, &denied) != nil {
+		return relayFriendDecisionHostResponse{}, errFriendDecisionHostClient
+	}
+	return denied, nil
+}
+
+func queryFriendDecisionHostObserve(ctx context.Context, binding relayHostBinding, scope relayCommunityAuthorityScope,
+	head relayHostAuthorityHead, requesterID, requestID, requestDigest, clientNonce string,
+	secret [32]byte, public ed25519.PublicKey, clock func() time.Time,
+	exchange exchangeCommunityDisclosureHost) (relayFriendDecisionHostAttestation, error) {
+	var denied relayFriendDecisionHostAttestation
+	if ctx.Err() != nil || clock == nil || exchange == nil || len(public) != ed25519.PublicKeySize {
+		return denied, errFriendDecisionHostClient
+	}
+	issued := clock().UnixMilli()
+	if issued < 1 || issued > relayHostSafeInteger-relayHostObservationMaxMillis {
+		return denied, errFriendDecisionHostClient
+	}
+	nonce, err := randomHex(32)
+	if err != nil {
+		return denied, errFriendDecisionHostClient
+	}
+	request := relayFriendDecisionHostRequest{Version: 1, Binding: binding, Scope: scope, Head: head,
+		RequesterID: requesterID, RequestID: requestID, FriendRequestDigest: requestDigest,
+		ClientNonce: clientNonce, Nonce: nonce, IssuedAtMS: issued,
+		ExpiresAtMS: issued + relayHostObservationMaxMillis}
+	mac, err := request.mac(secret, "")
+	if err != nil {
+		return denied, errFriendDecisionHostClient
+	}
+	request.MAC = hex.EncodeToString(mac)
+	wire, err := json.Marshal(struct {
+		Operation string                         `json:"operation"`
+		Request   relayFriendDecisionHostRequest `json:"request"`
+	}{Operation: "friend-decision-observe", Request: request})
+	if err != nil {
+		return denied, errFriendDecisionHostClient
+	}
+	callCtx, cancel := context.WithTimeout(ctx, relayHostObservationMaxMillis*time.Millisecond)
+	defer cancel()
+	reply, err := exchange(callCtx, wire)
+	if err != nil || callCtx.Err() != nil {
+		return denied, errFriendDecisionHostClient
+	}
+	response, err := decodeFriendDecisionHostResponse(reply)
+	if err != nil || !request.verifyResponse(secret, public, response, clock().UnixMilli()) {
+		return denied, errFriendDecisionHostClient
+	}
+	return response.Attestation, nil
+}

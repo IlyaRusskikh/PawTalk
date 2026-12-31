@@ -50,7 +50,10 @@ type relayDeviceMailbox struct {
 	rosterPublisher            *relayRosterPublisher
 	commonCommunityWitness     func(context.Context) (relayCommunityPolicyFloor, error)
 	commonCommunityHostObserve func(context.Context, relayCommunityAuthorityHead, string, string, int64) (relayCommunityClientAttestation, error)
-	commonCommunityHostKey     ed25519.PublicKey               // pinned independently; nil keeps public proof closed
+	commonCommunityHostKey     ed25519.PublicKey // pinned independently; nil keeps public proof closed
+	friendDecisionHostObserve  func(context.Context, relayHostAuthorityHead, string, string, string, string) (relayFriendDecisionHostAttestation, error)
+	friendDecisionHostKey      ed25519.PublicKey
+	friendDecisionHostScope    relayCommunityAuthorityScope
 	opaqueFriendLimits         *relaypolicy.OpaqueFriendLimits // nil until Host v4 and receipt path qualify
 	ownRosterRead              bool
 	ownDeviceRevision          int64  // set only on the per-operation own-device mailbox view

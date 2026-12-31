@@ -96,6 +96,7 @@ type relayMailboxHTTPRequest struct {
 	capabilityFeature                         string
 	requestID, friendCode, codeID             string
 	requesterID                               string
+	clientNonce                               string
 	includeRouteExpiry                        bool
 	terminalOwnDeviceLookup                   bool
 	anchorDigest, attemptID, ticket           string
@@ -136,6 +137,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"decisionAck":          &request.decisionAckRaw,
 		"decisionConfirmation": &request.decisionConfirmationRaw,
 		"requesterId":          &request.requesterID, "includeRouteExpiry": &request.includeRouteExpiry,
+		"clientNonce":  &request.clientNonce,
 		"anchorDigest": &request.anchorDigest, "attemptId": &request.attemptID, "ticket": &request.ticket,
 		"consentDigest":   &request.consentDigest,
 		"siblingDeviceId": &request.siblingDeviceID, "replaceDigest": &request.replacesDigest,
@@ -321,6 +323,12 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 	case "confirmFriendDecisionGenesis":
 		expected = []string{"requesterId", "requestId", "decisionGenesis"}
 		if len(request.decisionGenesisRaw) < 2 || len(request.decisionGenesisRaw) > 2048 {
+			return request, errRelaySessionDenied
+		}
+	case "observeFriendDecisionHost":
+		expected = []string{"requesterId", "requestId", "digest", "clientNonce"}
+		if !validHexID(request.requesterID, 64) || !validHexID(request.requestID, 64) ||
+			!validHexID(request.digest, 64) || !validHexID(request.clientNonce, 64) {
 			return request, errRelaySessionDenied
 		}
 	case "beginFriendDecisionTransfer":
@@ -656,6 +664,11 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		}
 		if request.op == "finish" && handler.mailbox.consentSignalIdentityHTTPEnabled() {
 			w.Header().Set("PawTalk-Consent-Signal-Identity", "1")
+		}
+		if request.op == "finish" && handler.mailbox.friendDecisionHostObserve != nil &&
+			len(handler.mailbox.friendDecisionHostKey) == 32 && handler.mailbox.gate != nil &&
+			handler.mailbox.gate.authority.protocol == 5 {
+			w.Header().Set("PawTalk-Friend-Decision-Host-Observe", "1")
 		}
 		if request.op == "finish" && handler.mailbox.readReceiptCapabilityHTTPEnabled() {
 			w.Header().Set("PawTalk-Read-Receipt-Capability", "1")
@@ -1024,6 +1037,17 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 			return err
 		}
 		return reply(map[string]bool{"ok": true})
+	}
+	if request.op == "observeFriendDecisionHost" {
+		return mailbox.observeFriendDecisionHost(ctx, binding, credential,
+			request.requesterID, request.requestID, request.digest, request.clientNonce,
+			func(handoff context.Context, artifact relayFriendDecisionHostAttestation) error {
+				return relayMailboxHandoff(handoff, controller, func() error {
+					return reply(struct {
+						HostAttestation relayFriendDecisionHostAttestation `json:"hostAttestation"`
+					}{artifact})
+				})
+			})
 	}
 	if request.op == "beginFriendDecisionTransfer" {
 		if err := mailbox.beginFriendDecisionTransfer(ctx, binding, credential,
