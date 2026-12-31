@@ -59,7 +59,7 @@ type relayFriendDecisionTransferConfirmation struct {
 }
 
 func verifyRelayFriendDecisionConfirmation(raw json.RawMessage, transfer relayFriendDecisionTransfer,
-	transferDigest, ackDigest string, nowMS int64) (string, error) {
+	transferDigest, ackDigest string, nowMS int64, protocol int) (string, error) {
 	if len(raw) < 2 || len(raw) > 2048 || !validHexID(transferDigest, 64) || !validHexID(ackDigest, 64) {
 		return "", errRelaySessionDenied
 	}
@@ -96,7 +96,7 @@ func verifyRelayFriendDecisionConfirmation(raw json.RawMessage, transfer relayFr
 	if err != nil {
 		return "", errRelaySessionDenied
 	}
-	frame, err := signatureFrame("pawtalk-friends-preaccept-decision-v1", "confirm", string(scope),
+	frame, err := relayFriendDecisionSignatureFrame(protocol, "confirm", string(scope),
 		proof.TransferDigest, proof.RequesterAckDigest, proof.DeviceID,
 		strconv.FormatInt(proof.IssuedAtMS, 10))
 	if err != nil || !ed25519.Verify(key, frame, signature) {
@@ -149,7 +149,7 @@ func verifyRelayFriendDecisionRequesterAck(raw json.RawMessage, transfer relayFr
 }
 
 func verifyRelayFriendDecisionTransfer(raw json.RawMessage, current relaypolicy.FriendDecisionHead,
-	roster storedRelayRoster, nowMS, untilMS int64) (relayFriendDecisionTransfer, string, error) {
+	roster storedRelayRoster, nowMS, untilMS int64, protocol int) (relayFriendDecisionTransfer, string, error) {
 	var proof relayFriendDecisionTransfer
 	if len(raw) < 2 || len(raw) > 2048 ||
 		(current.Phase != "ACTIVE" && current.Phase != "TRANSFERRING") ||
@@ -201,7 +201,7 @@ func verifyRelayFriendDecisionTransfer(raw json.RawMessage, current relaypolicy.
 	if err != nil {
 		return relayFriendDecisionTransfer{}, "", errRelaySessionDenied
 	}
-	frame, err := signatureFrame("pawtalk-friends-preaccept-decision-v1", "transfer", string(scope),
+	frame, err := relayFriendDecisionSignatureFrame(protocol, "transfer", string(scope),
 		strconv.Itoa(proof.FromEpoch), strconv.Itoa(proof.ToEpoch), proof.FromDeviceID,
 		proof.ToDeviceID, proof.ToDeviceKey, proof.RosterHead, proof.Predecessor,
 		strconv.FormatInt(proof.IssuedAtMS, 10), strconv.FormatInt(proof.ExpiresAtMS, 10))
@@ -267,7 +267,8 @@ func (mailbox relayDeviceMailbox) beginFriendDecisionTransfer(ctx context.Contex
 			return err
 		}
 		_, digest, err := verifyRelayFriendDecisionTransfer(raw, current, roster,
-			gate.clock().UnixMilli(), min(commitment.ExpiresAtMS, roster.proof.Record.ExpiresMS, grantUntil))
+			gate.clock().UnixMilli(), min(commitment.ExpiresAtMS, roster.proof.Record.ExpiresMS, grantUntil),
+			gate.authority.protocol)
 		if err != nil {
 			return err
 		}
@@ -347,7 +348,8 @@ func (mailbox relayDeviceMailbox) acknowledgeFriendDecisionTransfer(ctx context.
 		}
 		transfer, transferDigest, err := verifyRelayFriendDecisionTransfer(transferRaw, current,
 			recipientRoster, gate.clock().UnixMilli(), min(commitment.ExpiresAtMS,
-				recipientRoster.proof.Record.ExpiresMS, requesterRoster.proof.Record.ExpiresMS, grantUntil))
+				recipientRoster.proof.Record.ExpiresMS, requesterRoster.proof.Record.ExpiresMS, grantUntil),
+			gate.authority.protocol)
 		if err != nil || transferDigest != current.PendingDigest {
 			return errRelaySessionDenied
 		}
@@ -450,7 +452,7 @@ func (mailbox relayDeviceMailbox) confirmFriendDecisionTransfer(ctx context.Cont
 		ackDigestBytes := sha256.Sum256(ackRaw)
 		ackDigest := hex.EncodeToString(ackDigestBytes[:])
 		confirmationDigest, err := verifyRelayFriendDecisionConfirmation(confirmationRaw, transfer,
-			transferDigest, ackDigest, nowMS)
+			transferDigest, ackDigest, nowMS, gate.authority.protocol)
 		if err != nil {
 			return err
 		}
@@ -466,7 +468,8 @@ func (mailbox relayDeviceMailbox) confirmFriendDecisionTransfer(ctx context.Cont
 		}
 		transfer, _, err = verifyRelayFriendDecisionTransfer(transferRaw, current, recipientRoster,
 			nowMS, min(commitment.ExpiresAtMS, requesterUntil, recipientUntil,
-				requesterRoster.proof.Record.ExpiresMS, recipientRoster.proof.Record.ExpiresMS))
+				requesterRoster.proof.Record.ExpiresMS, recipientRoster.proof.Record.ExpiresMS),
+			gate.authority.protocol)
 		if err != nil {
 			return err
 		}

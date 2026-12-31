@@ -38,7 +38,7 @@ type relayFriendDecisionGenesis struct {
 }
 
 func verifyRelayFriendDecisionGenesis(raw json.RawMessage, pending relaypolicy.FriendDecisionHead,
-	current storedRelayRoster, now time.Time, untilMS int64) (string, error) {
+	current storedRelayRoster, now time.Time, untilMS int64, protocol int) (string, error) {
 	if len(raw) < 2 || len(raw) > 2048 ||
 		!((pending.Phase == "PENDING" && pending.Epoch == 0) ||
 			(pending.Phase == "ACTIVE" && pending.Epoch == 1)) ||
@@ -84,7 +84,7 @@ func verifyRelayFriendDecisionGenesis(raw json.RawMessage, pending relaypolicy.F
 	if err != nil {
 		return "", errRelaySessionDenied
 	}
-	frame, err := signatureFrame("pawtalk-friends-preaccept-decision-v1", "genesis", string(scope),
+	frame, err := relayFriendDecisionSignatureFrame(protocol, "genesis", string(scope),
 		proof.HolderDeviceID, proof.HolderDeviceKey, proof.RosterHead,
 		strconv.FormatInt(proof.IssuedAtMS, 10), strconv.FormatInt(proof.ExpiresAtMS, 10))
 	if err != nil {
@@ -166,7 +166,8 @@ func (mailbox relayDeviceMailbox) confirmFriendDecisionGenesis(ctx context.Conte
 		// session is checked above; its expiry is not a bound on the proof.
 		until := min(requestUntil.UnixMilli(), candidate.ExpiresAtMS,
 			roster.proof.Record.ExpiresMS, grantUntil)
-		genesisDigest, err := verifyRelayFriendDecisionGenesis(raw, pending, roster, now, until)
+		genesisDigest, err := verifyRelayFriendDecisionGenesis(raw, pending, roster, now, until,
+			gate.authority.protocol)
 		if err != nil {
 			return err
 		}

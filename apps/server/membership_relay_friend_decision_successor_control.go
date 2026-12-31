@@ -91,7 +91,7 @@ func (mailbox relayDeviceMailbox) issueFriendDecisionSuccessorControl(ctx contex
 		until := min(commitment.ExpiresAtMS, requesterUntil, successorUntil,
 			requesterRoster.proof.Record.ExpiresMS, recipientRoster.proof.Record.ExpiresMS)
 		transfer, transferDigest, err := verifyRelayFriendDecisionTransfer(transferRaw, current,
-			recipientRoster, now.UnixMilli(), until)
+			recipientRoster, now.UnixMilli(), until, gate.authority.protocol)
 		if err != nil || transferDigest != current.PendingDigest || transfer.ToEpoch != current.Epoch+1 ||
 			!slices.ContainsFunc(recipientRoster.proof.Record.Devices,
 				func(device relayRosterDevice) bool { return device.DeviceID == transfer.ToDeviceID }) {

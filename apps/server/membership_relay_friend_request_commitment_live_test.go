@@ -7,11 +7,17 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,25 +29,76 @@ import (
 // This exercises Host-v5 reservation and authenticated TLS metadata handoff.
 // The ciphertext is opaque fixture data; native Signal validation is separate.
 func TestFriendRequestCommitmentLivePinnedHostV5HTTPS(t *testing.T) {
-	runFriendRequestCommitmentLivePinnedHost(t, 5)
+	runFriendRequestCommitmentLivePinnedHost(t, 5, false)
 }
 
 func TestFriendRequestCommitmentLivePinnedHostV6SuccessorClaimHTTPS(t *testing.T) {
-	runFriendRequestCommitmentLivePinnedHost(t, 6)
+	runFriendRequestCommitmentLivePinnedHost(t, 6, false)
 }
 
-func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int) {
+func TestFriendRequestCommitmentNativeSuccessorPinnedHostV6HTTPS(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("native Client qualification requires Windows")
+	}
+	runFriendRequestCommitmentLivePinnedHost(t, 6, true)
+}
+
+func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int, nativeSuccessor bool) {
 	runOpaqueFriendHTTPWorldWithProtocol(t, "shorten", nil, nil, true, protocol,
 		func(mailbox relayDeviceMailbox, fixture *relayDirectRouteTestFixture) {
 			ctx := t.Context()
 			scope := fixture.scope
 			requestID := strings.Repeat("9", 64)
+			successor := newTestMemberSigner(73)
 			secret := sha256.Sum256([]byte("fixture-only DM10 signed request code"))
 			codeDigest := sha256.Sum256(secret[:])
 			code := base64.RawURLEncoding.EncodeToString(secret[:])
 			recipientRoster, err := loadRelayRoster(ctx, fixture.store.db, scope, fixture.permission.RecipientID)
 			if err != nil {
 				t.Fatal(err)
+			}
+			var nativePrepared struct {
+				RequestDigest         string                 `json:"requestDigest"`
+				PreKeyProof           relaySignalPreKeyProof `json:"preKeyProof"`
+				SenderSignalPublicKey string                 `json:"senderSignalPublicKey"`
+			}
+			var nativeHome string
+			var nativeInput map[string]any
+			if nativeSuccessor {
+				_ = nativeRelayElectron(t)
+				nativeHome = t.TempDir()
+				senderRoster, err := loadRelayRoster(ctx, fixture.store.db, scope, fixture.permission.SenderID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pkcs8 := func(key ed25519.PrivateKey) string {
+					der, err := x509.MarshalPKCS8PrivateKey(key)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return base64.StdEncoding.EncodeToString(der)
+				}
+				party := func(profile, device, head string, signer testMemberSigner) map[string]any {
+					return map[string]any{"profileId": profile, "deviceId": device,
+						"rosterHead": head, "rootKey": pkcs8(signer.root), "deviceKey": pkcs8(signer.device)}
+				}
+				seed := sha256.Sum256([]byte("DM10 same protected native successor profiles"))
+				nativeInput = map[string]any{"seed": hex.EncodeToString(seed[:]),
+					"nowMs": fixture.now.UnixMilli(), "relayId": scope.RelayID,
+					"generationId": scope.GenerationID, "requestId": requestID,
+					"sender": party(fixture.permission.SenderID, fixture.permission.SenderDeviceID,
+						senderRoster.head, fixture.senderSigner),
+					"recipient": party(fixture.permission.RecipientID, fixture.permission.RecipientDeviceID,
+						recipientRoster.head, fixture.recipientSigner),
+					"successor": party(fixture.permission.RecipientID, fixture.sibling,
+						recipientRoster.head, successor)}
+				result := runNativeSuccessorPhase(t, nativeHome, "prepare", nativeInput)
+				if json.Unmarshal(result, &nativePrepared) != nil ||
+					!validHexID(nativePrepared.RequestDigest, 64) ||
+					nativePrepared.PreKeyProof.DeviceID != fixture.sibling {
+					t.Fatalf("native successor preparation invalid: %s", result)
+				}
+				nativeInput["prepared"] = json.RawMessage(result)
 			}
 			_, err = mailbox.gate.change(ctx, strings.Repeat("a", 64), func(ctx context.Context, tx *sql.Tx) error {
 				if _, err := tx.ExecContext(ctx, `INSERT INTO main.relay_friend_codes
@@ -71,6 +128,11 @@ func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int) {
 			mailbox.friendRequests = &relayFriendRequestPolicy{maxTTL: time.Minute,
 				limits: relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 4096,
 					MaxReservedBytes: 16 << 10, MaxReservations: 4}}
+			if nativeSuccessor {
+				mailbox.gate.runtime.mu.Lock()
+				mailbox.gate.runtime.limits.ChallengeTTL = 10 * time.Second
+				mailbox.gate.runtime.mu.Unlock()
+			}
 			dial := startRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))
 			base := &managedAttachmentTestFixture{relaySessionTestFixture: fixture.relaySessionTestFixture}
 			sender := dial(ctx)
@@ -105,6 +167,9 @@ func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int) {
 				t.Fatal(err)
 			}
 			signalPublic := base64.RawURLEncoding.EncodeToString(append([]byte{5}, bytes.Repeat([]byte{7}, 32)...))
+			if nativeSuccessor {
+				signalPublic = nativePrepared.SenderSignalPublicKey
+			}
 			identityFrame, err := signatureFrame(relaySignalIdentityDomain, "1", fixture.permission.SenderID,
 				fixture.permission.SenderDeviceID, requesterRoster.head, signalPublic)
 			if err != nil {
@@ -117,6 +182,9 @@ func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int) {
 				RequesterID: fixture.permission.SenderID, RequesterRoot: root,
 				RecipientID: fixture.permission.RecipientID, RecipientDeviceID: fixture.permission.RecipientDeviceID,
 				ExpiresAtMS: deadline}
+			if nativeSuccessor {
+				commitment.RequestDigest = nativePrepared.RequestDigest
+			}
 			frame, err := signatureFrame("pawtalk-friends-preaccept-request-commitment-v1",
 				commitment.RelayID, commitment.GenerationID, commitment.RequestID, commitment.RequestDigest,
 				commitment.RequesterID, commitment.RequesterRoot, commitment.RecipientID,
@@ -189,7 +257,7 @@ func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			genesisFrame, err := signatureFrame("pawtalk-friends-preaccept-decision-v1", "genesis",
+			genesisFrame, err := relayFriendDecisionSignatureFrame(protocol, "genesis",
 				string(scopeBytes), genesis.HolderDeviceID, genesis.HolderDeviceKey, genesis.RosterHead,
 				strconv.FormatInt(genesis.IssuedAtMS, 10), strconv.FormatInt(genesis.ExpiresAtMS, 10))
 			if err != nil {
@@ -206,9 +274,23 @@ func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int) {
 			wrongGenesis.Scope.RequestDigest = strings.Repeat("8", 64)
 			badGenesis["decisionGenesis"] = wrongGenesis
 			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, badGenesis), http.StatusForbidden, nil)
+			otherProtocol := 5
+			if protocol == 5 {
+				otherProtocol = 6
+			}
+			otherFrame, err := relayFriendDecisionSignatureFrame(otherProtocol, "genesis",
+				string(scopeBytes), genesis.HolderDeviceID, genesis.HolderDeviceKey, genesis.RosterHead,
+				strconv.FormatInt(genesis.IssuedAtMS, 10), strconv.FormatInt(genesis.ExpiresAtMS, 10))
+			if err != nil {
+				t.Fatal(err)
+			}
+			otherGenesis := genesis
+			otherGenesis.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(fixture.recipientSigner.device, otherFrame))
+			badGenesis["decisionGenesis"] = otherGenesis
+			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, badGenesis), http.StatusForbidden, nil)
 			wrongRoster := genesis
 			wrongRoster.RosterHead = strings.Repeat("a", 64)
-			wrongRosterFrame, err := signatureFrame("pawtalk-friends-preaccept-decision-v1", "genesis",
+			wrongRosterFrame, err := relayFriendDecisionSignatureFrame(protocol, "genesis",
 				string(scopeBytes), wrongRoster.HolderDeviceID, wrongRoster.HolderDeviceKey,
 				wrongRoster.RosterHead, strconv.FormatInt(wrongRoster.IssuedAtMS, 10),
 				strconv.FormatInt(wrongRoster.ExpiresAtMS, 10))
@@ -238,26 +320,28 @@ func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int) {
 				"op": "acknowledgeFriend", "senderId": commitment.RequesterID,
 				"requestId": requestID, "digest": hex.EncodeToString(requestBytes[:]),
 			}), http.StatusOK, nil)
-			successor := newTestMemberSigner(73)
 			transfer := relayFriendDecisionTransfer{Version: 1, Scope: genesis.Scope,
 				FromEpoch: 1, ToEpoch: 2, FromDeviceID: commitment.RecipientDeviceID,
 				ToDeviceID:  fixture.sibling,
 				ToDeviceKey: base64.RawURLEncoding.EncodeToString(successor.device.Public().(ed25519.PublicKey)),
 				RosterHead:  recipientRoster.head, Predecessor: head.HeadDigest,
 				IssuedAtMS: fixture.now.UnixMilli(), ExpiresAtMS: deadline}
+			var signedTransferFrame []byte
 			signTransfer := func(proof relayFriendDecisionTransfer) relayFriendDecisionTransfer {
 				t.Helper()
-				frame, err := signatureFrame("pawtalk-friends-preaccept-decision-v1", "transfer",
+				frame, err := relayFriendDecisionSignatureFrame(protocol, "transfer",
 					string(scopeBytes), strconv.Itoa(proof.FromEpoch), strconv.Itoa(proof.ToEpoch),
 					proof.FromDeviceID, proof.ToDeviceID, proof.ToDeviceKey, proof.RosterHead,
 					proof.Predecessor, strconv.FormatInt(proof.IssuedAtMS, 10), strconv.FormatInt(proof.ExpiresAtMS, 10))
 				if err != nil {
 					t.Fatal(err)
 				}
+				signedTransferFrame = frame
 				proof.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(fixture.recipientSigner.device, frame))
 				return proof
 			}
 			transfer = signTransfer(transfer)
+			transferFrameDigest := sha256.Sum256(signedTransferFrame)
 			transferBody := map[string]any{"op": "beginFriendDecisionTransfer",
 				"requesterId": commitment.RequesterID, "requestId": requestID, "decisionTransfer": transfer}
 			badTransfer := map[string]any{"op": "beginFriendDecisionTransfer",
@@ -271,6 +355,17 @@ func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int) {
 			wrongHead := transfer
 			wrongHead.Predecessor = strings.Repeat("d", 64)
 			badTransfer["decisionTransfer"] = signTransfer(wrongHead)
+			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, badTransfer), http.StatusForbidden, nil)
+			otherTransferFrame, err := relayFriendDecisionSignatureFrame(otherProtocol, "transfer",
+				string(scopeBytes), strconv.Itoa(transfer.FromEpoch), strconv.Itoa(transfer.ToEpoch),
+				transfer.FromDeviceID, transfer.ToDeviceID, transfer.ToDeviceKey, transfer.RosterHead,
+				transfer.Predecessor, strconv.FormatInt(transfer.IssuedAtMS, 10), strconv.FormatInt(transfer.ExpiresAtMS, 10))
+			if err != nil {
+				t.Fatal(err)
+			}
+			otherTransfer := transfer
+			otherTransfer.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(fixture.recipientSigner.device, otherTransferFrame))
+			badTransfer["decisionTransfer"] = otherTransfer
 			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, badTransfer), http.StatusForbidden, nil)
 			readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, transferBody), http.StatusForbidden, nil)
 			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, transferBody), http.StatusOK, nil)
@@ -337,115 +432,193 @@ func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int) {
 					SignedPreKeySignature: signalSignature, ECPreKeyID: 41, ECPreKeyPublic: keyBytes,
 					PQPreKeyID: 42, PQPreKeyPublic: pqBytes, PQPreKeySignature: signalSignature,
 					Classification: "ordinary"}
-				preKeyFrame, err := relaySignalPreKeyFrame(published)
-				if err != nil {
-					t.Fatal(err)
+				if nativeSuccessor {
+					published = nativePrepared.PreKeyProof
+				} else {
+					preKeyFrame, err := relaySignalPreKeyFrame(published)
+					if err != nil {
+						t.Fatal(err)
+					}
+					published.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(successor.device, preKeyFrame))
 				}
-				published.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(successor.device, preKeyFrame))
 				readRelayAttachmentHTTPTestResponse(t, successorPeer.post(t, ctx,
 					map[string]any{"op": "publishPreKey", "proof": published}), http.StatusOK, nil)
-				claimBody := map[string]any{"op": "claimFriendDecisionSuccessorPreKey",
-					"requesterId": commitment.RequesterID, "requestId": requestID,
-					"decisionTransfer": transfer, "decisionAck": ack}
-				readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, claimBody), http.StatusForbidden, nil)
-				var claimed struct {
-					Proof relaySignalPreKeyProof `json:"proof"`
-				}
-				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, claimBody), http.StatusOK, &claimed)
-				if claimed.Proof != published {
-					t.Fatal("F6 successor claim returned a different one-time publication")
-				}
-				var retry struct {
-					Proof relaySignalPreKeyProof `json:"proof"`
-				}
-				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, claimBody), http.StatusOK, &retry)
-				if retry.Proof != published {
-					t.Fatal("F6 exact retry changed publication")
-				}
-				badClaim := map[string]any{"op": "claimFriendDecisionSuccessorPreKey",
-					"requesterId": commitment.RequesterID, "requestId": requestID,
-					"decisionTransfer": transfer, "decisionAck": signAck(wrongAck)}
-				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, badClaim), http.StatusForbidden, nil)
-				bearer := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x71}, 32))
-				eventExpiry := fixture.now.Add(11 * time.Second).UnixMilli()
-				issue := map[string]any{"op": "issueFriendDecisionSuccessorControl",
-					"requesterId": commitment.RequesterID, "requestId": requestID,
-					"decisionTransfer": transfer, "decisionAck": ack,
-					"opaqueBearer": bearer, "expiresAtMs": eventExpiry}
-				readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, issue), http.StatusForbidden, nil)
-				mailbox.opaqueFriendLimits.MaxCapabilitiesPerRequest = 2
-				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, issue), http.StatusForbidden, nil)
-				mailbox.opaqueFriendLimits.MaxCapabilitiesPerRequest = 4
-				badIssue := map[string]any{"op": "issueFriendDecisionSuccessorControl",
-					"requesterId": commitment.RequesterID, "requestId": requestID,
-					"decisionTransfer": transfer, "decisionAck": signAck(wrongAck),
-					"opaqueBearer": bearer, "expiresAtMs": eventExpiry}
-				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, badIssue), http.StatusForbidden, nil)
-				var issued struct {
-					ExpiresAtMS int64 `json:"expiresAtMs"`
-				}
-				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, issue), http.StatusOK, &issued)
-				newBearer := map[string]any{"op": "issueFriendDecisionSuccessorControl",
-					"requesterId": commitment.RequesterID, "requestId": requestID,
-					"decisionTransfer": transfer, "decisionAck": ack,
-					"opaqueBearer": base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x73}, 32)),
-					"expiresAtMs":  eventExpiry}
-				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, newBearer), http.StatusForbidden, nil)
-				if issued.ExpiresAtMS != eventExpiry {
-					t.Fatal("successor control expiry changed")
-				}
-				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, issue), http.StatusOK, &issued)
-				packet := bytes.Repeat([]byte{0x53}, 512)
-				eventID := strings.Repeat("d", 64)
-				event := map[string]any{"op": "submitOpaqueFriendEvent",
-					"recipientId": commitment.RecipientID, "recipientDeviceId": transfer.ToDeviceID,
-					"requestId": requestID, "envelopeId": eventID,
-					"opaqueBearer": bearer, "expiresAtMs": eventExpiry,
-					"ciphertext": base64.StdEncoding.EncodeToString(packet)}
-				var publishedEvent struct {
-					Sequence string `json:"sequence"`
-				}
-				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, event), http.StatusOK, &publishedEvent)
-				if publishedEvent.Sequence == "" {
-					t.Fatal("successor control page not queued")
-				}
-				successorPeer.connection.Close()
-				successorPeer = dial(ctx)
-				defer successorPeer.connection.Close()
-				signInRelayAttachmentHTTPTestPeer(t, ctx, successorPeer, base, commitment.RecipientID,
-					transfer.ToDeviceID, relayRequestReceive, successor.device, "")
-				var pending struct {
-					Items []relayPendingOpaqueFriendEvent `json:"items"`
-				}
-				readRelayAttachmentHTTPTestResponse(t, successorPeer.post(t, ctx,
-					map[string]any{"op": "pendingOpaqueFriendEvent", "cursor": nil}), http.StatusOK, &pending)
-				if len(pending.Items) != 1 || pending.Items[0].EventID != eventID {
-					t.Fatalf("successor control page absent: %+v", pending)
-				}
-				var fetched relayMailboxCiphertextReply
-				readRelayAttachmentHTTPTestResponse(t, successorPeer.post(t, ctx, map[string]any{
-					"op": "fetchOpaqueFriendEvent", "senderId": commitment.RequesterID,
-					"envelopeId": eventID,
-				}), http.StatusOK, &fetched)
-				if !bytes.Equal(fetched.Ciphertext, packet) {
-					t.Fatal("successor control page changed during offline delivery")
-				}
-				packetDigest := sha256.Sum256(packet)
-				readRelayAttachmentHTTPTestResponse(t, successorPeer.post(t, ctx, map[string]any{
-					"op": "ackOpaqueFriendEvent", "senderId": commitment.RequesterID,
-					"envelopeId": eventID, "digest": hex.EncodeToString(packetDigest[:]),
-				}), http.StatusOK, nil)
-				pending.Items = nil
-				readRelayAttachmentHTTPTestResponse(t, successorPeer.post(t, ctx,
-					map[string]any{"op": "pendingOpaqueFriendEvent", "cursor": nil}), http.StatusOK, &pending)
-				if len(pending.Items) != 0 {
-					t.Fatal("successor control remained after transport ACK")
+				if nativeSuccessor {
+					pinned, err = fixture.store.db.BeginTx(ctx, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					head, _, err = relaypolicy.ReadFriendDecisionCommitment(ctx, pinned, scope, commitment.RequesterID, requestID)
+					_ = pinned.Rollback()
+					if err != nil || head.AckDigest != hex.EncodeToString(ackDigest[:]) {
+						t.Fatal("native ACK not Host-pinned", err)
+					}
+					server, cert := newRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))
+					fingerprint := sha256.Sum256(cert.Certificate[0])
+					nativeInput["dialOrigin"] = server.URL
+					nativeInput["origin"] = "https://relay.pawtalk.net"
+					nativeInput["certPem"] = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}))
+					nativeInput["fingerprint"] = hex.EncodeToString(fingerprint[:])
+					nativeInput["genesis"] = genesis
+					genesisFrameDigest := sha256.Sum256(genesisFrame)
+					nativeInput["genesisFrameDigest"] = hex.EncodeToString(genesisFrameDigest[:])
+					nativeInput["transferFrameDigest"] = hex.EncodeToString(transferFrameDigest[:])
+					nativeInput["transfer"] = transfer
+					nativeInput["ack"] = ack
+					issuer := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x41}, ed25519.SeedSize))
+					public := issuer.Public().(ed25519.PublicKey)
+					attestation := relayFriendDecisionHostAttestation{Schema: 2,
+						Scope: relayCommunityAuthorityScope{Project: mailbox.gate.project,
+							ServerID: strings.Repeat("d", 32), CutoverDigest: strings.Repeat("e", 64),
+							RelayID: scope.RelayID, GenerationID: scope.GenerationID},
+						Head: relayHostAuthorityHead{Revision: 6, Operation: strings.Repeat("a", 64), Digest: strings.Repeat("b", 64)},
+						Decision: friendDecisionVerifyHead{RequesterID: commitment.RequesterID, RequestID: requestID,
+							FriendRequestDigest: commitment.RequestDigest, RecipientID: commitment.RecipientID,
+							CurrentDeviceID: head.CurrentDeviceID, Epoch: head.Epoch, HeadDigest: head.HeadDigest,
+							Phase: head.Phase, PendingDigest: head.PendingDigest, AckDigest: head.AckDigest},
+						ClientNonce: strings.Repeat("c", 64), ExpiresAtMS: fixture.now.Add(5 * time.Second).UnixMilli(),
+						IssuerKeyID: publicKeyID(public)}
+					frame, err := attestation.frame()
+					if err != nil {
+						t.Fatal(err)
+					}
+					attestation.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(issuer, frame))
+					nativeInput["hostArtifact"] = attestation
+					nativeInput["hostIssuerPublic"] = base64.RawURLEncoding.EncodeToString(public)
+					for _, peer := range []*relayAttachmentHTTPTestPeer{sender, receiver, successorPeer} {
+						readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, map[string]any{"op": "releaseSession"}), http.StatusOK, nil)
+					}
+					out := runNativeSuccessorPhase(t, nativeHome, "run", nativeInput)
+					var nativeResult struct {
+						RequestDigest    string `json:"requestDigest"`
+						SuccessorSession bool   `json:"successorSession"`
+						Packets          []struct {
+							Type  int `json:"type"`
+							Bytes int `json:"bytes"`
+						} `json:"packets"`
+					}
+					if json.Unmarshal(out, &nativeResult) != nil || nativeResult.RequestDigest != commitment.RequestDigest ||
+						!nativeResult.SuccessorSession || len(nativeResult.Packets) < 2 {
+						t.Fatalf("native successor transport incomplete: %s", out)
+					}
+					t.Logf("native successor pages through pinned HTTPS: %d", len(nativeResult.Packets))
+					for _, party := range []struct {
+						peer            *relayAttachmentHTTPTestPeer
+						profile, device string
+						scope           relayRequestScope
+						key             ed25519.PrivateKey
+					}{
+						{sender, commitment.RequesterID, fixture.permission.SenderDeviceID, relayRequestSubmit, fixture.senderSigner.device},
+						{receiver, commitment.RecipientID, commitment.RecipientDeviceID, relayRequestReceive, fixture.recipientSigner.device},
+						{successorPeer, commitment.RecipientID, fixture.sibling, relayRequestReceive, successor.device},
+					} {
+						party.peer.credential = ""
+						signInRelayAttachmentHTTPTestPeer(t, ctx, party.peer, base, party.profile, party.device, party.scope, party.key, "")
+					}
+				} else {
+					claimBody := map[string]any{"op": "claimFriendDecisionSuccessorPreKey",
+						"requesterId": commitment.RequesterID, "requestId": requestID,
+						"decisionTransfer": transfer, "decisionAck": ack}
+					readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, claimBody), http.StatusForbidden, nil)
+					var claimed struct {
+						Proof relaySignalPreKeyProof `json:"proof"`
+					}
+					readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, claimBody), http.StatusOK, &claimed)
+					if claimed.Proof != published {
+						t.Fatal("F6 successor claim returned a different one-time publication")
+					}
+					var retry struct {
+						Proof relaySignalPreKeyProof `json:"proof"`
+					}
+					readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, claimBody), http.StatusOK, &retry)
+					if retry.Proof != published {
+						t.Fatal("F6 exact retry changed publication")
+					}
+					badClaim := map[string]any{"op": "claimFriendDecisionSuccessorPreKey",
+						"requesterId": commitment.RequesterID, "requestId": requestID,
+						"decisionTransfer": transfer, "decisionAck": signAck(wrongAck)}
+					readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, badClaim), http.StatusForbidden, nil)
+					bearer := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x71}, 32))
+					eventExpiry := fixture.now.Add(11 * time.Second).UnixMilli()
+					issue := map[string]any{"op": "issueFriendDecisionSuccessorControl",
+						"requesterId": commitment.RequesterID, "requestId": requestID,
+						"decisionTransfer": transfer, "decisionAck": ack,
+						"opaqueBearer": bearer, "expiresAtMs": eventExpiry}
+					readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, issue), http.StatusForbidden, nil)
+					mailbox.opaqueFriendLimits.MaxCapabilitiesPerRequest = 2
+					readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, issue), http.StatusForbidden, nil)
+					mailbox.opaqueFriendLimits.MaxCapabilitiesPerRequest = 4
+					badIssue := map[string]any{"op": "issueFriendDecisionSuccessorControl",
+						"requesterId": commitment.RequesterID, "requestId": requestID,
+						"decisionTransfer": transfer, "decisionAck": signAck(wrongAck),
+						"opaqueBearer": bearer, "expiresAtMs": eventExpiry}
+					readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, badIssue), http.StatusForbidden, nil)
+					var issued struct {
+						ExpiresAtMS int64 `json:"expiresAtMs"`
+					}
+					readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, issue), http.StatusOK, &issued)
+					newBearer := map[string]any{"op": "issueFriendDecisionSuccessorControl",
+						"requesterId": commitment.RequesterID, "requestId": requestID,
+						"decisionTransfer": transfer, "decisionAck": ack,
+						"opaqueBearer": base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x73}, 32)),
+						"expiresAtMs":  eventExpiry}
+					readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, newBearer), http.StatusForbidden, nil)
+					if issued.ExpiresAtMS != eventExpiry {
+						t.Fatal("successor control expiry changed")
+					}
+					readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, issue), http.StatusOK, &issued)
+					packet := bytes.Repeat([]byte{0x53}, 512)
+					eventID := strings.Repeat("d", 64)
+					event := map[string]any{"op": "submitOpaqueFriendEvent",
+						"recipientId": commitment.RecipientID, "recipientDeviceId": transfer.ToDeviceID,
+						"requestId": requestID, "envelopeId": eventID,
+						"opaqueBearer": bearer, "expiresAtMs": eventExpiry,
+						"ciphertext": base64.StdEncoding.EncodeToString(packet)}
+					var publishedEvent struct {
+						Sequence string `json:"sequence"`
+					}
+					readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, event), http.StatusOK, &publishedEvent)
+					if publishedEvent.Sequence == "" {
+						t.Fatal("successor control page not queued")
+					}
+					successorPeer.connection.Close()
+					successorPeer = dial(ctx)
+					defer successorPeer.connection.Close()
+					signInRelayAttachmentHTTPTestPeer(t, ctx, successorPeer, base, commitment.RecipientID,
+						transfer.ToDeviceID, relayRequestReceive, successor.device, "")
+					var pending struct {
+						Items []relayPendingOpaqueFriendEvent `json:"items"`
+					}
+					readRelayAttachmentHTTPTestResponse(t, successorPeer.post(t, ctx,
+						map[string]any{"op": "pendingOpaqueFriendEvent", "cursor": nil}), http.StatusOK, &pending)
+					if len(pending.Items) != 1 || pending.Items[0].EventID != eventID {
+						t.Fatalf("successor control page absent: %+v", pending)
+					}
+					var fetched relayMailboxCiphertextReply
+					readRelayAttachmentHTTPTestResponse(t, successorPeer.post(t, ctx, map[string]any{
+						"op": "fetchOpaqueFriendEvent", "senderId": commitment.RequesterID,
+						"envelopeId": eventID,
+					}), http.StatusOK, &fetched)
+					if !bytes.Equal(fetched.Ciphertext, packet) {
+						t.Fatal("successor control page changed during offline delivery")
+					}
+					packetDigest := sha256.Sum256(packet)
+					readRelayAttachmentHTTPTestResponse(t, successorPeer.post(t, ctx, map[string]any{
+						"op": "ackOpaqueFriendEvent", "senderId": commitment.RequesterID,
+						"envelopeId": eventID, "digest": hex.EncodeToString(packetDigest[:]),
+					}), http.StatusOK, nil)
+					pending.Items = nil
+					readRelayAttachmentHTTPTestResponse(t, successorPeer.post(t, ctx,
+						map[string]any{"op": "pendingOpaqueFriendEvent", "cursor": nil}), http.StatusOK, &pending)
+					if len(pending.Items) != 0 {
+						t.Fatal("successor control remained after transport ACK")
+					}
 				}
 			}
 			confirmation := relayFriendDecisionTransferConfirmation{Version: 1, Scope: genesis.Scope,
 				TransferDigest: head.PendingDigest, RequesterAckDigest: hex.EncodeToString(ackDigest[:]),
 				DeviceID: transfer.ToDeviceID, IssuedAtMS: fixture.now.UnixMilli()}
-			confirmFrame, err := signatureFrame("pawtalk-friends-preaccept-decision-v1", "confirm",
+			confirmFrame, err := relayFriendDecisionSignatureFrame(protocol, "confirm",
 				string(scopeBytes), confirmation.TransferDigest, confirmation.RequesterAckDigest,
 				confirmation.DeviceID, strconv.FormatInt(confirmation.IssuedAtMS, 10))
 			if err != nil {
@@ -462,9 +635,20 @@ func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int) {
 				signInRelayAttachmentHTTPTestPeer(t, ctx, successorPeer, base, commitment.RecipientID,
 					transfer.ToDeviceID, relayRequestReceive, successor.device, "")
 			}
+			otherConfirmFrame, err := relayFriendDecisionSignatureFrame(otherProtocol, "confirm",
+				string(scopeBytes), confirmation.TransferDigest, confirmation.RequesterAckDigest,
+				confirmation.DeviceID, strconv.FormatInt(confirmation.IssuedAtMS, 10))
+			if err != nil {
+				t.Fatal(err)
+			}
+			otherConfirmation := confirmation
+			otherConfirmation.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(successor.device, otherConfirmFrame))
+			badConfirmFrameBody := map[string]any{"op": "confirmFriendDecisionTransfer", "requesterId": commitment.RequesterID,
+				"requestId": requestID, "decisionTransfer": transfer, "decisionAck": ack, "decisionConfirmation": otherConfirmation}
+			readRelayAttachmentHTTPTestResponse(t, successorPeer.post(t, ctx, badConfirmFrameBody), http.StatusForbidden, nil)
 			wrongConfirmation := confirmation
 			wrongConfirmation.RequesterAckDigest = strings.Repeat("f", 64)
-			wrongFrame, err = signatureFrame("pawtalk-friends-preaccept-decision-v1", "confirm",
+			wrongFrame, err = relayFriendDecisionSignatureFrame(protocol, "confirm",
 				string(scopeBytes), wrongConfirmation.TransferDigest, wrongConfirmation.RequesterAckDigest,
 				wrongConfirmation.DeviceID, strconv.FormatInt(wrongConfirmation.IssuedAtMS, 10))
 			if err != nil {
@@ -510,4 +694,31 @@ func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int) {
 			readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, transferBody), http.StatusForbidden, nil)
 			readRelayAttachmentHTTPTestResponse(t, successorPeer.post(t, ctx, confirmBody), http.StatusForbidden, nil)
 		})
+}
+
+func runNativeSuccessorPhase(t *testing.T, home, phase string, input map[string]any) []byte {
+	t.Helper()
+	if phase != "prepare" && phase != "run" {
+		t.Fatal("invalid native successor phase")
+	}
+	electron := nativeRelayElectron(t)
+	script, err := filepath.Abs(filepath.Join("..", "client", "windows", "tests",
+		"friends-preaccept-successor-live-native.cjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(wire)
+	command := exec.CommandContext(t.Context(), electron, script, home, phase)
+	hideWindow(command)
+	command.Env = os.Environ()
+	command.Stdin = bytes.NewReader(wire)
+	out, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("native successor %s: %v\n%s", phase, err, out)
+	}
+	return bytes.TrimSpace(out)
 }

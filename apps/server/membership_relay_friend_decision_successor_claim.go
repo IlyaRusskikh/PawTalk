@@ -87,7 +87,7 @@ func (mailbox relayDeviceMailbox) claimFriendDecisionSuccessorPreKey(ctx context
 		until := min(commitment.ExpiresAtMS, requesterUntil, successorUntil,
 			requesterRoster.proof.Record.ExpiresMS, recipientRoster.proof.Record.ExpiresMS)
 		transfer, digest, err := verifyRelayFriendDecisionTransfer(transferRaw, current,
-			recipientRoster, now.UnixMilli(), until)
+			recipientRoster, now.UnixMilli(), until, gate.authority.protocol)
 		if err != nil || digest != current.PendingDigest || transfer.ToEpoch != current.Epoch+1 ||
 			!slices.ContainsFunc(recipientRoster.proof.Record.Devices,
 				func(device relayRosterDevice) bool { return device.DeviceID == transfer.ToDeviceID }) {
