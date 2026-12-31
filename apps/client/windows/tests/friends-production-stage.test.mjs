@@ -163,7 +163,8 @@ test('source-qualified stage copies complete runtime and rejects a later byte ch
       'Install-time npm command shims are outside the installed Signal runtime');
     assert.deepEqual(assertFriendsProductionStage(output, env), manifest);
     const stagedProfile = createFriendsStagedBuildProfile({ stage: output, policy: qaPolicy, env });
-    assert.equal(stagedProfile.version, 4);
+    assert.equal(stagedProfile.version, 5);
+    assert.equal(stagedProfile.sharedCommunityQualification, true);
     assert.equal(stagedProfile.nativeDigests.signalNative, manifest.signalNativeSha256);
     assert.equal(stagedProfile.nativeDigests.storage, manifest.storageSha256);
     assert.equal(stagedProfile.nativeDigests.dpapi, manifest.dpapiSha256);
@@ -177,6 +178,8 @@ test('source-qualified stage copies complete runtime and rejects a later byte ch
     assert.ok(packageConfig.extraResources.some(resource => resource.to === 'pawtalk_hello.node'));
     assert.deepEqual(packageConfig.extraMetadata.pawtalkFriendsNativeMessaging,
       createFriendsStagedBuildProfile({ stage: output, policy: productionPolicy, env }));
+    assert.equal(packageConfig.extraMetadata.pawtalkFriendsNativeMessaging.version, 4);
+    assert.equal(packageConfig.extraMetadata.pawtalkFriendsNativeMessaging.sharedCommunityQualification, undefined);
     assert.deepEqual(packageConfig.extraResources.slice(3, -1), signalPackages.map(name => ({
       from: path.join(output, 'friends-signal', 'node_modules', name),
       to: `friends-signal/node_modules/${name}`,
