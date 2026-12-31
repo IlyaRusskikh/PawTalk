@@ -4,7 +4,9 @@ Updated: 31 December 2026. Working branch `rename-me-before-pr`. The [single que
 
 ## Current verified milestone
 
-[Manager CI 52895937262](https://github.com/IlyaRusskikh/PawTalk/actions/runs/52895937262) on `f615b4a8` failed installed B38 on Windows 2025: Host arm and the READY restart passed, then read-only Community Host bundle export was refused. Windows 2022 Manager, Server, and Linux jobs passed. The export cause is not yet established; B38 is not accepted. The CI does not cover local `54cd9051` or the later QA cleanup of the protected temporary directory.
+[Manager CI 52900726751](https://github.com/IlyaRusskikh/PawTalk/actions/runs/52900726751) on `fc678012` passed Host arm, the READY restart, and installed Windows Manager stages up to B38, then failed after the first ordinary invitation: the read-only Host bundle was initially available but returned `B38_BUNDLE_RUNTIME_MISMATCH` after the Community change. Server recorded a failed guard reopen and genesis. B38 remains open; the transition is under investigation in a separate branch. [Client CI 52900783270](https://github.com/IlyaRusskikh/PawTalk/actions/runs/52900783270) on the same SHA is still running, so its result is not counted. Both runs cover newer code than the historical snapshots below.
+
+[Manager CI 52895937262](https://github.com/IlyaRusskikh/PawTalk/actions/runs/52895937262) on `f615b4a8` failed installed B38 on Windows 2025: Host arm and the READY restart passed, then read-only Community Host bundle export was refused. Windows 2022 Manager, Server, and Linux jobs passed. This earlier run lacked the later diagnostic codes; B38 is not accepted.
 
 Snapshot `54cd9051` integrates disabled DM-04 installed QA and the ordinary DM priority probe wiring. On the combined tree, 185 focused Node tests passed and 2 were conditionally skipped. A native Electron/Go Relay scenario passed in a separate worktree; the installed NSIS scenario has not run on the combined SHA. Stock typing remains disabled; Main/UI and the full adversarial Relay matrix remain open. [Manager CI 52895937262](https://github.com/IlyaRusskikh/PawTalk/actions/runs/52895937262) targets earlier `f615b4a8`.
 

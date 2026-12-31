@@ -4,7 +4,9 @@
 
 ## Текущая проверенная веха
 
-[Manager CI 52895937262](https://github.com/IlyaRusskikh/PawTalk/actions/runs/52895937262) на `f615b4a8` завершился ошибкой установленного В38 на Windows 2025: Host arm и READY restart прошли, затем read-only экспорт Community Host bundle вернул отказ. Windows 2022 Manager, Server и Linux jobs прошли. Причина экспорта ещё не установлена; В38 не принят. CI не покрывает локальный `54cd9051` и позднюю тестовую очистку защищённого временного каталога.
+[Manager CI 52900726751](https://github.com/IlyaRusskikh/PawTalk/actions/runs/52900726751) на `fc678012` подтвердил Host arm, READY restart и установленные Windows Manager этапы до В38, затем отказал после первого штатного приглашения: read-only Host bundle сначала был доступен, но после изменения Community вернул `B38_BUNDLE_RUNTIME_MISMATCH`; Server зафиксировал закрытие guard при повторном запуске и неудачную genesis. В38 остаётся открытым, причина перехода исследуется в отдельной ветке. [Client CI 52900783270](https://github.com/IlyaRusskikh/PawTalk/actions/runs/52900783270) на том же SHA ещё выполняется; его итог не засчитан. Оба пакета относятся к более новому коду, чем приведённые ниже исторические срезы.
+
+[Manager CI 52895937262](https://github.com/IlyaRusskikh/PawTalk/actions/runs/52895937262) на `f615b4a8` завершился ошибкой установленного В38 на Windows 2025: Host arm и READY restart прошли, затем read-only экспорт Community Host bundle вернул отказ. Windows 2022 Manager, Server и Linux jobs прошли. Этот ранний запуск не содержал поздней диагностики; В38 не принят.
 
 Срез `54cd9051` объединяет выключенный установленный QA-сценарий DM-04 и исправление подключения проверки приоритета обычных ЛС. На общем дереве прошли 185 адресных Node-тестов, 2 условно пропущены. Нативный Electron/Go Relay сценарий прошёл в отдельном worktree; установленный NSIS-сценарий на общем SHA ещё не выполнялся. Штатный typing остаётся выключенным; Main/UI и полный набор проверок против злонамеренного Relay открыты. [Manager CI 52895937262](https://github.com/IlyaRusskikh/PawTalk/actions/runs/52895937262) относится к прежнему `f615b4a8`.
 
