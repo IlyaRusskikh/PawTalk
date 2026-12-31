@@ -29,8 +29,15 @@ async function observeFriendDecisionHostChain({ artifact, request, record, check
     if (observed?.decision !== 'observed' || observed.epoch !== chain.epoch ||
         observed.phase !== chain.phase || observed.head !== chain.head ||
         observed.authoritative !== false) return null;
+    // Every confirmed transfer leaves a former holder that may still retain
+    // a pending acceptance. A pending transfer has no confirmed successor yet.
+    const historicalHolderDeviceIds = [...new Set([record.genesis.holderDeviceId,
+      ...record.transfers.map(entry => entry.intent.toDeviceId)])].sort();
+    if (historicalHolderDeviceIds.length !== chain.epoch ||
+        !historicalHolderDeviceIds.includes(chain.holderDeviceId)) return null;
     return Object.freeze({ matched: true, epoch: chain.epoch, phase: chain.phase,
-      holderDeviceId: chain.holderDeviceId, head: chain.head, authoritative: false });
+      holderDeviceId: chain.holderDeviceId, historicalHolderDeviceIds: Object.freeze(historicalHolderDeviceIds),
+      head: chain.head, authoritative: false });
   } catch { return null; }
 }
 

@@ -10,6 +10,7 @@ const { verifyVersionedRequest } = require('./friends-request-versioned.cjs');
 const { verifyPreacceptWithdrawalV2 } = require('./friends-preaccept-withdraw-v2.cjs');
 const { verifyDeadlineRevision } = require('./friends-preaccept-deadline-prototype.cjs');
 const { encodeEvent, eventPlaintextBytes } = require('./friends-preaccept-event-frame.cjs');
+const { observeFriendDecisionHostChain } = require('./friends-decision-host-chain.cjs');
 
 // DMTransactionalState limits namespaces to 32 chars and keys to 400 chars.
 // No stock Client has written these gated records under the earlier names.
@@ -145,7 +146,7 @@ async function verifiedProof(requestProof, proof, kind, scope, nowMs,
 // One protected writer commits every Signal ratchet advance, exact bytes and
 // per-device quota charge before any HTTPS call. Retry reads the same record.
 async function stagePreacceptEvent({ storage, scope, logicalId, kind, proof, requestProof, recipients,
-  sealPacket, requireCurrent, verifySenderDevice, verifyRecipientDevice,
+  sealPacket, requireCurrent, verifySenderDevice, verifyRecipientDevice, hostDecision,
   now = Date.now, newId = () => randomBytes(32).toString('hex') }) {
   const key = outboxKey(scope, logicalId);
   if (!Array.isArray(recipients) || recipients.length < 1 || recipients.length > maxRecipients ||
@@ -167,8 +168,16 @@ async function stagePreacceptEvent({ storage, scope, logicalId, kind, proof, req
   const original = tick(at) && await verifiedProof(requestProof, proof, kind, scope, at,
     verifySenderDevice, verifyRecipientDevice);
   if (!original || !requireCurrent()) return { status: 'unavailable' };
-  if (original.version === 2 && (targets.length !== 1 ||
-      targets[0].deviceId !== original.recipientDeviceId)) return { status: 'unavailable' };
+  const historicalAudience = async atMs => {
+    if (original.version !== 2) return true;
+    if (!hostDecision) return targets.length === 1 &&
+      targets[0].deviceId === original.recipientDeviceId;
+    const observed = await observeFriendDecisionHostChain({ ...hostDecision, request: original, nowMs: atMs });
+    return observed?.matched === true && observed.phase === 'active' &&
+      observed.historicalHolderDeviceIds.length === targets.length &&
+      observed.historicalHolderDeviceIds.every((id, index) => id === targets[index].deviceId);
+  };
+  if (!await historicalAudience(at)) return { status: 'unavailable' };
   const expiresAtMs = original.expiresAtMs;
   if (at >= expiresAtMs) return { status: 'unavailable' };
   const pairs = new FriendsPairStore({ storage, localProfileId: scope.localProfileId });
@@ -183,7 +192,8 @@ async function stagePreacceptEvent({ storage, scope, logicalId, kind, proof, req
     const retained = await readFriendsRelationshipRequestFromTransaction(tx, {
       localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId, requestId: scope.requestId,
     });
-    if (!row || snapshot.pair.blocked || !await verifiedProof(requestProof, proof, kind, scope, now(),
+    if (!row || snapshot.pair.blocked || !await historicalAudience(now()) ||
+        !await verifiedProof(requestProof, proof, kind, scope, now(),
       verifySenderDevice, verifyRecipientDevice)) {
       return { status: 'unavailable' };
     }

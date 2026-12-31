@@ -95,7 +95,8 @@ test('fresh Host head must match signed holder chain and protected checkpoint', 
   const input = { artifact, request, record, checkpoint, pinnedPublicKey,
     expectedScope: hostScope, expectedClientNonce: artifact.clientNonce, nowMs: 2000 };
   assert.deepEqual(await observeFriendDecisionHostChain(input), { matched: true, epoch: 1,
-    phase: 'active', holderDeviceId: holderID, head: headDigest, authoritative: false });
+    phase: 'active', holderDeviceId: holderID, historicalHolderDeviceIds: [holderID],
+    head: headDigest, authoritative: false });
   assert.equal(await observeFriendDecisionHostChain({ ...input, request: { ...request,
     version: 1 } }), null);
   assert.equal(await observeFriendDecisionHostChain({ ...input, record: { ...record,

@@ -205,6 +205,10 @@ test('v2 sender stages exact E2EE bytes and local cancellation in one protected 
   assert.equal((await stagePreacceptEvent({ ...input,
     recipients: [{ ...target, deviceId: id('9') }] })).status, 'unavailable');
   assert.equal((await stagePreacceptEvent({ ...input,
+    recipients: [target, { deviceId: id('9'), opaqueBearer: randomBytes(32).toString('base64url') }],
+    hostDecision: { matched: true, historicalHolderDeviceIds: [target.deviceId, id('9')],
+      authoritative: true } })).status, 'unavailable');
+  assert.equal((await stagePreacceptEvent({ ...input,
     verifySenderDevice: () => ({ authoritative: false }) })).status, 'unavailable');
   const first = await stagePreacceptEvent(input);
   assert.equal(first.status, 'staged');
