@@ -511,6 +511,19 @@ try {
   await clients[0].start();
   await clients[1].start();
   assert.notEqual(clients[0].identity.profileId, clients[1].identity.profileId);
+  // The unpublished v5 QA profile must expose the exact B38 lane in both
+  // installed Main processes. Without a trusted Host bundle, neither process
+  // may create consent or display a Community card. Positive disclosure needs
+  // two real Community memberships and a retained independent Host head.
+  for (const [index, client] of clients.entries()) {
+    const peerId = clients[1 - index].identity.profileId;
+    assert.deepEqual(await client.call('readFriendsCommonCommunityAvailability'), { status: 'ready' },
+      'Installed B38 QA capability was not registered from the build profile');
+    assert.deepEqual(await client.call('activateFriendsCommonCommunity', peerId, '{}'),
+      { status: 'unavailable' }, 'Malformed Host bundle opened installed Community disclosure');
+    assert.deepEqual(await client.call('readFriendsCommonCommunityCard', peerId, '{}'),
+      { status: 'unavailable' }, 'Installed Community card appeared without a Host proof');
+  }
   for (const [index, client] of clients.entries()) {
     const invitation = await issueAdmission(client.identity.profileId);
     const preview = await client.call('friendsRelayInvitationPreview', invitation);
@@ -1049,6 +1062,9 @@ try {
   if (!managed) assert.ok(await readOriginalFetchCount() > 0, 'explicit original download never reached Relay');
   await Promise.all(clients.map(client => client.close()));
   for (const client of clients) await client.start();
+  for (const client of clients) assert.deepEqual(
+    await client.call('readFriendsCommonCommunityAvailability'), { status: 'ready' },
+    'Installed B38 QA capability changed after protected profile reopen');
   const reopened = await eventually(
     () => sender.call('openFriendsConversation', receiver.identity.profileId),
     page => page?.status === 'ready', 'outgoing SQLCipher history after installed restart', 30_000);
@@ -1148,6 +1164,7 @@ try {
     attachmentQualified: true, attachmentReopenQualified: true,
     pendingPreviewIPCQualified: !managed, pendingPreviewUIQualified: !managed,
     renderedConversationUIQualified: true, postReopenDeliveryQualified: true,
+    sharedCommunityQACapabilityQualified: true, sharedCommunityDisclosureQualified: false,
     managedRelayRestartQualified: managed, managedRelayQualified: managed }));
 } finally {
   for (const client of clients) await client.close();
