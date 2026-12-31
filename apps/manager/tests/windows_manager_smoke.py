@@ -1363,10 +1363,40 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
                                separators=(',', ':')).encode()
         armed = subprocess.run(command+['relay-community-disclosure-arm-native', str(root)],
                                input=arm_input, capture_output=True, timeout=30)
+        virgin_probe = None
+        if armed.returncode != 0:
+            # Diagnostic only: this process is not the pinned LocalSystem Host
+            # and its result must never authorize disclosure or advance state.
+            probe_nonce = secrets.token_hex(32)
+            probe_wire = json.dumps({'scope': disclosure_scope, 'nonce': probe_nonce},
+                                    separators=(',', ':')).encode('ascii')
+            probe_env = {'PAWTALK_DATA_DIR': str(controller.runtime.data(installed)),
+                         'SystemRoot': os.environ.get('SystemRoot', '')}
+            try:
+                probe = subprocess.run([str(controller.runtime.binary(installed)),
+                                        'relay-community-disclosure-virgin'],
+                                       input=probe_wire, capture_output=True, timeout=10,
+                                       env=probe_env)
+                try:
+                    receipt = json.loads(probe.stdout)
+                except (ValueError, UnicodeDecodeError):
+                    receipt = None
+                stderr = probe.stderr[:256].decode('utf-8', errors='replace')
+                # The worker may someday include paths in an error. Report only
+                # an allowlisted fixed error, never its raw diagnostic text.
+                safe_stderr = ('Community disclosure snapshot unavailable'
+                               if 'Community disclosure snapshot unavailable' in stderr
+                               else '<other error redacted>' if stderr else '')
+                virgin_probe = {'exit': probe.returncode, 'stderr': safe_stderr,
+                                'receipt_matches': receipt == {'schema': 1,
+                                    'nonce': probe_nonce, 'scope': disclosure_scope}}
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                virgin_probe = {'failure': 'timeout' if isinstance(exc, subprocess.TimeoutExpired)
+                                else 'spawn'}
         assert armed.returncode == 0, (
             f'Installed independent Community Host arm failed: '
             f'exit={armed.returncode}, stderr={armed.stderr[:512]!r}, '
-            f'stdout={armed.stdout[:512]!r}')
+            f'stdout={armed.stdout[:512]!r}, virgin_probe={virgin_probe!r}')
         armed_state = json.loads(armed.stdout)
         assert armed_state['phase'] == 'ARMED' and armed_state['scope'] == disclosure_scope
         community_issuer_key_id = armed_state['issuerKeyId']
