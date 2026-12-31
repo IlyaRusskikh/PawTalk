@@ -138,6 +138,7 @@ func TestCommunityDisclosureGenesisRegistersMainWriterBeforeHostActivation(t *te
 			var secret [32]byte
 			secret[0] = 9
 			var actions []string
+			lostActivationReply := !deny
 			client := communityDisclosureHostRuntimeClient{scope: scope, runtimeID: strings.Repeat("b", 32),
 				secret: secret, clock: time.Now}
 			client.exchange = func(_ context.Context, wire []byte) ([]byte, error) {
@@ -170,6 +171,10 @@ func TestCommunityDisclosureGenesisRegistersMainWriterBeforeHostActivation(t *te
 					return nil, err
 				}
 				actions = append(actions, request.Action)
+				if request.Action == "activate" && lostActivationReply {
+					lostActivationReply = false
+					return nil, errors.New("Host activation reply lost after commit")
+				}
 				return json.Marshal(relayCommunityHostResponse{Schema: 2, Action: request.Action,
 					Nonce: request.Nonce, MAC: hex.EncodeToString(mac)})
 			}
@@ -189,7 +194,7 @@ func TestCommunityDisclosureGenesisRegistersMainWriterBeforeHostActivation(t *te
 			if err := closeGuard(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if strings.Join(actions, ",") != "activate,endRuntime" {
+			if strings.Join(actions, ",") != "activate,activate,endRuntime" {
 				t.Fatalf("unexpected Host lifecycle: %v", actions)
 			}
 		})

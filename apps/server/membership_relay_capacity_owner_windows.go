@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"log"
 	"time"
 
@@ -162,13 +163,33 @@ func openWindowsCommunityDisclosureOwnerGuard(ctx context.Context, store *member
 		closeGuard, err := installCommunityDisclosureGenesisUnderGuard(ctx, store.db, scope,
 			*session.disclosure.OperationID, client)
 		if err != nil {
-			log.Print("B38_GUARD_GENESIS_FAILED")
+			switch {
+			case errors.Is(err, errCommunityDisclosureGenesisCommit):
+				log.Print("B38_GUARD_GENESIS_COMMIT_FAILED")
+			case errors.Is(err, errCommunityDisclosureGenesisActivate):
+				log.Print("B38_GUARD_GENESIS_ACTIVATE_FAILED")
+			case errors.Is(err, errCommunityDisclosureGenesisConfirm):
+				log.Print("B38_GUARD_GENESIS_CONFIRM_FAILED")
+			default:
+				log.Print("B38_GUARD_GENESIS_PREPARE_FAILED")
+			}
 		}
 		return closeGuard, err
 	}
 	closeGuard, err := openCommunityDisclosureGuard(ctx, store.db, scope, client)
 	if err != nil {
-		log.Print("B38_GUARD_REOPEN_FAILED")
+		switch {
+		case errors.Is(err, errCommunityDisclosureOpenHead):
+			log.Print("B38_GUARD_REOPEN_HEAD_FAILED")
+		case errors.Is(err, errCommunityDisclosureOpenSerial):
+			log.Print("B38_GUARD_REOPEN_SERIAL_FAILED")
+		case errors.Is(err, errCommunityDisclosureOpenHost):
+			log.Print("B38_GUARD_REOPEN_HOST_FAILED")
+		case errors.Is(err, errCommunityDisclosureOpenRegister):
+			log.Print("B38_GUARD_REOPEN_REGISTER_FAILED")
+		default:
+			log.Print("B38_GUARD_REOPEN_OTHER_FAILED")
+		}
 	}
 	return closeGuard, err
 }

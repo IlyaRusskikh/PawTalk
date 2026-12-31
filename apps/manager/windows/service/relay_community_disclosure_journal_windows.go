@@ -269,6 +269,13 @@ func (journal *windowsCommunityDisclosureJournal) transition(ctx context.Context
 	next.OperationID = ""
 	switch request.Action {
 	case "activate":
+		if prior.Phase == "clean" && prior.RuntimeID == request.RuntimeID &&
+			windowsCommunityDisclosureSameHead(prior.Committed, request.Head) &&
+			verify(ctx, request.Scope, *request.Head) == nil {
+			// The durable activation may have succeeded while its reply was
+			// lost. This exact live runtime can complete its local guard setup.
+			return nil
+		}
 		if prior.Phase != "armed" || prior.OperationID != request.Head.OperationID ||
 			verify(ctx, request.Scope, *request.Head) != nil {
 			return errWindowsCommunityDisclosureJournal

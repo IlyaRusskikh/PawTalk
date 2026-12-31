@@ -17,6 +17,17 @@ type communityDisclosureLaunchPlan struct {
 	IssuerPublicKey      string                       `json:"issuerPublicKey,omitempty"`
 }
 
+var (
+	errCommunityDisclosureOpenHead        = errors.New("disclosure open head unavailable")
+	errCommunityDisclosureOpenSerial      = errors.New("disclosure open serial unavailable")
+	errCommunityDisclosureOpenHost        = errors.New("disclosure open Host begin unavailable")
+	errCommunityDisclosureOpenRegister    = errors.New("disclosure open guard registration unavailable")
+	errCommunityDisclosureOpenSQLClose    = errors.New("disclosure open SQL close unavailable")
+	errCommunityDisclosureGenesisCommit   = errors.New("disclosure genesis SQL commit unavailable")
+	errCommunityDisclosureGenesisActivate = errors.New("disclosure genesis Host activation unavailable")
+	errCommunityDisclosureGenesisConfirm  = errors.New("disclosure genesis guard confirmation unavailable")
+)
+
 // openCommunityDisclosureGuard bridges a pre-existing, independently
 // initialized Host record to the exact Community SQLite writer. A writer lock
 // is held from the full local projection check through Host begin and guard
@@ -39,11 +50,11 @@ func openCommunityDisclosureGuard(ctx context.Context, db *sql.DB, scope relayCo
 	defer tx.Rollback()
 	head, err := readCommunityDisclosureHead(ctx, tx, scope, true)
 	if err != nil {
-		return nil, errors.Join(errCommunityDisclosureHead, err)
+		return nil, errors.Join(errCommunityDisclosureHead, errCommunityDisclosureOpenHead, err)
 	}
 	serial, marker, err := readCommunityDisclosureSerials(ctx, tx)
 	if err != nil || marker != serial {
-		return nil, errors.Join(errCommunityDisclosureHead, err)
+		return nil, errors.Join(errCommunityDisclosureHead, errCommunityDisclosureOpenSerial, err)
 	}
 	// The Host may durably record beginRuntime and lose only its response. A
 	// second exact attempt uses a new authenticated nonce; the Host accepts it
@@ -55,7 +66,7 @@ func openCommunityDisclosureGuard(ctx context.Context, db *sql.DB, scope relayCo
 		beginErr = client.begin(ctx, head)
 	}
 	if beginErr != nil {
-		return nil, errors.Join(errCommunityDisclosureHead, beginErr)
+		return nil, errors.Join(errCommunityDisclosureHead, errCommunityDisclosureOpenHost, beginErr)
 	}
 	guard, err := newCommunityDisclosureLedgerGuard(scope, head, serial,
 		client.prepare, client.finalize)
@@ -64,12 +75,12 @@ func openCommunityDisclosureGuard(ctx context.Context, db *sql.DB, scope relayCo
 	}
 	unregister, err := access.RegisterDisclosureCommitGuard(db, guard)
 	if err != nil {
-		return nil, errors.Join(errCommunityDisclosureHead, err)
+		return nil, errors.Join(errCommunityDisclosureHead, errCommunityDisclosureOpenRegister, err)
 	}
 	if err := tx.Rollback(); err != nil {
 		guard.UnobservedCommit(err)
 		unregister()
-		return nil, errors.Join(errCommunityDisclosureHead, err)
+		return nil, errors.Join(errCommunityDisclosureHead, errCommunityDisclosureOpenSQLClose, err)
 	}
 	return closeCommunityDisclosureGuard(db, scope, client, guard, unregister), nil
 }
@@ -116,28 +127,32 @@ func installCommunityDisclosureGenesisUnderGuard(ctx context.Context, db *sql.DB
 	if err := tx.Commit(); err != nil {
 		guard.UnobservedCommit(err)
 		unregister()
-		return nil, errors.Join(errCommunityDisclosureHead, err)
+		return nil, errors.Join(errCommunityDisclosureHead, errCommunityDisclosureGenesisCommit, err)
 	}
-	if err := client.activate(ctx, head); err != nil {
-		guard.UnobservedCommit(err)
+	activateErr := client.activate(ctx, head)
+	if activateErr != nil && ctx.Err() == nil {
+		activateErr = client.activate(ctx, head)
+	}
+	if activateErr != nil {
+		guard.UnobservedCommit(activateErr)
 		unregister()
-		return nil, errors.Join(errCommunityDisclosureHead, err)
+		return nil, errors.Join(errCommunityDisclosureHead, errCommunityDisclosureGenesisActivate, activateErr)
 	}
 	confirmed, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		guard.UnobservedCommit(err)
 		unregister()
-		return nil, errors.Join(errCommunityDisclosureHead, err)
+		return nil, errors.Join(errCommunityDisclosureHead, errCommunityDisclosureGenesisConfirm, err)
 	}
 	if err := guard.AtBegin(ctx, confirmed); err != nil {
 		_ = confirmed.Rollback()
 		unregister()
-		return nil, errors.Join(errCommunityDisclosureHead, err)
+		return nil, errors.Join(errCommunityDisclosureHead, errCommunityDisclosureGenesisConfirm, err)
 	}
 	if err := confirmed.Rollback(); err != nil {
 		guard.UnobservedCommit(err)
 		unregister()
-		return nil, errors.Join(errCommunityDisclosureHead, err)
+		return nil, errors.Join(errCommunityDisclosureHead, errCommunityDisclosureGenesisConfirm, err)
 	}
 	return closeCommunityDisclosureGuard(db, scope, client, guard, unregister), nil
 }

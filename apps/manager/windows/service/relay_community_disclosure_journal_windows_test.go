@@ -119,6 +119,18 @@ func TestWindowsCommunityDisclosureJournalDurableNativeTransitions(t *testing.T)
 	if record, err := journal.read(); err != nil || record.Phase != "clean" || record.RuntimeID != request.RuntimeID {
 		t.Fatalf("activated Host record unavailable: %+v %v", record, err)
 	}
+	activated, err := journal.read()
+	if err != nil || journal.transition(context.Background(), lease, request, verified) != nil {
+		t.Fatal("same-runtime activation reply recovery failed")
+	}
+	if repeated, err := journal.read(); err != nil || !reflect.DeepEqual(repeated, activated) {
+		t.Fatalf("activation retry changed the durable Host record: %+v %v", repeated, err)
+	}
+	foreignActivation := request
+	foreignActivation.RuntimeID = strings.Repeat("8", 32)
+	if journal.transition(context.Background(), lease, foreignActivation, verified) == nil {
+		t.Fatal("foreign runtime replayed activation")
+	}
 	request.Action = "beginRuntime"
 	indexBeforeRetry, err := journal.read()
 	if err != nil {
