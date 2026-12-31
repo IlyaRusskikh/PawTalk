@@ -210,6 +210,9 @@ func TestDeviceMailboxBudgetSplitSchemaFiveRequiresStoppedF6Predecessor(t *testi
 		t.Fatalf("accepted schema 1 predecessor: %v", err)
 	}
 	if err := grantTxn(t.Context(), f.db, func(tx *sql.Tx) error {
+		if err := InstallFriendDecisionHeadSchema(t.Context(), tx); err != nil {
+			return err
+		}
 		if err := InstallFriendDecisionSuccessorPreKeySchema(t.Context(), tx); err != nil {
 			return err
 		}

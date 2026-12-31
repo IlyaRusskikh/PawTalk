@@ -30,6 +30,12 @@ func TestFriendDecisionEvidenceBudgetChargesOnlyNewPinnedBytes(t *testing.T) {
 		if err := InstallFriendDecisionRosterPinsSchema(ctx, tx); err != nil {
 			t.Fatal(err)
 		}
+		if err := InstallFriendDecisionHeadSchema(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+		if err := InstallFriendDecisionLineageSchema(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
 		if err := InstallFriendDecisionEvidenceBudget(ctx, tx, scope,
 			DeviceMailboxBudgetSplitApproval{AuthorityEvidenceBytes: limit,
 				DecisionDigest: strings.Repeat("c", 64)}); err != nil {
@@ -130,6 +136,12 @@ func TestFriendDecisionEvidenceZeroApprovalClosesAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := InstallFriendDecisionRosterPinsSchema(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallFriendDecisionHeadSchema(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallFriendDecisionLineageSchema(ctx, tx); err != nil {
 		t.Fatal(err)
 	}
 	if err := InstallFriendDecisionEvidenceBudget(ctx, tx, scope,

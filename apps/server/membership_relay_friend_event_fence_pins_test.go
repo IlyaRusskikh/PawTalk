@@ -60,6 +60,12 @@ func TestFriendEventFencePinnedHoldersRequireSignedProtectedRoster(t *testing.T)
 	if err := relaypolicy.InstallFriendDecisionRosterPinsSchema(ctx, tx); err != nil {
 		t.Fatal(err)
 	}
+	if err := relaypolicy.InstallFriendDecisionHeadSchema(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := relaypolicy.InstallFriendDecisionLineageSchema(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
 	if err := relaypolicy.InstallFriendDecisionEvidenceBudget(ctx, tx, scope,
 		relaypolicy.DeviceMailboxBudgetSplitApproval{AuthorityEvidenceBytes: 65536,
 			DecisionDigest: strings.Repeat("c", 64)}); err != nil {

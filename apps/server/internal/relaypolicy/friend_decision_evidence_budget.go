@@ -66,6 +66,14 @@ func InstallFriendDecisionEvidenceBudget(ctx context.Context, tx *sql.Tx,
 			AND max_bytes-used_bytes>=length(NEW.device_key)+512;
 			SELECT CASE WHEN changes()!=1 THEN RAISE(ABORT,'friend evidence capacity') END;
 		END`,
+		`CREATE TRIGGER main.relay_friend_lineage_charge AFTER INSERT ON main.relay_friend_decision_lineage BEGIN
+			UPDATE relay_friend_decision_evidence_budget SET used_bytes=used_bytes+
+				length(NEW.intent_json)+length(NEW.requester_ack_json)+length(NEW.confirmation_json)+512
+			WHERE relay_id=NEW.relay_id AND generation_id=NEW.generation_id
+			AND max_bytes-used_bytes>=
+				length(NEW.intent_json)+length(NEW.requester_ack_json)+length(NEW.confirmation_json)+512;
+			SELECT CASE WHEN changes()!=1 THEN RAISE(ABORT,'friend evidence capacity') END;
+		END`,
 	} {
 		if _, err := tx.ExecContext(ctx, statement); err != nil {
 			return err

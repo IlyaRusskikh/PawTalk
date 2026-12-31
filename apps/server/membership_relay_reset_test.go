@@ -22,8 +22,9 @@ type relayResetTestFixture struct {
 
 func TestRelayResetTracksFriendDecisionHeadsAsScopedOptionalState(t *testing.T) {
 	for _, list := range [][]string{relayOptionalMailboxTables, relayResetTables, relayScopedResetTables} {
-		if !slices.Contains(list, relayFriendDecisionHeadsTable) {
-			t.Fatal("friend decision heads missing from a reset, scope, or compatibility list")
+		if !slices.Contains(list, relayFriendDecisionHeadsTable) ||
+			!slices.Contains(list, relayFriendDecisionLineageTable) {
+			t.Fatal("friend decision heads or lineage missing from a reset, scope, or compatibility list")
 		}
 	}
 	fixture := newRelayResetTestFixture(t, newRelayRosterTestFixture(t))

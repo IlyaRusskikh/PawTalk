@@ -247,6 +247,7 @@ const relayFriendDecisionSuccessorPreKeyTable = relaypolicy.FriendDecisionSucces
 const relayFriendDecisionEventFenceTable = relaypolicy.FriendDecisionEventFenceTable
 const relayFriendDecisionRosterPinsTable = relaypolicy.FriendDecisionRosterPinsTable
 const relayFriendDecisionRosterRefsTable = relaypolicy.FriendDecisionRosterRefsTable
+const relayFriendDecisionLineageTable = relaypolicy.FriendDecisionLineageTable
 
 var relayFriendDecisionEventFenceProjection = relayAuthorityRows{
 	"preaccept-event-fences", `SELECT json_array(requester_id,request_id,event_digest,
@@ -268,6 +269,15 @@ var relayFriendDecisionRosterRefsProjection = relayAuthorityRows{
 		decision_epoch,device_id,device_key,profile_id,roster_head,origin_protocol)
 		FROM main.relay_friend_decision_roster_refs WHERE relay_id=? AND generation_id=?
 		ORDER BY requester_id,request_id,event_digest,decision_epoch,device_id,roster_head`, true,
+}
+
+var relayFriendDecisionLineageProjection = relayAuthorityRows{
+	"preaccept-decision-lineage", `SELECT json_array(requester_id,request_id,request_digest,
+		recipient_id,from_epoch,to_epoch,predecessor_head,successor_head,
+		origin_protocol,predecessor_protocol,transfer_digest,requester_ack_digest,
+		confirmation_digest,roster_head,intent_json,requester_ack_json,confirmation_json,proof_digest)
+		FROM main.relay_friend_decision_lineage WHERE relay_id=? AND generation_id=?
+		ORDER BY requester_id,request_id,from_epoch`, true,
 }
 
 var relayFriendDecisionEvidenceBudgetProjection = relayAuthorityRows{
@@ -418,6 +428,10 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 	}
 	fenceTable, err := relayStrictRouteTablePresent(ctx, tx, relayFriendDecisionEventFenceTable)
 	if err != nil || fenceTable != (protocol == 7 && !preacceptPlan) {
+		return "", errors.Join(errRelayServerAuthorityMismatch, err)
+	}
+	lineageTable, err := relayStrictRouteTablePresent(ctx, tx, relayFriendDecisionLineageTable)
+	if err != nil || lineageTable != (protocol == 7 && !preacceptPlan) {
 		return "", errors.Join(errRelayServerAuthorityMismatch, err)
 	}
 	v2BudgetTable, err := relayStrictRouteTablePresent(ctx, tx, relayDeviceMailboxV2BudgetTable)
@@ -600,6 +614,9 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 			return "", err
 		}
 		if err := project(relayFriendDecisionRosterRefsProjection, true, &remaining); err != nil {
+			return "", err
+		}
+		if err := project(relayFriendDecisionLineageProjection, true, &remaining); err != nil {
 			return "", err
 		}
 		if err := project(relayFriendDecisionEvidenceBudgetProjection, false, &remaining); err != nil {

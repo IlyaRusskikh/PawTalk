@@ -128,6 +128,9 @@ func InstallHostQualifiedDeviceMailboxBudgetSplit(ctx context.Context, tx *sql.T
 	if err := InstallFriendDecisionRosterPinsSchema(ctx, tx); err != nil {
 		return err
 	}
+	if err := InstallFriendDecisionLineageSchema(ctx, tx); err != nil {
+		return err
+	}
 	if err := InstallFriendDecisionEvidenceBudget(ctx, tx, scope, approved); err != nil {
 		return err
 	}

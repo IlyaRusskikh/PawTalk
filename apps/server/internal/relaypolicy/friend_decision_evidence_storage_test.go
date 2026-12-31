@@ -48,6 +48,12 @@ func TestFriendDecisionEvidenceSQLiteStorageMeasurement(t *testing.T) {
 			if err := InstallFriendDecisionRosterPinsSchema(ctx, tx); err != nil {
 				t.Fatal(err)
 			}
+			if err := InstallFriendDecisionHeadSchema(ctx, tx); err != nil {
+				t.Fatal(err)
+			}
+			if err := InstallFriendDecisionLineageSchema(ctx, tx); err != nil {
+				t.Fatal(err)
+			}
 			if err := InstallFriendDecisionEvidenceBudget(ctx, tx, scope,
 				DeviceMailboxBudgetSplitApproval{AuthorityEvidenceBytes: 1 << 20,
 					DecisionDigest: strings.Repeat("c", 64)}); err != nil {
