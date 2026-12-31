@@ -24,6 +24,7 @@ const (
 	relayDeviceMailboxSlotsTable    = "relay_device_mailbox_broker_slots"
 	relayDeviceMailboxBudgetTable   = "relay_device_mailbox_broker_budget"
 	relayFriendDecisionHeadsTable   = "relay_friend_decision_heads"
+	relayFriendDecisionPreKeysTable = "relay_friend_decision_successor_prekeys"
 	relayDirectPairPredecessorTable = "relay_direct_pair_predecessors"
 	relayDirectPairReauthTable      = "relay_direct_pair_reauthorizations"
 )
@@ -76,6 +77,7 @@ var relayOptionalMailboxTables = []string{
 	relaypolicy.OwnDeviceSignalPreKeyClaimTable,
 	relaypolicy.SignalPreKeyPublicationTable,
 	relayFriendDecisionHeadsTable,
+	relayFriendDecisionPreKeysTable,
 	relayDeviceMailboxSlotsTable, relayDeviceMailboxBudgetTable,
 	relaypolicy.FirstContactBrokerBudgetTable,
 	relayDeviceMailboxReleasedTable, relayDeviceMailboxAckTable, relayDeviceMailboxTable,
@@ -129,6 +131,7 @@ var relayResetTables = []string{
 	relaypolicy.OwnDeviceSignalPreKeyClaimTable,
 	relaypolicy.SignalPreKeyPublicationTable,
 	relayFriendDecisionHeadsTable,
+	relayFriendDecisionPreKeysTable,
 	relayDeviceMailboxSlotsTable,
 	relayDeviceMailboxBudgetTable,
 	relaypolicy.FirstContactBrokerBudgetTable,
@@ -192,6 +195,7 @@ var relayScopedResetTables = []string{
 	relaypolicy.OwnDeviceSignalPreKeyClaimTable,
 	relaypolicy.SignalPreKeyPublicationTable,
 	relayFriendDecisionHeadsTable,
+	relayFriendDecisionPreKeysTable,
 	relayDeviceMailboxSlotsTable,
 	relayDeviceMailboxBudgetTable,
 	relaypolicy.FirstContactBrokerBudgetTable,

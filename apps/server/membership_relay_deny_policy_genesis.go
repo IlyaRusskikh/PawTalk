@@ -148,8 +148,13 @@ func (authority relayAuthorityDatabase) installDenyPolicyGenesis(ctx context.Con
 			return err
 		}
 	}
-	if authority.protocol == 5 {
+	if authority.protocol >= 5 {
 		if err := ensureRelayDecisionHeadGenesisSchema(ctx, tx); err != nil {
+			return err
+		}
+	}
+	if authority.protocol == 6 {
+		if err := ensureRelaySuccessorPreKeyGenesisSchema(ctx, tx); err != nil {
 			return err
 		}
 	}

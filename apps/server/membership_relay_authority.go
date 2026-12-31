@@ -25,7 +25,7 @@ type relayAuthorityDatabase struct {
 func (authority relayAuthorityDatabase) valid() bool {
 	return authority.db != nil && validHexID(authority.scope.RelayID, 64) &&
 		validHexID(authority.scope.GenerationID, 64) && authority.maxRows > 0 && int64(authority.maxRows) <= relayHostSafeInteger &&
-		(authority.protocol == 0 || authority.protocol == 3 || authority.protocol == 4 || authority.protocol == 5)
+		(authority.protocol == 0 || authority.protocol == 3 || authority.protocol == 4 || authority.protocol == 5 || authority.protocol == 6)
 }
 
 type relayAuthorityRows struct {
@@ -229,6 +229,17 @@ var relayFriendDecisionHeadAuthorityProjection = relayAuthorityRows{
 		ORDER BY requester_id,request_id`, true,
 }
 
+const relayFriendDecisionSuccessorPreKeyTable = relaypolicy.FriendDecisionSuccessorPreKeyTable
+
+var relayFriendDecisionSuccessorPreKeyProjection = relayAuthorityRows{
+	"decision-successor-prekeys", `SELECT json_array(requester_id,request_id,request_digest,epoch,
+		decision_head_digest,successor_device_id,requester_device_id,requester_grant_id,
+		successor_grant_id,requester_roster_head,successor_roster_head,ec_prekey_id,pq_prekey_id,
+		operation_id,expires_at_ms,revoked_at_ms)
+		FROM main.relay_friend_decision_successor_prekeys WHERE relay_id=? AND generation_id=?
+		ORDER BY requester_id,request_id,epoch,successor_device_id`, true,
+}
+
 func relayFriendDecisionHeadTablePresent(ctx context.Context, tx *sql.Tx) (bool, error) {
 	var kind string
 	var strict bool
@@ -330,7 +341,7 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 	if !authority.valid() || tx == nil {
 		return "", errRelayServerAuthorityMismatch
 	}
-	if (protocol != 3 && protocol != 4 && protocol != 5) || (preacceptPlan && protocol == 3) {
+	if (protocol < 3 || protocol > 6) || (preacceptPlan && protocol == 3) {
 		return "", errRelayServerAuthorityMismatch
 	}
 	opaque, err := relayOpaqueAuthorityTables(ctx, tx)
@@ -339,7 +350,11 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 		return "", errors.Join(errRelayServerAuthorityMismatch, err)
 	}
 	decisionTable, err := relayFriendDecisionHeadTablePresent(ctx, tx)
-	if err != nil || decisionTable != (protocol == 5 && !preacceptPlan) {
+	if err != nil || decisionTable != (protocol >= 5 && !(protocol == 5 && preacceptPlan)) {
+		return "", errors.Join(errRelayServerAuthorityMismatch, err)
+	}
+	successorTable, err := relayStrictRouteTablePresent(ctx, tx, relayFriendDecisionSuccessorPreKeyTable)
+	if err != nil || successorTable != (protocol == 6 && !preacceptPlan) {
 		return "", errors.Join(errRelayServerAuthorityMismatch, err)
 	}
 	if protocol >= 4 {
@@ -348,11 +363,17 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 		if protocol == 5 {
 			expected = 3
 		}
+		if protocol == 6 {
+			expected = 4
+		}
 		if preacceptPlan && protocol == 4 {
 			expected = 1
 		}
 		if preacceptPlan && protocol == 5 {
 			expected = 2
+		}
+		if preacceptPlan && protocol == 6 {
+			expected = 3
 		}
 		if err := tx.QueryRowContext(ctx, `SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&schema); err != nil || schema != expected {
 			return "", errors.Join(errRelayServerAuthorityMismatch, err)
@@ -374,6 +395,8 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 		domain = "pawtalk-relay-server-authority-preaccept-release-v3"
 	} else if protocol == 5 {
 		domain = "pawtalk-relay-server-authority-decision-head-v1"
+	} else if protocol == 6 {
+		domain = "pawtalk-relay-server-authority-successor-prekey-v1"
 	}
 	if err := writeFrame(domain, authority.scope.RelayID, authority.scope.GenerationID); err != nil {
 		return "", err
@@ -421,6 +444,8 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 			next := 2
 			if protocol == 5 {
 				next = 3
+			} else if protocol == 6 {
+				next = 4
 			}
 			projection.query = fmt.Sprintf(`SELECT json_array(id,%d) FROM main.relay_policy_schema ORDER BY id`, next)
 		}
@@ -477,8 +502,13 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 			}
 		}
 	}
-	if protocol == 5 && !preacceptPlan {
+	if protocol >= 5 && !(protocol == 5 && preacceptPlan) {
 		if err := project(relayFriendDecisionHeadAuthorityProjection, true, &remaining); err != nil {
+			return "", err
+		}
+	}
+	if protocol == 6 && !preacceptPlan {
+		if err := project(relayFriendDecisionSuccessorPreKeyProjection, true, &remaining); err != nil {
 			return "", err
 		}
 	}

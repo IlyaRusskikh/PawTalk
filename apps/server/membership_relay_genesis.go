@@ -28,7 +28,7 @@ func planRelayGenesisWithSeedProtocol(ctx context.Context, scope relaypolicy.Fri
 	if !validHexID(scope.RelayID, 64) || !validHexID(scope.GenerationID, 64) || !validHexID(operation, 64) {
 		return relayHostAuthorityHead{}, errRelayServerAuthorityMismatch
 	}
-	if protocol != 3 && protocol != 4 && protocol != 5 {
+	if protocol != 3 && protocol != 4 && protocol != 5 && protocol != 6 {
 		return relayHostAuthorityHead{}, errRelayServerAuthorityMismatch
 	}
 	db, err := sql.Open("sqlite", ":memory:")
@@ -49,8 +49,13 @@ func planRelayGenesisWithSeedProtocol(ctx context.Context, scope relaypolicy.Fri
 			return relayHostAuthorityHead{}, err
 		}
 	}
-	if protocol == 5 {
+	if protocol >= 5 {
 		if err := ensureRelayDecisionHeadGenesisSchema(ctx, tx); err != nil {
+			return relayHostAuthorityHead{}, err
+		}
+	}
+	if protocol == 6 {
+		if err := ensureRelaySuccessorPreKeyGenesisSchema(ctx, tx); err != nil {
 			return relayHostAuthorityHead{}, err
 		}
 	}
@@ -89,6 +94,28 @@ func ensureRelayDecisionHeadGenesisSchema(ctx context.Context, tx *sql.Tx) error
 			return errRelayServerAuthorityMismatch
 		}
 	} else if schema != 3 || !present {
+		return errRelayServerAuthorityMismatch
+	}
+	return relaypolicy.EnsureSchema(ctx, tx)
+}
+
+func ensureRelaySuccessorPreKeyGenesisSchema(ctx context.Context, tx *sql.Tx) error {
+	var schema int
+	if err := tx.QueryRowContext(ctx, `SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&schema); err != nil {
+		return err
+	}
+	present, err := relayStrictRouteTablePresent(ctx, tx, relayFriendDecisionSuccessorPreKeyTable)
+	if err != nil || present || schema != 3 {
+		return errRelayServerAuthorityMismatch
+	}
+	if err := relaypolicy.InstallFriendDecisionSuccessorPreKeySchema(ctx, tx); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE main.relay_policy_schema SET version=4 WHERE id=1 AND version=3`)
+	if err != nil {
+		return err
+	}
+	if count, err := result.RowsAffected(); err != nil || count != 1 {
 		return errRelayServerAuthorityMismatch
 	}
 	return relaypolicy.EnsureSchema(ctx, tx)
