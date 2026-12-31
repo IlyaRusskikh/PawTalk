@@ -366,6 +366,75 @@ func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int) {
 					"requesterId": commitment.RequesterID, "requestId": requestID,
 					"decisionTransfer": transfer, "decisionAck": signAck(wrongAck)}
 				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, badClaim), http.StatusForbidden, nil)
+				bearer := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x71}, 32))
+				eventExpiry := fixture.now.Add(11 * time.Second).UnixMilli()
+				issue := map[string]any{"op": "issueFriendDecisionSuccessorControl",
+					"requesterId": commitment.RequesterID, "requestId": requestID,
+					"decisionTransfer": transfer, "decisionAck": ack,
+					"opaqueBearer": bearer, "expiresAtMs": eventExpiry}
+				readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, issue), http.StatusForbidden, nil)
+				mailbox.opaqueFriendLimits.MaxCapabilitiesPerRequest = 2
+				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, issue), http.StatusForbidden, nil)
+				mailbox.opaqueFriendLimits.MaxCapabilitiesPerRequest = 4
+				badIssue := map[string]any{"op": "issueFriendDecisionSuccessorControl",
+					"requesterId": commitment.RequesterID, "requestId": requestID,
+					"decisionTransfer": transfer, "decisionAck": signAck(wrongAck),
+					"opaqueBearer": bearer, "expiresAtMs": eventExpiry}
+				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, badIssue), http.StatusForbidden, nil)
+				var issued struct {
+					ExpiresAtMS int64 `json:"expiresAtMs"`
+				}
+				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, issue), http.StatusOK, &issued)
+				if issued.ExpiresAtMS != eventExpiry {
+					t.Fatal("successor control expiry changed")
+				}
+				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, issue), http.StatusOK, &issued)
+				packet := bytes.Repeat([]byte{0x53}, 512)
+				eventID := strings.Repeat("d", 64)
+				event := map[string]any{"op": "submitOpaqueFriendEvent",
+					"recipientId": commitment.RecipientID, "recipientDeviceId": transfer.ToDeviceID,
+					"requestId": requestID, "envelopeId": eventID,
+					"opaqueBearer": bearer, "expiresAtMs": eventExpiry,
+					"ciphertext": base64.StdEncoding.EncodeToString(packet)}
+				var publishedEvent struct {
+					Sequence string `json:"sequence"`
+				}
+				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, event), http.StatusOK, &publishedEvent)
+				if publishedEvent.Sequence == "" {
+					t.Fatal("successor control page not queued")
+				}
+				successorPeer.connection.Close()
+				successorPeer = dial(ctx)
+				defer successorPeer.connection.Close()
+				signInRelayAttachmentHTTPTestPeer(t, ctx, successorPeer, base, commitment.RecipientID,
+					transfer.ToDeviceID, relayRequestReceive, successor.device, "")
+				var pending struct {
+					Items []relayPendingOpaqueFriendEvent `json:"items"`
+				}
+				readRelayAttachmentHTTPTestResponse(t, successorPeer.post(t, ctx,
+					map[string]any{"op": "pendingOpaqueFriendEvent", "cursor": nil}), http.StatusOK, &pending)
+				if len(pending.Items) != 1 || pending.Items[0].EventID != eventID {
+					t.Fatalf("successor control page absent: %+v", pending)
+				}
+				var fetched relayMailboxCiphertextReply
+				readRelayAttachmentHTTPTestResponse(t, successorPeer.post(t, ctx, map[string]any{
+					"op": "fetchOpaqueFriendEvent", "senderId": commitment.RequesterID,
+					"envelopeId": eventID,
+				}), http.StatusOK, &fetched)
+				if !bytes.Equal(fetched.Ciphertext, packet) {
+					t.Fatal("successor control page changed during offline delivery")
+				}
+				packetDigest := sha256.Sum256(packet)
+				readRelayAttachmentHTTPTestResponse(t, successorPeer.post(t, ctx, map[string]any{
+					"op": "ackOpaqueFriendEvent", "senderId": commitment.RequesterID,
+					"envelopeId": eventID, "digest": hex.EncodeToString(packetDigest[:]),
+				}), http.StatusOK, nil)
+				pending.Items = nil
+				readRelayAttachmentHTTPTestResponse(t, successorPeer.post(t, ctx,
+					map[string]any{"op": "pendingOpaqueFriendEvent", "cursor": nil}), http.StatusOK, &pending)
+				if len(pending.Items) != 0 {
+					t.Fatal("successor control remained after transport ACK")
+				}
 			}
 			confirmation := relayFriendDecisionTransferConfirmation{Version: 1, Scope: genesis.Scope,
 				TransferDigest: head.PendingDigest, RequesterAckDigest: hex.EncodeToString(ackDigest[:]),
@@ -417,6 +486,12 @@ func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int) {
 				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, map[string]any{
 					"op": "claimFriendDecisionSuccessorPreKey", "requesterId": commitment.RequesterID,
 					"requestId": requestID, "decisionTransfer": transfer, "decisionAck": ack,
+				}), http.StatusForbidden, nil)
+				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, map[string]any{
+					"op": "issueFriendDecisionSuccessorControl", "requesterId": commitment.RequesterID,
+					"requestId": requestID, "decisionTransfer": transfer, "decisionAck": ack,
+					"opaqueBearer": base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x72}, 32)),
+					"expiresAtMs":  fixture.now.Add(11 * time.Second).UnixMilli(),
 				}), http.StatusForbidden, nil)
 			}
 			if _, err := mailbox.gate.change(ctx, strings.Repeat("b", 64), func(ctx context.Context, tx *sql.Tx) error {

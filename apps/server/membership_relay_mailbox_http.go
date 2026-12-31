@@ -348,6 +348,13 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			len(request.decisionAckRaw) < 2 || len(request.decisionAckRaw) > 2048 {
 			return request, errRelaySessionDenied
 		}
+	case "issueFriendDecisionSuccessorControl":
+		expected = []string{"requesterId", "requestId", "decisionTransfer", "decisionAck", "opaqueBearer", "expiresAtMs"}
+		if len(request.decisionTransferRaw) < 2 || len(request.decisionTransferRaw) > 2048 ||
+			len(request.decisionAckRaw) < 2 || len(request.decisionAckRaw) > 2048 ||
+			request.expiresAtMS <= 0 || request.expiresAtMS > relayHostSafeInteger {
+			return request, errRelaySessionDenied
+		}
 	case "confirmFriendDecisionTransfer":
 		expected = []string{"requesterId", "requestId", "decisionTransfer", "decisionAck", "decisionConfirmation"}
 		if len(request.decisionTransferRaw) < 2 || len(request.decisionTransferRaw) > 2048 ||
@@ -1074,9 +1081,22 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 			request.requesterID, request.requestID, request.decisionTransferRaw, request.decisionAckRaw,
 			func(handoff context.Context, proof relaySignalPreKeyProof) error {
 				return relayMailboxHandoff(handoff, controller, func() error {
-					return reply(struct { Proof relaySignalPreKeyProof `json:"proof"` }{Proof: proof})
+					return reply(struct {
+						Proof relaySignalPreKeyProof `json:"proof"`
+					}{Proof: proof})
 				})
 			})
+	}
+	if request.op == "issueFriendDecisionSuccessorControl" {
+		expiry, err := mailbox.issueFriendDecisionSuccessorControl(ctx, binding, credential,
+			request.requesterID, request.requestID, request.opaqueBearer,
+			request.decisionTransferRaw, request.decisionAckRaw, time.UnixMilli(request.expiresAtMS))
+		if err != nil {
+			return err
+		}
+		return reply(struct {
+			ExpiresAtMS int64 `json:"expiresAtMs"`
+		}{ExpiresAtMS: expiry.UnixMilli()})
 	}
 	if request.op == "confirmFriendDecisionTransfer" {
 		if err := mailbox.confirmFriendDecisionTransfer(ctx, binding, credential,

@@ -5812,8 +5812,9 @@ test('ordinary prekey claim sends the exact request and permits waiting on the p
 test('successor continuation claim is exact requester-only and remains separate from ordinary DM', async t => {
   const proof = claimedPreKeyProof();
   const relay = await fixture(t, (input, response, reply) => {
-    if (input.op !== 'claimFriendDecisionSuccessorPreKey') return false;
-    reply(response, 200, { proof });
+    if (input.op === 'claimFriendDecisionSuccessorPreKey') reply(response, 200, { proof });
+    else if (input.op === 'issueFriendDecisionSuccessorControl') reply(response, 200, { expiresAtMs: input.expiresAtMs });
+    else return false;
     return true;
   }, undefined, { scopes: 1, relayStorageHeader: 'persistent', preacceptEventsHeader: '1',
     preacceptControlHeader: '1', decisionHeadHeader: '1' });
@@ -5831,6 +5832,11 @@ test('successor continuation claim is exact requester-only and remains separate 
     decisionTransfer: transfer, decisionAck: ack };
   assert.deepEqual(await mailbox.claimFriendDecisionSuccessorPreKey(input), proof);
   assert.deepEqual(relay.seen.at(-1), { op: 'claimFriendDecisionSuccessorPreKey', ...input });
+  const control = { ...input, opaqueBearer: Buffer.alloc(32, 7).toString('base64url'), expiresAtMs: 2000 };
+  assert.deepEqual(await mailbox.issueFriendDecisionSuccessorControl(control), { expiresAtMs: 2000 });
+  assert.deepEqual(relay.seen.at(-1), { op: 'issueFriendDecisionSuccessorControl', ...control });
+  await assert.rejects(mailbox.issueFriendDecisionSuccessorControl({ ...control,
+    decisionAck: { ...ack, toDeviceId: hexId('f') } }), invalid);
   await assert.rejects(mailbox.claimFriendDecisionSuccessorPreKey({ ...input,
     decisionAck: { ...ack, toDeviceId: hexId('f') } }), invalid);
   const legacy = await fixture(t, undefined, undefined, { scopes: 1 });
