@@ -49,6 +49,10 @@ async function worker(home, kind, version, liveInput = null) {
   const { preparePreacceptDecisionAck } = require('../electron/friends-preaccept-decision-ack.cjs');
   const { encodeDecisionControlPages, commitDecisionControlPageFromTransaction } =
     require('../electron/friends-preaccept-decision-pages.cjs');
+  const { stageSuccessorRequestControl, sendStagedSuccessorRequestControl } =
+    require('../electron/friends-preaccept-successor-outbox.cjs');
+  const { signFriendsSignalPreKeyProof } = require('../electron/friends-signal-prekey.cjs');
+  const { signatureFrame } = require('../../../../shared/framing.mjs');
   const { fixtureProtector } = require('./dm-relay-roster-publication-client.cjs');
   const { fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
   const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
@@ -488,6 +492,161 @@ async function worker(home, kind, version, liveInput = null) {
         await delivered.ack();
       }
       assert.equal(verifiedAck, true);
+      if (!liveInput && kind === 'shorten') {
+        // A successor is a separate SQLCipher device. The original requester
+        // must start a fresh Signal session; no old recipient ratchet crosses.
+        const successorStoreKey = randomBytes(32);
+        const successorFile = path.join(home, 'successor.db');
+        let successorStore = new DMTransactionalState(native.open(successorFile, successorStoreKey, 'initialize'),
+          recipient.profileId);
+        try {
+          const successorParty = { profileId: recipient.profileId, deviceId: successorId, registrationId: 43 };
+          const successorIdentity = api.PrivateKey.generate();
+          const successorEC = api.PrivateKey.generate();
+          const successorSigned = api.PrivateKey.generate();
+          const successorPQ = api.KEMKeyPair.generate();
+          const successorSignedPublic = successorSigned.getPublicKey();
+          const successorPQPublic = successorPQ.getPublicKey();
+          await successorStore.transaction(async tx => {
+            await provisionDMSignalIdentity(tx, successorParty, successorIdentity);
+            await provisionDMSignalPreKeys(tx, successorParty, {
+              ec: api.PreKeyRecord.new(61, successorEC.getPublicKey(), successorEC),
+              signed: api.SignedPreKeyRecord.new(62, at, successorSignedPublic, successorSigned,
+                successorIdentity.sign(successorSignedPublic.serialize())),
+              kyber: api.KyberPreKeyRecord.new(63, at, successorPQ,
+                successorIdentity.sign(successorPQPublic.serialize())),
+            });
+          });
+          const relayRoute = { relayId: id(90), generationId: id(91) };
+          const successorRosterHead = intent.rosterHead;
+          const preKeyProof = signFriendsSignalPreKeyProof({ devicePrivateKey: successor.privateKey,
+            version: 1, relayId: relayRoute.relayId, generationId: relayRoute.generationId,
+            profileId: recipient.profileId, deviceId: successorId,
+            rosterHead: successorRosterHead, expiresAtMs: at + 30_000,
+            registrationId: successorParty.registrationId,
+            signalPublicKey: Buffer.from(successorIdentity.getPublicKey().serialize()).toString('base64url'),
+            signedPreKeyId: 62, signedPreKeyPublic: Buffer.from(successorSignedPublic.serialize()).toString('base64url'),
+            signedPreKeySignature: Buffer.from(successorIdentity.sign(successorSignedPublic.serialize())).toString('base64url'),
+            ecPreKeyId: 61, ecPreKeyPublic: Buffer.from(successorEC.getPublicKey().serialize()).toString('base64url'),
+            pqPreKeyId: 63, pqPreKeyPublic: Buffer.from(successorPQPublic.serialize()).toString('base64url'),
+            pqPreKeySignature: Buffer.from(successorIdentity.sign(successorPQPublic.serialize())).toString('base64url'),
+            classification: 'ordinary' });
+          const ackedRecord = await receiving.transaction(tx => readShadowDecisionRecordFromTransaction(tx,
+            decisionScope));
+          const proofIssuer = generateKeyPairSync('ed25519');
+          const issuerPublic = Buffer.from(proofIssuer.publicKey.export({ format: 'jwk' }).x, 'base64url');
+          const hostScope = { project: 'pawtalk-012345abcdef', serverId: 'd'.repeat(32),
+            cutoverDigest: id(92), relayId: relayRoute.relayId, generationId: relayRoute.generationId };
+          const hostHead = { revision: 6, operation: id(93), digest: id(94) };
+          const hostDecisionRow = { requesterId: sender.profileId, requestId: request.requestId,
+            friendRequestDigest: request.requestDigest, recipientId: recipient.profileId,
+            currentDeviceId: recipient.deviceId, epoch: 1, headDigest: head,
+            phase: 'TRANSFERRING', pendingDigest: createHash('sha256').update(JSON.stringify(intent)).digest('hex'),
+            ackDigest: createHash('sha256').update(JSON.stringify(requesterAck)).digest('hex'), closedAtMs: 0 };
+          const nonce = id(95);
+          const hostArtifact = { schema: 2, scope: hostScope, head: hostHead,
+            decision: hostDecisionRow, clientNonce: nonce, expiresAtMs: at + 5000,
+            issuerKeyId: createHash('sha256').update(issuerPublic).digest('hex') };
+          const hostFrame = signatureFrame('pawtalk-friend-decision-host-attestation-v2',
+            hostScope.project, hostScope.serverId, hostScope.cutoverDigest,
+            hostScope.relayId, hostScope.generationId, String(hostHead.revision),
+            hostHead.operation, hostHead.digest, hostDecisionRow.requesterId,
+            hostDecisionRow.requestId, hostDecisionRow.friendRequestDigest,
+            hostDecisionRow.recipientId, hostDecisionRow.currentDeviceId,
+            String(hostDecisionRow.epoch), hostDecisionRow.headDigest, hostDecisionRow.phase,
+            hostDecisionRow.pendingDigest, hostDecisionRow.ackDigest,
+            String(hostDecisionRow.closedAtMs), nonce, String(hostArtifact.expiresAtMs),
+            hostArtifact.issuerKeyId);
+          hostArtifact.signature = sign(null, hostFrame, proofIssuer.privateKey).toString('base64url');
+          const hostDecision = { artifact: hostArtifact, pinnedPublicKey: issuerPublic,
+            expectedScope: hostScope, expectedClientNonce: nonce, expectedHostSchema: 2,
+            checkpoint: new FriendsPreacceptDecisionCheckpoint(credentials()) };
+          const successorScope = { localProfileId: sender.profileId, peerProfileId: recipient.profileId,
+            requestId: request.requestId, requestDigest: request.requestDigest };
+          const successorDevice = { peerProfileId: recipient.profileId, deviceId: successorId,
+            deviceKey: successorKey, rosterHead: successorRosterHead, expiresAtMs: at + 30_000 };
+          const stageInput = { storage: sending, api, local: sender, route: relayRoute,
+            device: successorDevice, preKeyProof, scope: successorScope, requestProof,
+            record: ackedRecord, hostDecision, opaqueBearer: randomBytes(32).toString('base64url'),
+            verifySenderDevice: () => ({ authoritative: true, deviceId: sender.deviceId,
+              deviceKey: senderDeviceKey, rosterHead: id(8) }),
+            verifyRecipientDevice: () => ({ authoritative: true, deviceId: recipient.deviceId,
+              deviceKey: recipientDeviceKey }),
+            requireCurrent: () => true, now: () => at + 7,
+            newId: (() => { let n = 500; return () => id(n++); })() };
+          assert.equal((await stageSuccessorRequestControl({ ...stageInput,
+            hostDecision: { ...hostDecision, artifact: { ...hostArtifact, clientNonce: id(96) } },
+            newId: () => { throw new Error('UNVERIFIED_HOST_ENCRYPTED'); } })).status, 'unavailable');
+          const staged = await stageSuccessorRequestControl(stageInput);
+          assert.equal(staged.status, 'staged');
+          assert.ok(staged.packets.length > 1);
+          await sending.close();
+          sending = open(1, 'open');
+          const repeated = await stageSuccessorRequestControl({ ...stageInput, storage: sending,
+            newId: () => { throw new Error('DUPLICATE_ENCRYPTION'); } });
+          assert.equal(repeated.status, 'already-staged');
+          assert.deepEqual(repeated.packets, staged.packets);
+          const submitted = [];
+          const sent = await sendStagedSuccessorRequestControl({ storage: sending,
+            mailbox: { supportsPreacceptEvents: true,
+              submitOpaqueFriendEvent: async (packet, guard) => {
+                await guard.withSend(() => submitted.push({ ...packet,
+                  ciphertext: Buffer.from(packet.ciphertext) }));
+                return String(submitted.length);
+              } }, scope: successorScope, successorDeviceId: successorId,
+            request, requestProof, record: ackedRecord, hostDecision,
+            requireCurrent: () => true, withCurrent: callback => callback(() => true),
+            now: () => at + 7 });
+          assert.equal(sent.status, 'submitted');
+          assert.equal(sent.count, staged.packets.length);
+          assert.equal((await sendStagedSuccessorRequestControl({ storage: sending,
+            mailbox: { supportsPreacceptEvents: true,
+              submitOpaqueFriendEvent: () => { throw new Error('REVOKED_ROUTE_SENT'); } },
+            scope: successorScope, successorDeviceId: successorId, request, requestProof,
+            record: ackedRecord, hostDecision, requireCurrent: () => false,
+            withCurrent: callback => callback(() => false), now: () => at + 8 })).status, 'unavailable');
+          for (let index = 0; index < submitted.length; index++) {
+            assert.deepEqual(submitted[index].ciphertext, staged.packets[index].ciphertext);
+            assert.equal(submitted[index].opaqueBearer, stageInput.opaqueBearer);
+          }
+          let transferred = null;
+          for (const packet of staged.packets) {
+            const opened = await successorStore.transaction(async tx => {
+              const signal = createDMSignalBinding({ api, local: successorParty,
+                peer: { ...sender, publicKey: identities[1].getPublicKey() } })(tx);
+              const plaintext = await signal.decryptMessage({ senderProfileId: sender.profileId,
+                senderDeviceId: sender.deviceId, recipientProfileId: recipient.profileId,
+                recipientDeviceId: successorId, envelopeId: packet.envelopeId }, packet.ciphertext);
+              try { return await commitDecisionControlPageFromTransaction(tx,
+                { scope: decisionScope, plaintext }); }
+              finally { plaintext.fill(0); }
+            });
+            if (opened.record) transferred = opened.record;
+          }
+          assert.ok(transferred);
+          const payload = JSON.parse(transferred.toString('utf8'));
+          transferred.fill(0);
+          assert.equal(payload.kind, 'successor-request-transfer');
+          assert.deepEqual(payload.requestProof, requestProof);
+          assert.deepEqual(payload.record, ackedRecord);
+          assert.equal(inspectShadowDecisionChainForRequest({ request, record: payload.record }).phase,
+            'transferring');
+          await successorStore.close();
+          successorStore = new DMTransactionalState(native.open(successorFile, successorStoreKey, 'open'),
+            recipient.profileId);
+          assert.equal(await successorStore.transaction(tx => createDMSignalBinding({ api,
+            local: successorParty, peer: { ...sender, publicKey: identities[1].getPublicKey() } })(tx)
+            .hasCurrentSession()), true);
+          const protectedBytes = await fs.readFile(successorFile);
+          assert.equal(protectedBytes.includes(Buffer.from(requestProof.signature)), false);
+          assert.equal(protectedBytes.includes(Buffer.from(ackedRecord.pending.requesterAck.signature)), false);
+          for (const packet of staged.packets) packet.ciphertext.fill(0);
+          for (const packet of repeated.packets) packet.ciphertext.fill(0);
+        } finally {
+          await successorStore.close();
+          successorStoreKey.fill(0);
+        }
+      }
       const confirmation = signed('confirm', { version: 1, scope: decisionScope,
         transferDigest: createHash('sha256').update(JSON.stringify(intent)).digest('hex'),
         requesterAckDigest: createHash('sha256').update(JSON.stringify(requesterAck)).digest('hex'),
