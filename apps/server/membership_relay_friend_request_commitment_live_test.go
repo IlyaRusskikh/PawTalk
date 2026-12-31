@@ -13,13 +13,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,21 +32,109 @@ import (
 // This exercises Host-v5 reservation and authenticated TLS metadata handoff.
 // The ciphertext is opaque fixture data; native Signal validation is separate.
 func TestFriendRequestCommitmentLivePinnedHostV5HTTPS(t *testing.T) {
-	runFriendRequestCommitmentLivePinnedHost(t, 5, false)
+	runFriendRequestCommitmentLivePinnedHost(t, 5, false, "", nil)
 }
 
 func TestFriendRequestCommitmentLivePinnedHostV6SuccessorClaimHTTPS(t *testing.T) {
-	runFriendRequestCommitmentLivePinnedHost(t, 6, false)
+	runFriendRequestCommitmentLivePinnedHost(t, 6, false, "", nil)
 }
 
 func TestFriendRequestCommitmentNativeSuccessorPinnedHostV6HTTPS(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("native Client qualification requires Windows")
 	}
-	runFriendRequestCommitmentLivePinnedHost(t, 6, true)
+	runFriendRequestCommitmentLivePinnedHost(t, 6, true, "", nil)
 }
 
-func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int, nativeSuccessor bool) {
+func TestFriendRequestCommitmentNativeAllHolderOutcomesPinnedHostV6HTTPS(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("native Client qualification requires Windows")
+	}
+	var baseline []friendDecisionWireShape
+	for _, kind := range []string{"shorten", "withdraw"} {
+		t.Run(kind, func(t *testing.T) {
+			var transcript []friendDecisionWireShape
+			runFriendRequestCommitmentLivePinnedHost(t, 6, true, kind, &transcript)
+			if len(transcript) < 15 {
+				t.Fatalf("incomplete all-holder HTTP transcript: %d operations", len(transcript))
+			}
+			if baseline == nil {
+				baseline = transcript
+			} else if !slices.Equal(baseline, transcript) {
+				t.Fatalf("Relay-visible transcript differs: first=%v, %s=%v", baseline, kind, transcript)
+			}
+		})
+	}
+}
+
+type friendDecisionWireShape struct {
+	op, authorizationClass                                                string
+	responseShape, contentType, storageClass, controlClass                string
+	requestBytes, responseBytes, status, ciphertextBytes, credentialBytes int
+	bearerBytes, requestIDBytes, scopes                                   int
+	ttlMS                                                                 int64
+	signalType                                                            byte
+}
+
+type friendDecisionObservedResponse struct {
+	http.ResponseWriter
+	status, bytes int
+	body          []byte
+}
+
+func (w *friendDecisionObservedResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *friendDecisionObservedResponse) WriteHeader(status int) {
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+func (w *friendDecisionObservedResponse) Write(p []byte) (int, error) {
+	w.bytes += len(p)
+	if len(w.body)+len(p) <= 16<<10 {
+		w.body = append(w.body, p...)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func friendDecisionResponseShape(body []byte) string {
+	var value any
+	if json.Unmarshal(body, &value) != nil {
+		return "invalid-json"
+	}
+	var summarize func(any) any
+	summarize = func(input any) any {
+		switch item := input.(type) {
+		case map[string]any:
+			result := make(map[string]any, len(item))
+			for key, value := range item {
+				result[key] = summarize(value)
+			}
+			return result
+		case []any:
+			result := make([]any, len(item))
+			for index, value := range item {
+				result[index] = summarize(value)
+			}
+			return result
+		case string:
+			if len(item) == 32 && validHexID(item, 32) {
+				return "opaque-string-32"
+			}
+			if len(item) > 32 {
+				return "opaque-string-" + strconv.Itoa(len(item))
+			}
+			return item
+		case float64:
+			return "number"
+		default:
+			return input
+		}
+	}
+	shape, _ := json.Marshal(summarize(value))
+	return string(shape)
+}
+
+func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int, nativeSuccessor bool,
+	outcomeKind string, transcript *[]friendDecisionWireShape) {
 	runOpaqueFriendHTTPWorldWithProtocol(t, "shorten", nil, nil, true, protocol,
 		func(mailbox relayDeviceMailbox, fixture *relayDirectRouteTestFixture) {
 			ctx := t.Context()
@@ -492,15 +583,20 @@ func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int, native
 					var nativeResult struct {
 						RequestDigest    string `json:"requestDigest"`
 						SuccessorSession bool   `json:"successorSession"`
+						SuccessorBearer  string `json:"successorBearer"`
 						Packets          []struct {
 							Type  int `json:"type"`
 							Bytes int `json:"bytes"`
 						} `json:"packets"`
 					}
 					if json.Unmarshal(out, &nativeResult) != nil || nativeResult.RequestDigest != commitment.RequestDigest ||
-						!nativeResult.SuccessorSession || len(nativeResult.Packets) < 2 {
+						!nativeResult.SuccessorSession || len(nativeResult.Packets) < 2 || nativeResult.SuccessorBearer == "" {
 						t.Fatalf("native successor transport incomplete: %s", out)
 					}
+					nativeInput["successorBearer"] = nativeResult.SuccessorBearer
+					originalBearer := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x74}, 32))
+					originalExpiry := fixture.now.Add(30 * time.Second).UnixMilli()
+					nativeInput["originalBearer"] = originalBearer
 					t.Logf("native successor pages through pinned HTTPS: %d", len(nativeResult.Packets))
 					for _, party := range []struct {
 						peer            *relayAttachmentHTTPTestPeer
@@ -515,6 +611,11 @@ func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int, native
 						party.peer.credential = ""
 						signInRelayAttachmentHTTPTestPeer(t, ctx, party.peer, base, party.profile, party.device, party.scope, party.key, "")
 					}
+					readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, map[string]any{
+						"op": "issueOpaqueFriendCapability", "recipientId": commitment.RecipientID,
+						"recipientDeviceId": commitment.RecipientDeviceID, "requestId": requestID,
+						"opaqueBearer": originalBearer, "expiresAtMs": originalExpiry,
+					}), http.StatusOK, nil)
 				} else {
 					claimBody := map[string]any{"op": "claimFriendDecisionSuccessorPreKey",
 						"requesterId": commitment.RequesterID, "requestId": requestID,
@@ -672,6 +773,142 @@ func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int, native
 				head.CurrentDeviceID != transfer.ToDeviceID || head.HeadDigest != hex.EncodeToString(confirmDigest[:]) {
 				t.Fatalf("successor did not become Host-pinned holder: %+v %v %v", head, err, marshalErr)
 			}
+			if nativeSuccessor && outcomeKind != "" {
+				for _, peer := range []*relayAttachmentHTTPTestPeer{sender, receiver, successorPeer} {
+					readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx,
+						map[string]any{"op": "releaseSession"}), http.StatusOK, nil)
+				}
+				var mu sync.Mutex
+				stock := newRelayMailboxHTTPHandler(mailbox, 4)
+				server, cert := newRelayAttachmentHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(io.LimitReader(r.Body, 70<<10))
+					r.Body = io.NopCloser(bytes.NewReader(body))
+					var request struct {
+						Op           string `json:"op"`
+						Ciphertext   string `json:"ciphertext"`
+						OpaqueBearer string `json:"opaqueBearer"`
+						RequestID    string `json:"requestId"`
+						ExpiresAtMS  int64  `json:"expiresAtMs"`
+						Scopes       int    `json:"scopes"`
+					}
+					_ = json.Unmarshal(body, &request)
+					if bytes.Contains(body, []byte(`"withdraw"`)) || bytes.Contains(body, []byte(`"shorten"`)) {
+						t.Error("native preaccept semantic type escaped E2EE")
+					}
+					observed := &friendDecisionObservedResponse{ResponseWriter: w}
+					stock.ServeHTTP(observed, r)
+					authorization := r.Header.Get("Authorization")
+					class := "none"
+					if authorization != "" {
+						if !strings.HasPrefix(authorization, "Bearer ptrel1.") {
+							t.Error("unexpected native credential class")
+						}
+						class = "bearer"
+					}
+					shape := friendDecisionWireShape{op: request.Op, requestBytes: len(body),
+						responseBytes: observed.bytes, status: observed.status,
+						authorizationClass: class, credentialBytes: len(authorization),
+						bearerBytes: len(request.OpaqueBearer), requestIDBytes: len(request.RequestID),
+						scopes:        request.Scopes,
+						responseShape: friendDecisionResponseShape(observed.body),
+						contentType:   observed.Header().Get("Content-Type"),
+						storageClass:  observed.Header().Get("PawTalk-Relay-Storage"),
+						controlClass:  observed.Header().Get("PawTalk-Preaccept-Control")}
+					if request.ExpiresAtMS != 0 {
+						shape.ttlMS = request.ExpiresAtMS - fixture.now.UnixMilli()
+					}
+					if request.Ciphertext != "" {
+						ciphertext, err := base64.StdEncoding.Strict().DecodeString(request.Ciphertext)
+						if err != nil || len(ciphertext) == 0 {
+							t.Error("invalid native Signal ciphertext")
+						} else {
+							shape.ciphertextBytes = len(ciphertext)
+							shape.signalType = ciphertext[0]
+						}
+					}
+					mu.Lock()
+					*transcript = append(*transcript, shape)
+					mu.Unlock()
+				}))
+				fingerprint := sha256.Sum256(cert.Certificate[0])
+				nativeInput["dialOrigin"] = server.URL
+				nativeInput["certPem"] = string(pem.EncodeToMemory(&pem.Block{
+					Type: "CERTIFICATE", Bytes: cert.Certificate[0]}))
+				nativeInput["fingerprint"] = hex.EncodeToString(fingerprint[:])
+				issuer := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x41}, ed25519.SeedSize))
+				public := issuer.Public().(ed25519.PublicKey)
+				artifact := relayFriendDecisionHostAttestation{Schema: 2,
+					Scope: relayCommunityAuthorityScope{Project: mailbox.gate.project,
+						ServerID: strings.Repeat("d", 32), CutoverDigest: strings.Repeat("e", 64),
+						RelayID: scope.RelayID, GenerationID: scope.GenerationID},
+					Head: relayHostAuthorityHead{Revision: 7, Operation: strings.Repeat("a", 64),
+						Digest: strings.Repeat("b", 64)},
+					Decision: friendDecisionVerifyHead{RequesterID: commitment.RequesterID,
+						RequestID: requestID, FriendRequestDigest: commitment.RequestDigest,
+						RecipientID: commitment.RecipientID, CurrentDeviceID: head.CurrentDeviceID,
+						Epoch: head.Epoch, HeadDigest: head.HeadDigest, Phase: head.Phase,
+						PendingDigest: head.PendingDigest, AckDigest: head.AckDigest},
+					ClientNonce: strings.Repeat("f", 64), ExpiresAtMS: fixture.now.Add(5 * time.Second).UnixMilli(),
+					IssuerKeyID: publicKeyID(public)}
+				frame, err := artifact.frame()
+				if err != nil {
+					t.Fatal(err)
+				}
+				artifact.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(issuer, frame))
+				nativeInput["hostArtifact"] = artifact
+				nativeInput["kind"] = outcomeKind
+				nativeInput["record"] = map[string]any{"version": 1,
+					"scope": map[string]any{"localProfileId": commitment.RecipientID,
+						"peerProfileId": commitment.RequesterID, "requestId": requestID,
+						"requestDigest": commitment.RequestDigest},
+					"genesis": genesis, "transfers": []any{map[string]any{
+						"intent": transfer, "requesterAck": ack, "confirmation": confirmation}},
+					"pending": nil, "closure": nil}
+				out := runNativeSuccessorPhase(t, nativeHome, "outcome", nativeInput)
+				var result struct {
+					Kind              string                                          `json:"kind"`
+					HistoricalHolders int                                             `json:"historicalHolders"`
+					Receipts          []struct{ DeviceID, Outcome, Addressed string } `json:"receipts"`
+				}
+				if json.Unmarshal(out, &result) != nil || result.Kind != outcomeKind ||
+					result.HistoricalHolders != 2 || len(result.Receipts) != 2 {
+					t.Fatalf("incomplete all-holder native outcome: %s", out)
+				}
+				wantOutcome := "shortened"
+				wantAddressed := "addressed-shortened-unverified"
+				if outcomeKind == "withdraw" {
+					wantOutcome = "closed"
+					wantAddressed = "addressed-closed-unverified"
+				}
+				for index, receipt := range result.Receipts {
+					wantStatus := "unconfirmed"
+					if index == 1 {
+						wantStatus = wantAddressed
+					}
+					if receipt.Outcome != wantOutcome || receipt.Addressed != wantStatus {
+						t.Fatalf("unexpected addressed receipt %d: %+v", index, receipt)
+					}
+				}
+				for _, peer := range []*relayAttachmentHTTPTestPeer{sender, receiver, successorPeer} {
+					peer.credential = ""
+				}
+				for _, party := range []struct {
+					peer            *relayAttachmentHTTPTestPeer
+					profile, device string
+					scope           relayRequestScope
+					key             ed25519.PrivateKey
+				}{
+					{sender, commitment.RequesterID, fixture.permission.SenderDeviceID,
+						relayRequestSubmit, fixture.senderSigner.device},
+					{receiver, commitment.RecipientID, commitment.RecipientDeviceID,
+						relayRequestReceive, fixture.recipientSigner.device},
+					{successorPeer, commitment.RecipientID, fixture.sibling,
+						relayRequestReceive, successor.device},
+				} {
+					signInRelayAttachmentHTTPTestPeer(t, ctx, party.peer, base,
+						party.profile, party.device, party.scope, party.key, "")
+				}
+			}
 			if protocol == 6 {
 				readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, map[string]any{
 					"op": "claimFriendDecisionSuccessorPreKey", "requesterId": commitment.RequesterID,
@@ -698,7 +935,7 @@ func runFriendRequestCommitmentLivePinnedHost(t *testing.T, protocol int, native
 
 func runNativeSuccessorPhase(t *testing.T, home, phase string, input map[string]any) []byte {
 	t.Helper()
-	if phase != "prepare" && phase != "run" {
+	if phase != "prepare" && phase != "run" && phase != "outcome" {
 		t.Fatal("invalid native successor phase")
 	}
 	electron := nativeRelayElectron(t)
@@ -720,5 +957,16 @@ func runNativeSuccessorPhase(t *testing.T, home, phase string, input map[string]
 	if err != nil {
 		t.Fatalf("native successor %s: %v\n%s", phase, err, out)
 	}
-	return bytes.TrimSpace(out)
+	var result []byte
+	for _, line := range bytes.Split(out, []byte{'\n'}) {
+		line = bytes.TrimSpace(line)
+		if len(line) > 0 && line[0] == '{' && json.Valid(line) {
+			result = line
+		}
+	}
+	if result != nil {
+		return result
+	}
+	t.Fatalf("native successor %s produced no JSON result: %s", phase, out)
+	return nil
 }

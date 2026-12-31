@@ -18,7 +18,9 @@ const publicText = key => createPublicKey(key).export({ format: 'jwk' }).x;
 
 async function prepare(home, input) {
   const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
-  const { provisionDMSignalIdentity, provisionDMSignalPreKeys } = require('../electron/dm-signal-binding.cjs');
+  const { createDMSignalBinding, provisionDMSignalIdentity, provisionDMSignalPreKeys } =
+    require('../electron/dm-signal-binding.cjs');
+  const { buildVerifiedOrdinaryPreKeyBundle } = require('../electron/friends-signal-prekey-bundle.cjs');
   const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
   const { saveFriendsRelationshipRequestFromTransaction } = require('../electron/friends-relationship-proof.cjs');
   const { preparePrivateFriendRequestDeviceV2, preparePrivateFriendRequestV2,
@@ -62,8 +64,19 @@ async function prepare(home, input) {
       verifyRecipientDevice: () => ({ authoritative: true, deviceId: input.recipient.deviceId,
         deviceKey: publicText(privateKey(input.recipient.deviceKey)) }) });
     assert.equal(verifiedRequest.status, 'verified');
+    const recipientSignal = api.PrivateKey.generate();
+    const recipientEc = api.PrivateKey.generate();
+    const recipientSigned = api.PrivateKey.generate();
+    const recipientPq = api.KEMKeyPair.generate();
     await recipientDB.transaction(async tx => {
-      await provisionDMSignalIdentity(tx, recipient, api.PrivateKey.generate());
+      await provisionDMSignalIdentity(tx, recipient, recipientSignal);
+      await provisionDMSignalPreKeys(tx, recipient, {
+        ec: api.PreKeyRecord.new(71, recipientEc.getPublicKey(), recipientEc),
+        signed: api.SignedPreKeyRecord.new(72, input.nowMs, recipientSigned.getPublicKey(),
+          recipientSigned, recipientSignal.sign(recipientSigned.getPublicKey().serialize())),
+        kyber: api.KyberPreKeyRecord.new(73, input.nowMs, recipientPq,
+          recipientSignal.sign(recipientPq.getPublicKey().serialize())),
+      });
       await tx.insertState('friends-native-fixture-v1', input.requestId,
         Buffer.from(JSON.stringify(requestProof)));
     });
@@ -102,7 +115,7 @@ async function prepare(home, input) {
     const preKeyProof = signFriendsSignalPreKeyProof({ devicePrivateKey: successorDevice,
       version: 1, relayId: input.relayId, generationId: input.generationId,
       profileId: successor.profileId, deviceId: successor.deviceId,
-      rosterHead: input.successor.rosterHead, expiresAtMs: input.nowMs + 12_000,
+      rosterHead: input.successor.rosterHead, expiresAtMs: input.nowMs + 30_000,
       registrationId: successor.registrationId,
       signalPublicKey: Buffer.from(successorSignal.getPublicKey().serialize()).toString('base64url'),
       signedPreKeyId: 62, signedPreKeyPublic: Buffer.from(signedPublic.serialize()).toString('base64url'),
@@ -111,7 +124,50 @@ async function prepare(home, input) {
       pqPreKeyId: 63, pqPreKeyPublic: Buffer.from(pqPublic.serialize()).toString('base64url'),
       pqPreKeySignature: Buffer.from(successorSignal.sign(pqPublic.serialize())).toString('base64url'),
       classification: 'ordinary' });
+    const recipientPreKeyProof = signFriendsSignalPreKeyProof({
+      devicePrivateKey: privateKey(input.recipient.deviceKey), version: 1,
+      relayId: input.relayId, generationId: input.generationId,
+      profileId: recipient.profileId, deviceId: recipient.deviceId,
+      rosterHead: input.recipient.rosterHead, expiresAtMs: input.nowMs + 12_000,
+      registrationId: recipient.registrationId,
+      signalPublicKey: Buffer.from(recipientSignal.getPublicKey().serialize()).toString('base64url'),
+      signedPreKeyId: 72,
+      signedPreKeyPublic: Buffer.from(recipientSigned.getPublicKey().serialize()).toString('base64url'),
+      signedPreKeySignature: Buffer.from(recipientSignal.sign(recipientSigned.getPublicKey().serialize())).toString('base64url'),
+      ecPreKeyId: 71, ecPreKeyPublic: Buffer.from(recipientEc.getPublicKey().serialize()).toString('base64url'),
+      pqPreKeyId: 73, pqPreKeyPublic: Buffer.from(recipientPq.getPublicKey().serialize()).toString('base64url'),
+      pqPreKeySignature: Buffer.from(recipientSignal.sign(recipientPq.getPublicKey().serialize())).toString('base64url'),
+      classification: 'ordinary' });
+    const recipientPeer = { ...recipient, publicKey: recipientSignal.getPublicKey() };
+    const originalWire = await senderDB.transaction(async tx => {
+      const session = createDMSignalBinding({ api, local: sender, peer: recipientPeer })(tx);
+      await session.prepareSession(buildVerifiedOrdinaryPreKeyBundle(api, recipientPreKeyProof).bundle);
+      return session.encryptMessage({ senderProfileId: sender.profileId, senderDeviceId: sender.deviceId,
+        recipientProfileId: recipient.profileId, recipientDeviceId: recipient.deviceId,
+        envelopeId: '4'.repeat(64) }, Buffer.from('original signed request verified'));
+    });
+    assert.equal(originalWire[0], api.CiphertextMessageType.PreKey);
+    await recipientDB.transaction(async tx => {
+      const session = createDMSignalBinding({ api, local: recipient,
+        peer: { ...sender, publicKey: senderSignal.getPublicKey() } })(tx);
+      const opened = await session.decryptMessage({ senderProfileId: sender.profileId,
+        senderDeviceId: sender.deviceId, recipientProfileId: recipient.profileId,
+        recipientDeviceId: recipient.deviceId, envelopeId: '4'.repeat(64) }, originalWire);
+      assert.equal(opened.toString(), 'original signed request verified');
+      opened.fill(0);
+    });
+    originalWire.fill(0);
+    const recipientPair = { ...pair, localProfileId: recipient.profileId,
+      peerProfileId: sender.profileId };
+    const recipientPairs = new FriendsPairStore({ storage: recipientDB,
+      localProfileId: recipient.profileId });
+    assert.equal(await recipientPairs.compareAndSetPair(recipient.profileId, sender.profileId,
+      null, { peerRoot: publicText(senderRoot), peerTrust: 'tofu', pair: recipientPair }), true);
+    await recipientDB.transaction(tx => saveFriendsRelationshipRequestFromTransaction(tx, {
+      localProfileId: recipient.profileId, peerProfileId: sender.profileId,
+      pair: recipientPair, proof: requestProof, nowMs: input.nowMs }));
     return { requestProof, requestDigest: verifiedRequest.request.requestDigest, preKeyProof,
+      recipientPreKeyProof,
       senderSignalPublicKey: Buffer.from(senderSignal.getPublicKey().serialize()).toString('base64url') };
   } finally { await Promise.allSettled([senderDB.close(), recipientDB.close(), successorDB.close()]); }
 }
@@ -223,7 +279,7 @@ async function run(home, input) {
     assert.deepEqual(claimed, input.prepared.preKeyProof);
     const bearerInput = { storage: senderDB, scope, request, requestProof,
       pinnedLocalRoot: publicText(senderRoot), record, successorDeviceId: successor.deviceId,
-      hostDecision, expiresAtMs: input.nowMs + 10_000,
+      hostDecision, expiresAtMs: input.nowMs + 30_000,
       verifySenderDevice: () => ({ authoritative: true, deviceId: sender.deviceId,
         deviceKey: publicText(senderKey), rosterHead: input.sender.rosterHead }),
       verifyRecipientDevice: () => ({ authoritative: true, deviceId: input.recipient.deviceId,
@@ -315,6 +371,7 @@ async function run(home, input) {
     for (const packet of staged.packets) packet.ciphertext.fill(0);
     for (const packet of repeated.packets) packet.ciphertext.fill(0);
     return { packets: observed, requestDigest: request.requestDigest,
+      successorBearer: reserved.opaqueBearer,
       successorSession: await successorDB.transaction(tx => createDMSignalBinding({ api,
         local: successor, peer: { ...sender, publicKey: api.PublicKey.deserialize(
           Buffer.from(input.prepared.senderSignalPublicKey, 'base64url')) } })(tx).hasCurrentSession()) };
@@ -333,7 +390,10 @@ async function main() {
   await app.whenReady();
   const input = JSON.parse(readFileSync(0, 'utf8'));
   const result = process.argv[3] === 'prepare' ? await prepare(process.argv[2], input) :
-    await run(process.argv[2], input);
+    process.argv[3] === 'run' ? await run(process.argv[2], input) :
+      process.argv[3] === 'outcome' ? await require('./friends-preaccept-successor-outcome-native.cjs')
+        .outcome(process.argv[2], input, keyFor) : null;
+  assert.ok(result);
   process.stdout.write(JSON.stringify(result) + '\n', () => app.exit(0));
 }
 if (process.versions.electron) main().catch(error => {
