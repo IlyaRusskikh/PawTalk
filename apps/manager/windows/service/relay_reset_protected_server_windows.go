@@ -64,8 +64,11 @@ func newWindowsRelayProtectedResetBootstrap(scope windowsRelayProtectedResetScop
 		PreviousRelayID: scope.RelayID, PreviousGeneration: scope.PreviousGeneration,
 		Head: scope.Head, Nonce: hex.EncodeToString(nonce[:]), Key: hex.EncodeToString(secret[:]),
 		RestoreOperation: restoreOperation, RetirementDigest: retirementDigest,
-		DenyPolicy: windowsRelayProtectedResetPolicy{Protocol: 3, PreviousHead: scope.PreviousHead,
+		DenyPolicy: windowsRelayProtectedResetPolicy{Protocol: scope.Protocol, PreviousHead: scope.PreviousHead,
 			PolicyDigest: scope.PolicyDigest},
+	}
+	if config.DenyPolicy.Protocol == 0 {
+		config.DenyPolicy.Protocol = 3
 	}
 	return config, secret, nil
 }
@@ -74,7 +77,8 @@ func encodeWindowsRelayProtectedResetBootstrap(config windowsRelayProtectedReset
 	if !windowsRelayLaunchHex(config.Binding.RelayID, 64) || !windowsRelayLaunchHex(config.Binding.Generation, 64) ||
 		!windowsRelayLaunchHex(config.Binding.RuntimeID, 32) || !windowsRelayLaunchHex(config.Nonce, 64) ||
 		!windowsRelayLaunchHex(config.Key, 64) || !windowsRelayLaunchHex(config.RetirementDigest, 64) ||
-		config.DenyPolicy.Protocol != 3 || !config.DenyPolicy.PreviousHead.valid() ||
+		(config.DenyPolicy.Protocol != 3 && config.DenyPolicy.Protocol != 4 && config.DenyPolicy.Protocol != 5) ||
+		!config.DenyPolicy.PreviousHead.valid() ||
 		!windowsRelayLaunchHex(config.DenyPolicy.PolicyDigest, 64) || !config.Head.valid() {
 		return nil, errWindowsRelayProtectedReset
 	}

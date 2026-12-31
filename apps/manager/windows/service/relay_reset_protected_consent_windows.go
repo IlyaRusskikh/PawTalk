@@ -80,7 +80,7 @@ func prepareWindowsRelayProtectedResetConsentHeld(ctx context.Context, lease *wi
 	if generation == proposal.PreviousGeneration {
 		return nil, errWindowsRelayProtectedReset
 	}
-	head, err := deriveWindowsRelayProtectedResetHead(ctx, root, request, offer, generation, operation)
+	head, err := deriveWindowsRelayProtectedResetHead(ctx, root, request, offer, generation, operation, lease)
 	if err != nil || !head.valid() || head.Revision != 1 || head.Operation != operation {
 		return nil, errWindowsRelayProtectedReset
 	}
@@ -106,6 +106,10 @@ func prepareWindowsRelayProtectedResetConsentHeld(ctx context.Context, lease *wi
 	consent := windowsRelayResetConsent{Schema: 1, Project: plan.Project, Volume: plan.Volume, Image: image,
 		PreviousRelayID: plan.RelayID, PreviousGeneration: plan.Generation, RelayID: plan.RelayID,
 		Generation: generation, RestoreOperation: offer.RestoreOperation}
+	if offer.ResetProtocol == 4 || offer.ResetProtocol == 5 {
+		consent.Schema, consent.ResetProtocol = 2, offer.ResetProtocol
+		consent.PreviousHead = offer.PreviousHead
+	}
 	consent.Head.Revision = int64(head.Revision)
 	consent.Head.Operation = head.Operation
 	consent.Head.Digest = head.Digest
@@ -138,7 +142,7 @@ func prepareWindowsRelayProtectedResetConsentHeld(ctx context.Context, lease *wi
 
 func deriveWindowsRelayProtectedResetHead(ctx context.Context, root string,
 	request windowsRelayInstalledPlanRequest, offer windowsRelayResetOffer,
-	generation, operation string) (windowsRelayDenyTransitionHead, error) {
+	generation, operation string, held ...*windowsRelayHostOperationLease) (windowsRelayDenyTransitionHead, error) {
 	denied := windowsRelayDenyTransitionHead{}
 	if ctx == nil || ctx.Err() != nil || !windowsRelayLaunchHex(generation, 64) ||
 		!windowsRelayLaunchHex(operation, 64) {
@@ -161,7 +165,38 @@ func deriveWindowsRelayProtectedResetHead(ctx context.Context, root string,
 	defer image.Close()
 	call, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	command := exec.CommandContext(call, path, "serve", "relay-genesis-plan", plan.RelayID, generation, operation)
+	mode := "relay-genesis-plan"
+	args := []string{"serve", mode, plan.RelayID, generation, operation}
+	var rowsRaw []byte
+	if offer.ResetProtocol == 4 || offer.ResetProtocol == 5 {
+		if len(held) != 1 || held[0] == nil || held[0].file == 0 || offer.PreviousHead == nil {
+			return denied, errWindowsRelayProtectedReset
+		}
+		document, err := readWindowsRelayDenyPolicyDocument(held[0], plan.Project, plan.RelayID, plan.Generation)
+		if err != nil {
+			return denied, errWindowsRelayProtectedReset
+		}
+		defer clear(document.key[:])
+		prior, valid := windowsRelayDenyPolicyHead(document.state["head"])
+		rows, policyDigest, err := document.projectedRows(nil)
+		if !valid || prior != *offer.PreviousHead || document.state["pending"] != nil || err != nil {
+			return denied, errWindowsRelayProtectedReset
+		}
+		rowsRaw, err = json.Marshal(rows)
+		if err != nil {
+			return denied, errWindowsRelayProtectedReset
+		}
+		if offer.ResetProtocol == 4 {
+			mode = "relay-preaccept-reset-plan"
+		} else {
+			mode = "relay-decision-reset-plan"
+		}
+		args = []string{"serve", mode, plan.RelayID, generation, operation, policyDigest}
+	}
+	command := exec.CommandContext(call, path, args...)
+	if rowsRaw != nil {
+		command.Stdin = bytes.NewReader(rowsRaw)
+	}
 	command.Dir = filepath.Dir(path)
 	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	command.Stderr = io.Discard

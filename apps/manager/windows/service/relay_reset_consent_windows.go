@@ -16,16 +16,18 @@ import (
 // starting a Server reset peer. This check is deliberately independent of the
 // worker's own validation: a changed offer or installed image fails closed.
 type windowsRelayResetConsent struct {
-	Schema             int    `json:"schema"`
-	Project            string `json:"project"`
-	Volume             string `json:"volume"`
-	Image              string `json:"image"`
-	PreviousRelayID    string `json:"previousRelayId"`
-	PreviousGeneration string `json:"previousGeneration"`
-	RelayID            string `json:"relayId"`
-	Generation         string `json:"generation"`
-	RestoreOperation   string `json:"restoreOperation,omitempty"`
-	Resume             bool   `json:"resume"`
+	Schema             int                             `json:"schema"`
+	ResetProtocol      int                             `json:"resetProtocol,omitempty"`
+	PreviousHead       *windowsRelayDenyTransitionHead `json:"previousHead,omitempty"`
+	Project            string                          `json:"project"`
+	Volume             string                          `json:"volume"`
+	Image              string                          `json:"image"`
+	PreviousRelayID    string                          `json:"previousRelayId"`
+	PreviousGeneration string                          `json:"previousGeneration"`
+	RelayID            string                          `json:"relayId"`
+	Generation         string                          `json:"generation"`
+	RestoreOperation   string                          `json:"restoreOperation,omitempty"`
+	Resume             bool                            `json:"resume"`
 	Head               struct {
 		Revision  int64  `json:"revision"`
 		Operation string `json:"operation"`
@@ -67,7 +69,7 @@ func qualifyWindowsRelayResetConsent(request windowsRelayInstalledPlanRequest, o
 		return denied, noDigest, errWindowsRelayResetPlan
 	}
 	fields, err := windowsRelayPlanJSONObject(raw)
-	if err != nil || len(fields) != 11 && len(fields) != 12 {
+	if err != nil || (len(fields) != 11 && len(fields) != 12 && len(fields) != 13 && len(fields) != 14) {
 		return denied, noDigest, errWindowsRelayResetPlan
 	}
 	for _, key := range []string{"schema", "project", "volume", "image", "previousRelayId", "previousGeneration", "relayId", "generation", "head", "resume", "windowsConsent"} {
@@ -75,7 +77,12 @@ func qualifyWindowsRelayResetConsent(request windowsRelayInstalledPlanRequest, o
 			return denied, noDigest, errWindowsRelayResetPlan
 		}
 	}
-	if len(fields) == 12 {
+	if _, ok := fields["restoreOperation"]; ok {
+		if len(fields) != 12 && len(fields) != 14 {
+			return denied, noDigest, errWindowsRelayResetPlan
+		}
+	}
+	if len(fields) == 12 || len(fields) == 14 {
 		if _, ok := fields["restoreOperation"]; !ok {
 			return denied, noDigest, errWindowsRelayResetPlan
 		}
@@ -104,7 +111,8 @@ func qualifyWindowsRelayResetConsent(request windowsRelayInstalledPlanRequest, o
 	installedFields, installedShapeErr := windowsRelayPlanJSONObject(installed)
 	var installedImage string
 	imageOK := installedShapeErr == nil && windowsRelayPlanString(installedFields["image"], &installedImage)
-	if json.Unmarshal(raw, &consent) != nil || consent.Schema != 1 || consent.Resume ||
+	if json.Unmarshal(raw, &consent) != nil || consent.Resume ||
+		!windowsRelayResetConsentProtocolMatches(consent, offer, fields) ||
 		consent.Project != plan.Project || consent.Volume != plan.Volume ||
 		installedErr != nil || !imageOK || consent.Image != installedImage ||
 		consent.PreviousRelayID != plan.RelayID || consent.PreviousGeneration != offer.PreviousGeneration ||
@@ -151,4 +159,17 @@ func windowsRelayResetExactObject(raw json.RawMessage, keys ...string) bool {
 		}
 	}
 	return true
+}
+
+func windowsRelayResetConsentProtocolMatches(consent windowsRelayResetConsent,
+	offer windowsRelayResetOffer, fields map[string]json.RawMessage) bool {
+	if offer.ResetProtocol == 0 {
+		return consent.Schema == 1 && consent.ResetProtocol == 0 && consent.PreviousHead == nil &&
+			offer.PreviousHead == nil && fields["resetProtocol"] == nil && fields["previousHead"] == nil
+	}
+	return (offer.ResetProtocol == 4 || offer.ResetProtocol == 5) && consent.Schema == 2 &&
+		consent.ResetProtocol == offer.ResetProtocol && offer.PreviousHead != nil &&
+		consent.PreviousHead != nil && *consent.PreviousHead == *offer.PreviousHead &&
+		windowsRelayResetExactObject(fields["previousHead"], "revision", "operation", "digest") &&
+		fields["resetProtocol"] != nil
 }

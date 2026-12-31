@@ -24,7 +24,11 @@ const (
 
 func classifyWindowsRelayProtectedResetPhase(scope windowsRelayProtectedResetScope,
 	floor relayfloor.Floor, document *windowsRelayDenyPolicyDocument) (windowsRelayProtectedResetPhase, error) {
-	if !scope.valid() || document == nil || floor.MinimumProtocol != 3 || floor.Project != scope.Project ||
+	protocol := scope.Protocol
+	if protocol == 0 {
+		protocol = 3
+	}
+	if !scope.valid() || document == nil || floor.MinimumProtocol != protocol || floor.Project != scope.Project ||
 		floor.Authority.Pending != nil || floor.Authority.GenesisAvailable != nil {
 		return 0, errWindowsRelayProtectedReset
 	}

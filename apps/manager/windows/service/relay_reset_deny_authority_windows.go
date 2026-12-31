@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"strconv"
 
 	"golang.org/x/sys/windows"
 	"pawtalk/manager-host/relayfloor"
@@ -20,13 +21,14 @@ var errWindowsRelayProtectedReset = errors.New("protected Windows Relay reset au
 // under one Host operation lease. An uncertain phase is never interpreted as
 // permission to serve Relay traffic.
 type windowsRelayProtectedResetScope struct {
+	Protocol                                                    int
 	Project, RelayID, PreviousGeneration, Generation, RuntimeID string
 	PreviousHead, Head                                          windowsRelayDenyTransitionHead
 	PolicyDigest, Proposal                                      string
 }
 
 func (scope windowsRelayProtectedResetScope) valid() bool {
-	return windowsRelayFloorProject.MatchString(scope.Project) &&
+	return (scope.Protocol == 0 || scope.Protocol == 3 || scope.Protocol == 4 || scope.Protocol == 5) && windowsRelayFloorProject.MatchString(scope.Project) &&
 		windowsRelayLaunchHex(scope.RelayID, 64) &&
 		windowsRelayLaunchHex(scope.PreviousGeneration, 64) &&
 		windowsRelayLaunchHex(scope.Generation, 64) && scope.Generation != scope.PreviousGeneration &&
@@ -43,7 +45,12 @@ func (scope windowsRelayProtectedResetScope) operation(kind relayfloor.Kind) (st
 		scope.PolicyDigest, scope.Proposal, string(kind)}
 	fields = append(fields, scope.PreviousHead.fields()...)
 	fields = append(fields, scope.Head.fields()...)
-	frame, err := windowsRelayHostFrame("pawtalk/windows/native-relay-protected-reset-operation/v1", fields)
+	domain := "pawtalk/windows/native-relay-protected-reset-operation/v1"
+	if scope.Protocol == 4 || scope.Protocol == 5 {
+		domain = "pawtalk/windows/native-relay-protected-reset-operation/v2"
+		fields = append(fields, strconv.Itoa(scope.Protocol))
+	}
+	frame, err := windowsRelayHostFrame(domain, fields)
 	if err != nil {
 		return "", errWindowsRelayProtectedReset
 	}
@@ -76,7 +83,11 @@ func (scope windowsRelayProtectedResetScope) beforeFloor(snapshot windowsRelayFl
 }
 
 func (scope windowsRelayProtectedResetScope) matchesFloor(floor *relayfloor.Floor, kind relayfloor.Kind) bool {
-	if floor == nil || floor.MinimumProtocol != 3 || floor.Project != scope.Project {
+	protocol := scope.Protocol
+	if protocol == 0 {
+		protocol = 3
+	}
+	if floor == nil || floor.MinimumProtocol != protocol || floor.Project != scope.Project {
 		return false
 	}
 	a := floor.Authority

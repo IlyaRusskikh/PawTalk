@@ -20,9 +20,11 @@ const windowsRelayResetProposalTimeout = 12 * time.Second
 var errWindowsRelayResetPlan = errors.New("Windows Relay generation reset proposal could not be verified")
 
 type windowsRelayResetProposal struct {
-	Proposal           string `json:"proposal"`
-	Mode               string `json:"mode"`
-	PreviousGeneration string `json:"previousGeneration"`
+	Proposal           string                          `json:"proposal"`
+	Mode               string                          `json:"mode"`
+	PreviousGeneration string                          `json:"previousGeneration"`
+	ResetProtocol      int                             `json:"resetProtocol,omitempty"`
+	PreviousHead       *windowsRelayDenyTransitionHead `json:"previousHead,omitempty"`
 }
 
 type windowsRelayResetOffer struct {

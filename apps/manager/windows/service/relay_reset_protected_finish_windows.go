@@ -63,7 +63,11 @@ func qualifyWindowsRelayProtectedResetFinishHeld(ctx context.Context, lease *win
 		return denied, errWindowsRelayProtectedReset
 	}
 	floor, err := relayfloor.Decode(snapshot.raw)
-	if err != nil || floor.Project != marker.Project || floor.MinimumProtocol != 3 ||
+	protocol := record.ResetProtocol
+	if record.Schema == 1 {
+		protocol = 3
+	}
+	if err != nil || floor.Project != marker.Project || floor.MinimumProtocol != protocol ||
 		floor.Authority.RelayID != marker.RelayID || floor.Authority.Generation != marker.Generation ||
 		floor.Authority.Committed != marker.Head.floor() || floor.Authority.Pending != nil ||
 		floor.Authority.Reset != nil || floor.Authority.Quarantined == nil || !*floor.Authority.Quarantined {

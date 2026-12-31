@@ -13,6 +13,14 @@ import (
 	"pawtalk/manager-host/relayfloor"
 )
 
+func windowsRelayResetOfferProtocolMatches(protocol int, head relayfloor.Head, offer windowsRelayResetOffer) bool {
+	if protocol == 3 {
+		return offer.ResetProtocol == 0 && offer.PreviousHead == nil
+	}
+	return (protocol == 4 || protocol == 5) && offer.ResetProtocol == protocol &&
+		offer.PreviousHead != nil && offer.PreviousHead.valid() && offer.PreviousHead.floor() == head
+}
+
 // The Python inspection child verifies installed release bytes and room
 // selection, but it cannot attest native F. Only this Host-side check turns
 // that read-only candidate into an operator-facing protected proposal.
@@ -36,7 +44,8 @@ func qualifyWindowsRelayProtectedResetProposal(ctx context.Context, root string,
 	if seen.MinimumProtocol < 3 {
 		return denied, false, nil
 	}
-	if seen.MinimumProtocol != 3 || (offer.Mode != "new" && offer.Mode != "resume") || ctx == nil || ctx.Err() != nil {
+	if !windowsRelayResetOfferProtocolMatches(seen.MinimumProtocol, seen.Authority.Committed, offer) ||
+		(offer.Mode != "new" && offer.Mode != "resume") || ctx == nil || ctx.Err() != nil {
 		return denied, true, errWindowsRelayProtectedReset
 	}
 	plan, err := decodeWindowsRelayInstalledPlan(request, offer.Plan)
@@ -83,7 +92,8 @@ func qualifyWindowsRelayProtectedResetProposalHeld(ctx context.Context, lease *w
 	}
 	floor, err := relayfloor.Decode(snapshot.raw)
 	a := floor.Authority
-	if err != nil || floor.MinimumProtocol != 3 || floor.Project != plan.Project || a.RelayID != plan.RelayID ||
+	if err != nil || !windowsRelayResetOfferProtocolMatches(floor.MinimumProtocol, a.Committed, offer) ||
+		floor.Project != plan.Project || a.RelayID != plan.RelayID ||
 		a.Generation != plan.Generation || a.Quarantined == nil || !*a.Quarantined ||
 		a.Pending != nil || a.Reset != nil || a.GenesisAvailable != nil ||
 		!windowsRelayLaunchHex(a.Committed.Operation, 64) || !windowsRelayLaunchHex(a.Committed.Digest, 64) {
@@ -108,6 +118,10 @@ func qualifyWindowsRelayProtectedResetProposalHeld(ctx context.Context, lease *w
 		fmt.Sprintf("%08x", fenceIdentity.Volume), fmt.Sprintf("%016x", fenceIdentity.File),
 		offer.Room.VolumeSerial, offer.Room.FileIndex, offer.RestoreOperation, digest, hex.EncodeToString(floorHash[:])}
 	fields = append(fields, head.fields()...)
+	if offer.ResetProtocol > 3 {
+		fields = append(fields, fmt.Sprintf("%d", offer.ResetProtocol))
+		fields = append(fields, offer.PreviousHead.fields()...)
+	}
 	frame, err := windowsRelayHostFrame("pawtalk/windows/native-relay-protected-reset-proposal/v1", fields)
 	if err != nil || ctx.Err() != nil {
 		return denied, errWindowsRelayProtectedReset

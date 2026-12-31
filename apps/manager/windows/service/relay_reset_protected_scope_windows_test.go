@@ -43,6 +43,27 @@ func TestWindowsProtectedResetRecordBindsConsentAndPolicy(t *testing.T) {
 		PreviousHead: windowsRelayDenyTransitionHead{Revision: 7, Operation: strings.Repeat("8", 64), Digest: strings.Repeat("9", 64)},
 		Head:         windowsRelayDenyTransitionHead{Revision: 1, Operation: consent.Head.Operation, Digest: consent.Head.Digest},
 		PolicyDigest: strings.Repeat("a", 64), Request: request, Offer: offer}
+	legacy, err := record.scope(strings.Repeat("b", 32))
+	if err != nil || legacy.Protocol != 3 {
+		t.Fatal("legacy reset protocol changed", err)
+	}
+	advanced := record
+	advanced.Schema, advanced.ResetProtocol = 2, 4
+	advancedScope, err := advanced.scope(strings.Repeat("b", 32))
+	if err != nil || advancedScope.Protocol != 4 {
+		t.Fatal("v4 reset protocol lost", err)
+	}
+	legacyID, _ := legacy.operation("STAGE_RESET")
+	advancedID, _ := advancedScope.operation("STAGE_RESET")
+	if legacyID == advancedID || legacyID == "" || advancedID == "" {
+		t.Fatal("reset protocol was not bound into Host operation")
+	}
+	advanced.ResetProtocol = 5
+	decisionScope, err := advanced.scope(strings.Repeat("b", 32))
+	decisionID, _ := decisionScope.operation("STAGE_RESET")
+	if err != nil || decisionID == advancedID {
+		t.Fatal("v5 reset reused v4 Host operation", err)
+	}
 	freshInspection := record
 	freshInspection.Request.Nonce = strings.Repeat("d", 32)
 	freshInspection.Request.RuntimeID = strings.Repeat("e", 32)
@@ -59,6 +80,32 @@ func TestWindowsProtectedResetRecordBindsConsentAndPolicy(t *testing.T) {
 	}
 	if _, err := decodeWindowsRelayProtectedResetRecord(raw, consentRaw, strings.Repeat("b", 32)); err != nil {
 		t.Fatal(err)
+	}
+	for _, protocol := range []int{4, 5} {
+		advancedConsent := consent
+		advancedConsent.Schema = 2
+		advancedConsent.ResetProtocol = protocol
+		prior := record.PreviousHead
+		advancedConsent.PreviousHead = &prior
+		advancedConsentRaw, _ := json.Marshal(advancedConsent)
+		advancedDigest := sha256.Sum256(advancedConsentRaw)
+		advancedRecord := record
+		advancedRecord.Schema, advancedRecord.ResetProtocol = 2, protocol
+		advancedRecord.ConsentSHA256 = hex.EncodeToString(advancedDigest[:])
+		advancedRecord.Offer.ResetProtocol = protocol
+		advancedRecord.Offer.PreviousHead = &prior
+		advancedRaw, _ := json.Marshal(advancedRecord)
+		if _, err := decodeWindowsRelayProtectedResetRecord(advancedRaw, advancedConsentRaw,
+			strings.Repeat("b", 32)); err != nil {
+			t.Fatalf("protocol %d durable retry denied: %v", protocol, err)
+		}
+		advancedRecord.Offer.PreviousHead = &windowsRelayDenyTransitionHead{Revision: 1,
+			Operation: strings.Repeat("d", 64), Digest: strings.Repeat("e", 64)}
+		changedRaw, _ := json.Marshal(advancedRecord)
+		if _, err := decodeWindowsRelayProtectedResetRecord(changedRaw, advancedConsentRaw,
+			strings.Repeat("b", 32)); err == nil {
+			t.Fatalf("protocol %d accepted changed predecessor", protocol)
+		}
 	}
 	otherConsent := consent
 	otherConsent.Head.Digest = strings.Repeat("c", 64)
