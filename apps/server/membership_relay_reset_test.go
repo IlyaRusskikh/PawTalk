@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,23 @@ type relayResetTestFixture struct {
 	*relaySessionTestFixture
 	previous, successor relayAuthorityDatabase
 	approved            relayHostAuthorityHead
+}
+
+func TestRelayResetTracksFriendDecisionHeadsAsScopedOptionalState(t *testing.T) {
+	for _, list := range [][]string{relayOptionalMailboxTables, relayResetTables, relayScopedResetTables} {
+		if !slices.Contains(list, relayFriendDecisionHeadsTable) {
+			t.Fatal("friend decision heads missing from a reset, scope, or compatibility list")
+		}
+	}
+	fixture := newRelayResetTestFixture(t, newRelayRosterTestFixture(t))
+	tx, err := fixture.store.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := requireEmptyRelayResetTables(t.Context(), tx); err != nil {
+		t.Fatalf("pristine relay database is not empty: %v", err)
+	}
 }
 
 func newRelayResetTestFixture(t *testing.T, fixture *relaySessionTestFixture) relayResetTestFixture {
