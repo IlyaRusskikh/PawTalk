@@ -56,20 +56,28 @@ function deviceIdForKey(deviceKey) {
     createHash('sha256').update(bytes).digest('hex') : null;
 }
 
-function verifyOpaqueFenceReceipt({ receipt, scopeDigest, recipientDeviceId, deviceKey,
-  eventId, receiptId, nowMs }) {
+function verifyOpaqueFenceReceiptSignature({ receipt, scopeDigest, recipientDeviceId, deviceKey,
+  eventId, receiptId, nowMs }, historicalClosed) {
   if (!exact(receipt, [...receiptFields, 'signature']) || !hex(scopeDigest) ||
       !hex(recipientDeviceId) || !hex(eventId) || !hex(receiptId) || !tick(nowMs) ||
       receipt.scopeDigest !== scopeDigest || receipt.recipientDeviceId !== recipientDeviceId ||
       receipt.eventId !== eventId || receipt.receiptId !== receiptId ||
       deviceIdForKey(deviceKey) !== recipientDeviceId || receipt.issuedAtMs > nowMs ||
-      nowMs >= receipt.expiresAtMs) return false;
+      (!historicalClosed && nowMs >= receipt.expiresAtMs)) return false;
   const prepared = prepareOpaqueFenceReceipt(Object.fromEntries(receiptFields.map(field =>
     [field, receipt[field]])));
   const signature = typeof receipt.signature === 'string' ? Buffer.from(receipt.signature, 'base64url') : null;
   return Boolean(prepared && signature?.length === 64 &&
     signature.toString('base64url') === receipt.signature &&
     verifyFriendsRootSignature(deviceKey, prepared.frame, signature));
+}
+
+function verifyOpaqueFenceReceipt(args) {
+  return verifyOpaqueFenceReceiptSignature(args, false);
+}
+
+function verifyOpaqueFenceHistoricalClosedReceipt(args) {
+  return verifyOpaqueFenceReceiptSignature(args, true);
 }
 
 function opaqueFenceReceiptsRoot(receipts, audience, check) {
@@ -92,4 +100,5 @@ function opaqueFenceReceiptsRoot(receipts, audience, check) {
 }
 
 module.exports = { opaqueEventDigest, opaqueAudienceDigest, opaqueFenceScopeDigest,
-  prepareOpaqueFenceReceipt, verifyOpaqueFenceReceipt, opaqueFenceReceiptsRoot };
+  prepareOpaqueFenceReceipt, verifyOpaqueFenceReceipt,
+  verifyOpaqueFenceHistoricalClosedReceipt, opaqueFenceReceiptsRoot };

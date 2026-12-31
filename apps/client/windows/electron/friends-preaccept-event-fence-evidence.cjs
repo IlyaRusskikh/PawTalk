@@ -4,7 +4,8 @@
 const { createHash } = require('node:crypto');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { verifyFriendsRootSignature } = require('./friends-root-public.cjs');
-const { opaqueAudienceDigest, opaqueFenceScopeDigest, verifyOpaqueFenceReceipt } =
+const { opaqueAudienceDigest, opaqueFenceScopeDigest, verifyOpaqueFenceReceipt,
+  verifyOpaqueFenceHistoricalClosedReceipt } =
   require('./friends-preaccept-event-fence.cjs');
 
 const commitmentDomain = 'pawtalk-friends-preaccept-event-fence-requester-v1';
@@ -34,7 +35,8 @@ function prepareRequesterCommitment(value) {
   return { proof: Object.freeze({ ...value }), frame };
 }
 
-function verifyRequesterCommitment(commitment, scope, trustedRequesterKey, nowMs) {
+function verifyRequesterCommitmentSignature(commitment, scope, trustedRequesterKey,
+  nowMs, historicalClosed) {
   if (!exact(commitment, [...fields, 'signature']) || !tick(nowMs) ||
       keyId(trustedRequesterKey) !== commitment.requesterDeviceId ||
       commitment.scopeDigest !== opaqueFenceScopeDigest(scope) ||
@@ -42,7 +44,8 @@ function verifyRequesterCommitment(commitment, scope, trustedRequesterKey, nowMs
       commitment.audienceDigest !== scope.audienceDigest ||
       commitment.decisionHeadDigest !== scope.decisionHeadDigest ||
       commitment.requesterDeviceId !== scope.requesterDeviceId ||
-      commitment.issuedAtMs > nowMs || nowMs >= commitment.expiresAtMs) return false;
+      commitment.issuedAtMs > nowMs ||
+      (!historicalClosed && nowMs >= commitment.expiresAtMs)) return false;
   const prepared = prepareRequesterCommitment(Object.fromEntries(fields.map(field =>
     [field, commitment[field]])));
   const signature = typeof commitment.signature === 'string' ?
@@ -50,6 +53,11 @@ function verifyRequesterCommitment(commitment, scope, trustedRequesterKey, nowMs
   return Boolean(prepared && signature?.length === 64 &&
     signature.toString('base64url') === commitment.signature &&
     verifyFriendsRootSignature(trustedRequesterKey, prepared.frame, signature));
+}
+
+
+function verifyRequesterCommitment(commitment, scope, trustedRequesterKey, nowMs) {
+  return verifyRequesterCommitmentSignature(commitment, scope, trustedRequesterKey, nowMs, false);
 }
 
 function inspectOpaqueFenceEvidence(raw, { scope, trustedRequesterKey, verifyDecisionChain,
@@ -64,7 +72,8 @@ function inspectOpaqueFenceEvidence(raw, { scope, trustedRequesterKey, verifyDec
   if (!exact(evidence, ['version', 'requesterCommitment', 'decisionChain', 'holders']) ||
       evidence.version !== 1 || !Array.isArray(evidence.holders) ||
       evidence.holders.length < 1 || evidence.holders.length > 17 ||
-      !verifyRequesterCommitment(evidence.requesterCommitment, scope, trustedRequesterKey, nowMs)) return null;
+      !verifyRequesterCommitmentSignature(evidence.requesterCommitment, scope,
+        trustedRequesterKey, nowMs, phase === 'CLOSED')) return null;
   const ordered = { version: 1,
     requesterCommitment: Object.fromEntries([...fields, 'signature'].map(field =>
       [field, evidence.requesterCommitment[field]])),
@@ -90,7 +99,9 @@ function inspectOpaqueFenceEvidence(raw, { scope, trustedRequesterKey, verifyDec
     if (eventIds.has(holder.receipt.eventId) || receiptIds.has(holder.receipt.receiptId) ||
         holder.receipt.issuedAtMs < evidence.requesterCommitment.issuedAtMs ||
         holder.receipt.expiresAtMs > evidence.requesterCommitment.expiresAtMs) return null;
-    if (!verifyOpaqueFenceReceipt({ receipt: holder.receipt,
+    const verifyReceipt = phase === 'CLOSED' ?
+      verifyOpaqueFenceHistoricalClosedReceipt : verifyOpaqueFenceReceipt;
+    if (!verifyReceipt({ receipt: holder.receipt,
       scopeDigest: evidence.requesterCommitment.scopeDigest,
       recipientDeviceId: holder.deviceId, deviceKey: holder.deviceKey,
       eventId: holder.receipt.eventId, receiptId: holder.receipt.receiptId, nowMs })) return null;
@@ -103,8 +114,23 @@ function inspectOpaqueFenceEvidence(raw, { scope, trustedRequesterKey, verifyDec
   const receiptsRoot = createHash('sha256').update(partialDomain)
     .update(JSON.stringify(receipts)).digest('hex');
   return { evidence, receiptsRoot, receiptCount: receipts.length,
-    complete: receipts.length === ids.length };
+    complete: receipts.length === ids.length, mayAdmitReceipt: phase === 'PENDING' };
+}
+
+// The Host must still perform its own protected CAS. This local check prevents
+// a closed tombstone from being interpreted as a fresh pending event.
+function opaqueFenceTransitionAllowed(prior, next) {
+  if (!prior || !next ||
+      !['PENDING', 'COMPLETE', 'CLOSED'].includes(prior.phase) ||
+      !['PENDING', 'COMPLETE', 'CLOSED'].includes(next.phase) ||
+      !hex(prior.receiptsRoot) || !hex(next.receiptsRoot) ||
+      !hex(prior.evidenceDigest) || !hex(next.evidenceDigest)) return false;
+  if (prior.phase === 'CLOSED') return next.phase === 'CLOSED' &&
+    prior.receiptsRoot === next.receiptsRoot &&
+    prior.evidenceDigest === next.evidenceDigest;
+  if (prior.phase === 'COMPLETE' && next.phase === 'PENDING') return false;
+  return true;
 }
 
 module.exports = { prepareRequesterCommitment, verifyRequesterCommitment,
-  inspectOpaqueFenceEvidence, commitmentDomain, partialDomain };
+  inspectOpaqueFenceEvidence, opaqueFenceTransitionAllowed, commitmentDomain, partialDomain };

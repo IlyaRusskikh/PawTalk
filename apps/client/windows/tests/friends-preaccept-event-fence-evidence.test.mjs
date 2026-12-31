@@ -6,7 +6,8 @@ import test from 'node:test';
 const require = createRequire(import.meta.url);
 const { opaqueAudienceDigest, opaqueFenceScopeDigest, prepareOpaqueFenceReceipt } =
   require('../electron/friends-preaccept-event-fence.cjs');
-const { prepareRequesterCommitment, verifyRequesterCommitment, inspectOpaqueFenceEvidence } =
+const { prepareRequesterCommitment, verifyRequesterCommitment, inspectOpaqueFenceEvidence,
+  opaqueFenceTransitionAllowed } =
   require('../electron/friends-preaccept-event-fence-evidence.cjs');
 const id = value => String(value).padStart(64, '0');
 const key = byte => {
@@ -43,6 +44,7 @@ test('F7 requester frame is deterministic and bound to the protected request key
   assert.equal(verifyRequesterCommitment(commitment, { ...scope, eventDigest: id(9) },
     requester.publicKey, 1800000000001), false);
   assert.equal(valid(1800000010000), false);
+  assert.equal(opaqueFenceScopeDigest({ ...scope, decisionEpoch: 18 }), null);
   const receipt = signed(prepareOpaqueFenceReceipt({ version: 1,
     scopeDigest: commitment.scopeDigest, recipientDeviceId: holder.deviceId,
     eventId: id(10), receiptId: id(11), issuedAtMs: 1800000000000,
@@ -64,6 +66,27 @@ test('F7 requester frame is deterministic and bound to the protected request key
   assert.equal(complete?.receiptsRoot,
     '15f4ba7eb734a5ba0cb5c21ec292b8620427a93db218604aee804885e969a65c');
   assert.notEqual(complete?.receiptsRoot, pending?.receiptsRoot);
+  const expired = inspectOpaqueFenceEvidence(Buffer.from(JSON.stringify({ ...evidence,
+    holders: [{ ...evidence.holders[0], receipt }] })), { scope,
+    trustedRequesterKey: requester.publicKey, verifyDecisionChain: () => true,
+    verifyHistoricalAudience: () => true, phase: 'CLOSED', nowMs: 1800000020000 });
+  assert.equal(expired?.receiptCount, 1);
+  assert.equal(expired?.mayAdmitReceipt, false);
+  assert.equal(inspectOpaqueFenceEvidence(Buffer.from(JSON.stringify({ ...evidence,
+    holders: [{ ...evidence.holders[0], receipt: { ...receipt, signature: commitment.signature } }] })),
+  { scope, trustedRequesterKey: requester.publicKey, verifyDecisionChain: () => true,
+    verifyHistoricalAudience: () => true, phase: 'CLOSED', nowMs: 1800000020000 }), null);
+  assert.equal(inspectOpaqueFenceEvidence(Buffer.from(JSON.stringify({ ...evidence,
+    holders: [{ ...evidence.holders[0], receipt }] })), { scope,
+    trustedRequesterKey: requester.publicKey, verifyDecisionChain: () => true,
+    verifyHistoricalAudience: () => true, phase: 'COMPLETE', nowMs: 1800000020000 }), null);
+  const tombstone = { phase: 'CLOSED', receiptsRoot: expired.receiptsRoot,
+    evidenceDigest: id(50) };
+  assert.equal(opaqueFenceTransitionAllowed(tombstone, { ...tombstone, phase: 'PENDING' }), false);
+  assert.equal(opaqueFenceTransitionAllowed(tombstone, { ...tombstone, phase: 'COMPLETE' }), false);
+  assert.equal(opaqueFenceTransitionAllowed(tombstone, { ...tombstone,
+    evidenceDigest: id(51) }), false);
+  assert.equal(opaqueFenceTransitionAllowed(tombstone, tombstone), true);
   assert.equal(inspect(evidence, 'PENDING', () => false), null);
   assert.equal(inspect({ requesterCommitment: commitment, version: 1,
     decisionChain: evidence.decisionChain, holders: evidence.holders }, 'PENDING'), null);
