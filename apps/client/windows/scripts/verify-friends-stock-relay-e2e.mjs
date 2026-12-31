@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { friendsStockProbeEnv } from './friends-stock-probe-env.mjs';
 import { requireInstalledMainForeground } from './friends-stock-main-foreground.mjs';
+import { verifyInstalledCommunityJoin } from './friends-stock-community-join-result.mjs';
 
 // Go owns the authenticated Relay. The stock fixture issues invitations here;
 // managed QA supplies invitations issued by the installed Manager and Server.
@@ -538,9 +539,7 @@ try {
       const joined = await client.evaluate(`window.desktop.membership('join', ${JSON.stringify({
         address: input.communityInvitations[index], nickname: `B38 QA ${index + 1}`,
         deviceLabel: `B38 QA Windows ${index + 1}` })})`);
-      assert.equal(joined?.ok, true, 'Installed API 3 Community join failed');
-      assert.equal(joined.value?.serverId, input.communityServerId);
-      assert.equal(joined.value?.apiProtocolVersion, 3);
+      verifyInstalledCommunityJoin(joined, input.communityServerId);
       writeFileSync(path.join(input.barrierDir, `community-joined-${index + 1}`), 'joined', { flag: 'wx' });
       await eventually(() => existsSync(path.join(input.barrierDir, `continue-community-${index + 1}`)),
         Boolean, `managed Relay reopen after Community join ${index + 1}`, 270_000);

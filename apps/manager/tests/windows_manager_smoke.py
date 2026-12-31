@@ -255,7 +255,7 @@ def await_managed_relay_open(phase, expected_revision, community_status, command
 
 def verify_managed_friends_clients(relay_id, generation, cutover_digest, community_status, command,
                                    database, base_command_revision, operator_device_id, project,
-                                   service_pid, server_name, community_server_id):
+                                   service_pid, server_name, community_server_id, host_issuer_key_id):
     def relay_health(phase):
         return run_client('relay-health', phase=phase, cutoverDigest=cutover_digest)
 
@@ -279,34 +279,12 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
              'generationId': generation}
     assert re.fullmatch(r'pawtalk-[a-f0-9]{12}', project)
     assert re.fullmatch(r'[a-f0-9]{32}', community_server_id)
-    arm_input = json.dumps({'action': 'arm', 'scope': scope}, separators=(',', ':')).encode()
-    armed = subprocess.run(command+['relay-community-disclosure-arm-native', str(root)],
-                           input=arm_input, capture_output=True, timeout=30)
-    assert armed.returncode == 0, 'Installed independent Community Host arm failed'
-    armed_state = json.loads(armed.stdout)
-    assert armed_state['phase'] == 'ARMED' and armed_state['scope'] == scope
-    prior_pid = service_pid()
-    stopped = subprocess.run(['sc.exe', 'stop', server_name], capture_output=True, timeout=30)
-    assert stopped.returncode == 0, 'Community Host arm did not stop the pinned Server'
-    deadline = time.monotonic() + 120
-    while time.monotonic() < deadline:
-        try:
-            candidate_pid = service_pid()
-        except AssertionError:
-            candidate_pid = 0
-        if candidate_pid not in (0, prior_pid):
-            break
-        time.sleep(1)
-    else:
-        raise AssertionError('Community Host arm did not start a successor Server')
-    await_managed_relay_open('independent Community Host genesis', None, community_status,
-                             command, database, minimum_revision=base_command_revision)
     exported = subprocess.run(command+['relay-community-disclosure-bundle-native', str(root)],
                               capture_output=True, timeout=30)
     assert exported.returncode == 0, 'Installed Community Host bundle unavailable after genesis'
     host_bundle = exported.stdout.decode().strip()
     parsed_bundle = json.loads(host_bundle)
-    assert parsed_bundle['scope'] == scope and parsed_bundle['issuerKeyId'] == armed_state['issuerKeyId']
+    assert parsed_bundle['scope'] == scope and parsed_bundle['issuerKeyId'] == host_issuer_key_id
     assert re.fullmatch(r'[a-f0-9]{64}', parsed_bundle['issuerKeyId'])
     community_invitations = []
     for index in (1, 2):
@@ -1371,6 +1349,25 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
     assert service_pid() == new_pid, 'First Relay OPEN replaced the ordinary Server process'
     assert community_status('/api/config') == 200
     assert community_status('/rtc/') == 200
+    community_issuer_key_id = None
+    if friends_managed_e2e:
+        # Arm only the independent disclosure journal while the first pinned
+        # Server is live. The already required successor restart below installs
+        # its genesis guard and then performs the normal P2/C2 reopen.
+        owner = run_client('verify')
+        cutover_digest = controller.state()['protectedRuntime']['cutoverDigest']
+        disclosure_scope = {'project': installed['project'], 'serverId': owner['serverId'],
+                            'cutoverDigest': cutover_digest, 'relayId': relay_id,
+                            'generationId': generation}
+        arm_input = json.dumps({'action': 'arm', 'scope': disclosure_scope},
+                               separators=(',', ':')).encode()
+        armed = subprocess.run(command+['relay-community-disclosure-arm-native', str(root)],
+                               input=arm_input, capture_output=True, timeout=30)
+        assert armed.returncode == 0, 'Installed independent Community Host arm failed'
+        armed_state = json.loads(armed.stdout)
+        assert armed_state['phase'] == 'ARMED' and armed_state['scope'] == disclosure_scope
+        community_issuer_key_id = armed_state['issuerKeyId']
+        assert re.fullmatch(r'[a-f0-9]{64}', community_issuer_key_id)
     if native_restart_qa:
         # This path is intentionally gated on a real first OPEN. The Host must
         # retire the exact exited READY process and start a different SCM PID.
@@ -1711,7 +1708,7 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
         verify_managed_friends_clients(relay_id, generation, cutover_digest, community_status, command,
                                        database, previous_capacity_revision+4, operator_device_id,
                                        installed['project'], service_pid, server_name,
-                                       invitation['serverId'])
+                                       invitation['serverId'], community_issuer_key_id)
     else:
         next_target = secrets.token_hex(32)
         second = run_client('relay-invite', targetProfileId=next_target, cutoverDigest=cutover_digest)
