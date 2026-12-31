@@ -1720,8 +1720,8 @@ class Runtime:
             environment['PAWTALK_RELAY_COMMUNITY_DISCLOSURE_PLAN'] = json.dumps(
                 community_disclosure_plan, sort_keys=True, separators=(',', ':'))
         if friend_decision_issuer_public is not None:
-            if floor['minimumProtocol'] != RELAY_DECISION_PROTOCOL or authority['pending'] is not None:
-                raise ValueError('Friend decision Host issuer requires clean v5 floor')
+            if floor['minimumProtocol'] not in (RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL) or authority['pending'] is not None:
+                raise ValueError('Friend decision Host issuer requires clean decision floor')
             environment['PAWTALK_RELAY_DECISION_ISSUER_PUBLIC'] = friend_decision_issuer_public
         if checkpoint_state_binding is not None:
             environment[_RELAY_CHECKPOINT_STATE_ENV] = checkpoint_state_binding

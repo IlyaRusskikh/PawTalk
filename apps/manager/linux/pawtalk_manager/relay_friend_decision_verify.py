@@ -48,7 +48,7 @@ def decision_head(value):
 
 
 def verify_live_friend_decision(runtime, state, config, process, binding, scope, head,
-                                requester_id, request_id, request_digest, client_nonce):
+                                requester_id, request_id, request_digest, client_nonce, *, version=1):
     scope, head = _scope(scope), _relay_authority_head(head)
     if (type(binding) is not dict or set(binding) != {'project', 'relayId', 'generation', 'runtimeId'}
             or scope['project'] != binding['project'] or scope['relayId'] != binding['relayId']
@@ -85,8 +85,11 @@ def verify_live_friend_decision(runtime, state, config, process, binding, scope,
                           'requestId': request_id, 'friendRequestDigest': request_digest,
                           'clientNonce': client_nonce, 'nonce': nonce},
                          separators=(',', ':'), sort_keys=True).encode('ascii')
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError('Friend decision verifier protocol changed')
+    command = 'relay-friend-decision-verify' if version == 1 else 'relay-friend-decision-verify-v6'
     result = _docker_run('exec', '-i', epoch[0], '/pawtalk', 'serve',
-                         'relay-friend-decision-verify', input=request, timeout=4)
+                         command, input=request, timeout=4)
     if len(result) > 4096:
         raise ValueError('Friend decision verifier response too large')
     response = json.loads(result, object_pairs_hook=_unique_pairs)
@@ -95,7 +98,7 @@ def verify_live_friend_decision(runtime, state, config, process, binding, scope,
     require_exact_container()
     process.require_live()
     if (type(response) is not dict or set(response) != {'schema', 'nonce', 'clientNonce', 'head', 'decision'}
-            or type(response['schema']) is not int or response['schema'] != 1
+            or type(response['schema']) is not int or response['schema'] != version
             or response['nonce'] != nonce or response['clientNonce'] != client_nonce
             or response['head'] != head):
         raise ValueError('Friend decision verifier response changed')

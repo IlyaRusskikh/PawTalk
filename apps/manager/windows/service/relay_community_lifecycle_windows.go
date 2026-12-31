@@ -190,7 +190,8 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 			return errWindowsRelayCommunityCommandsUnavailable
 		}
 		return discovery.serve(ctx, func(call context.Context, request []byte, live func() bool) ([]byte, error) {
-			if bytes.HasPrefix(request, []byte(`{"operation":"friend-decision-observe",`)) {
+			if bytes.HasPrefix(request, []byte(`{"operation":"friend-decision-observe",`)) ||
+				bytes.HasPrefix(request, []byte(`{"operation":"friend-decision-observe-v6",`)) {
 				return owner.handleFriendDecisionObserveHost(call, active, request, live)
 			}
 			if bytes.HasPrefix(request, []byte(`{"operation":"community-disclosure",`)) {

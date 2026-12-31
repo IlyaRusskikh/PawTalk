@@ -24,7 +24,7 @@ from threading import Event
 from time import monotonic
 from .config import atomic, lock, read_config, remove, save, validate, write_config
 from .release import (DIGEST, FLOOR_FILE, IMAGE, RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL,
-                      RELAY_DECISION_PROTOCOL,
+                      RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL,
                       RELAY_PROVISIONED_FILE,
                       _read_relay_file, _read_relay_record, has_relay_capacity_evidence, has_relay_native_host_evidence,
                       has_relay_recovery_evidence, loads, read_relay_installation,
@@ -387,7 +387,8 @@ def _decode_relay_host_request(data):
     if (type(envelope) is not dict or envelope.keys() != {'operation', 'request'}
             or type(envelope['operation']) is not str
             or (envelope['operation'] not in ('observe', 'transition', 'genesis', 'reset',
-                                              'community-disclosure', 'friend-decision-observe')
+                                              'community-disclosure', 'friend-decision-observe',
+                                              'friend-decision-observe-v6')
                 and envelope['operation'] not in _DENY_POLICY_REQUEST_FIELDS)
             or type(envelope['request']) is not dict):
         raise ValueError('Invalid Relay host socket envelope')
@@ -1005,11 +1006,11 @@ class RelayRecoveryAuthority:
 
     def observe_friend_decision_runtime(self, binding, request, secret, now_ms, *,
                                         _connection_deadline=None, _require_live=None):
-        """Attest one pinned v5 decision row only under the clean Host floor."""
+        """Attest one pinned decision row under the matching clean Host floor."""
         from .relay_deny_policy import RelayDenyPolicy, _MAX_ROWS
         from .relay_deny_policy_bootstrap import read_key
         from .relay_friend_decision_runtime import request_fields, response
-        from .release import RELAY_DECISION_PROTOCOL
+        from .release import RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL
 
         started = monotonic()
         self._require_admin()
@@ -1029,11 +1030,12 @@ class RelayRecoveryAuthority:
             current = self._read(scope['project'], scope['generationId'], require_artifact=True,
                                  relay_id=scope['relayId'])
             authority = current['authority']
-            if (current['minimumProtocol'] != RELAY_DECISION_PROTOCOL or
+            expected_protocol = RELAY_DECISION_PROTOCOL if request['version'] == 1 else RELAY_SUCCESSOR_PREKEY_PROTOCOL
+            if (current['minimumProtocol'] != expected_protocol or
                     authority['committed'] != head or authority['pending'] is not None or
                     authority.get('genesisAvailable') is True or 'reset' in authority or
                     authority.get('quarantined') is True):
-                raise ValueError('Friend decision Host v5 floor is not clean')
+                raise ValueError('Friend decision Host floor is not clean')
             key = read_key(self.directory)
             if key is None:
                 raise ValueError('Friend decision Host deny policy is unavailable')
@@ -1044,11 +1046,13 @@ class RelayRecoveryAuthority:
             if (protected['generation'] != scope['generationId'] or
                     protected['head'] != head or protected['pending'] is not None):
                 raise ValueError('Friend decision Host policy head diverged')
-            decision = verifier(scope, head, request['requesterId'], request['requestId'],
-                                request['friendRequestDigest'], request['clientNonce'])
+            arguments = (scope, head, request['requesterId'], request['requestId'],
+                         request['friendRequestDigest'], request['clientNonce'])
+            decision = verifier(*arguments) if request['version'] == 1 else verifier(*arguments, 2)
             _require_live()
             _remaining_relay_host_window(deadline, 'friend decision')
-            artifact = signer(scope, head, decision, request['clientNonce'], request['expiresAtMs'])
+            arguments = (scope, head, decision, request['clientNonce'], request['expiresAtMs'])
+            artifact = signer(*arguments) if request['version'] == 1 else signer(*arguments, 2)
             if self._read(scope['project'], scope['generationId'], require_artifact=True,
                           relay_id=scope['relayId']) != current:
                 raise ValueError('Friend decision Host floor changed while signing')
@@ -1380,7 +1384,9 @@ class RelayRecoveryAuthority:
             response = handle_disclosure_runtime(self.directory, binding, request, secret,
                 time.time_ns() // 1_000_000, verifier,
                 require_live, getattr(self, '_community_disclosure_signer', None))
-        elif operation == 'friend-decision-observe':
+        elif operation in ('friend-decision-observe', 'friend-decision-observe-v6'):
+            if (operation == 'friend-decision-observe') != (type(request) is dict and request.get('version') == 1):
+                raise ValueError('Friend decision Host operation version changed')
             response = self.observe_friend_decision_runtime(binding, request, secret,
                 time.time_ns() // 1_000_000, _connection_deadline=deadline, _require_live=require_live)
         elif operation in _DENY_POLICY_REQUEST_FIELDS:
@@ -2481,7 +2487,7 @@ class Controller:
                     disclosure_plan = None
                 if disclosure_plan is not None:
                     launch_options['community_disclosure_plan'] = disclosure_plan
-                if floor['minimumProtocol'] == RELAY_DECISION_PROTOCOL and authority['pending'] is None:
+                if floor['minimumProtocol'] in (RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL) and authority['pending'] is None:
                     from .relay_community_disclosure_attestation import read_host_key_identity
                     try:
                         launch_options['friend_decision_issuer_public'] = read_host_key_identity(
@@ -2577,10 +2583,10 @@ class Controller:
                 if (getattr(self.relay_recovery, '_friend_decision_verifier', None) is not None or
                         getattr(self.relay_recovery, '_friend_decision_signer', None) is not None):
                     raise ValueError('Another friend decision Host verifier is active')
-                self.relay_recovery._friend_decision_verifier = lambda scope, head, requester, request_id, digest, nonce: verify_live_friend_decision(
-                    self.runtime, state, config, process, binding, scope, head, requester, request_id, digest, nonce)
-                self.relay_recovery._friend_decision_signer = lambda scope, head, decision, nonce, expires: sign_friend_decision(
-                    self.directory, scope, head, decision, nonce, expires)
+                self.relay_recovery._friend_decision_verifier = lambda scope, head, requester, request_id, digest, nonce, version=1: verify_live_friend_decision(
+                    self.runtime, state, config, process, binding, scope, head, requester, request_id, digest, nonce, version=version)
+                self.relay_recovery._friend_decision_signer = lambda scope, head, decision, nonce, expires, version=1: sign_friend_decision(
+                    self.directory, scope, head, decision, nonce, expires, schema=version)
                 def clear_friend_decision():
                     self.relay_recovery._friend_decision_verifier = None
                     self.relay_recovery._friend_decision_signer = None

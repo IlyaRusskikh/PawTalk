@@ -1,6 +1,7 @@
 """Clean v5 Host floor and authenticated friend decision observation."""
 
 import hmac
+import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -8,8 +9,9 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
-from pawtalk_manager.controller import RelayRecoveryAuthority, _relay_host_mac
-from pawtalk_manager.relay_friend_decision_runtime import REQUEST_DOMAIN, RESPONSE_DOMAIN
+from pawtalk_manager.controller import RelayRecoveryAuthority, _relay_host_mac, _decode_relay_host_request
+from pawtalk_manager.relay_friend_decision_runtime import (REQUEST_DOMAIN, RESPONSE_DOMAIN,
+    REQUEST_DOMAIN_V2, RESPONSE_DOMAIN_V2)
 
 
 class FriendDecisionRuntimeTests(unittest.TestCase):
@@ -87,6 +89,29 @@ class FriendDecisionRuntimeTests(unittest.TestCase):
             RESPONSE_DOMAIN, (*fields, result['attestation']['signature']))))
         self.assertLess(self.calls.index('verify'), self.calls.index('sign'))
         self.assertGreaterEqual(self.calls.count('live'), 3)
+
+    def test_clean_v6_requires_v2_mac_worker_and_signature(self):
+        request, fields = self.request()
+        request['version'] = 2
+        request['mac'] = _relay_host_mac(self.secret, REQUEST_DOMAIN_V2, fields)
+        self.assertEqual(_decode_relay_host_request(json.dumps(
+            {'operation': 'friend-decision-observe-v6', 'request': request}).encode())[0],
+            'friend-decision-observe-v6')
+        self.floor = {**self.floor, 'minimumProtocol': 6}
+        self.authority._friend_decision_verifier = lambda *args: self.decision if args[-1] == 2 else None
+        self.authority._friend_decision_signer = lambda scope, head, decision, nonce, expires, version: {
+            'schema': version, 'scope': scope, 'head': head, 'decision': decision,
+            'clientNonce': nonce, 'expiresAtMs': expires, 'issuerKeyId': '0' * 64,
+            'signature': 'A' * 86}
+        result, _ = self.observe(request)
+        self.assertEqual(result['version'], 2)
+        self.assertEqual(result['attestation']['schema'], 2)
+        self.assertEqual(result['mac'], _relay_host_mac(self.secret, RESPONSE_DOMAIN_V2,
+            (*fields, result['attestation']['signature'])))
+        request['version'] = 1
+        request['mac'] = _relay_host_mac(self.secret, REQUEST_DOMAIN, fields)
+        with self.assertRaises(ValueError):
+            self.observe(request)
 
     def test_dirty_host_or_bad_mac_never_signs(self):
         request, _ = self.request()

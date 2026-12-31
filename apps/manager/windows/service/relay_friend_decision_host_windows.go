@@ -25,6 +25,16 @@ const windowsFriendDecisionRequestDomain = "pawtalk-relay-friend-decision-host-o
 const windowsFriendDecisionResponseDomain = "pawtalk-relay-friend-decision-host-observe-response-v1"
 const windowsFriendDecisionAttestationDomain = "pawtalk-friend-decision-host-attestation-v1"
 
+func windowsFriendDecisionHostDomains(version int) (string, string, string, bool) {
+	if version == 1 {
+		return windowsFriendDecisionRequestDomain, windowsFriendDecisionResponseDomain, windowsFriendDecisionAttestationDomain, true
+	}
+	if version == 2 {
+		return "pawtalk-relay-friend-decision-host-observe-request-v2", "pawtalk-relay-friend-decision-host-observe-response-v2", "pawtalk-friend-decision-host-attestation-v2", true
+	}
+	return "", "", "", false
+}
+
 type windowsFriendDecisionHead struct {
 	RequesterID         string `json:"requesterId"`
 	RequestID           string `json:"requestId"`
@@ -88,7 +98,8 @@ func (request windowsFriendDecisionObserveRequest) fields() []string {
 }
 
 func (request windowsFriendDecisionObserveRequest) valid(binding windowsRelayWorkerBinding, now int64) bool {
-	return request.Version == 1 && request.Binding == binding &&
+	_, _, _, known := windowsFriendDecisionHostDomains(request.Version)
+	return known && request.Binding == binding &&
 		request.Scope.Project == binding.Project && request.Scope.RelayID == binding.RelayID &&
 		request.Scope.GenerationID == binding.Generation &&
 		windowsRelayLaunchHex(request.Scope.ServerID, 32) &&
@@ -113,7 +124,9 @@ func decodeWindowsFriendDecisionObserve(raw []byte, binding windowsRelayWorkerBi
 		return denied, errWindowsFriendDecisionHost
 	}
 	var envelope windowsFriendDecisionObserveEnvelope
-	if json.Unmarshal(raw, &envelope) != nil || envelope.Operation != "friend-decision-observe" ||
+	if json.Unmarshal(raw, &envelope) != nil ||
+		(envelope.Request.Version == 1 && envelope.Operation != "friend-decision-observe") ||
+		(envelope.Request.Version == 2 && envelope.Operation != "friend-decision-observe-v6") ||
 		!envelope.Request.valid(binding, now.UnixMilli()) {
 		return denied, errWindowsFriendDecisionHost
 	}
@@ -122,7 +135,8 @@ func decodeWindowsFriendDecisionObserve(raw []byte, binding windowsRelayWorkerBi
 		return denied, errWindowsFriendDecisionHost
 	}
 	actual, _ := hex.DecodeString(envelope.Request.MAC)
-	want, err := windowsRelayHostFrameMAC(secret, windowsFriendDecisionRequestDomain, envelope.Request.fields())
+	requestDomain, _, _, _ := windowsFriendDecisionHostDomains(envelope.Request.Version)
+	want, err := windowsRelayHostFrameMAC(secret, requestDomain, envelope.Request.fields())
 	if err != nil || !hmac.Equal(actual, want) {
 		return denied, errWindowsFriendDecisionHost
 	}
@@ -141,7 +155,8 @@ type windowsFriendDecisionAttestation struct {
 }
 
 func windowsFriendDecisionAttestationFrame(artifact windowsFriendDecisionAttestation) ([]byte, error) {
-	if artifact.Schema != 1 || !artifact.Head.valid() || !artifact.Decision.valid() ||
+	_, _, domain, known := windowsFriendDecisionHostDomains(artifact.Schema)
+	if !known || !artifact.Head.valid() || !artifact.Decision.valid() ||
 		!windowsRelayFloorProject.MatchString(artifact.Scope.Project) ||
 		!windowsRelayLaunchHex(artifact.Scope.ServerID, 32) ||
 		!windowsRelayLaunchHex(artifact.Scope.CutoverDigest, 64) ||
@@ -153,7 +168,7 @@ func windowsFriendDecisionAttestationFrame(artifact windowsFriendDecisionAttesta
 		return nil, errWindowsFriendDecisionHost
 	}
 	d := artifact.Decision
-	fields := []string{windowsFriendDecisionAttestationDomain,
+	fields := []string{domain,
 		artifact.Scope.Project, artifact.Scope.ServerID, artifact.Scope.CutoverDigest,
 		artifact.Scope.RelayID, artifact.Scope.GenerationID,
 		strconv.FormatUint(artifact.Head.Revision, 10), artifact.Head.Operation, artifact.Head.Digest,
@@ -185,7 +200,7 @@ func signWindowsFriendDecisionAttestation(request windowsFriendDecisionObserveRe
 	defer clear(private)
 	public := private.Public().(ed25519.PublicKey)
 	keyID := sha256.Sum256(public)
-	artifact := windowsFriendDecisionAttestation{Schema: 1, Scope: request.Scope, Head: request.Head,
+	artifact := windowsFriendDecisionAttestation{Schema: request.Version, Scope: request.Scope, Head: request.Head,
 		Decision: decision, ClientNonce: request.ClientNonce, ExpiresAtMS: request.ExpiresAtMS,
 		IssuerKeyID: hex.EncodeToString(keyID[:])}
 	frame, err := windowsFriendDecisionAttestationFrame(artifact)
@@ -205,7 +220,11 @@ func windowsFriendDecisionObserveResponse(request windowsFriendDecisionObserveRe
 		artifact.ClientNonce != request.ClientNonce || artifact.ExpiresAtMS != request.ExpiresAtMS {
 		return nil, errWindowsFriendDecisionHost
 	}
-	proof, err := windowsRelayHostFrameMAC(secret, windowsFriendDecisionResponseDomain,
+	_, responseDomain, _, known := windowsFriendDecisionHostDomains(request.Version)
+	if !known || artifact.Schema != request.Version {
+		return nil, errWindowsFriendDecisionHost
+	}
+	proof, err := windowsRelayHostFrameMAC(secret, responseDomain,
 		append(request.fields(), artifact.Signature))
 	if err != nil {
 		return nil, errWindowsFriendDecisionHost
@@ -215,7 +234,7 @@ func windowsFriendDecisionObserveResponse(request windowsFriendDecisionObserveRe
 		Nonce       string                           `json:"nonce"`
 		Attestation windowsFriendDecisionAttestation `json:"attestation"`
 		MAC         string                           `json:"mac"`
-	}{1, request.Nonce, artifact, hex.EncodeToString(proof)})
+	}{request.Version, request.Nonce, artifact, hex.EncodeToString(proof)})
 }
 
 func windowsFriendDecisionHostSnapshotsUnchanged(before, after windowsRelayFloorSnapshot,
@@ -261,7 +280,7 @@ func (owner *windowsRelayResidentOwner) handleFriendDecisionObserveHost(ctx cont
 	snapshot, err := dir.readHostVerifiedSnapshot(owner.root)
 	floor, decodeErr := relayfloor.Decode(snapshot.raw)
 	if err != nil || decodeErr != nil || snapshot.state != windowsRelayFloorClean ||
-		floor.MinimumProtocol != 5 || floor.Project != binding.Project ||
+		floor.MinimumProtocol != request.Version+4 || floor.Project != binding.Project ||
 		floor.Authority.RelayID != binding.RelayID || floor.Authority.Generation != binding.Generation ||
 		floor.Authority.Pending != nil || floor.Authority.Quarantined != nil ||
 		floor.Authority.Reset != nil || floor.Authority.GenesisAvailable != nil ||

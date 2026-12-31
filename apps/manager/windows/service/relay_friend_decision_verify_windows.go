@@ -44,7 +44,7 @@ func decodeWindowsFriendDecisionVerifyReceipt(raw []byte, request windowsFriendD
 		return denied, errWindowsFriendDecisionVerify
 	}
 	var receipt windowsFriendDecisionVerifyReceipt
-	if json.Unmarshal(raw, &receipt) != nil || receipt.Schema != 1 ||
+	if json.Unmarshal(raw, &receipt) != nil || receipt.Schema != request.Version ||
 		receipt.Nonce != workerNonce || receipt.ClientNonce != request.ClientNonce ||
 		receipt.Head != request.Head || !receipt.Decision.valid() ||
 		receipt.Decision.RequesterID != request.RequesterID ||
@@ -96,7 +96,11 @@ func (active *windowsRelayPinnedCommunitySession) verifyFriendDecisionSnapshot(c
 	workerRequest = append(workerRequest, '\n')
 	call, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	command := exec.CommandContext(call, plan.serverImage, "serve", "relay-friend-decision-verify")
+	argument := "relay-friend-decision-verify"
+	if request.Version == 2 {
+		argument = "relay-friend-decision-verify-v6"
+	}
+	command := exec.CommandContext(call, plan.serverImage, "serve", argument)
 	command.Dir = plan.workDir
 	command.Env = []string{"PAWTALK_DATA_DIR=" + plan.dataDir, "SystemRoot=" + os.Getenv("SystemRoot")}
 	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}

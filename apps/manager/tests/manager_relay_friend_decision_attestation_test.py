@@ -11,7 +11,28 @@ import unittest
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'apps/manager/linux'))
 from pawtalk_manager.relay_community_disclosure_attestation import provision_host_key
-from pawtalk_manager.relay_friend_decision_attestation import sign_attestation
+from pawtalk_manager.relay_friend_decision_attestation import attestation_frame, sign_attestation
+
+
+class FriendDecisionAttestationFrameTests(unittest.TestCase):
+    def test_v6_frame_has_separate_domain(self):
+        artifact = {'schema': 1,
+                    'scope': {'project': 'pawtalk-' + '1' * 12, 'serverId': '2' * 32,
+                              'cutoverDigest': '3' * 64, 'relayId': '4' * 64,
+                              'generationId': '5' * 64},
+                    'head': {'revision': 7, 'operation': '6' * 64, 'digest': '7' * 64},
+                    'decision': {'requesterId': '8' * 64, 'requestId': '9' * 64,
+                                 'friendRequestDigest': 'a' * 64, 'recipientId': 'b' * 64,
+                                 'currentDeviceId': 'c' * 64, 'epoch': 1,
+                                 'headDigest': 'd' * 64, 'phase': 'ACTIVE',
+                                 'pendingDigest': '', 'ackDigest': '', 'closedAtMs': 0},
+                    'clientNonce': 'e' * 64, 'expiresAtMs': 5000,
+                    'issuerKeyId': 'f' * 64}
+        old = attestation_frame(artifact)
+        new = attestation_frame({**artifact, 'schema': 2})
+        self.assertNotEqual(old, new)
+        self.assertIn(b'pawtalk-friend-decision-host-attestation-v1', old)
+        self.assertIn(b'pawtalk-friend-decision-host-attestation-v2', new)
 
 
 @unittest.skipUnless(sys.platform == 'linux' and shutil.which('node'), 'requires Linux Host signer and Node')

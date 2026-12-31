@@ -10,6 +10,8 @@ from .relay_community_disclosure_attestation import _scope
 
 REQUEST_DOMAIN = 'pawtalk-relay-friend-decision-host-observe-request-v1'
 RESPONSE_DOMAIN = 'pawtalk-relay-friend-decision-host-observe-response-v1'
+REQUEST_DOMAIN_V2 = 'pawtalk-relay-friend-decision-host-observe-request-v2'
+RESPONSE_DOMAIN_V2 = 'pawtalk-relay-friend-decision-host-observe-response-v2'
 _HEX64 = re.compile(r'[a-f0-9]{64}\Z')
 _REQUEST_FIELDS = {'version', 'binding', 'scope', 'head', 'requesterId', 'requestId',
                    'friendRequestDigest', 'clientNonce', 'nonce', 'issuedAtMs',
@@ -20,7 +22,7 @@ def request_fields(binding, request, secret, now_ms):
     _require_relay_host_secret(secret, 'friend decision observe')
     expected = _relay_host_binding_scope(binding, 'friend decision observe')
     if (type(request) is not dict or set(request) != _REQUEST_FIELDS or
-            type(request['version']) is not int or request['version'] != 1 or
+            type(request['version']) is not int or request['version'] not in (1, 2) or
             type(request['binding']) is not dict or request['binding'] != binding):
         raise ValueError('Invalid friend decision Host request')
     scope = _scope(request['scope'])
@@ -38,7 +40,8 @@ def request_fields(binding, request, secret, now_ms):
               head['operation'], head['digest'], request['requesterId'], request['requestId'],
               request['friendRequestDigest'], request['clientNonce'], request['nonce'],
               str(request['issuedAtMs']), str(request['expiresAtMs']))
-    wanted = _relay_host_mac(secret, REQUEST_DOMAIN, fields)
+    domain = REQUEST_DOMAIN if request['version'] == 1 else REQUEST_DOMAIN_V2
+    wanted = _relay_host_mac(secret, domain, fields)
     if not hmac.compare_digest(wanted, request['mac']):
         raise ValueError('Invalid friend decision Host request MAC')
     return scope, head, fields
@@ -54,8 +57,12 @@ def response(request, fields, secret, attestation):
             attestation['expiresAtMs'] != request['expiresAtMs'] or
             type(attestation['signature']) is not str or len(attestation['signature']) != 86):
         raise ValueError('Friend decision Host signature changed')
-    return {'version': 1, 'nonce': request['nonce'], 'attestation': attestation,
-            'mac': _relay_host_mac(secret, RESPONSE_DOMAIN, (*fields, attestation['signature']))}
+    version = request['version']
+    if attestation['schema'] != version:
+        raise ValueError('Friend decision Host signature version changed')
+    return {'version': version, 'nonce': request['nonce'], 'attestation': attestation,
+            'mac': _relay_host_mac(secret, RESPONSE_DOMAIN if version == 1 else RESPONSE_DOMAIN_V2,
+                                   (*fields, attestation['signature']))}
 
 
 __all__ = ['REQUEST_DOMAIN', 'RESPONSE_DOMAIN', 'request_fields', 'response']

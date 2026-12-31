@@ -34,7 +34,7 @@ func (owner *windowsRelayResidentOwner) friendDecisionLaunchKey(ctx context.Cont
 	}
 	floor, err := relayfloor.Decode(snapshot.raw)
 	binding := active.plan.binding
-	if err != nil || floor.MinimumProtocol != 5 || floor.Project != binding.Project ||
+	if err != nil || (floor.MinimumProtocol != 5 && floor.MinimumProtocol != 6) || floor.Project != binding.Project ||
 		floor.Authority.RelayID != binding.RelayID || floor.Authority.Generation != binding.Generation ||
 		floor.Authority.Pending != nil || floor.Authority.Quarantined != nil ||
 		floor.Authority.Reset != nil || floor.Authority.GenesisAvailable != nil ||

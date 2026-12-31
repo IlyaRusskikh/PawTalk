@@ -14,6 +14,7 @@ from .relay_friend_decision_verify import _hex, decision_head
 
 
 DOMAIN = 'pawtalk-friend-decision-host-attestation-v1'
+DOMAIN_V2 = 'pawtalk-friend-decision-host-attestation-v2'
 _SCOPE = ('project', 'serverId', 'cutoverDigest', 'relayId', 'generationId')
 _DECISION = ('requesterId', 'requestId', 'friendRequestDigest', 'recipientId',
              'currentDeviceId', 'epoch', 'headDigest', 'phase', 'pendingDigest',
@@ -23,7 +24,7 @@ _DECISION = ('requesterId', 'requestId', 'friendRequestDigest', 'recipientId',
 def attestation_frame(artifact):
     if (type(artifact) is not dict or set(artifact) !=
             {'schema', 'scope', 'head', 'decision', 'clientNonce', 'expiresAtMs', 'issuerKeyId'}
-            or type(artifact['schema']) is not int or artifact['schema'] != 1
+            or type(artifact['schema']) is not int or artifact['schema'] not in (1, 2)
             or not _hex(artifact['clientNonce']) or not _hex(artifact['issuerKeyId'])
             or type(artifact['expiresAtMs']) is not int
             or not 1 <= artifact['expiresAtMs'] <= 2**53 - 1):
@@ -31,14 +32,15 @@ def attestation_frame(artifact):
     scope = _scope(artifact['scope'])
     head = _relay_authority_head(artifact['head'])
     decision = decision_head(artifact['decision'])
-    return _frame((DOMAIN, *(scope[key] for key in _SCOPE), str(head['revision']),
+    return _frame((DOMAIN if artifact['schema'] == 1 else DOMAIN_V2,
+                   *(scope[key] for key in _SCOPE), str(head['revision']),
                    head['operation'], head['digest'],
                    *(str(decision[key]) if key in ('epoch', 'closedAtMs') else decision[key]
                      for key in _DECISION), artifact['clientNonce'],
                    str(artifact['expiresAtMs']), artifact['issuerKeyId']))
 
 
-def sign_attestation(directory, scope, head, decision, client_nonce, expires_at_ms, *, now_ms=None):
+def sign_attestation(directory, scope, head, decision, client_nonce, expires_at_ms, *, now_ms=None, schema=1):
     current = time.time_ns() // 1_000_000 if now_ms is None else now_ms
     if (type(current) is not int or type(expires_at_ms) is not int or
             not current < expires_at_ms <= current + 5000):
@@ -48,7 +50,7 @@ def sign_attestation(directory, scope, head, decision, client_nonce, expires_at_
     if len(public) != 44 or not public.startswith(PUBLIC_DER_PREFIX):
         raise ValueError('Invalid friend decision Host issuer')
     issuer = hashlib.sha256(public[len(PUBLIC_DER_PREFIX):]).hexdigest()
-    artifact = {'schema': 1, 'scope': scope, 'head': head, 'decision': decision,
+    artifact = {'schema': schema, 'scope': scope, 'head': head, 'decision': decision,
                 'clientNonce': client_nonce, 'expiresAtMs': expires_at_ms,
                 'issuerKeyId': issuer}
     framed = attestation_frame(artifact)

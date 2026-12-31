@@ -60,6 +60,45 @@ func TestWindowsFriendDecisionObserveAuthenticatesExactScopeAndNonce(t *testing.
 	}
 }
 
+func TestWindowsFriendDecisionV6UsesSeparateHostAndSignatureDomains(t *testing.T) {
+	_, request, secret := testWindowsFriendDecisionObserve(t)
+	request.Version = 2
+	requestDomain, responseDomain, signatureDomain, ok := windowsFriendDecisionHostDomains(2)
+	if !ok || requestDomain == windowsFriendDecisionRequestDomain || responseDomain == windowsFriendDecisionResponseDomain || signatureDomain == windowsFriendDecisionAttestationDomain {
+		t.Fatal("v6 reused v5 proof purpose")
+	}
+	proof, err := windowsRelayHostFrameMAC(secret, requestDomain, request.fields())
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.MAC = hex.EncodeToString(proof)
+	raw, _ := json.Marshal(windowsFriendDecisionObserveEnvelope{Operation: "friend-decision-observe-v6", Request: request})
+	if _, err := decodeWindowsFriendDecisionObserve(raw, request.Binding, secret, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	wrong := bytes.Replace(raw, []byte("friend-decision-observe-v6"), []byte("friend-decision-observe"), 1)
+	if _, err := decodeWindowsFriendDecisionObserve(wrong, request.Binding, secret, time.Now()); err == nil {
+		t.Fatal("v5 operation accepted v6 request")
+	}
+	decision := windowsFriendDecisionHead{RequesterID: request.RequesterID, RequestID: request.RequestID,
+		FriendRequestDigest: request.FriendRequestDigest, RecipientID: strings.Repeat("d", 64),
+		CurrentDeviceID: strings.Repeat("e", 64), Epoch: 1, HeadDigest: strings.Repeat("f", 64), Phase: "ACTIVE"}
+	seed := bytes.Repeat([]byte{7}, 32)
+	artifact, err := signWindowsFriendDecisionAttestation(request, decision, seed, time.Now())
+	if err != nil || artifact.Schema != 2 {
+		t.Fatal("v6 attestation denied", err)
+	}
+	frame, err := windowsFriendDecisionAttestationFrame(artifact)
+	signature, _ := base64.RawURLEncoding.DecodeString(artifact.Signature)
+	if err != nil || !ed25519.Verify(ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey), frame, signature) {
+		t.Fatal("v6 attestation signature invalid")
+	}
+	response, err := windowsFriendDecisionObserveResponse(request, artifact, secret)
+	if err != nil || !bytes.Contains(response, []byte(`"version":2`)) {
+		t.Fatal("v6 response invalid", err)
+	}
+}
+
 func TestWindowsFriendDecisionAttestationMatchesClientFrame(t *testing.T) {
 	_, request, secret := testWindowsFriendDecisionObserve(t)
 	decision := windowsFriendDecisionHead{RequesterID: request.RequesterID,
@@ -122,6 +161,17 @@ func TestWindowsFriendDecisionWorkerReceiptRejectsWrongHeadAndRow(t *testing.T) 
 	if _, err := decodeWindowsFriendDecisionVerifyReceipt(raw, request, nonce); err != nil {
 		t.Fatal(err)
 	}
+	request.Version = 2
+	receipt.Schema = 2
+	v6, _ := json.Marshal(receipt)
+	v6 = append(v6, '\n')
+	if _, err := decodeWindowsFriendDecisionVerifyReceipt(v6, request, nonce); err != nil {
+		t.Fatal("v6 worker receipt rejected", err)
+	}
+	if _, err := decodeWindowsFriendDecisionVerifyReceipt(raw, request, nonce); err == nil {
+		t.Fatal("v5 receipt accepted for v6 request")
+	}
+	request.Version = 1
 	for name, changed := range map[string][]byte{
 		"old head":        bytes.Replace(raw, []byte(request.Head.Digest), []byte(strings.Repeat("0", 64)), 1),
 		"wrong row":       bytes.Replace(raw, []byte(request.RequestID), []byte(strings.Repeat("0", 64)), 1),
