@@ -1073,7 +1073,7 @@ class Runtime:
         authority = floor['authority']
         protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image.split('@', 1)[1], 0)
         if (floor['minimumProtocol'] != 3 or protocol < RELAY_PREACCEPT_PROTOCOL
-                or not has_relay_preaccept_evidence(self.directory)
+                or not has_relay_preaccept_evidence(self.control)
                 or type(binding) is not dict or type(head) is not dict or type(successor) is not dict
                 or binding.get('project') != state['project'] or binding.get('relayId') != authority.get('relayId')
                 or binding.get('generation') != authority.get('generation')
@@ -1094,7 +1094,7 @@ class Runtime:
         protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image.split('@', 1)[1], 0)
         pending = authority.get('pending')
         if (floor['minimumProtocol'] != 4 or protocol < RELAY_DECISION_PROTOCOL
-                or not has_relay_preaccept_evidence(self.directory)
+                or not has_relay_preaccept_evidence(self.control)
                 or type(binding) is not dict or type(head) is not dict
                 or binding.get('project') != state['project'] or binding.get('relayId') != authority.get('relayId')
                 or binding.get('generation') != authority.get('generation')
@@ -1114,8 +1114,8 @@ class Runtime:
         authority = floor['authority']
         protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image.split('@', 1)[1], 0)
         if (floor['minimumProtocol'] != 4 or protocol < RELAY_DECISION_PROTOCOL
-                or not has_relay_preaccept_evidence(self.directory)
-                or not has_relay_decision_evidence(self.directory)
+                or not has_relay_preaccept_evidence(self.control)
+                or not has_relay_decision_evidence(self.control)
                 or type(binding) is not dict or type(head) is not dict or type(successor) is not dict
                 or binding.get('project') != state['project'] or binding.get('relayId') != authority.get('relayId')
                 or binding.get('generation') != authority.get('generation')
@@ -1135,8 +1135,8 @@ class Runtime:
         protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image.split('@', 1)[1], 0)
         pending = authority.get('pending')
         if (floor['minimumProtocol'] != RELAY_DECISION_PROTOCOL or protocol < RELAY_SUCCESSOR_PREKEY_PROTOCOL
-                or not has_relay_decision_evidence(self.directory)
-                or has_relay_successor_prekey_evidence(self.directory)
+                or not has_relay_decision_evidence(self.control)
+                or has_relay_successor_prekey_evidence(self.control)
                 or type(binding) is not dict or type(head) is not dict
                 or binding.get('project') != state['project'] or binding.get('relayId') != authority.get('relayId')
                 or binding.get('generation') != authority.get('generation')
@@ -1157,8 +1157,8 @@ class Runtime:
         authority = floor['authority']
         protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image.split('@', 1)[1], 0)
         if (floor['minimumProtocol'] != RELAY_DECISION_PROTOCOL or protocol < RELAY_SUCCESSOR_PREKEY_PROTOCOL
-                or not has_relay_decision_evidence(self.directory)
-                or not has_relay_successor_prekey_evidence(self.directory)
+                or not has_relay_decision_evidence(self.control)
+                or not has_relay_successor_prekey_evidence(self.control)
                 or type(binding) is not dict or type(head) is not dict or type(successor) is not dict
                 or binding.get('project') != state['project'] or binding.get('relayId') != authority.get('relayId')
                 or binding.get('generation') != authority.get('generation')
