@@ -92,14 +92,17 @@ func TestWindowsRelayResetOneShotRequiresBoundDenyPolicy(t *testing.T) {
 	}
 	config.DenyPolicy = &relayResetWorkerDenyPolicy{Protocol: relayResetDenyPolicyProtocol,
 		PreviousHead: relayHostAuthorityHead{Revision: 2, Operation: id("3"), Digest: id("4")}, PolicyDigest: id("5")}
-	original := encode()
-	reader, err := relayWindowsResetRequireDenyPolicy(strings.NewReader(string(original)))
-	if err != nil {
-		t.Fatal("valid bound deny policy was refused:", err)
-	}
-	forwarded, err := io.ReadAll(reader)
-	if err != nil || string(forwarded) != string(original) {
-		t.Fatal("reset worker did not receive exact original configuration")
+	for _, protocol := range []int{3, 4, 5} {
+		config.DenyPolicy.Protocol = protocol
+		original := encode()
+		reader, err := relayWindowsResetRequireDenyPolicy(strings.NewReader(string(original)))
+		if err != nil {
+			t.Fatalf("valid protocol %d was refused: %v", protocol, err)
+		}
+		forwarded, err := io.ReadAll(reader)
+		if err != nil || string(forwarded) != string(original) {
+			t.Fatal("reset worker did not receive exact original configuration")
+		}
 	}
 	config.DenyPolicy.Protocol = 2
 	if _, err := relayWindowsResetRequireDenyPolicy(strings.NewReader(string(encode()))); err == nil {

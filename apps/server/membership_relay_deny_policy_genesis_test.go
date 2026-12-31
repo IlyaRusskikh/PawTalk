@@ -163,6 +163,61 @@ func TestRelayPreacceptResetSeedsVersionFourAndRejectsLegacyProjection(t *testin
 	}
 }
 
+func TestRelayDecisionHeadResetSeedsVersionFiveAndRejectsOlderProtocols(t *testing.T) {
+	room := newRelayResetTestFixture(t, newRelayRosterTestFixture(t))
+	room.seedOldAuthority(t, strings.Repeat("a", 64))
+	target := room.successor
+	target.scope.RelayID = room.previous.scope.RelayID
+	target.protocol = 5
+	plan := testRelayDenyPolicyPlan()
+	plan.Previous = room.previous.scope
+	plan.Binding.RelayID = target.scope.RelayID
+	plan.Binding.Generation = target.scope.GenerationID
+	plan.Protocol = 5
+	encoded, policyDigest := testRelayDenyPolicyRows(t, 0)
+	plan.PolicyDigest = policyDigest
+	var err error
+	plan.Head, err = planRelayDenyPolicyGenesisForProtocol(t.Context(), target.scope,
+		plan.Head.Operation, policyDigest, []relayDenyPolicyRow{}, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projection := actualResetWorkerDenyProjection(t, plan, encoded)
+	wrong := plan
+	wrong.Protocol = 4
+	if err := target.resetGenerationWithDenyPolicyPermit(t.Context(), wrong, nil,
+		t.Context().Err, projection); !errors.Is(err, errRelayDenyPolicyWire) {
+		t.Fatalf("v4 worker reused v5 projection: %v", err)
+	}
+	if err := target.resetGenerationWithDenyPolicyPermit(t.Context(), plan, nil,
+		t.Context().Err, projection); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.resetGenerationWithDenyPolicyPermit(t.Context(), plan, nil,
+		t.Context().Err, projection); err != nil {
+		t.Fatalf("exact retry changed or rejected committed target: %v", err)
+	}
+	tx := room.tx(t)
+	defer tx.Rollback()
+	var version int
+	if err := tx.QueryRowContext(t.Context(), `SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&version); err != nil || version != 3 {
+		t.Fatalf("reset schema=%d, %v", version, err)
+	}
+	if present, err := relayFriendDecisionHeadTablePresent(t.Context(), tx); err != nil || !present {
+		t.Fatalf("v5 decision-head ledger absent: %t, %v", present, err)
+	}
+	if head, err := target.current(t.Context(), tx); err != nil || head != plan.Head {
+		t.Fatalf("reset head=%+v, %v", head, err)
+	}
+	for _, protocol := range []int{3, 4} {
+		older := target
+		older.protocol = protocol
+		if _, err := older.authorityDigest(t.Context(), tx); !errors.Is(err, errRelayServerAuthorityMismatch) {
+			t.Fatalf("v%d accepted v5 reset target: %v", protocol, err)
+		}
+	}
+}
+
 func actualResetWorkerDenyProjection(t *testing.T, plan relayDenyPolicyResetPlan, rows [][]any) verifiedRelayDenyPolicyProjection {
 	t.Helper()
 	secret := [32]byte{4, 5}

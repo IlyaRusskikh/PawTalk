@@ -119,12 +119,19 @@ func (projection verifiedRelayDenyPolicyProjection) matchesReset(authority relay
 	plan relayDenyPolicyResetPlan,
 ) bool {
 	if !authority.valid() || !plan.valid() || projection.plan.normalized() != plan.normalized() ||
-		(plan.protocol() == 4) != (authority.protocol == 4) ||
+		plan.protocol() != relayDenyPolicyAuthorityProtocol(authority) ||
 		plan.Binding.RelayID != authority.scope.RelayID || plan.Binding.Generation != authority.scope.GenerationID {
 		return false
 	}
 	digest, err := relayDenyPolicyRowsDigest(projection.rows, authority.maxRows)
 	return err == nil && digest == plan.PolicyDigest
+}
+
+func relayDenyPolicyAuthorityProtocol(authority relayAuthorityDatabase) int {
+	if authority.protocol == 0 {
+		return 3
+	}
+	return authority.protocol
 }
 
 func (authority relayAuthorityDatabase) installDenyPolicyGenesis(ctx context.Context, tx *sql.Tx, approved relayHostAuthorityHead,
@@ -133,15 +140,18 @@ func (authority relayAuthorityDatabase) installDenyPolicyGenesis(ctx context.Con
 	if err := requireEmptyRelayResetTables(ctx, tx); err != nil {
 		return err
 	}
-	if projection.plan.protocol() == 4 {
-		if authority.protocol != 4 {
-			return errRelayServerAuthorityMismatch
-		}
+	if projection.plan.protocol() != relayDenyPolicyAuthorityProtocol(authority) {
+		return errRelayServerAuthorityMismatch
+	}
+	if authority.protocol >= 4 {
 		if err := ensureRelayPreacceptGenesisSchema(ctx, tx); err != nil {
 			return err
 		}
-	} else if authority.protocol == 4 {
-		return errRelayServerAuthorityMismatch
+	}
+	if authority.protocol == 5 {
+		if err := ensureRelayDecisionHeadGenesisSchema(ctx, tx); err != nil {
+			return err
+		}
 	}
 	if err := seedRelayDenyPolicyRows(ctx, tx, projection.rows); err != nil {
 		return err

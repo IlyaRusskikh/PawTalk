@@ -55,8 +55,8 @@ func runRelayResetWorker(ctx context.Context, dataDir string, input io.Reader, o
 	}
 	store := &membershipStore{db: db, now: time.Now}
 	authority := startupRelayAuthority(store, config.Binding)
-	if config.DenyPolicy != nil && config.DenyPolicy.Protocol == 4 {
-		authority.protocol = 4
+	if config.DenyPolicy != nil {
+		authority.protocol = config.DenyPolicy.Protocol
 	}
 	previous := relaypolicy.FriendCodeScope{RelayID: config.PreviousRelayID, GenerationID: config.PreviousGeneration}
 	if plan, negotiated := config.denyPolicyPlan(); negotiated {

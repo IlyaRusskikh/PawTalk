@@ -50,19 +50,7 @@ func planRelayGenesisWithSeedProtocol(ctx context.Context, scope relaypolicy.Fri
 		}
 	}
 	if protocol == 5 {
-		present, err := relayFriendDecisionHeadTablePresent(ctx, tx)
-		if err != nil {
-			return relayHostAuthorityHead{}, err
-		}
-		if !present {
-			if err := relaypolicy.InstallFriendDecisionHeadSchema(ctx, tx); err != nil {
-				return relayHostAuthorityHead{}, err
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE main.relay_policy_schema SET version=3 WHERE id=1 AND version=2`); err != nil {
-				return relayHostAuthorityHead{}, err
-			}
-		}
-		if err := relaypolicy.EnsureSchema(ctx, tx); err != nil {
+		if err := ensureRelayDecisionHeadGenesisSchema(ctx, tx); err != nil {
 			return relayHostAuthorityHead{}, err
 		}
 	}
@@ -77,6 +65,33 @@ func planRelayGenesisWithSeedProtocol(ctx context.Context, scope relaypolicy.Fri
 		return relayHostAuthorityHead{}, err
 	}
 	return relayHostAuthorityHead{Revision: 1, Operation: operation, Digest: digest}, nil
+}
+
+func ensureRelayDecisionHeadGenesisSchema(ctx context.Context, tx *sql.Tx) error {
+	var schema int
+	if err := tx.QueryRowContext(ctx, `SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&schema); err != nil {
+		return err
+	}
+	present, err := relayFriendDecisionHeadTablePresent(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if schema == 2 && !present {
+		if err := relaypolicy.InstallFriendDecisionHeadSchema(ctx, tx); err != nil {
+			return err
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE main.relay_policy_schema SET version=3 WHERE id=1 AND version=2`)
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		if err != nil || count != 1 {
+			return errRelayServerAuthorityMismatch
+		}
+	} else if schema != 3 || !present {
+		return errRelayServerAuthorityMismatch
+	}
+	return relaypolicy.EnsureSchema(ctx, tx)
 }
 
 func ensureRelayPreacceptGenesisSchema(ctx context.Context, tx *sql.Tx) error {
