@@ -100,6 +100,54 @@ func TestWindowsRelayMigrationWireExactPlanCommitAndRetry(t *testing.T) {
 	}
 }
 
+func TestWindowsRelayMigrationVerifyHeadWireBindsProtocolAndExactHead(t *testing.T) {
+	secret := [32]byte{1, 2, 3}
+	binding := windowsRelayWorkerBinding{Project: "pawtalk-aaaaaaaaaaaa",
+		RelayID: strings.Repeat("1", 64), Generation: strings.Repeat("2", 64), RuntimeID: strings.Repeat("3", 32)}
+	head := windowsRelayAuthorityHead{Revision: 7, Operation: strings.Repeat("4", 64), Digest: strings.Repeat("5", 64)}
+	for _, kind := range []windowsRelayMigrationKind{windowsRelayPreacceptMigration, windowsRelayDecisionMigration} {
+		request, err := makeWindowsRelayMigrationVerifyHeadRequest(kind, binding,
+			head, strings.Repeat("6", 64), secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var response windowsRelayMigrationFrame
+		if json.Unmarshal(request, &response) != nil {
+			t.Fatal("request not JSON")
+		}
+		response.Key = ""
+		_, domain, _ := windowsRelayMigrationVerifyHeadDomains(kind)
+		proof, err := windowsRelayHostFrameMAC(secret, domain, windowsRelayMigrationFields(response, false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.MAC = hex.EncodeToString(proof)
+		raw, _ := json.Marshal(response)
+		raw = append(raw, '\n')
+		if err := verifyWindowsRelayMigrationVerifyHeadResponse(kind, request, raw, secret); err != nil {
+			t.Fatalf("exact read-only head rejected: %v", err)
+		}
+		other := windowsRelayPreacceptMigration
+		if kind == other {
+			other = windowsRelayDecisionMigration
+		}
+		if err := verifyWindowsRelayMigrationVerifyHeadResponse(other, request, raw, secret); err == nil {
+			t.Fatal("other protocol accepted verify receipt")
+		}
+		for name, changed := range map[string][]byte{
+			"old digest":   bytes.Replace(raw, []byte(head.Digest), []byte(strings.Repeat("f", 64)), 1),
+			"wrong nonce":  bytes.Replace(raw, []byte(strings.Repeat("6", 64)), []byte(strings.Repeat("f", 64)), 1),
+			"duplicate":    bytes.Replace(raw, []byte(`"version":1`), []byte(`"version":1,"version":1`), 1),
+			"nested extra": bytes.Replace(raw, []byte(`"binding":{`), []byte(`"binding":{"extra":1,`), 1),
+			"successor":    bytes.Replace(raw, []byte(`"mac":`), []byte(`"successor":null,"mac":`), 1),
+		} {
+			if err := verifyWindowsRelayMigrationVerifyHeadResponse(kind, request, changed, secret); err == nil {
+				t.Fatalf("%s accepted", name)
+			}
+		}
+	}
+}
+
 func TestWindowsRelayMigrationWireRequiresExactStoppedSuccessor(t *testing.T) {
 	request, response, secret := testWindowsRelayMigrationFrame(t, windowsRelayDecisionMigration, true)
 	var sent windowsRelayMigrationFrame

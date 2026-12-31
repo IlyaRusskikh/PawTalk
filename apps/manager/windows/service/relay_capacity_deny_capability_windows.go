@@ -167,7 +167,8 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyCapability
 		return nil, errWindowsRelayCapacityDenyPolicy
 	}
 	view, err := qualifyWindowsRelayNativeFloorSnapshot(snapshot)
-	if err != nil || view.floor.MinimumProtocol != 3 || view.floor.Project != session.binding.Project ||
+	if err != nil || view.floor.MinimumProtocol < 3 || view.floor.MinimumProtocol > 5 ||
+		view.floor.Project != session.binding.Project ||
 		view.floor.Authority.RelayID != session.binding.RelayID ||
 		view.floor.Authority.Generation != session.binding.Generation ||
 		view.floor.Authority.Pending != nil || view.floor.Authority.GenesisAvailable != nil ||

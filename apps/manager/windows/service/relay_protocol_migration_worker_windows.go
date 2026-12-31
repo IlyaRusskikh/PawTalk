@@ -120,3 +120,56 @@ func runWindowsRelayStoppedMigrationWorker(ctx context.Context, plan windowsRela
 	}
 	return result, nil
 }
+
+func runWindowsRelayStoppedMigrationVerifyHead(ctx context.Context,
+	plan windowsRelayQualifiedInstalledPlan, pins *windowsRelayInstalledStartPins,
+	verifyStopped func() error, kind windowsRelayMigrationKind,
+	head windowsRelayAuthorityHead) error {
+	argument := ""
+	switch kind {
+	case windowsRelayPreacceptMigration:
+		argument = "relay-preaccept-verify-head-worker"
+	case windowsRelayDecisionMigration:
+		argument = "relay-decision-verify-head-worker"
+	default:
+		return errWindowsRelayProtocolMigrationWorker
+	}
+	if ctx == nil || ctx.Err() != nil || verifyStopped == nil || pins == nil ||
+		pins.server == nil || pins.installed == nil || pins.ownerFile == nil ||
+		len(pins.volume) == 0 || !strings.EqualFold(pins.server.Name(), plan.serverImage) ||
+		!strings.EqualFold(pins.ownerFile.Name(), plan.dataDir+".owner") ||
+		!strings.EqualFold(pins.installed.Name(), filepath.Join(plan.root, "var", "lib", "pawtalk-manager", "installed.json")) ||
+		verifyStopped() != nil || !head.valid() {
+		return errWindowsRelayProtocolMigrationWorker
+	}
+	var nonce, secret [32]byte
+	var runtimeID [16]byte
+	if _, err := rand.Read(runtimeID[:]); err != nil || runtimeID == [16]byte{} {
+		return errWindowsRelayProtocolMigrationWorker
+	}
+	plan.binding.RuntimeID = hex.EncodeToString(runtimeID[:])
+	if _, err := rand.Read(nonce[:]); err != nil || nonce == [32]byte{} {
+		return errWindowsRelayProtocolMigrationWorker
+	}
+	if _, err := rand.Read(secret[:]); err != nil || secret == [32]byte{} {
+		return errWindowsRelayProtocolMigrationWorker
+	}
+	defer clear(secret[:])
+	request, err := makeWindowsRelayMigrationVerifyHeadRequest(kind, plan.binding,
+		head, hex.EncodeToString(nonce[:]), secret)
+	if err != nil {
+		return errWindowsRelayProtocolMigrationWorker
+	}
+	call, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	command := exec.CommandContext(call, plan.serverImage, "serve", argument)
+	command.Dir = plan.workDir
+	command.Env = []string{"PAWTALK_DATA_DIR=" + plan.dataDir, "SystemRoot=" + os.Getenv("SystemRoot")}
+	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	response, err := exchangeWindowsRelayMigrationWorker(call, request, command)
+	if err != nil || call.Err() != nil || verifyStopped() != nil ||
+		verifyWindowsRelayMigrationVerifyHeadResponse(kind, request, response, secret) != nil {
+		return errWindowsRelayProtocolMigrationWorker
+	}
+	return nil
+}

@@ -211,6 +211,11 @@ type windowsRelayInstalledStartPins struct {
 
 func pinWindowsRelayInstalledStart(plan windowsRelayQualifiedInstalledPlan,
 	readOnly, volumeOwner func(windows.Handle) bool) (*windowsRelayInstalledStartPins, error) {
+	return pinWindowsRelayInstalledStartMode(plan, readOnly, volumeOwner, false)
+}
+
+func pinWindowsRelayInstalledStartMode(plan windowsRelayQualifiedInstalledPlan,
+	readOnly, volumeOwner func(windows.Handle) bool, controlWriteShare bool) (*windowsRelayInstalledStartPins, error) {
 	pins := &windowsRelayInstalledStartPins{}
 	pinned := false
 	defer func() {
@@ -220,7 +225,7 @@ func pinWindowsRelayInstalledStart(plan windowsRelayQualifiedInstalledPlan,
 	}()
 	var err error
 	installedPath := filepath.Join(plan.root, "var", "lib", "pawtalk-manager", "installed.json")
-	pins.installed, pins.installedParents, err = pinWindowsRelayPlanFile(installedPath, readOnly)
+	pins.installed, pins.installedParents, err = pinWindowsRelayPlanFileWithControlShare(installedPath, readOnly, controlWriteShare)
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +236,7 @@ func pinWindowsRelayInstalledStart(plan windowsRelayQualifiedInstalledPlan,
 		return nil, errors.Join(errWindowsRelayInstalledPlan, err)
 	}
 	if plan.configSHA256 != "" {
-		pins.configFile, pins.configParents, err = pinWindowsRelayPlanFile(filepath.Join(plan.root, "etc", "pawtalk", "config.env"), readOnly)
+		pins.configFile, pins.configParents, err = pinWindowsRelayPlanFileWithControlShare(filepath.Join(plan.root, "etc", "pawtalk", "config.env"), readOnly, controlWriteShare)
 		if err != nil {
 			return nil, err
 		}
