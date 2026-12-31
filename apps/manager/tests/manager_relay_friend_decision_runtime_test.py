@@ -1,0 +1,107 @@
+"""Clean v5 Host floor and authenticated friend decision observation."""
+
+import hmac
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
+from pawtalk_manager.controller import RelayRecoveryAuthority, _relay_host_mac
+from pawtalk_manager.relay_friend_decision_runtime import REQUEST_DOMAIN, RESPONSE_DOMAIN
+
+
+class FriendDecisionRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.authority = RelayRecoveryAuthority(Path(self.temporary.name))
+        self.authority._require_admin = lambda: None
+        self.binding = {'project': 'pawtalk-' + '1' * 12, 'relayId': '2' * 64,
+                        'generation': '3' * 64, 'runtimeId': '4' * 32}
+        self.scope = {'project': self.binding['project'], 'serverId': '5' * 32,
+                      'cutoverDigest': '6' * 64, 'relayId': self.binding['relayId'],
+                      'generationId': self.binding['generation']}
+        self.head = {'revision': 3, 'operation': '7' * 64, 'digest': '8' * 64}
+        self.floor = {'minimumProtocol': 5, 'authority': {'committed': self.head,
+                      'pending': None, 'generation': self.binding['generation'],
+                      'relayId': self.binding['relayId']}}
+        self.authority._read = lambda *args, **kwargs: self.floor
+        self.secret = b'k' * 32
+        self.now = 1800000000000
+        self.decision = {'requesterId': '9' * 64, 'requestId': 'a' * 64,
+                         'friendRequestDigest': 'b' * 64, 'recipientId': 'c' * 64,
+                         'currentDeviceId': 'd' * 64, 'epoch': 1, 'headDigest': 'e' * 64,
+                         'phase': 'ACTIVE', 'pendingDigest': '', 'ackDigest': '', 'closedAtMs': 0}
+        self.calls = []
+        self.authority._friend_decision_verifier = self.verify_row
+        self.authority._friend_decision_signer = self.sign
+
+    def verify_row(self, *args):
+        self.calls.append('verify')
+        self.assertEqual(args, (self.scope, self.head, self.decision['requesterId'],
+                                self.decision['requestId'], self.decision['friendRequestDigest'], 'f' * 64))
+        return self.decision
+
+    def sign(self, scope, head, decision, nonce, expires):
+        self.calls.append('sign')
+        return {'schema': 1, 'scope': scope, 'head': head, 'decision': decision,
+                'clientNonce': nonce, 'expiresAtMs': expires,
+                'issuerKeyId': '0' * 64, 'signature': 'A' * 86}
+
+    def request(self):
+        req = {'version': 1, 'binding': self.binding, 'scope': self.scope, 'head': self.head,
+               'requesterId': self.decision['requesterId'], 'requestId': self.decision['requestId'],
+               'friendRequestDigest': self.decision['friendRequestDigest'], 'clientNonce': 'f' * 64,
+               'nonce': '0' * 64, 'issuedAtMs': self.now, 'expiresAtMs': self.now + 4000}
+        fields = (*self.binding.values(), self.scope['serverId'], self.scope['cutoverDigest'],
+                  '3', self.head['operation'], self.head['digest'], req['requesterId'],
+                  req['requestId'], req['friendRequestDigest'], req['clientNonce'], req['nonce'],
+                  str(req['issuedAtMs']), str(req['expiresAtMs']))
+        req['mac'] = _relay_host_mac(self.secret, REQUEST_DOMAIN, fields)
+        return req, fields
+
+    def observe(self, request=None):
+        req, fields = self.request()
+        if request is not None:
+            req = request
+        class Policy:
+            def _read(_self):
+                return {'generation': self.binding['generation'], 'head': self.head, 'pending': None}
+            def _require_confirmed_anchor(_self, generation, head):
+                self.assertEqual((generation, head), (self.binding['generation'], self.head))
+        with patch('pawtalk_manager.relay_deny_policy_bootstrap.read_key', return_value=b'k' * 32), \
+             patch('pawtalk_manager.relay_deny_policy.RelayDenyPolicy', return_value=Policy()):
+            result = self.authority.observe_friend_decision_runtime(self.binding, req, self.secret,
+                self.now, _require_live=lambda: self.calls.append('live'))
+        return result, fields
+
+    def test_clean_v5_checks_live_row_before_signing(self):
+        result, fields = self.observe()
+        self.assertEqual(result['version'], 1)
+        self.assertEqual(result['attestation']['decision'], self.decision)
+        self.assertTrue(hmac.compare_digest(result['mac'], _relay_host_mac(self.secret,
+            RESPONSE_DOMAIN, (*fields, result['attestation']['signature']))))
+        self.assertLess(self.calls.index('verify'), self.calls.index('sign'))
+        self.assertGreaterEqual(self.calls.count('live'), 3)
+
+    def test_dirty_host_or_bad_mac_never_signs(self):
+        request, _ = self.request()
+        request['mac'] = '0' * 64
+        with self.assertRaises(ValueError):
+            self.observe(request)
+        self.assertNotIn('sign', self.calls)
+        for mutation in ({'minimumProtocol': 4}, {'authority': {**self.floor['authority'], 'pending': self.head}},
+                         {'authority': {**self.floor['authority'], 'quarantined': True}}):
+            self.calls.clear()
+            prior = self.floor
+            self.floor = {**prior, **mutation}
+            with self.assertRaises(ValueError):
+                self.observe()
+            self.assertNotIn('sign', self.calls)
+            self.floor = prior
+
+
+if __name__ == '__main__':
+    unittest.main()
