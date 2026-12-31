@@ -1363,7 +1363,10 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
                                separators=(',', ':')).encode()
         armed = subprocess.run(command+['relay-community-disclosure-arm-native', str(root)],
                                input=arm_input, capture_output=True, timeout=30)
-        assert armed.returncode == 0, 'Installed independent Community Host arm failed'
+        assert armed.returncode == 0, (
+            f'Installed independent Community Host arm failed: '
+            f'exit={armed.returncode}, stderr={armed.stderr[:512]!r}, '
+            f'stdout={armed.stdout[:512]!r}')
         armed_state = json.loads(armed.stdout)
         assert armed_state['phase'] == 'ARMED' and armed_state['scope'] == disclosure_scope
         community_issuer_key_id = armed_state['issuerKeyId']
