@@ -103,6 +103,60 @@ func TestFriendDecisionHostClientRequiresExactSignedCurrentRow(t *testing.T) {
 	}
 }
 
+func TestFriendDecisionHostIssuerRequiresExactProtectedInstalledScope(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	binding, _, secret, _ := relayHostObservationFixture()
+	scope, err := friendDecisionInstalledScope(t.Context(), fixture.runtime.store.db, binding)
+	if err != nil || scope.Project != binding.Project || scope.ServerID != fixture.runtime.serverID ||
+		scope.CutoverDigest != fixture.runtime.cutoverDigest ||
+		scope.RelayID != binding.RelayID || scope.GenerationID != binding.Generation {
+		t.Fatalf("installed scope refused: %+v %v", scope, err)
+	}
+	wrong := binding
+	wrong.Generation = strings.Repeat("f", 64)
+	if _, err := friendDecisionInstalledScope(t.Context(), fixture.runtime.store.db, wrong); err == nil {
+		t.Fatal("foreign generation accepted as installed room")
+	}
+	public, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := &relayMailboxHTTPHandler{mailbox: relayDeviceMailbox{gate: fixture.gate}}
+	exchange := func(context.Context, []byte) ([]byte, error) { return nil, errFriendDecisionHostClient }
+	if err := attachFriendDecisionHostIssuer(handler, binding, scope, secret, public, time.Now, exchange); err == nil {
+		t.Fatal("v3 room acquired v5 decision issuer")
+	}
+	if handler.mailbox.friendDecisionHostObserve != nil {
+		t.Fatal("rejected attachment still advertised Host observation")
+	}
+	authority := fixture.gate.authority
+	tx, err := authority.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4, err := authority.planRelayPreacceptMigration(t.Context(), tx, fixture.initial, strings.Repeat("d", 64))
+	_ = tx.Rollback()
+	if err != nil || authority.commitPreparedRelayPreacceptMigration(t.Context(), fixture.initial, v4) != nil {
+		t.Fatal("v4 Host migration failed", err)
+	}
+	fixture.host.confirmed, fixture.gate.authority.protocol = v4, 4
+	authority.protocol = 4
+	tx, err = authority.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v5, err := authority.planRelayDecisionHeadMigration(t.Context(), tx, v4, strings.Repeat("e", 64))
+	_ = tx.Rollback()
+	if err != nil || authority.commitPreparedRelayDecisionHeadMigration(t.Context(), v4, v5) != nil {
+		t.Fatal("v5 Host migration failed", err)
+	}
+	fixture.host.confirmed, fixture.gate.authority.protocol = v5, 5
+	if err := attachFriendDecisionHostIssuer(handler, binding, scope, secret, public, time.Now, exchange); err != nil ||
+		handler.mailbox.friendDecisionHostObserve == nil {
+		t.Fatalf("clean v5 room failed to attach Host issuer: %v", err)
+	}
+}
+
 func TestFriendDecisionHostPythonMACVector(t *testing.T) {
 	var secret [32]byte
 	for i := range secret {
