@@ -186,7 +186,7 @@ func TestWindowsRelayV2BudgetBrokerMACMatchesPython(t *testing.T) {
 	}
 	var sent windowsRelayV2BudgetBrokerFrame
 	if json.Unmarshal(request, &sent) != nil || sent.MAC !=
-		"8aa71b45cfa744acac1c0c686b29b84568dac8b4aef6488c862144f08070a376" {
+		"de1aa2b5267f8e987a7bde67097fd8375ee553ac9bc7a71418dfcb62ed9699a8" {
 		t.Fatal("Windows F7 broker request MAC differs from Python")
 	}
 	reply := sent

@@ -146,6 +146,7 @@ class V2BudgetPolicyTests(unittest.TestCase):
             verify_head_response(checking, dict(receipt, head=head), key)
         broker = make_broker_request(binding, head, successor['operation'], self.policy,
                                      successor, '390', key, nonce='6' * 64)
+        self.assertEqual(broker['mac'], 'de1aa2b5267f8e987a7bde67097fd8375ee553ac9bc7a71418dfcb62ed9699a8')
         broker_reply = {name: broker[name] for name in
                         ('version', 'binding', 'head', 'operation', 'nonce', 'policyDigest',
                          'successor', 'maxEnvelopeBytes')}
