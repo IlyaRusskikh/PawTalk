@@ -63,7 +63,7 @@ def _drive_relay_deny_policy_reset(manager, policy, binding, plan, secret, read_
                                           require_artifact=True, relay_id=scope[1])
             intent = floor['authority'].get('reset')
             phase = intent.get('phase') if type(intent) is dict else None
-            if phase != 'ready' and not (plan.protocol == 4 and phase == 'issued'):
+            if phase != 'ready' and not (plan.protocol in (4, 5) and phase == 'issued'):
                 raise ValueError('No resumable Relay deny policy reset permit')
             permit = _read_reset_permit_locked(manager, scope, plan, windows, phase)
             rows, stamps = _read_staged_snapshot_locked(policy, binding['generation'], plan)

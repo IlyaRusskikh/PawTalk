@@ -39,6 +39,27 @@ class PreacceptPlanTests(unittest.TestCase):
                 runner.relay_preaccept_reset_plan(installed, '2' * 64, '3' * 64,
                                                   head['operation'], {'rows': rows, 'policyDigest': '0' * 64})
 
+    def test_decision_reset_plan_uses_distinct_f5_server_command(self):
+        runner = object.__new__(runtime.Runtime)
+        installed = {'project': 'pawtalk-' + '1' * 12}
+        rows = [['1' * 64, True, 1, 1000]]
+        digest = relay_deny_policy.deny_policy_digest(rows)
+        head = {'revision': 1, 'operation': 'a' * 64, 'digest': 'b' * 64}
+
+        def fake_docker(*args, **options):
+            self.assertIn('relay-decision-reset-plan', args)
+            self.assertNotIn('relay-preaccept-reset-plan', args)
+            self.assertNotIn('--mount', args)
+            self.assertEqual(options['input'], relay_deny_policy._encoded(rows).encode('ascii'))
+            return json.dumps(head, separators=(',', ':')).encode('ascii')
+
+        with (patch.object(runtime.Runtime, '_relay_reset_image', return_value=('pinned-image', {'minimumProtocol': 5})),
+              patch.object(runtime.Runtime, 'relay_reset_daemon', return_value=nullcontext()),
+              patch.object(runtime, '_docker_run', side_effect=fake_docker)):
+            self.assertEqual(runner.relay_preaccept_reset_plan(installed, '2' * 64, '3' * 64,
+                                                               head['operation'], {'rows': rows, 'policyDigest': digest}),
+                             head)
+
     def test_exact_stopped_successor_and_replay_scope(self):
         binding = {'project': 'pawtalk-' + '1' * 12, 'relayId': 'a' * 64,
                    'generation': 'b' * 64, 'runtimeId': 'c' * 32}
@@ -162,6 +183,30 @@ class PreacceptStoppedHostTests(unittest.TestCase):
             self.assertEqual(self.manager.relay_recovery.require_deny_policy_startup(
                 self.installed, binding, floor), self.head)
         with self.assertRaisesRegex(ValueError, 'startup is not qualified'):
+            release.require_compatible_relay_server(self.directory, self.installed, windows=False)
+
+    def test_v5_host_startup_checks_both_migration_fences_and_policy(self):
+        key = bytes.fromhex('01' + '00' * 31)
+        floor = release.read_relay_recovery_floor(self.directory)
+        self.enterContext(patch.object(release, 'RELAY_RECOVERY_ARTIFACTS',
+                               {'compose': {'sha256:' + 'a' * 64: 5}, 'windows': {}}))
+        floor['minimumProtocol'] = 5
+        for marker in (release.RELAY_PREACCEPT_MARKER, release.RELAY_DECISION_MARKER):
+            (self.directory / marker).write_bytes(b'protected migration fence')
+        config.save(self.manager.relay_recovery.path, floor)
+        binding = {'project': self.project, 'relayId': self.relay_id, 'generation': self.generation}
+        protected = {'generation': self.generation, 'head': self.head, 'pending': None}
+        policy = SimpleNamespace(_read=lambda: protected,
+                                 _require_confirmed_anchor=lambda generation, head: self.assertEqual(
+                                     (generation, head), (self.generation, self.head)))
+        with (patch.object(relay_deny_policy_bootstrap, 'read_key', return_value=key),
+              patch.object(relay_deny_policy, 'RelayDenyPolicy', return_value=policy)):
+            self.assertEqual(self.manager.relay_recovery.require_deny_policy_startup(
+                self.installed, binding, floor), self.head)
+            (self.directory / release.RELAY_DECISION_MARKER).unlink()
+            with self.assertRaises(ValueError):
+                self.manager.relay_recovery.require_deny_policy_startup(self.installed, binding, floor)
+        with self.assertRaises(ValueError):
             release.require_compatible_relay_server(self.directory, self.installed, windows=False)
 
     def test_v4_host_transition_keeps_exact_pending_head(self):

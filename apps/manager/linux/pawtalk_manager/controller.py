@@ -23,7 +23,8 @@ from pathlib import Path
 from threading import Event
 from time import monotonic
 from .config import atomic, lock, read_config, remove, save, validate, write_config
-from .release import (DIGEST, FLOOR_FILE, IMAGE, RELAY_DENY_POLICY_PROTOCOL, RELAY_DECISION_PROTOCOL,
+from .release import (DIGEST, FLOOR_FILE, IMAGE, RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL,
+                      RELAY_DECISION_PROTOCOL,
                       RELAY_PROVISIONED_FILE,
                       _read_relay_file, _read_relay_record, has_relay_capacity_evidence, has_relay_native_host_evidence,
                       has_relay_recovery_evidence, loads, read_relay_installation,
@@ -1581,12 +1582,16 @@ class RelayRecoveryAuthority:
         """
         from .relay_deny_policy import RelayDenyPolicy, _MAX_ROWS
         from .relay_deny_policy_bootstrap import read_key
-        from .release import RELAY_PREACCEPT_PROTOCOL, has_relay_preaccept_evidence
+        from .release import (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL,
+                              has_relay_preaccept_evidence, has_relay_decision_evidence)
 
         self._require_admin()
-        if (floor['minimumProtocol'] not in (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL)
-                or floor['minimumProtocol'] == RELAY_PREACCEPT_PROTOCOL
-                and not has_relay_preaccept_evidence(self.directory)):
+        if (floor['minimumProtocol'] not in
+                (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL)
+                or floor['minimumProtocol'] >= RELAY_PREACCEPT_PROTOCOL
+                and not has_relay_preaccept_evidence(self.directory)
+                or floor['minimumProtocol'] == RELAY_DECISION_PROTOCOL
+                and not has_relay_decision_evidence(self.directory)):
             raise ValueError('Unsupported Relay deny policy startup protocol')
         project, relay_id, generation = (binding[field] for field in ('project', 'relayId', 'generation'))
         if state.get('project') != project:
@@ -2751,14 +2756,15 @@ class Controller:
                     # The prior disabled scope and its evidence stay on the
                     # host. Import Community without issuing Relay authority.
                     return self._import_snapshot(meta, archive, resume=resume)
-                if sys.platform == 'linux' and not WINDOWS and floor['minimumProtocol'] == 4:
+                if (sys.platform == 'linux' and not WINDOWS and floor['minimumProtocol'] in
+                        (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL)):
                     from .relay_preaccept_reset import require_restore_ready
                     require_restore_ready(self, previous, floor)
                 self.relay_recovery._quarantine_restore_locked()
                 authority = floor['authority']
                 if sys.platform == 'linux' and not WINDOWS and 'relayId' in authority:
                     previous_relay_id, previous_generation = authority['relayId'], authority['generation']
-                    if floor['minimumProtocol'] == 4:
+                    if floor['minimumProtocol'] in (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL):
                         current = self.relay_recovery._read_scoped(previous['project'], previous_generation,
                                                                    require_artifact=True, relay_id=previous_relay_id)
                         self.relay_recovery._lineage_check(current)

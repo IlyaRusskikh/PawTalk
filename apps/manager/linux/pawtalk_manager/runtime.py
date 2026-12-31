@@ -750,12 +750,13 @@ class Runtime:
         return plan
 
     def relay_preaccept_reset_plan(self, state, relay_id, generation, operation, projection):
-        """Plan a v4 successor from retained Host policy without mounting Server data."""
+        """Plan a protected successor from retained Host policy without mounting Server data."""
         from .relay_deny_policy import _MAX_ROWS, _rows, _encoded, deny_policy_digest
         from .controller import _relay_reset_head
 
         image, floor = self._relay_reset_image(state)
-        if (floor['minimumProtocol'] != 4 or
+        protocol = floor['minimumProtocol']
+        if (protocol not in (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL) or
                 not all(_relay_reset_hex(value) for value in (relay_id, generation, operation)) or
                 type(projection) is not dict or set(projection) != {'rows', 'policyDigest'} or
                 not _relay_reset_hex(projection['policyDigest'])):
@@ -765,8 +766,9 @@ class Runtime:
         if (len(raw) > 12_000_000 or
                 deny_policy_digest(rows) != projection['policyDigest']):
             raise ValueError('Relay pre-accept reset Host projection changed')
+        command = 'relay-decision-reset-plan' if protocol == RELAY_DECISION_PROTOCOL else 'relay-preaccept-reset-plan'
         args = ['run', '--rm', '-i', *self._relay_reset_container_options(), image,
-                'serve', 'relay-preaccept-reset-plan', relay_id, generation, operation,
+                'serve', command, relay_id, generation, operation,
                 projection['policyDigest']]
         with self.relay_reset_daemon():
             try:
@@ -916,7 +918,7 @@ class Runtime:
             policy = bootstrap['denyPolicy']
             intent = authority.get('reset')
             allowed_intents = (dict(target, phase='ready'),)
-            if policy['protocol'] == 4:
+            if policy['protocol'] in (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL):
                 allowed_intents += (dict(target, phase='issued'),)
             if (floor['minimumProtocol'] != policy['protocol'] or not quarantined
                     or intent not in allowed_intents

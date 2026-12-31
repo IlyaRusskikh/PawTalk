@@ -76,7 +76,8 @@ def _read_reset_permit_locked(manager, scope, plan, windows, phase):
             or receipt is not None and receipt['phase'] != 'complete'
             or plan.restore_operation != (receipt['restoreOperation'] if receipt is not None else None)):
         raise ValueError('Relay deny policy reset restore proof changed')
-    expected = {'schema': 2 if windows and plan.protocol > RELAY_DENY_POLICY_PROTOCOL else 1,
+    expected = {'schema': 2 if (windows and plan.protocol > RELAY_DENY_POLICY_PROTOCOL
+                                or not windows and plan.protocol == RELAY_DECISION_PROTOCOL) else 1,
                 'project': project, 'image': installed['image'], 'volume': installed['volume'],
                 'previousRelayId': relay_id, 'previousGeneration': plan.previous_generation,
                 'relayId': relay_id, 'generation': generation, 'head': plan.head}

@@ -11,12 +11,13 @@ from .relay_deny_policy import RelayDenyPolicy, _MAX_ROWS, deny_policy_digest
 from .relay_deny_policy_bootstrap import read_key
 from .relay_deny_policy_commit import drive_relay_deny_policy_reset
 from .relay_deny_policy_reset import RelayDenyPolicyResetPlan
-from .release import (RELAY_PREACCEPT_PROTOCOL, has_relay_preaccept_evidence,
+from .release import (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL, has_relay_preaccept_evidence,
+                      has_relay_decision_evidence,
                       read_relay_installation, read_relay_recovery_floor)
 
 
 def require_restore_ready(manager, backup_state, floor):
-    """Check retained v4 authority before importing a managed old payload.
+    """Check retained protected authority before importing a managed old payload.
 
     The caller owns operation.lock and reset lease. A restore may quarantine
     the old generation, but cannot erase an issued reset or its Host policy.
@@ -24,9 +25,12 @@ def require_restore_ready(manager, backup_state, floor):
     recovery = manager.relay_recovery
     installed = read_relay_installation(manager.directory)
     if (installed is None or backup_state.get('project') != installed['project'] or
-            floor['schema'] != 2 or floor['minimumProtocol'] != RELAY_PREACCEPT_PROTOCOL or
+            floor['schema'] != 2 or floor['minimumProtocol'] not in
+            (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL) or
             floor['project'] != installed['project'] or
             not has_relay_preaccept_evidence(manager.directory) or
+            floor['minimumProtocol'] == RELAY_DECISION_PROTOCOL and
+            not has_relay_decision_evidence(manager.directory) or
             manager.relay_reset_journal.exists()):
         raise ValueError('Managed Relay v4 restore requires a qualified installation')
     authority = floor['authority']
@@ -69,8 +73,10 @@ def stage(manager):
             state = read_relay_installation(manager.directory)
             floor = read_relay_recovery_floor(manager.directory)
             if (state is None or floor is None or floor['schema'] != 2 or
-                    floor['minimumProtocol'] != RELAY_PREACCEPT_PROTOCOL or
+                    floor['minimumProtocol'] not in (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL) or
                     not has_relay_preaccept_evidence(manager.directory) or
+                    floor['minimumProtocol'] == RELAY_DECISION_PROTOCOL and
+                    not has_relay_decision_evidence(manager.directory) or
                     floor['project'] != state['project'] or manager.journal.exists()):
                 raise ValueError('Missing qualified stopped v4 Relay')
             authority = floor['authority']
@@ -85,6 +91,7 @@ def stage(manager):
                     not isinstance(previous, str)):
                 raise ValueError('Relay pre-accept reset requires a quarantined Host')
             predecessor = _relay_authority_head(authority['committed'])
+            protocol = floor['minimumProtocol']
             operation = manager._read_relay_reset_operation()
             receipt = manager._relay_restore_for_reset(state, relay_id, previous, operation)
             if receipt is not None and receipt['phase'] != 'complete':
@@ -106,10 +113,13 @@ def stage(manager):
             else:
                 head = _relay_reset_head(operation['head'])
                 generation, operation_id = operation.get('generation'), head['operation']
-                expected = {'schema': 1, 'project': state['project'], 'image': state['image'],
+                expected = {'schema': 2 if protocol == RELAY_DECISION_PROTOCOL else 1,
+                            'project': state['project'], 'image': state['image'],
                             'volume': state['volume'], 'previousRelayId': relay_id,
                             'previousGeneration': previous, 'relayId': relay_id, 'generation': generation,
                             'head': head, 'resume': False}
+                if protocol == RELAY_DECISION_PROTOCOL:
+                    expected.update(resetProtocol=protocol, previousHead=predecessor)
                 if receipt is not None:
                     expected['restoreOperation'] = receipt['restoreOperation']
                 if operation != expected:
@@ -138,10 +148,13 @@ def stage(manager):
                     manager.config() != config or policy._read() != protected):
                 raise ValueError('Relay pre-accept reset evidence changed during planning')
             if operation is None:
-                operation = {'schema': 1, 'project': state['project'], 'image': state['image'],
+                operation = {'schema': 2 if protocol == RELAY_DECISION_PROTOCOL else 1,
+                             'project': state['project'], 'image': state['image'],
                              'volume': state['volume'], 'previousRelayId': relay_id,
                              'previousGeneration': previous, 'relayId': relay_id,
                              'generation': generation, 'head': proposed, 'resume': False}
+                if protocol == RELAY_DECISION_PROTOCOL:
+                    operation.update(resetProtocol=protocol, previousHead=predecessor)
                 if receipt is not None:
                     operation['restoreOperation'] = receipt['restoreOperation']
                 save(manager.relay_reset_journal, operation)
@@ -168,7 +181,8 @@ def _finish_committed(manager, operation):
         if state is None:
             return None
         candidate = read_relay_recovery_floor(manager.directory)
-        if (candidate is None or candidate['minimumProtocol'] != RELAY_PREACCEPT_PROTOCOL or
+        protocol = operation.get('resetProtocol', RELAY_PREACCEPT_PROTOCOL)
+        if (candidate is None or candidate['minimumProtocol'] != protocol or
                 candidate['authority'].get('generation') != operation['generation'] or
                 candidate['authority'].get('relayId') != operation['relayId'] or
                 candidate['authority'].get('committed') != operation['head'] or
@@ -201,7 +215,7 @@ def _finish_committed(manager, operation):
 
 
 def complete(manager):
-    """Run the exact protected worker; v4 Relay startup remains separately fenced."""
+    """Run the exact protected worker; Relay startup remains separately fenced."""
     recovery = manager.relay_recovery
     recovery._require_admin()
     if sys.platform != 'linux':
@@ -221,7 +235,8 @@ def complete(manager):
             state = read_relay_installation(manager.directory)
             floor = read_relay_recovery_floor(manager.directory)
             operation = manager._read_relay_reset_operation()
-            if (state is None or floor is None or operation is None or floor['minimumProtocol'] != 4 or
+            if (state is None or floor is None or operation is None or
+                    floor['minimumProtocol'] not in (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL) or
                     floor['authority'].get('quarantined') is not True or
                     floor['authority'].get('relayId') != operation['previousRelayId'] or
                     floor['authority'].get('generation') != operation['previousGeneration'] or
@@ -235,6 +250,11 @@ def complete(manager):
                     operation.get('restoreOperation') != staged['restoreOperation']):
                 raise ValueError('Relay pre-accept reset staging changed')
             previous_head = dict(floor['authority']['committed'])
+            protocol = floor['minimumProtocol']
+            if (operation.get('resetProtocol', RELAY_PREACCEPT_PROTOCOL) != protocol or
+                    protocol == RELAY_DECISION_PROTOCOL and
+                    (operation.get('schema') != 2 or operation.get('previousHead') != previous_head)):
+                raise ValueError('Relay pre-accept reset protocol or predecessor changed')
             key = read_key(manager.directory)
             if key is None:
                 raise ValueError('Missing Relay deny policy key')
@@ -248,11 +268,11 @@ def complete(manager):
         secret, nonce = secrets.token_bytes(32), secrets.token_hex(32)
         plan = RelayDenyPolicyResetPlan(operation['previousGeneration'], previous_head,
                                         operation['head'], staged['policyDigest'], nonce,
-                                        restore_operation=staged['restoreOperation'], protocol=4)
+                                        restore_operation=staged['restoreOperation'], protocol=protocol)
         bootstrap = {'binding': binding, 'previousRelayId': operation['previousRelayId'],
                      'previousGeneration': operation['previousGeneration'], 'head': operation['head'],
                      'nonce': nonce, 'key': secret.hex(),
-                     'denyPolicy': {'protocol': 4, 'previousHead': previous_head,
+                     'denyPolicy': {'protocol': protocol, 'previousHead': previous_head,
                                     'policyDigest': staged['policyDigest']}}
         if staged['restoreOperation'] is not None:
             bootstrap['restoreOperation'] = staged['restoreOperation']

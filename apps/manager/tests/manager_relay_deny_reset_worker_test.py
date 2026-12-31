@@ -220,6 +220,80 @@ class RelayDenyResetWorkerTests(unittest.TestCase):
             self.assertEqual(self.policy._read()['head'], self.plan.head)
             self.assertEqual(controller.read_relay_reset_result(self.manager.directory)['operationId'], operation_id)
 
+    def test_f5_stopped_reset_binds_schema2_predecessor_and_issued_retry(self):
+        self.floor['minimumProtocol'] = 5
+        self.floor['authority'].pop('reset')
+        config.save(self.host_file, self.floor)
+        for marker in (release.RELAY_PREACCEPT_MARKER, release.RELAY_DECISION_MARKER):
+            (self.manager.directory / marker).write_bytes(b'protected migration fence')
+        self.enterContext(patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {
+            'compose': {'sha256:' + 'a' * 64: 5}, 'windows': {'b' * 64: 5},
+        }))
+        protected = self.policy._read()
+        protected['pending'] = None
+        self.policy._save(protected)
+        self.manager.relay_reset_journal.unlink()
+        config.atomic(self.manager.directory / release.RELAY_DENY_POLICY_KEY, self.policy._key.hex().encode('ascii'))
+        generation, operation_id = self.binding['generation'], self.plan.head['operation']
+
+        def exact_plan(state, relay_id, new_generation, operation, projection):
+            self.assertEqual((state, relay_id, new_generation, operation),
+                             (self.installed, self.binding['relayId'], generation, operation_id))
+            self.assertEqual(projection['rows'], self.rows)
+            return self.plan.head
+
+        with (patch.object(self.manager.runtime, 'relay_reset_daemon', return_value=nullcontext()),
+              patch.object(self.manager.runtime, 'relay_reset_room', return_value=False),
+              patch.object(self.manager.runtime, 'assert_no_reset_worker'),
+              patch.object(self.manager.runtime, 'relay_preaccept_reset_plan', side_effect=exact_plan),
+              patch.object(self.manager, 'config', return_value={'fixture': True}),
+              patch.object(relay_preaccept_reset.secrets, 'token_hex',
+                           side_effect=(generation, operation_id, generation, operation_id)),
+              patch.object(self.manager.runtime, 'recover_relay_reset_worker'),
+              patch.object(self.manager.runtime, 'run_relay_reset_worker') as worker):
+            staged = self.manager.stage_relay_preaccept_reset()
+            operation = self.manager._read_relay_reset_operation()
+            self.assertEqual((operation['schema'], operation['resetProtocol'], operation['previousHead']),
+                             (2, 5, self.plan.previous_head))
+            current = release.read_relay_recovery_floor(self.manager.directory)
+            current['authority']['reset']['phase'] = 'issued'
+            config.save(self.host_file, current)
+            self.assertEqual(self.manager.stage_relay_preaccept_reset(), staged)
+            with self.assertRaisesRegex(ValueError, 'did not commit the exact Host head'):
+                self.manager.complete_relay_preaccept_reset()
+            worker.assert_called_once()
+            bootstrap = worker.call_args.args[1]
+            self.assertEqual(bootstrap['denyPolicy']['protocol'], 5)
+            self.assertEqual(bootstrap['denyPolicy']['previousHead'], self.plan.previous_head)
+            operation['previousHead'] = self.head(4, 'a')
+            config.save(self.manager.relay_reset_journal, operation)
+            with self.assertRaisesRegex(ValueError, 'journal changed'):
+                self.manager.stage_relay_preaccept_reset()
+
+    def test_f5_worker_requires_exact_schema2_host_permit(self):
+        self.floor['minimumProtocol'] = 5
+        config.save(self.host_file, self.floor)
+        for marker in (release.RELAY_PREACCEPT_MARKER, release.RELAY_DECISION_MARKER):
+            (self.manager.directory / marker).write_bytes(b'protected migration fence')
+        self.enterContext(patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {
+            'compose': {'sha256:' + 'a' * 64: 5}, 'windows': {'b' * 64: 5},
+        }))
+        self.plan = replace(self.plan, protocol=5)
+        self.operation.update(schema=2, resetProtocol=5, previousHead=self.plan.previous_head)
+        self.save_operation()
+        output = []
+        self.serve(iter((self.isolated(), self.page(), self.page(self.rows[15][0]))), output)
+        self.assertEqual(output[1]['rows'] + output[2]['rows'], self.rows)
+        self.operation['previousHead'] = self.head(4, 'a')
+        self.save_operation()
+        with self.assertRaises(relay_deny_policy_reset.RelayDenyPolicyResetDenied):
+            self.serve(iter((self.isolated(), self.page())), [])
+        self.operation['previousHead'] = self.plan.previous_head
+        self.operation['schema'] = 1
+        self.save_operation()
+        with self.assertRaises(relay_deny_policy_reset.RelayDenyPolicyResetDenied):
+            self.serve(iter((self.isolated(), self.page())), [])
+
     def test_v4_restore_requires_retained_clean_policy_and_no_reset(self):
         self.floor['minimumProtocol'] = 4
         self.floor['authority'].pop('reset')
@@ -243,6 +317,28 @@ class RelayDenyResetWorkerTests(unittest.TestCase):
                                 'policyDigest': self.plan.policy_digest, 'change': None}
         self.policy._save(protected)
         with self.assertRaisesRegex(ValueError, 'policy differs'):
+            relay_preaccept_reset.require_restore_ready(self.manager, self.installed, self.floor)
+
+    def test_f5_restore_requires_retained_clean_policy_and_no_reset(self):
+        self.floor['minimumProtocol'] = 5
+        self.floor['authority'].pop('reset')
+        config.save(self.host_file, self.floor)
+        for marker in (release.RELAY_PREACCEPT_MARKER, release.RELAY_DECISION_MARKER):
+            (self.manager.directory / marker).write_bytes(b'protected migration fence')
+        self.enterContext(patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {
+            'compose': {'sha256:' + 'a' * 64: 5}, 'windows': {'b' * 64: 5},
+        }))
+        config.atomic(self.manager.directory / release.RELAY_DENY_POLICY_KEY, self.policy._key.hex().encode('ascii'))
+        protected = self.policy._read()
+        protected['pending'] = None
+        self.policy._save(protected)
+        self.manager.relay_reset_journal.unlink()
+        self.assertTrue(relay_preaccept_reset.require_restore_ready(self.manager, self.installed, self.floor))
+        self.floor['authority']['reset'] = {'relayId': self.binding['relayId'],
+                                            'generation': self.binding['generation'],
+                                            'head': self.plan.head, 'phase': 'issued'}
+        config.save(self.host_file, self.floor)
+        with self.assertRaisesRegex(ValueError, 'pending Relay v4 authority'):
             relay_preaccept_reset.require_restore_ready(self.manager, self.installed, self.floor)
 
     def test_v4_managed_restore_retains_host_policy_and_completes_receipt(self):
