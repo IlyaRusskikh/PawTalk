@@ -29,9 +29,6 @@ func TestWindowsProtectedResetPythonGoOfferReleasesOperationLock(t *testing.T) {
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
 		root = resolved
 	}
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	inspector := `import contextlib,pathlib,sys,types
