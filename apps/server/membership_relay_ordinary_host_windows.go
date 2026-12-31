@@ -38,6 +38,7 @@ type relayWindowsOrdinaryAuthoritySession struct {
 	native                         bool
 	disclosure                     *communityDisclosureLaunchPlan
 	disclosureIssuerPublicKey      string
+	friendDecisionIssuerPublicKey  string
 	disclosureMigrationOperationID string
 	disclosureScope                relayCommunityAuthorityScope
 	secret                         [32]byte
@@ -54,6 +55,7 @@ type relayWindowsOrdinaryBootstrap struct {
 	CommunityDisclosure                     *communityDisclosureLaunchPlan `json:"communityDisclosure,omitempty"`
 	CommunityDisclosureIssuerPublicKey      string                         `json:"communityDisclosureIssuerPublicKey,omitempty"`
 	CommunityDisclosureMigrationOperationID string                         `json:"communityDisclosureMigrationOperationId,omitempty"`
+	FriendDecisionIssuerPublicKey           string                         `json:"friendDecisionIssuerPublicKey,omitempty"`
 }
 
 func decodeRelayWindowsOrdinaryBootstrap(reply []byte, runtimeID string) (relayWindowsOrdinaryBootstrap, [32]byte, error) {
@@ -73,6 +75,7 @@ func decodeRelayWindowsOrdinaryBootstrap(reply []byte, runtimeID string) (relayW
 			response.CommunityDisclosure.Scope.RelayID != response.Binding.RelayID ||
 			response.CommunityDisclosure.Scope.GenerationID != response.Binding.Generation)) ||
 		(response.CommunityDisclosureIssuerPublicKey != "" && !response.Native) ||
+		(response.FriendDecisionIssuerPublicKey != "" && !response.Native) ||
 		(response.CommunityDisclosureMigrationOperationID != "" && (!response.Native ||
 			!validHexID(response.CommunityDisclosureMigrationOperationID, 64) ||
 			response.CommunityDisclosure != nil)) ||
@@ -81,6 +84,11 @@ func decodeRelayWindowsOrdinaryBootstrap(reply []byte, runtimeID string) (relayW
 	}
 	if response.CommunityDisclosureIssuerPublicKey != "" {
 		if _, err := decodeFixed(response.CommunityDisclosureIssuerPublicKey, 32); err != nil {
+			return relayWindowsOrdinaryBootstrap{}, [32]byte{}, errRelayHostObservationDenied
+		}
+	}
+	if response.FriendDecisionIssuerPublicKey != "" {
+		if _, err := decodeFixed(response.FriendDecisionIssuerPublicKey, 32); err != nil {
 			return relayWindowsOrdinaryBootstrap{}, [32]byte{}, errRelayHostObservationDenied
 		}
 	}
@@ -137,6 +145,7 @@ func openRelayWindowsOrdinaryAuthoritySession(ctx context.Context, root string) 
 	session := &relayWindowsOrdinaryAuthoritySession{client: client, binding: response.Binding, genesis: response.Genesis,
 		native: response.Native, disclosure: response.CommunityDisclosure,
 		disclosureIssuerPublicKey:      response.CommunityDisclosureIssuerPublicKey,
+		friendDecisionIssuerPublicKey:  response.FriendDecisionIssuerPublicKey,
 		disclosureMigrationOperationID: response.CommunityDisclosureMigrationOperationID}
 	session.secret = secret
 	keep = true

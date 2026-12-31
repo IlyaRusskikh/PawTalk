@@ -84,6 +84,11 @@ func windowsRelayCapacityOwnerFactory(store *membershipStore,
 			if err != nil {
 				return nil, nil, err
 			}
+			if err := attachWindowsFriendDecisionHostIssuer(ctx, handler, writer, session); err != nil {
+				// Decision observation is separately qualified. Its failure must
+				// not stop Community or the ordinary authorized Relay routes.
+				log.Printf("Friend decision Windows Host issuer unavailable: %v", err)
+			}
 			closeGuard, err := openWindowsCommunityDisclosureOwnerGuard(ctx, writer, session)
 			if err != nil {
 				// The independent disclosure lane is quarantined. The ordinary

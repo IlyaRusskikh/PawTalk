@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"path/filepath"
 	"strings"
@@ -30,6 +31,28 @@ func TestRelayWindowsOrdinaryBootstrapRejectsReplayAndAmbiguousFields(t *testing
 	parsed, _, err = decodeRelayWindowsOrdinaryBootstrap(native, runtimeID)
 	if err != nil || !parsed.Native {
 		t.Fatalf("native exact-process bootstrap failed: %v", err)
+	}
+	if parsed.FriendDecisionIssuerPublicKey != "" {
+		t.Fatal("missing decision issuer silently provisioned")
+	}
+	record.FriendDecisionIssuerPublicKey = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
+	decisionNative, _ := json.Marshal(record)
+	parsed, _, err = decodeRelayWindowsOrdinaryBootstrap(decisionNative, runtimeID)
+	if err != nil || parsed.FriendDecisionIssuerPublicKey != record.FriendDecisionIssuerPublicKey {
+		t.Fatal("native protected decision issuer was not preserved")
+	}
+	record.FriendDecisionIssuerPublicKey = "bad"
+	foreignIssuer, _ := json.Marshal(record)
+	if _, _, err := decodeRelayWindowsOrdinaryBootstrap(foreignIssuer, runtimeID); err == nil {
+		t.Fatal("malformed foreign decision issuer accepted")
+	}
+	record.FriendDecisionIssuerPublicKey = ""
+	legacyWithIssuer := relayWindowsOrdinaryBootstrap{SchemaVersion: "1", RuntimeInstanceID: runtimeID,
+		Binding: binding, Secret: strings.Repeat("e", 64),
+		FriendDecisionIssuerPublicKey: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))}
+	legacyWire, _ := json.Marshal(legacyWithIssuer)
+	if _, _, err := decodeRelayWindowsOrdinaryBootstrap(legacyWire, runtimeID); err == nil {
+		t.Fatal("legacy Host supplied a decision issuer")
 	}
 	operationID := strings.Repeat("f", 64)
 	record.CommunityDisclosure = &communityDisclosureLaunchPlan{Scope: relayCommunityAuthorityScope{
