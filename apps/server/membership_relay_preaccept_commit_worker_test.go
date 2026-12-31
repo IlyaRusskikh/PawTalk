@@ -17,7 +17,7 @@ import (
 
 // Exercise the one-shot wrapper in a child process. The core worker test alone
 // cannot detect a platform gate or an incorrect data-directory selection.
-func callStandaloneRelayCommitWorker(t *testing.T, room, kind string, payload []byte) []byte {
+func callStandaloneRelayMigrationWorker(t *testing.T, room, kind string, payload []byte) []byte {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRelayMigrationCommitWorkerSubprocess$")
 	cmd.Env = append(os.Environ(), "PAWTALK_DATA_DIR="+room, "PAWTALK_TEST_COMMIT_HELPER="+kind)
@@ -38,6 +38,10 @@ func TestRelayMigrationCommitWorkerSubprocess(t *testing.T) {
 		err = runStandaloneRelayPreacceptCommitWorker()
 	case "decision":
 		err = runStandaloneRelayDecisionCommitWorker()
+	case "preaccept-verify-head":
+		err = runStandaloneRelayPreacceptVerifyHeadWorker()
+	case "decision-verify-head":
+		err = runStandaloneRelayDecisionVerifyHeadWorker()
 	default:
 		err = errRelayServerAuthorityMismatch
 	}
@@ -117,11 +121,15 @@ func TestRelayPreacceptStoppedCommitWorkerExactRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	testRelayMigrationVerifyHead(t, room, relayPreacceptPlanFrame{Version: 1, Binding: binding,
+		Head: prepared, Nonce: request.Nonce, Key: request.Key}, 4, true)
+	testRelayMigrationVerifyHead(t, room, relayPreacceptPlanFrame{Version: 1, Binding: binding,
+		Head: prepared, Nonce: request.Nonce, Key: request.Key}, 5, false)
 	encoded, err := json.Marshal(request)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if output := callStandaloneRelayCommitWorker(t, room, "preaccept", encoded); !bytes.Equal(first, output) {
+	if output := callStandaloneRelayMigrationWorker(t, room, "preaccept", encoded); !bytes.Equal(first, output) {
 		t.Fatalf("standalone exact retry changed receipt: %s", output)
 	}
 	second, err := call()

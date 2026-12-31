@@ -256,6 +256,12 @@ func standaloneWithRelayOwner(args []string, relayOwner standaloneRelayOwner) er
 	if len(args) == 1 && args[0] == "relay-decision-commit-worker" {
 		return runStandaloneRelayDecisionCommitWorker()
 	}
+	if len(args) == 1 && args[0] == "relay-preaccept-verify-head-worker" {
+		return runStandaloneRelayPreacceptVerifyHeadWorker()
+	}
+	if len(args) == 1 && args[0] == "relay-decision-verify-head-worker" {
+		return runStandaloneRelayDecisionVerifyHeadWorker()
+	}
 	if len(args) == 1 && args[0] == "relay-wipe-worker" {
 		return runStandaloneRelayWipeWorker()
 	}

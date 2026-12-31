@@ -99,6 +99,8 @@ func TestRelayDecisionV5StoppedWorkersRequireDistinctProofAndExactRetry(t *testi
 		t.Fatal("v5 plan response proof changed")
 	}
 	frame.Successor = planned.Successor
+	testRelayMigrationVerifyHead(t, room, relayPreacceptPlanFrame{Version: 1, Binding: binding,
+		Head: *planned.Successor, Nonce: frame.Nonce, Key: frame.Key}, 5, false)
 	sign(relayPreacceptCommitRequestDomain)
 	if output, err := call(false); err == nil || len(output) != 0 {
 		t.Fatal("v4 commit proof authorized v5 commit")
@@ -108,11 +110,15 @@ func TestRelayDecisionV5StoppedWorkersRequireDistinctProofAndExactRetry(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	testRelayMigrationVerifyHead(t, room, relayPreacceptPlanFrame{Version: 1, Binding: binding,
+		Head: *planned.Successor, Nonce: frame.Nonce, Key: frame.Key}, 5, true)
+	testRelayMigrationVerifyHead(t, room, relayPreacceptPlanFrame{Version: 1, Binding: binding,
+		Head: v4, Nonce: frame.Nonce, Key: frame.Key}, 4, false)
 	encoded, err := json.Marshal(frame)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if output := callStandaloneRelayCommitWorker(t, room, "decision", encoded); !bytes.Equal(first, output) {
+	if output := callStandaloneRelayMigrationWorker(t, room, "decision", encoded); !bytes.Equal(first, output) {
 		t.Fatalf("standalone decision exact retry changed receipt: %s", output)
 	}
 	second, err := call(false)
