@@ -49,7 +49,9 @@ async function worker(home, kind, version, liveInput = null) {
   const { preparePreacceptDecisionAck } = require('../electron/friends-preaccept-decision-ack.cjs');
   const { encodeDecisionControlPages, commitDecisionControlPageFromTransaction } =
     require('../electron/friends-preaccept-decision-pages.cjs');
-  const { stageSuccessorRequestControl, sendStagedSuccessorRequestControl } =
+  const { reserveSuccessorControlBearer, issueReservedSuccessorControl,
+    stageSuccessorRequestControl,
+    sendStagedSuccessorRequestControl } =
     require('../electron/friends-preaccept-successor-outbox.cjs');
   const { signFriendsSignalPreKeyProof } = require('../electron/friends-signal-prekey.cjs');
   const { signatureFrame } = require('../../../../shared/framing.mjs');
@@ -567,13 +569,33 @@ async function worker(home, kind, version, liveInput = null) {
             deviceKey: successorKey, rosterHead: successorRosterHead, expiresAtMs: at + 30_000 };
           const stageInput = { storage: sending, api, local: sender, route: relayRoute,
             device: successorDevice, preKeyProof, scope: successorScope, requestProof,
-            record: ackedRecord, hostDecision, opaqueBearer: randomBytes(32).toString('base64url'),
+            pinnedLocalRoot: roots[1].root, record: ackedRecord, hostDecision,
+            expiresAtMs: at + 30_000,
             verifySenderDevice: () => ({ authoritative: true, deviceId: sender.deviceId,
               deviceKey: senderDeviceKey, rosterHead: id(8) }),
             verifyRecipientDevice: () => ({ authoritative: true, deviceId: recipient.deviceId,
               deviceKey: recipientDeviceKey }),
             requireCurrent: () => true, now: () => at + 7,
             newId: (() => { let n = 500; return () => id(n++); })() };
+          const reserved = await reserveSuccessorControlBearer({ storage: sending,
+            scope: successorScope, request, requestProof, pinnedLocalRoot: roots[1].root,
+            record: ackedRecord, successorDeviceId: successorId, hostDecision,
+            expiresAtMs: at + 30_000, verifySenderDevice: stageInput.verifySenderDevice,
+            verifyRecipientDevice: stageInput.verifyRecipientDevice, requireCurrent: () => true,
+            now: () => at + 7 });
+          assert.equal(reserved.status, 'reserved');
+          stageInput.opaqueBearer = reserved.opaqueBearer;
+          const issued = [];
+          const issueInput = { storage: sending, mailbox: {
+            issueFriendDecisionSuccessorControl: async (input, guard) => {
+              await guard.withSend(() => issued.push(input));
+              return { expiresAtMs: input.expiresAtMs };
+            } }, scope: successorScope, successorDeviceId: successorId,
+          request, requestProof, pinnedLocalRoot: roots[1].root,
+          record: ackedRecord, hostDecision, requireCurrent: () => true,
+          withCurrent: callback => callback(() => true), now: () => at + 7 };
+          assert.equal((await issueReservedSuccessorControl(issueInput)).expiresAtMs, at + 30_000);
+          assert.equal(issued[0].opaqueBearer, reserved.opaqueBearer);
           assert.equal((await stageSuccessorRequestControl({ ...stageInput,
             hostDecision: { ...hostDecision, artifact: { ...hostArtifact, clientNonce: id(96) } },
             newId: () => { throw new Error('UNVERIFIED_HOST_ENCRYPTED'); } })).status, 'unavailable');
@@ -582,6 +604,18 @@ async function worker(home, kind, version, liveInput = null) {
           assert.ok(staged.packets.length > 1);
           await sending.close();
           sending = open(1, 'open');
+          const repeatedBearer = await reserveSuccessorControlBearer({ storage: sending,
+            scope: successorScope, request, requestProof, pinnedLocalRoot: roots[1].root,
+            record: ackedRecord, successorDeviceId: successorId, hostDecision,
+            expiresAtMs: at + 30_000, verifySenderDevice: stageInput.verifySenderDevice,
+            verifyRecipientDevice: stageInput.verifyRecipientDevice, requireCurrent: () => true,
+            now: () => at + 7,
+            newBearer: () => { throw new Error('DUPLICATE_BEARER'); } });
+          assert.equal(repeatedBearer.status, 'already-reserved');
+          assert.equal(repeatedBearer.opaqueBearer, reserved.opaqueBearer);
+          assert.equal((await issueReservedSuccessorControl({ ...issueInput, storage: sending })).expiresAtMs,
+            at + 30_000);
+          assert.equal(issued[1].opaqueBearer, reserved.opaqueBearer);
           const repeated = await stageSuccessorRequestControl({ ...stageInput, storage: sending,
             newId: () => { throw new Error('DUPLICATE_ENCRYPTION'); } });
           assert.equal(repeated.status, 'already-staged');
@@ -594,15 +628,25 @@ async function worker(home, kind, version, liveInput = null) {
                   ciphertext: Buffer.from(packet.ciphertext) }));
                 return String(submitted.length);
               } }, scope: successorScope, successorDeviceId: successorId,
-            request, requestProof, record: ackedRecord, hostDecision,
+            request, requestProof, pinnedLocalRoot: roots[1].root,
+            record: ackedRecord, hostDecision,
             requireCurrent: () => true, withCurrent: callback => callback(() => true),
             now: () => at + 7 });
           assert.equal(sent.status, 'submitted');
           assert.equal(sent.count, staged.packets.length);
           assert.equal((await sendStagedSuccessorRequestControl({ storage: sending,
             mailbox: { supportsPreacceptEvents: true,
+              submitOpaqueFriendEvent: () => { throw new Error('STALE_HOST_SENT'); } },
+            scope: successorScope, successorDeviceId: successorId, request, requestProof,
+            pinnedLocalRoot: roots[1].root, record: ackedRecord,
+            hostDecision: { ...hostDecision, artifact: { ...hostArtifact, clientNonce: id(96) } },
+            requireCurrent: () => true, withCurrent: callback => callback(() => true),
+            now: () => at + 8 })).status, 'unavailable');
+          assert.equal((await sendStagedSuccessorRequestControl({ storage: sending,
+            mailbox: { supportsPreacceptEvents: true,
               submitOpaqueFriendEvent: () => { throw new Error('REVOKED_ROUTE_SENT'); } },
             scope: successorScope, successorDeviceId: successorId, request, requestProof,
+            pinnedLocalRoot: roots[1].root,
             record: ackedRecord, hostDecision, requireCurrent: () => false,
             withCurrent: callback => callback(() => false), now: () => at + 8 })).status, 'unavailable');
           for (let index = 0; index < submitted.length; index++) {

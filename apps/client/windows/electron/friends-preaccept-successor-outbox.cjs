@@ -1,16 +1,18 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
 const { createDMSignalBinding } = require('./dm-signal-binding.cjs');
 const { verifyFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
 const { buildVerifiedOrdinaryPreKeyBundle } = require('./friends-signal-prekey-bundle.cjs');
 const { verifyVersionedRequest } = require('./friends-request-versioned.cjs');
+const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { readFriendsRelationshipRequestFromTransaction } = require('./friends-relationship-proof.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { observeFriendDecisionHostChain, matchFriendDecisionHostChain } = require('./friends-decision-host-chain.cjs');
 const { encodeDecisionControlPages } = require('./friends-preaccept-decision-pages.cjs');
 
 const namespace = 'friends-successor-control-v1';
+const bearerNamespace = 'friends-successor-bearer-v1';
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const exact = (value, fields) => value && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).sort().join(',') === [...fields].sort().join(',');
@@ -18,6 +20,7 @@ const scopeFields = ['localProfileId', 'peerProfileId', 'requestId', 'requestDig
 const savedFields = ['version', 'scope', 'successorDeviceId', 'transferDigest', 'recordDigest',
   'opaqueBearer', 'expiresAtMs', 'packets'];
 const packetFields = ['envelopeId', 'ciphertext'];
+const intentFields = ['version', 'scope', 'successorDeviceId', 'transferDigest', 'expiresAtMs', 'opaqueBearer'];
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const bearer = value => typeof value === 'string' && Buffer.from(value, 'base64url').length === 32 &&
   Buffer.from(value, 'base64url').toString('base64url') === value;
@@ -59,25 +62,152 @@ async function readSaved(tx, scope, successorDeviceId) {
     saved.successorDeviceId === successorDeviceId ? saved : null;
 }
 
+async function readBearerIntent(tx, scope, successorDeviceId) {
+  const raw = await tx.getState(bearerNamespace, keyFor(scope, successorDeviceId));
+  if (raw === null) return null;
+  try {
+    if (!Buffer.isBuffer(raw) || raw.length > 1024) throw new Error();
+    const intent = JSON.parse(raw.toString('utf8'));
+    if (!exact(intent, intentFields) || intent.version !== 1 ||
+        !exact(intent.scope, scopeFields) || !scopeFields.every(field =>
+          intent.scope[field] === scope[field] && hex(intent.scope[field])) ||
+        intent.successorDeviceId !== successorDeviceId || !hex(successorDeviceId) ||
+        !hex(intent.transferDigest) || !Number.isSafeInteger(intent.expiresAtMs) ||
+        intent.expiresAtMs <= 0 || !bearer(intent.opaqueBearer) ||
+        !raw.equals(Buffer.from(JSON.stringify(intent)))) throw new Error();
+    return intent;
+  } catch { throw new Error('Invalid protected successor bearer intent'); }
+  finally { raw.fill(0); }
+}
+
+// Persist the one bearer before asking Host to issue its exact capability.
+// If the Host reply is lost, the caller retries that same bearer and expiry.
+async function reserveSuccessorControlBearer({ storage, scope, request, requestProof, record,
+  successorDeviceId, pinnedLocalRoot, hostDecision, expiresAtMs,
+  verifySenderDevice, verifyRecipientDevice, requireCurrent, now = Date.now,
+  newBearer = () => randomBytes(32).toString('base64url') }) {
+  const at = now();
+  if (typeof storage?.transaction !== 'function' || typeof requireCurrent !== 'function' ||
+      !exact(scope, scopeFields) || !scopeFields.every(field => hex(scope[field])) ||
+      !hex(successorDeviceId) || record?.pending?.intent?.toDeviceId !== successorDeviceId ||
+      !record.pending.requesterAck || request?.version !== 2 ||
+      friendsProfileIdForRoot(pinnedLocalRoot) !== scope.localProfileId ||
+      requestProof?.senderRoot !== pinnedLocalRoot ||
+      request.senderProfileId !== scope.localProfileId || request.recipientProfileId !== scope.peerProfileId ||
+      request.requestId !== scope.requestId || request.requestDigest !== scope.requestDigest ||
+      !Number.isSafeInteger(expiresAtMs) || expiresAtMs <= at ||
+      expiresAtMs > Math.min(request.expiresAtMs, record.pending.intent.expiresAtMs) ||
+      !requireCurrent()) return { status: 'unavailable' };
+  const verified = await verifyVersionedRequest({ proof: requestProof,
+    expectedSenderProfileId: scope.localProfileId, expectedRecipientProfileId: scope.peerProfileId,
+    pinnedSenderRoot: pinnedLocalRoot, nowMs: at,
+    verifySenderDevice, verifyRecipientDevice });
+  if (verified?.status !== 'verified' || JSON.stringify(verified.request) !== JSON.stringify(request) ||
+      !(await observeFriendDecisionHostChain({ ...hostDecision, request, record, nowMs: at }))?.matched) {
+    return { status: 'unavailable' };
+  }
+  return storage.transaction(async tx => {
+    if (!requireCurrent() || now() >= expiresAtMs ||
+        !matchFriendDecisionHostChain({ ...hostDecision, request, record, nowMs: now() })?.matched ||
+        JSON.stringify(await readFriendsRelationshipRequestFromTransaction(tx, {
+          localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId,
+          requestId: scope.requestId })) !== JSON.stringify(requestProof)) return { status: 'unavailable' };
+    const snapshot = await new FriendsPairStore({ storage, localProfileId: scope.localProfileId })
+      .readPairFromTransaction(tx, scope.localProfileId, scope.peerProfileId);
+    const row = snapshot?.pair?.requests?.find(item => item.requestId === scope.requestId &&
+      item.requestDigest === scope.requestDigest && item.senderProfileId === scope.localProfileId &&
+      item.recipientProfileId === scope.peerProfileId);
+    if (!row || row.status !== 'pending' || snapshot.pair.blocked) return { status: 'unavailable' };
+    const prior = await readBearerIntent(tx, scope, successorDeviceId);
+    if (prior) return prior.transferDigest === digest(record.pending.intent) &&
+      prior.expiresAtMs === expiresAtMs ? { status: 'already-reserved', ...prior } : { status: 'conflict' };
+    const opaqueBearer = newBearer();
+    if (!bearer(opaqueBearer)) throw new Error('Invalid successor bearer');
+    const intent = { version: 1, scope, successorDeviceId,
+      transferDigest: digest(record.pending.intent), expiresAtMs, opaqueBearer };
+    const bytes = Buffer.from(JSON.stringify(intent));
+    try { await tx.insertState(bearerNamespace, keyFor(scope, successorDeviceId), bytes); }
+    finally { bytes.fill(0); }
+    return { status: 'reserved', ...intent };
+  });
+}
+
+async function issueReservedSuccessorControl({ storage, mailbox, scope, successorDeviceId,
+  request, requestProof, pinnedLocalRoot, record, hostDecision,
+  requireCurrent, withCurrent, signal, now = Date.now }) {
+  if (typeof storage?.transaction !== 'function' || typeof withCurrent !== 'function' ||
+      typeof requireCurrent !== 'function' ||
+      typeof mailbox?.issueFriendDecisionSuccessorControl !== 'function' ||
+      !exact(scope, scopeFields) || !scopeFields.every(field => hex(scope[field])) ||
+      !hex(successorDeviceId) || friendsProfileIdForRoot(pinnedLocalRoot) !== scope.localProfileId ||
+      requestProof?.senderRoot !== pinnedLocalRoot ||
+      record?.pending?.intent?.toDeviceId !== successorDeviceId ||
+      !record.pending.requesterAck || !requireCurrent()) return { status: 'unavailable' };
+  if (!(await observeFriendDecisionHostChain({ ...hostDecision, request, record,
+    nowMs: now() }))?.matched) return { status: 'unavailable' };
+  const intent = await storage.transaction(async tx => {
+    const saved = await readBearerIntent(tx, scope, successorDeviceId);
+    return saved && saved.transferDigest === digest(record.pending.intent) &&
+      saved.expiresAtMs > now() &&
+      JSON.stringify(await readFriendsRelationshipRequestFromTransaction(tx, {
+        localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId,
+        requestId: scope.requestId })) === JSON.stringify(requestProof) ? saved : null;
+  });
+  if (!intent) return { status: 'unavailable' };
+  const guard = { signal, withSend: async start => {
+    const held = await withCurrent(async stillCurrent => {
+      if (typeof stillCurrent !== 'function' || !stillCurrent() || !requireCurrent() ||
+          now() >= intent.expiresAtMs) throw new Error('Successor authority lost');
+      const valid = await storage.transaction(async tx => {
+        const saved = await readBearerIntent(tx, scope, successorDeviceId);
+        const snapshot = await new FriendsPairStore({ storage, localProfileId: scope.localProfileId })
+          .readPairFromTransaction(tx, scope.localProfileId, scope.peerProfileId);
+        const row = snapshot?.pair?.requests?.find(item => item.requestId === scope.requestId &&
+          item.requestDigest === scope.requestDigest);
+        if (!saved || saved.opaqueBearer !== intent.opaqueBearer ||
+            saved.transferDigest !== intent.transferDigest || saved.expiresAtMs !== intent.expiresAtMs ||
+            !row || row.status !== 'pending' || snapshot.pair.blocked ||
+            JSON.stringify(await readFriendsRelationshipRequestFromTransaction(tx, {
+              localProfileId: scope.localProfileId, peerProfileId: scope.peerProfileId,
+              requestId: scope.requestId })) !== JSON.stringify(requestProof) ||
+            !matchFriendDecisionHostChain({ ...hostDecision, request, record, nowMs: now() })?.matched ||
+            !stillCurrent() || !requireCurrent()) return false;
+        start();
+        return true;
+      });
+      if (!valid) throw new Error('Successor authority changed before issue');
+      return true;
+    });
+    if (held !== true) throw new Error('Successor authority changed before issue');
+  } };
+  return mailbox.issueFriendDecisionSuccessorControl({ requesterId: scope.localProfileId,
+    requestId: scope.requestId, decisionTransfer: record.pending.intent,
+    decisionAck: record.pending.requesterAck,
+    opaqueBearer: intent.opaqueBearer, expiresAtMs: intent.expiresAtMs }, guard);
+}
+
 // Host freshness, the signed original request, the signed handoff/ACK and the
 // independent Client pin are checked before the writer starts. The protected
 // request and pure Host/chain match are checked again inside that writer.
 // This only stages a control transfer; it does not authorize an acceptance or
 // ordinary DM. A failed transaction cannot leave a half-created Signal session.
 async function stageSuccessorRequestControl({ storage, api, local, route, device, preKeyProof,
-  scope, requestProof, record, hostDecision, opaqueBearer, verifySenderDevice, verifyRecipientDevice,
+  scope, pinnedLocalRoot, requestProof, record, hostDecision, opaqueBearer, expiresAtMs,
+  verifySenderDevice, verifyRecipientDevice,
   requireCurrent, now = Date.now, newId }) {
   const at = now();
   if (typeof storage?.transaction !== 'function' || typeof requireCurrent !== 'function' ||
       !exact(scope, scopeFields) || !scopeFields.every(field => hex(scope[field])) ||
       scope.localProfileId === scope.peerProfileId || local?.profileId !== scope.localProfileId ||
-      !hex(local?.deviceId) || route?.relayId !== hostDecision?.expectedScope?.relayId ||
+      !hex(local?.deviceId) || friendsProfileIdForRoot(pinnedLocalRoot) !== scope.localProfileId ||
+      requestProof?.senderRoot !== pinnedLocalRoot ||
+      route?.relayId !== hostDecision?.expectedScope?.relayId ||
       route?.generationId !== hostDecision?.expectedScope?.generationId ||
       !Number.isSafeInteger(at) || at <= 0 || !bearer(opaqueBearer) ||
       typeof newId !== 'function' || !requireCurrent()) return { status: 'unavailable' };
   const verified = await verifyVersionedRequest({ proof: requestProof,
     expectedSenderProfileId: scope.localProfileId, expectedRecipientProfileId: scope.peerProfileId,
-    pinnedSenderRoot: requestProof?.senderRoot, nowMs: at,
+    pinnedSenderRoot: pinnedLocalRoot, nowMs: at,
     verifySenderDevice, verifyRecipientDevice });
   const request = verified?.status === 'verified' ? verified.request : null;
   if (request?.version !== 2 || request.requestId !== scope.requestId ||
@@ -104,9 +234,9 @@ async function stageSuccessorRequestControl({ storage, api, local, route, device
   try { ({ pages } = encodeDecisionControlPages({ scope: record.scope, record: frame })); }
   catch { return { status: 'unavailable' }; }
   finally { frame.fill(0); }
-  const expiresAtMs = Math.min(request.expiresAtMs, preKey.expiresAtMs,
-    record.pending.intent.expiresAtMs);
-  if (expiresAtMs <= at) {
+  if (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= at ||
+      expiresAtMs > Math.min(request.expiresAtMs, preKey.expiresAtMs,
+        record.pending.intent.expiresAtMs)) {
     for (const page of pages) page.fill(0);
     return { status: 'unavailable' };
   }
@@ -124,6 +254,9 @@ async function stageSuccessorRequestControl({ storage, api, local, route, device
       item.requestDigest === scope.requestDigest && item.senderProfileId === scope.localProfileId &&
       item.recipientProfileId === scope.peerProfileId);
     if (!row || row.status !== 'pending' || snapshot.pair.blocked) return { status: 'unavailable' };
+    const intent = await readBearerIntent(tx, scope, device.deviceId);
+    if (!intent || intent.transferDigest !== transferDigest || intent.opaqueBearer !== opaqueBearer ||
+        intent.expiresAtMs !== expiresAtMs) return { status: 'unavailable' };
     const existing = parseSaved(await tx.getState(namespace, key));
     if (existing) return existing.successorDeviceId === device.deviceId &&
         existing.transferDigest === transferDigest && existing.recordDigest === digest(record) &&
@@ -149,7 +282,9 @@ async function stageSuccessorRequestControl({ storage, api, local, route, device
       }
       packets.push({ envelopeId, ciphertext: ciphertext.toString('base64url') });
     }
-    if (!requireCurrent() || now() >= expiresAtMs) throw new Error('Successor authority changed before commit');
+    if (!requireCurrent() || now() >= expiresAtMs ||
+        !matchFriendDecisionHostChain({ ...hostDecision, request, record,
+          nowMs: now() })?.matched) throw new Error('Successor authority changed before commit');
     const saved = { version: 1, scope, successorDeviceId: device.deviceId,
       transferDigest, recordDigest: digest(record), opaqueBearer, expiresAtMs, packets };
     const bytes = Buffer.from(JSON.stringify(saved));
@@ -163,12 +298,14 @@ async function stageSuccessorRequestControl({ storage, api, local, route, device
 // and the current protected request are required for each page handoff; an
 // uncertain HTTPS result never causes another Signal encryption.
 async function sendStagedSuccessorRequestControl({ storage, mailbox, scope, successorDeviceId,
-  request, requestProof, record, hostDecision, requireCurrent, withCurrent, signal, now = Date.now }) {
+  request, requestProof, pinnedLocalRoot, record, hostDecision,
+  requireCurrent, withCurrent, signal, now = Date.now }) {
   if (typeof storage?.transaction !== 'function' || typeof withCurrent !== 'function' ||
       typeof requireCurrent !== 'function' || !mailbox?.supportsPreacceptEvents ||
       typeof mailbox.submitOpaqueFriendEvent !== 'function' ||
       !exact(scope, scopeFields) || !scopeFields.every(field => hex(scope[field])) ||
-      !hex(successorDeviceId) || !requireCurrent()) return { status: 'unavailable' };
+      !hex(successorDeviceId) || friendsProfileIdForRoot(pinnedLocalRoot) !== scope.localProfileId ||
+      requestProof?.senderRoot !== pinnedLocalRoot || !requireCurrent()) return { status: 'unavailable' };
   const at = now();
   if (!(await observeFriendDecisionHostChain({ ...hostDecision, request, record, nowMs: at }))?.matched) {
     return { status: 'unavailable' };
@@ -224,4 +361,6 @@ async function sendStagedSuccessorRequestControl({ storage, mailbox, scope, succ
   } finally { for (const packet of packets) packet.ciphertext.fill(0); }
 }
 
-module.exports = { stageSuccessorRequestControl, sendStagedSuccessorRequestControl };
+module.exports = { reserveSuccessorControlBearer, issueReservedSuccessorControl,
+  stageSuccessorRequestControl,
+  sendStagedSuccessorRequestControl };
