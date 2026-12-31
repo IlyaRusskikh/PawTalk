@@ -547,12 +547,12 @@ class RecoveryFloorTests(unittest.TestCase):
         request = {'schema': relay_host_worker._PLAN_SCHEMA, 'root': str(self.root.resolve()),
                    'nonce': '7'*32, 'runtimeId': '8'*32}
 
-        def inspect(payload=request, *, suffix=b''):
+        def inspect(payload=request, *, suffix=b'', migration=False):
             source, output = BytesIO(), BytesIO()
             relay_host_worker._write_frame(source, json.dumps(payload).encode())
             source.write(suffix)
             source.seek(0)
-            relay_host_worker._inspect_plan(source, output)
+            relay_host_worker._inspect_plan(source, output, migration=migration)
             output.seek(0)
             response = json.loads(relay_host_worker._read_frame(output))
             self.assertEqual(output.read(), b'')
@@ -588,6 +588,32 @@ class RecoveryFloorTests(unittest.TestCase):
             native_runtime = inspect(dict(request, schema=relay_host_worker._RUNTIME_PLAN_SCHEMA))
             self.assertEqual(native_runtime['authorityMode'], 'native')
             self.assertEqual(native_runtime['configSHA256'], runtime_plan['configSHA256'])
+            recovery.RELAY_RECOVERY_ARTIFACTS['windows'][self.archive] = 3
+            pending_authority = dict(authority, pending={'revision': 2, 'operation': '9'*64,
+                                                          'digest': 'a'*64})
+            pending_authority.pop('genesisAvailable')
+            self.write_floor(protocol=3, schema=2, authority=pending_authority)
+            migration_marker = {
+                'schema': 1, 'kind': 'preaccept', 'project': self.project,
+                'relayId': relay_id, 'generation': generation,
+                'imageSha256': files[binary.name],
+                'predecessor': authority['committed'], 'successor': pending_authority['pending'],
+                'policyDigest': 'b'*64, 'mac': 'c'*64,
+            }
+            (self.control/'relay-preaccept-migration-v1.json').write_text(json.dumps(migration_marker), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'not clean'):
+                inspect(dict(request, schema=relay_host_worker._RUNTIME_PLAN_SCHEMA))
+            resumed = inspect(dict(request, schema=relay_host_worker._RUNTIME_PLAN_SCHEMA), migration=True)
+            self.assertEqual(resumed['serverSHA256'], migration_marker['imageSha256'])
+            self.assertEqual(resumed['authorityMode'], 'native')
+            wrong_image = dict(migration_marker, imageSha256='0'*64)
+            (self.control/'relay-preaccept-migration-v1.json').write_text(json.dumps(wrong_image), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'another Server image'):
+                inspect(dict(request, schema=relay_host_worker._RUNTIME_PLAN_SCHEMA), migration=True)
+            (self.control/'relay-preaccept-migration-v1.json').unlink()
+            with self.assertRaisesRegex(ValueError, 'marker is unavailable'):
+                inspect(dict(request, schema=relay_host_worker._RUNTIME_PLAN_SCHEMA), migration=True)
+            self.write_floor(schema=2, authority=authority)
             native_marker.unlink()
             with self.assertRaisesRegex(ValueError, 'request frame'):
                 inspect(suffix=b'extra')
@@ -614,6 +640,36 @@ class RecoveryFloorTests(unittest.TestCase):
             binary.with_name('livekit-server.exe').write_bytes(b'altered media executable')
             with self.assertRaisesRegex(ValueError, 'executable changed'):
                 inspect()
+
+    def test_windows_migration_inspection_requires_exact_retained_intent(self):
+        holder = SimpleNamespace(directory=self.control)
+        prior = {'revision': 8, 'operation': 'a' * 64, 'digest': 'b' * 64}
+        after = {'revision': 9, 'operation': 'c' * 64, 'digest': 'd' * 64}
+        authority = {'relayId': 'e' * 64, 'generation': 'f' * 64,
+                     'committed': prior, 'pending': None}
+        marker = {'schema': 1, 'kind': 'preaccept', 'project': self.project,
+                  'relayId': authority['relayId'], 'generation': authority['generation'],
+                  'imageSha256': '1' * 64, 'predecessor': prior, 'successor': after,
+                  'policyDigest': '2' * 64, 'mac': '3' * 64}
+        path = self.control / 'relay-preaccept-migration-v1.json'
+        state = {'project': self.project}
+        floor = {'minimumProtocol': 3}
+        with self.assertRaisesRegex(ValueError, 'marker is unavailable'):
+            relay_host_worker._windows_migration_marker_locked(holder, state, floor, authority)
+        path.write_text(json.dumps(marker), encoding='utf-8')
+        self.assertEqual(relay_host_worker._windows_migration_marker_locked(holder, state, floor, authority), marker)
+        authority['pending'] = after
+        self.assertEqual(relay_host_worker._windows_migration_marker_locked(holder, state, floor, authority), marker)
+        authority.update(committed=after, pending=None)
+        floor['minimumProtocol'] = 4
+        self.assertEqual(relay_host_worker._windows_migration_marker_locked(holder, state, floor, authority), marker)
+        authority['committed'] = prior
+        with self.assertRaisesRegex(ValueError, 'does not match Host authority'):
+            relay_host_worker._windows_migration_marker_locked(holder, state, floor, authority)
+        authority['committed'] = after
+        path.write_text(json.dumps(dict(marker, generation='0' * 64)), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'Invalid Windows Relay migration marker'):
+            relay_host_worker._windows_migration_marker_locked(holder, state, floor, authority)
 
     def test_prelaunch_refuses_legacy_windows_plan_before_qualifying_executables(self):
         manager = controller.Controller(self.root, runtime=native.NativeRuntime(self.root))

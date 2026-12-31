@@ -36,6 +36,10 @@ _PLAN_LIMIT = 4096
 _CALL_LIMIT_MS = 5000
 _WORKER_FRAME_LIMIT = _RELAY_HOST_SOCKET_LIMIT + 8
 _WINDOWS_RECOVERY_LIMITS = dict(attachment_limit=4096, byte_limit=64 * 1024**3, room_byte_limit=64 * 1024**3)
+_WINDOWS_MIGRATION_MARKERS = {
+    3: ('preaccept', 'relay-preaccept-migration-v1.json'),
+    4: ('decision', 'relay-decision-migration-v1.json'),
+}
 
 
 def _read_frame(stream):
@@ -221,7 +225,51 @@ def _write_windows_plan(outgoing, response):
     _write_frame(outgoing, body)
 
 
-def _inspect_plan(incoming, outgoing):
+def _windows_migration_marker_locked(controller, state, floor, authority):
+    """Read only the retained intent for the exact stopped protocol transition."""
+    pending = authority.get('pending')
+    protocol = floor['minimumProtocol']
+    # A retained marker may precede PREPARE, or survive FINALIZE. At v4 the
+    # completed pre-accept marker can coexist with a new decision intent.
+    candidates = (protocol,) if pending is not None else (protocol, protocol - 1)
+    for source_protocol in candidates:
+        expected = _WINDOWS_MIGRATION_MARKERS.get(source_protocol)
+        if expected is None:
+            continue
+        kind, filename = expected
+        marker = _read_relay_record(controller.directory / filename, _PLAN_LIMIT,
+                                    'Windows Relay migration marker')
+        if marker is None:
+            continue
+        head_fields = {'revision', 'operation', 'digest'}
+        if (set(marker) != {'schema', 'kind', 'project', 'relayId', 'generation', 'imageSha256',
+                            'predecessor', 'successor', 'policyDigest', 'mac'}
+                or type(marker['schema']) is not int or marker['schema'] != 1
+                or marker['kind'] != kind or marker['project'] != state['project']
+                or marker['relayId'] != authority['relayId']
+                or marker['generation'] != authority['generation']
+                or any(not isinstance(marker[field], str)
+                       or re.fullmatch(r'[a-f0-9]{64}', marker[field]) is None
+                       for field in ('imageSha256', 'policyDigest', 'mac'))
+                or not isinstance(marker['predecessor'], dict)
+                or not isinstance(marker['successor'], dict)
+                or set(marker['predecessor']) != head_fields
+                or set(marker['successor']) != head_fields):
+            raise ValueError('Invalid Windows Relay migration marker')
+        prior = _relay_authority_head(marker['predecessor'])
+        after = _relay_authority_head(marker['successor'])
+        if (after['revision'] != prior['revision'] + 1
+                or after['operation'] == prior['operation']
+                or (pending is not None and (authority['committed'] != prior or pending != after))
+                or (pending is None and authority['committed'] not in (prior, after))
+                or (pending is None and authority['committed'] == prior and protocol != source_protocol)
+                or (pending is None and authority['committed'] == after and protocol != source_protocol + 1)):
+            raise ValueError('Windows Relay migration marker does not match Host authority')
+        return marker
+    raise ValueError('Windows Relay migration marker is unavailable')
+
+
+def _inspect_plan(incoming, outgoing, *, migration=False):
     # Only a fixed stage reaches the parent. Never expose the protected floor,
     # installation paths, credentials or exception text on this pipe.
     stage = 'REQUEST'
@@ -249,15 +297,25 @@ def _inspect_plan(incoming, outgoing):
                     raise ValueError('Native Host authority does not match the installation')
                 require_relay_recovery_artifact(floor, state, windows=True)
                 authority = floor['authority']
-                if authority.get('pending') is not None or authority.get('quarantined') or authority.get('reset'):
+                if authority.get('quarantined') or authority.get('reset'):
+                    raise ValueError('Native Host authority is not clean')
+                if migration:
+                    if request['schema'] != _RUNTIME_PLAN_SCHEMA:
+                        raise ValueError('Windows Relay migration requires runtime plan v3')
+                    migration_marker = _windows_migration_marker_locked(controller, state, floor, authority)
+                elif authority.get('pending') is not None:
                     raise ValueError('Native Host authority is not clean')
             else:
+                if migration:
+                    raise ValueError('Windows Relay migration requires native Host authority')
                 # The legacy Community launcher stays closed during native
                 # cutover, but a promoted v3 floor must validate its deny
                 # policy before this plan can be handed to the Host.
                 state, authority = controller._qualified_relay_authority_locked(closed_launch=True)
             stage = 'FILES'
             response = _windows_installed_plan_locked(controller, request, state, authority, mark=mark_files)
+            if migration and response['serverSHA256'] != migration_marker['imageSha256']:
+                raise ValueError('Windows Relay migration marker selects another Server image')
             if request['schema'] in (_OBSERVATION_PLAN_SCHEMA, _RUNTIME_PLAN_SCHEMA):
                 stage = 'FLOOR'
                 raw = _read_relay_file(controller.directory / FLOOR_FILE, 4096, 'Relay recovery floor')
@@ -590,6 +648,8 @@ def _record_inherited_windows_operations(kernel, root, supervisor, source, expec
 
 def main(args):
     inspect_plan = args == ['--inspect-plan']
+    inspect_migration = args == ['--inspect-migration-plan']
+    plan_mode = inspect_plan or inspect_migration
     inspect_plan_started = False
     inspect_reset = len(args) == 3 and args[0] == '--inspect-reset-plan'
     drive_reset = len(args) == 4 and args[0] == '--drive-reset'
@@ -597,20 +657,20 @@ def main(args):
     publish_room = len(args) == 4 and args[0] == '--publish-retired-room'
     capture_room = len(args) == 5 and args[0] == '--capture-retire-room'
     record_operations = len(args) == 4 and args[0] == '--record-operations'
-    if sys.platform != 'win32' or (not (inspect_plan or inspect_reset or drive_reset or select_room or publish_room or capture_room
+    if sys.platform != 'win32' or (not (plan_mode or inspect_reset or drive_reset or select_room or publish_room or capture_room
                                        or record_operations) and len(args) != 3):
-        if inspect_plan:
+        if plan_mode:
             sys.stderr.write('PAWTALK_RELAY_PLAN_STAGE=PRECHECK\n')
         return 1
     try:
         kernel = _windows_kernel()
         if not _local_system(kernel):
-            if inspect_plan:
+            if plan_mode:
                 sys.stderr.write('PAWTALK_RELAY_PLAN_STAGE=PRECHECK\n')
             return 1
-        if inspect_plan:
+        if plan_mode:
             inspect_plan_started = True
-            _inspect_plan(sys.stdin.buffer, sys.stdout.buffer)
+            _inspect_plan(sys.stdin.buffer, sys.stdout.buffer, migration=inspect_migration)
             return 0
         if inspect_reset:
             _inspect_reset_plan(*args[1:], sys.stdin.buffer, sys.stdout.buffer)
@@ -643,7 +703,7 @@ def main(args):
         _serve(Controller(root), sys.stdin.buffer, sys.stdout.buffer, live)
         return 0
     except Exception:
-        if inspect_plan and not inspect_plan_started:
+        if plan_mode and not inspect_plan_started:
             sys.stderr.write('PAWTALK_RELAY_PLAN_STAGE=PRECHECK\n')
         return 1
 
