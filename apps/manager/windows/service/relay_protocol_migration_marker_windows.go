@@ -201,6 +201,12 @@ func windowsRelayMigrationEvidenceInLineage(snapshot windowsRelayFloorSnapshot,
 	return false
 }
 
+func windowsRelayMigrationEvidenceRequirement(protocol int,
+	kind windowsRelayMigrationKind) (bool, bool) {
+	_, target, known := windowsRelayMigrationTarget(kind)
+	return protocol >= target, known && protocol >= 1 && protocol <= 5
+}
+
 // The retained intent is a negative startup fence until its exact Host
 // ADVANCE exists in authenticated lineage. Later authority changes may move
 // the current head; they do not erase the migration proof.
@@ -208,7 +214,7 @@ func verifyWindowsRelayProtocolMigrationEvidenceHeld(lease *windowsRelayHostOper
 	dir *windowsRelayFloorDirectory, selectedRoot string,
 	snapshot windowsRelayFloorSnapshot, floor relayfloor.Floor) error {
 	if lease == nil || dir == nil || snapshot.state != windowsRelayFloorClean ||
-		floor.MinimumProtocol < 3 || floor.MinimumProtocol > 5 {
+		floor.MinimumProtocol < 1 || floor.MinimumProtocol > 5 {
 		return errWindowsRelayProtocolMigrationMarker
 	}
 	key, err := readWindowsRelayFloorHostKey(dir, selectedRoot)
@@ -221,8 +227,11 @@ func verifyWindowsRelayProtocolMigrationEvidenceHeld(lease *windowsRelayHostOper
 		if err != nil {
 			return errWindowsRelayProtocolMigrationMarker
 		}
-		_, target, _ := windowsRelayMigrationTarget(kind)
-		if floor.MinimumProtocol >= target {
+		required, valid := windowsRelayMigrationEvidenceRequirement(floor.MinimumProtocol, kind)
+		if !valid {
+			return errWindowsRelayProtocolMigrationMarker
+		}
+		if required {
 			if marker == nil || marker.Project != floor.Project ||
 				marker.RelayID != floor.Authority.RelayID ||
 				marker.Generation != floor.Authority.Generation ||

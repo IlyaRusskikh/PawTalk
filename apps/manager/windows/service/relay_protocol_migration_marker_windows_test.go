@@ -90,6 +90,23 @@ func TestWindowsRelayMigrationMarkerWriteNeverReplacesIntent(t *testing.T) {
 }
 
 func TestWindowsRelayMigrationStartupEvidenceRequiresAppliedAdvance(t *testing.T) {
+	for _, protocol := range []int{1, 2, 3} {
+		if required, valid := windowsRelayMigrationEvidenceRequirement(protocol, windowsRelayPreacceptMigration); !valid || required {
+			t.Fatalf("pre-migration protocol %d incorrectly requires v4 marker", protocol)
+		}
+	}
+	if required, valid := windowsRelayMigrationEvidenceRequirement(4, windowsRelayPreacceptMigration); !valid || !required {
+		t.Fatal("v4 startup has no preaccept marker gate")
+	}
+	if required, valid := windowsRelayMigrationEvidenceRequirement(4, windowsRelayDecisionMigration); !valid || required {
+		t.Fatal("v4 startup incorrectly requires v5 marker")
+	}
+	if required, valid := windowsRelayMigrationEvidenceRequirement(5, windowsRelayDecisionMigration); !valid || !required {
+		t.Fatal("v5 startup has no decision marker gate")
+	}
+	if _, valid := windowsRelayMigrationEvidenceRequirement(6, windowsRelayDecisionMigration); valid {
+		t.Fatal("unqualified future protocol accepted")
+	}
 	marker := testWindowsRelayMigrationMarker(windowsRelayPreacceptMigration)
 	predecessor := windowsRelayMigrationFloorHead(marker.Predecessor)
 	successor := windowsRelayMigrationFloorHead(marker.Successor)

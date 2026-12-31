@@ -36,28 +36,46 @@ func (owner *windowsRelayResidentOwner) inspectStoppedMigrationInstalledPlan(ctx
 	if !local || !windowsRelayExistingParkRoot(root) {
 		return denied, errWindowsRelayProtocolMigrationDrive
 	}
-	if ordinary, err := owner.inspectInstalledPlan(ctx); err == nil {
-		if !ordinary.native || verifyStopped() != nil {
-			return denied, errWindowsRelayProtocolMigrationDrive
-		}
-		return ordinary, nil
-	}
-	request, err := newWindowsRelayInstalledPlanRequest(root)
-	if err != nil {
+	return chooseWindowsRelayStoppedMigrationPlan(ctx, verifyStopped,
+		func() (windowsRelayQualifiedInstalledPlan, error) { return owner.inspectInstalledPlan(ctx) },
+		func() (windowsRelayQualifiedInstalledPlan, error) {
+			request, err := newWindowsRelayInstalledPlanRequest(root)
+			if err != nil {
+				return denied, errWindowsRelayProtocolMigrationDrive
+			}
+			request.Schema = windowsRelayRuntimePlanSchema
+			call, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			reply, err := inspectWindowsRelayMigrationPlanWorker(call, base(), request)
+			if err != nil || call.Err() != nil || owner.life.Err() != nil || verifyStopped() != nil || reply.AuthorityMode != "native" {
+				return denied, errors.Join(errWindowsRelayProtocolMigrationDrive, err, call.Err())
+			}
+			qualified, err := qualifyWindowsRelayInstalledPlan(root, reply,
+				windowsRelayRegistrationAnchorSecurity, windowsRelayPlanDataOwnerSecurity)
+			if err != nil || verifyStopped() != nil || call.Err() != nil {
+				return denied, errors.Join(errWindowsRelayProtocolMigrationDrive, err, call.Err())
+			}
+			qualified.native = true
+			return qualified, nil
+		})
+}
+
+func chooseWindowsRelayStoppedMigrationPlan(ctx context.Context, verifyStopped func() error,
+	ordinary, special func() (windowsRelayQualifiedInstalledPlan, error)) (windowsRelayQualifiedInstalledPlan, error) {
+	var denied windowsRelayQualifiedInstalledPlan
+	if ctx == nil || ctx.Err() != nil || verifyStopped == nil || verifyStopped() != nil ||
+		ordinary == nil || special == nil {
 		return denied, errWindowsRelayProtocolMigrationDrive
 	}
-	request.Schema = windowsRelayRuntimePlanSchema
-	call, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	reply, err := inspectWindowsRelayMigrationPlanWorker(call, base(), request)
-	if err != nil || call.Err() != nil || owner.life.Err() != nil || verifyStopped() != nil || reply.AuthorityMode != "native" {
-		return denied, errors.Join(errWindowsRelayProtocolMigrationDrive, err, call.Err())
+	if plan, err := ordinary(); err == nil {
+		if !plan.native || verifyStopped() != nil {
+			return denied, errWindowsRelayProtocolMigrationDrive
+		}
+		return plan, nil
 	}
-	qualified, err := qualifyWindowsRelayInstalledPlan(root, reply,
-		windowsRelayRegistrationAnchorSecurity, windowsRelayPlanDataOwnerSecurity)
-	if err != nil || verifyStopped() != nil || call.Err() != nil {
-		return denied, errors.Join(errWindowsRelayProtocolMigrationDrive, err, call.Err())
+	plan, err := special()
+	if err != nil || !plan.native || verifyStopped() != nil || ctx.Err() != nil {
+		return denied, errors.Join(errWindowsRelayProtocolMigrationDrive, err, ctx.Err())
 	}
-	qualified.native = true
-	return qualified, nil
+	return plan, nil
 }
