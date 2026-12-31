@@ -20,6 +20,8 @@ const relayPreacceptVerifyHeadRequestDomain = "pawtalk-relay-preaccept-verify-he
 const relayPreacceptVerifyHeadResponseDomain = "pawtalk-relay-preaccept-verify-head-response-v1"
 const relayDecisionVerifyHeadRequestDomain = "pawtalk-relay-decision-verify-head-request-v1"
 const relayDecisionVerifyHeadResponseDomain = "pawtalk-relay-decision-verify-head-response-v1"
+const relaySuccessorPreKeyVerifyHeadRequestDomain = "pawtalk-relay-successor-prekey-verify-head-request-v1"
+const relaySuccessorPreKeyVerifyHeadResponseDomain = "pawtalk-relay-successor-prekey-verify-head-response-v1"
 
 func runStandaloneRelayPreacceptVerifyHeadWorker() error {
 	ctx, stop := standaloneOneShotWorkerContext()
@@ -37,11 +39,19 @@ func runStandaloneRelayDecisionVerifyHeadWorker() error {
 	return runRelayMigrationVerifyHeadWorker(ctx, stateDir(), os.Stdin, os.Stdout, 5)
 }
 
+func runStandaloneRelaySuccessorPreKeyVerifyHeadWorker() error {
+	ctx, stop := standaloneOneShotWorkerContext()
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	return runRelayMigrationVerifyHeadWorker(ctx, stateDir(), os.Stdin, os.Stdout, 6)
+}
+
 // This worker only verifies the stopped database after Host FINALIZE. It must
 // never replay a commit against an older volume to make a rollback look current.
 func runRelayMigrationVerifyHeadWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer,
 	protocol int) error {
-	if protocol != 4 && protocol != 5 {
+	if protocol != 4 && protocol != 5 && protocol != 6 {
 		return errRelayServerAuthorityMismatch
 	}
 	reader := bufio.NewReaderSize(input, relayPreacceptPlanFrameLimit+1)
@@ -86,6 +96,8 @@ func runRelayMigrationVerifyHeadWorker(ctx context.Context, dataDir string, inpu
 	requestDomain, responseDomain := relayPreacceptVerifyHeadRequestDomain, relayPreacceptVerifyHeadResponseDomain
 	if protocol == 5 {
 		requestDomain, responseDomain = relayDecisionVerifyHeadRequestDomain, relayDecisionVerifyHeadResponseDomain
+	} else if protocol == 6 {
+		requestDomain, responseDomain = relaySuccessorPreKeyVerifyHeadRequestDomain, relaySuccessorPreKeyVerifyHeadResponseDomain
 	}
 	want, err := relayHostMAC(secret, append([]string{requestDomain}, relayPreacceptPlanFields(request)...)...)
 	proof, decodeErr := hex.DecodeString(request.MAC)

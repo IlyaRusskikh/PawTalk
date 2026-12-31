@@ -21,6 +21,8 @@ func testRelayMigrationVerifyHead(t *testing.T, room string, frame relayPreaccep
 	requestDomain, responseDomain := relayPreacceptVerifyHeadRequestDomain, relayPreacceptVerifyHeadResponseDomain
 	if protocol == 5 {
 		requestDomain, responseDomain = relayDecisionVerifyHeadRequestDomain, relayDecisionVerifyHeadResponseDomain
+	} else if protocol == 6 {
+		requestDomain, responseDomain = relaySuccessorPreKeyVerifyHeadRequestDomain, relaySuccessorPreKeyVerifyHeadResponseDomain
 	}
 	mac, err := relayHostMAC(secret, append([]string{requestDomain}, relayPreacceptPlanFields(frame)...)...)
 	if err != nil {
@@ -46,6 +48,8 @@ func testRelayMigrationVerifyHead(t *testing.T, room string, frame relayPreaccep
 	kind := "preaccept-verify-head"
 	if protocol == 5 {
 		kind = "decision-verify-head"
+	} else if protocol == 6 {
+		kind = "successor-prekey-verify-head"
 	}
 	if standalone := callStandaloneRelayMigrationWorker(t, room, kind, input); !bytes.Equal(output.Bytes(), standalone) {
 		t.Fatalf("standalone verified head receipt changed: %s", standalone)

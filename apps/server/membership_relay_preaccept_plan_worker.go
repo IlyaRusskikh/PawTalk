@@ -55,17 +55,29 @@ func runStandaloneRelayDecisionPlanWorker() error {
 	return runRelayDecisionPlanWorker(ctx, stateDir(), os.Stdin, os.Stdout)
 }
 
+func runStandaloneRelaySuccessorPreKeyPlanWorker() error {
+	ctx, stop := standaloneOneShotWorkerContext()
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	return runRelaySuccessorPreKeyPlanWorker(ctx, stateDir(), os.Stdin, os.Stdout)
+}
+
+func runRelaySuccessorPreKeyPlanWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer) error {
+	return runRelayMigrationPlanWorker(ctx, dataDir, input, output, 6)
+}
+
 func runRelayDecisionPlanWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer) error {
-	return runRelayMigrationPlanWorker(ctx, dataDir, input, output, true)
+	return runRelayMigrationPlanWorker(ctx, dataDir, input, output, 5)
 }
 
 // The volume is mounted read-only and the worker returns only a prospective
 // head. It cannot issue a capability, prepare Host authority, or migrate SQL.
 func runRelayPreacceptPlanWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer) error {
-	return runRelayMigrationPlanWorker(ctx, dataDir, input, output, false)
+	return runRelayMigrationPlanWorker(ctx, dataDir, input, output, 4)
 }
 
-func runRelayMigrationPlanWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer, decision bool) error {
+func runRelayMigrationPlanWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer, target int) error {
 	reader := bufio.NewReaderSize(input, relayPreacceptPlanFrameLimit+1)
 	line, err := reader.ReadSlice('\n')
 	if err != nil || len(line) > relayPreacceptPlanFrameLimit || ctx.Err() != nil {
@@ -102,8 +114,12 @@ func runRelayMigrationPlanWorker(ctx context.Context, dataDir string, input io.R
 		return errRelayServerAuthorityMismatch
 	}
 	requestDomain, responseDomain := relayPreacceptPlanRequestDomain, relayPreacceptPlanResponseDomain
-	if decision {
+	if target == 5 {
 		requestDomain, responseDomain = relayDecisionPlanRequestDomain, relayDecisionPlanResponseDomain
+	} else if target == 6 {
+		requestDomain, responseDomain = relaySuccessorPreKeyPlanRequestDomain, relaySuccessorPreKeyPlanResponseDomain
+	} else if target != 4 {
+		return errRelayServerAuthorityMismatch
 	}
 	want, err := relayHostMAC(secret, append([]string{requestDomain}, relayPreacceptPlanFields(request)...)...)
 	proof, proofErr := hex.DecodeString(request.MAC)
@@ -138,9 +154,12 @@ func runRelayMigrationPlanWorker(ctx context.Context, dataDir string, input io.R
 	}
 	defer tx.Rollback()
 	var successor relayHostAuthorityHead
-	if decision {
+	if target == 5 {
 		authority.protocol = 4
 		successor, err = authority.planRelayDecisionHeadMigration(ctx, tx, request.Head, request.Operation)
+	} else if target == 6 {
+		authority.protocol = 5
+		successor, err = authority.planRelaySuccessorPreKeyMigration(ctx, tx, request.Head, request.Operation)
 	} else {
 		successor, err = authority.planRelayPreacceptMigration(ctx, tx, request.Head, request.Operation)
 	}
