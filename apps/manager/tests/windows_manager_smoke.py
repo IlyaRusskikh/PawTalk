@@ -253,10 +253,28 @@ def await_managed_relay_open(phase, expected_revision, community_status, command
                          f'transitions={list(transitions)!r}; '
                          f'driver={driver_events!r}; server={events!r}')
 
+def community_bundle_reason(stderr):
+    # The protected CLI emits fixed reason codes. Never copy raw Host errors,
+    # paths, or bundle contents into hosted CI diagnostics.
+    match = re.search(rb'\bB38_BUNDLE_[A-Z_]{1,40}\b', stderr[:512])
+    return match.group().decode('ascii') if match else 'UNCLASSIFIED'
+
+def community_guard_codes():
+    server_log = root/'var/log/pawtalk/server.log'
+    try:
+        with server_log.open('rb') as stream:
+            length = stream.seek(0, 2)
+            stream.seek(max(0, length-65536))
+            recent = stream.read(65536)
+    except OSError:
+        return []
+    return [code.decode('ascii') for code in
+            re.findall(rb'\bB38_(?:GUARD|ISSUER)_[A-Z_]{1,40}\b', recent)][-8:]
+
 def verify_managed_friends_clients(relay_id, generation, cutover_digest, community_status, command,
                                    database, base_command_revision, operator_device_id, project,
                                    service_pid, server_name, community_server_id, host_issuer_key_id,
-                                   pre_invite_bundle_exit):
+                                   pre_invite_bundle_result):
     def relay_health(phase):
         return run_client('relay-health', phase=phase, cutoverDigest=cutover_digest)
 
@@ -284,7 +302,9 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
                               capture_output=True, timeout=30)
     assert exported.returncode == 0, (
         'Installed Community Host bundle unavailable after genesis: '
-        f'preInviteExit={pre_invite_bundle_exit}, postInviteExit={exported.returncode}')
+        f'preInvite={pre_invite_bundle_result!r}, '
+        f'postInvite={(exported.returncode, community_bundle_reason(exported.stderr))!r}, '
+        f'serverCodes={community_guard_codes()!r}')
     host_bundle = exported.stdout.decode().strip()
     parsed_bundle = json.loads(host_bundle)
     assert parsed_bundle['scope'] == scope and parsed_bundle['issuerKeyId'] == host_issuer_key_id
@@ -1537,12 +1557,13 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
 
     # A read-only probe before the first post-restart invitation distinguishes
     # failure to activate genesis from a later authority-projection change.
-    # Keep only the exit code: the bundle and operator diagnostics are private.
-    pre_invite_bundle_exit = None
+    # Keep only the exit status and fixed code; bundle contents remain private.
+    pre_invite_bundle_result = None
     if friends_managed_e2e:
         bundle_probe = subprocess.run(command+['relay-community-disclosure-bundle-native', str(root)],
                                       capture_output=True, timeout=30)
-        pre_invite_bundle_exit = bundle_probe.returncode
+        pre_invite_bundle_result = (bundle_probe.returncode,
+                                    community_bundle_reason(bundle_probe.stderr))
 
     # Assign the actual Community administrator device through the installed
     # Manager command path. The earlier Client-only Go fixture injects this
@@ -1754,7 +1775,7 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
                                        database, previous_capacity_revision+4, operator_device_id,
                                        installed['project'], service_pid, server_name,
                                        invitation['serverId'], community_issuer_key_id,
-                                       pre_invite_bundle_exit)
+                                       pre_invite_bundle_result)
     else:
         next_target = secrets.token_hex(32)
         second = run_client('relay-invite', targetProfileId=next_target, cutoverDigest=cutover_digest)
