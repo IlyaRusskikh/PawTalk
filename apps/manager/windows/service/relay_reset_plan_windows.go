@@ -187,7 +187,7 @@ func readWindowsRelayResetOffer(input io.Writer, output io.Reader, request windo
 		return denied, err
 	}
 	fields, err := windowsRelayPlanJSONObject(enc)
-	if err != nil || len(fields) != 6 {
+	if err != nil || (len(fields) != 6 && len(fields) != 8) {
 		return denied, errWindowsRelayResetPlan
 	}
 	for _, key := range []string{"proposal", "mode", "previousGeneration", "plan", "restoreOperation", "room"} {
@@ -195,9 +195,16 @@ func readWindowsRelayResetOffer(input io.Writer, output io.Reader, request windo
 			return denied, errWindowsRelayResetPlan
 		}
 	}
+	if len(fields) == 8 && (!windowsRelayResetExactObject(fields["previousHead"], "revision", "operation", "digest") ||
+		fields["resetProtocol"] == nil) {
+		return denied, errWindowsRelayResetPlan
+	}
 	room, err := windowsRelayPlanJSONObject(fields["room"])
 	var offer windowsRelayResetOffer
 	if err != nil || len(room) != 2 || json.Unmarshal(enc, &offer) != nil ||
+		(len(fields) == 6 && (offer.ResetProtocol != 0 || offer.PreviousHead != nil)) ||
+		(len(fields) == 8 && ((offer.ResetProtocol != 4 && offer.ResetProtocol != 5) ||
+			offer.PreviousHead == nil || !offer.PreviousHead.valid())) ||
 		!windowsRelayPlanString(fields["restoreOperation"], &offer.RestoreOperation) ||
 		!windowsRelayLaunchHex(offer.Proposal, 64) || !windowsRelayLaunchHex(offer.PreviousGeneration, 64) ||
 		!windowsRelayLaunchHex(offer.Room.VolumeSerial, 8) || !windowsRelayLaunchHex(offer.Room.FileIndex, 16) ||
