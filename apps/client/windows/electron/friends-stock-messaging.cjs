@@ -6,6 +6,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { createRequire } = require('node:module');
 const { friendsRuntimeClosureDigest } = require('./friends-runtime-closure.cjs');
+const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
 
 const signalVersion = '0.108.7';
 const maxDurationMs = 366 * 24 * 60 * 60 * 1000;
@@ -37,9 +38,11 @@ function assertPinnedSignalNativeSelection({ platformIndexFile, platformPackage,
 }
 
 function parseStockProfile(profile) {
-  const withAttachments = profile?.version === 3 || profile?.version === 4;
-  if (!exactKeys(profile, withAttachments ? [...profileKeys, 'attachments'] : profileKeys) ||
-      ![2, 3, 4].includes(profile.version) ||
+  const withAttachments = [3, 4, 5].includes(profile?.version);
+  const withSharedCommunity = profile?.version === 5;
+  if (!exactKeys(profile, [...profileKeys, ...(withAttachments ? ['attachments'] : []),
+    ...(withSharedCommunity ? ['sharedCommunityQualification'] : [])]) ||
+      ![2, 3, 4, 5].includes(profile.version) ||
       !['community-members', 'codes-only'].includes(profile.policy) ||
       !Number.isSafeInteger(profile.maximumRequests) || profile.maximumRequests < 1 || profile.maximumRequests > 16 ||
       !validDuration(profile.directTextTTL) || !validDuration(profile.rosterLifetimeMs) ||
@@ -52,9 +55,11 @@ function parseStockProfile(profile) {
       !Number.isSafeInteger(profile.ordinaryPreKeys.pairsPerRelay) ||
       profile.ordinaryPreKeys.pairsPerRelay < 1 || profile.ordinaryPreKeys.pairsPerRelay > 16 ||
       withAttachments && (!exactKeys(profile.attachments,
-        profile.version === 4 ? previewAttachmentKeys : attachmentKeys) ||
+        profile.version >= 4 ? previewAttachmentKeys : attachmentKeys) ||
         !validDuration(profile.attachments.fileTTL) || profile.attachments.relayGalleryCapability !== true ||
-        profile.version === 4 && profile.attachments.previewQualification !== true)) {
+        profile.version >= 4 && profile.attachments.previewQualification !== true) ||
+      withSharedCommunity && (profile.sharedCommunityQualification !== true ||
+        profile.policy !== 'community-members')) {
     throw new Error('Unqualified Friends stock policy');
   }
   return Object.freeze({ policy: profile.policy, maximumRequests: profile.maximumRequests,
@@ -64,18 +69,26 @@ function parseStockProfile(profile) {
     runtimeClosureSha256: profile.runtimeClosureSha256,
     ordinaryPreKeys: Object.freeze({ lifetimeMs: profile.ordinaryPreKeys.lifetimeMs,
       pairsPerRelay: profile.ordinaryPreKeys.pairsPerRelay }),
+    ...(withSharedCommunity && { sharedCommunityQualification: true }),
     ...(withAttachments && { attachments: Object.freeze({ ...profile.attachments }) }) });
 }
 
 const isId = value => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
 function supportsStockAttachmentPeer(scope) {
-  // This is the build's gallery opt-in. The direct route still checks live
-  // consent, revisions and the peer's authenticated gallery capability.
+  // This is a build capability ceiling. The direct route and each operation
+  // separately check live consent, revisions, and the peer's authority.
   return Boolean(scope && [scope.localProfileId, scope.localDeviceId, scope.peerProfileId,
     scope.peerDeviceId, scope.consentDigest].every(isId) &&
     scope.localProfileId !== scope.peerProfileId && scope.localDeviceId !== scope.peerDeviceId &&
     isId(scope.route?.relayId) && isId(scope.route?.generationId) &&
     typeof scope.route?.origin === 'string' && scope.route.origin.startsWith('https://'));
+}
+
+function supportsStockSharedCommunityPeer(input) {
+  // The outgoing route supplies an addressed permission; the inbound route
+  // supplies its protected lease. Both must resolve to the same exact scope.
+  const permission = input?.context ? nativeInteractiveScope(input, false)?.permission : input;
+  return supportsStockAttachmentPeer(permission);
 }
 
 // Only a build-authored app.asar profile may select this path. Digest comparison
@@ -136,6 +149,9 @@ async function loadStockFriendsMessaging({ packaged, platform, resourcesPath, pa
     firstContactRequests: Object.freeze({ nativeSignal: Object.freeze({ api, policy: profile.policy,
       maximumRequests: profile.maximumRequests, directTextTTL: profile.directTextTTL,
       requireCompleteTextRoster: true, ordinaryPreKeys: profile.ordinaryPreKeys,
+      ...(profile.sharedCommunityQualification === true && { sharedCommunity: Object.freeze({
+        supportsPeer: supportsStockSharedCommunityPeer,
+      }) }),
       ...(profile.attachments && { attachments: Object.freeze({ ...profile.attachments,
         supportsPeer: supportsStockAttachmentPeer }) }) }) }),
   });

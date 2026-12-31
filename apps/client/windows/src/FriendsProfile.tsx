@@ -91,6 +91,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     previewFriendsFirstContact, queueFriendsFirstContact,
     previewFriendsRelayChoices, previewFriendsRelayRevocation, applyFriendsRelayChoice, listFriendsRelaySelections, probeFriendsRelaySelection,
     readFriendsCommonCommunityHostPin, installFriendsCommonCommunityHostPin,
+    readFriendsCommonCommunityAvailability,
     activateFriendsCommonCommunity, revokeFriendsCommonCommunity, readFriendsCommonCommunityCard,
     listFriendsRelayCandidates, checkFriendsRelayCandidate, confirmFriendsRelayCandidate, offerFriendsRelayCandidate,
     readFriendsRelayDenylist, changeFriendsRelayDenylist, setFriendsRelayAutoAdd, copyFriendsRelayReport,
@@ -156,7 +157,9 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       relayNodes: onFriendsHistoryCleared ? listFriendsRelaySelections : undefined,
       communityHostPin: onFriendsHistoryCleared && readFriendsCommonCommunityHostPin && installFriendsCommonCommunityHostPin
         ? { read: readFriendsCommonCommunityHostPin, install: installFriendsCommonCommunityHostPin,
-          ...(import.meta.env.DEV && activateFriendsCommonCommunity && revokeFriendsCommonCommunity && readFriendsCommonCommunityCard && {
+          ...(readFriendsCommonCommunityAvailability && activateFriendsCommonCommunity &&
+            revokeFriendsCommonCommunity && readFriendsCommonCommunityCard && {
+            available: readFriendsCommonCommunityAvailability,
             activate: activateFriendsCommonCommunity, revoke: revokeFriendsCommonCommunity,
             card: readFriendsCommonCommunityCard }) } : undefined,
       probeRelayNode: onFriendsHistoryCleared ? probeFriendsRelaySelection : undefined,

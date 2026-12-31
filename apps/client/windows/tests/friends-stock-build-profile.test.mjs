@@ -57,6 +57,18 @@ test('QA metadata binds every native byte and pinned Signal manifest to its sour
   assert.notEqual(changedClosure.runtimeClosureSha256, profile.runtimeClosureSha256);
 });
 
+test('only an explicit unpublished profile selects the shared Community capability', t => {
+  const { root } = fixture(t);
+  const attachments = { fileTTL: 30_000, relayGalleryCapability: true, previewQualification: true };
+  const ordinary = createFriendsStockBuildProfile({ root, policy: { ...qaPolicy, attachments } });
+  const unpublished = createFriendsStockBuildProfile({ root, policy: {
+    ...qaPolicy, attachments, sharedCommunityQualification: true } });
+  assert.equal(ordinary.version, 4);
+  assert.equal(Object.hasOwn(ordinary, 'sharedCommunityQualification'), false);
+  assert.equal(unpublished.version, 5);
+  assert.equal(unpublished.sharedCommunityQualification, true);
+});
+
 test('QA metadata rejects a different Signal lock or source version before packaging', t => {
   const { root, put } = fixture(t);
   put(sourcePaths.platformManifest, JSON.stringify({ name: '@signalapp/libsignal-client-win32', version: '0.108.8' }));

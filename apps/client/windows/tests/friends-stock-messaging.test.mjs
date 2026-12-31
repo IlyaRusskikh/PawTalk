@@ -99,7 +99,35 @@ test('a version 4 candidate explicitly enables addressed preview on the qualifie
   const { input } = qualification({ packageMetadata: { pawtalkFriendsNativeMessaging: candidate } });
   const messaging = await loadStockFriendsMessaging(input);
   assert.equal(messaging.firstContactRequests.nativeSignal.attachments.previewQualification, true);
+  assert.equal(messaging.firstContactRequests.nativeSignal.sharedCommunity, undefined);
   assert.deepEqual(parseStockProfile(candidate).attachments, attachments);
+});
+
+test('only an exact build-authored version 5 profile offers the shared Community lane', async () => {
+  const attachments = { fileTTL: 10 * 60_000, relayGalleryCapability: true, previewQualification: true };
+  const candidate = { ...policy, version: 5, attachments, sharedCommunityQualification: true };
+  const { input } = qualification({ packageMetadata: { pawtalkFriendsNativeMessaging: candidate } });
+  const messaging = await loadStockFriendsMessaging(input);
+  const shared = messaging.firstContactRequests.nativeSignal.sharedCommunity;
+  const scope = { localProfileId: 'a'.repeat(64), localDeviceId: 'b'.repeat(64),
+    peerProfileId: 'c'.repeat(64), peerDeviceId: 'd'.repeat(64), consentDigest: 'e'.repeat(64),
+    route: { relayId: 'f'.repeat(64), generationId: '1'.repeat(64), origin: 'https://relay.example.test' } };
+  assert.equal(shared.supportsPeer(scope), true);
+  assert.equal(shared.supportsPeer({ context: scope, routeBinding: {
+    digest: scope.consentDigest, sendRevision: 1, receiveRevision: 2 } }), true);
+  assert.equal(shared.supportsPeer({ context: scope, routeBinding: {
+    digest: scope.consentDigest, sendRevision: 1, receiveRevision: 0 } }), false);
+  assert.equal(shared.supportsPeer({ ...scope, consentDigest: undefined }), false);
+  assert.equal(shared.supportsPeer({ ...scope, route: { ...scope.route, generationId: undefined } }), false);
+  for (const bad of [
+    { ...candidate, sharedCommunityQualification: false },
+    { ...candidate, sharedCommunityQualification: undefined },
+    { ...candidate, extra: true },
+    { ...candidate, version: 4 },
+    { ...candidate, policy: 'codes-only' },
+    { ...candidate, version: 5, attachments: { ...attachments, previewQualification: false } },
+  ]) assert.throws(() => parseStockProfile(bad), /Unqualified Friends stock policy/);
+  assert.equal(parseStockProfile(candidate).sharedCommunityQualification, true);
 });
 
 test('Main selects only the build-authored stock profile and preserves the ordinary and development paths', async () => {

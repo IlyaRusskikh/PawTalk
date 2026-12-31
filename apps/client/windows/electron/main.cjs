@@ -1195,9 +1195,9 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   });
   registerFriendsCommonCommunityHostPinIPC({ ipcMain, authorized, captureForeground,
     captureDocument: captureCurrentDocument, withSelectionAccess: withRelaySelection, membership: membershipClient });
-  // Qualification only. The installed stock capability remains closed until
-  // two independent native Clients and the exact Host proof path pass review.
-  if (!app.isPackaged && sharedCommunity && direct?.sharedCommunityRoutes) {
+  // Only the build-authored unpublished QA profile or a trusted development
+  // provider supplies this capability. The ordinary production policy omits it.
+  if (sharedCommunity && direct?.sharedCommunityRoutes) {
     registerFriendsCommonCommunityStockIPC({ ipcMain, authorized, captureForeground,
       captureDocument: captureCurrentDocument, withSelectionAccess: withRelaySelection,
       identity, devices: relayDevice, rosters: rosterReader, membership: membershipClient,

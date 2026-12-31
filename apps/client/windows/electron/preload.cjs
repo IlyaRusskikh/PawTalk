@@ -74,6 +74,7 @@ contextBridge.exposeInMainWorld('desktop', {
   listFriendsRelaySelections: (cursor = null) => ipcRenderer.invoke('friends-relay-selections-list', cursor),
   readFriendsCommonCommunityHostPin: (peerId, bundle) => ipcRenderer.invoke('friends-common-community-host-pin-read', peerId, bundle),
   installFriendsCommonCommunityHostPin: (peerId, bundle, fingerprint) => ipcRenderer.invoke('friends-common-community-host-pin-install', peerId, bundle, fingerprint),
+  readFriendsCommonCommunityAvailability: () => ipcRenderer.invoke('friends-common-community-availability'),
   activateFriendsCommonCommunity: (peerId, bundle) => ipcRenderer.invoke('friends-common-community-activate', peerId, bundle),
   revokeFriendsCommonCommunity: (peerId, bundle) => ipcRenderer.invoke('friends-common-community-revoke', peerId, bundle),
   readFriendsCommonCommunityCard: (peerId, bundle) => ipcRenderer.invoke('friends-common-community-card', peerId, bundle),

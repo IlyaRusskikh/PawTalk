@@ -404,6 +404,7 @@ interface Window {
       { status: 'ready'; issuerKeyId: string | null } | { status: 'unavailable' }>;
     installFriendsCommonCommunityHostPin?(peerId: string, bundle: string, fingerprint: string): Promise<
       { status: 'ready'; issuerKeyId: string } | { status: 'unavailable' }>;
+    readFriendsCommonCommunityAvailability?(): Promise<{ status: 'ready' | 'unavailable' }>;
     activateFriendsCommonCommunity?(peerId: string, bundle: string): Promise<
       { status: 'waiting-peer' | 'waiting' | 'unavailable' }>;
     revokeFriendsCommonCommunity?(peerId: string, bundle: string): Promise<

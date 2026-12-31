@@ -28,7 +28,11 @@ test('QA consent IPC refuses unauthenticated and malformed requests before prote
       stageSharedCommunity() {}, submitSharedCommunity() {} },
     confirm() { confirmed++; return false; },
   });
-  assert.equal(handlers.size, 3);
+  assert.equal(handlers.size, 4);
+  assert.throws(() => handlers.get('friends-common-community-availability')({}));
+  assert.deepEqual(handlers.get('friends-common-community-availability')(event), { status: 'ready' });
+  assert.deepEqual(handlers.get('friends-common-community-availability')(event, 'extra'),
+    { status: 'unavailable' });
   await assert.rejects(handlers.get('friends-common-community-activate')({}, id('a'), bundle));
   assert.deepEqual(await handlers.get('friends-common-community-activate')(event, id('a'), '{bad'),
     { status: 'unavailable' });

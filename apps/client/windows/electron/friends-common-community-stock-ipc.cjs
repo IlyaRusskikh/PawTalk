@@ -42,6 +42,13 @@ function registerFriendsCommonCommunityStockIPC({ ipcMain, authorized, captureFo
     throw new TypeError('Trusted shared Community flow required');
   }
 
+  // The renderer only offers disclosure actions when this exact trusted lane
+  // was installed. An ordinary packaged Client never registers this handler.
+  ipcMain.handle('friends-common-community-availability', (event, ...extra) => {
+    authorized(event);
+    return extra.length ? unavailable : Object.freeze({ status: 'ready' });
+  });
+
   async function withContext(event, peerId, bundleText, work) {
     authorized(event);
     if (!id(peerId) || typeof bundleText !== 'string') return unavailable;

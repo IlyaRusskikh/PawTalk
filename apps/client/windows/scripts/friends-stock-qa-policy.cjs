@@ -9,4 +9,7 @@ module.exports = Object.freeze({
   rosterLifetimeMs: 30 * 60_000, writerLifetimeMs: 40 * 60_000,
   ordinaryPreKeys: Object.freeze({ lifetimeMs: 10 * 60_000, pairsPerRelay: 2 }),
   attachments: Object.freeze({ fileTTL: 10 * 60_000, relayGalleryCapability: true, previewQualification: true }),
+  // Unpublished installed qualification only. The production policy omits
+  // this capability until Host freshness and two-client acceptance pass.
+  sharedCommunityQualification: true,
 });

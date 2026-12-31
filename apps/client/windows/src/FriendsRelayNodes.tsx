@@ -16,6 +16,7 @@ export type FriendsRelayDenylistAccess = { read: NonNullable<Desktop['readFriend
 export type FriendsCommunityHostPinAccess = {
   read: NonNullable<Desktop['readFriendsCommonCommunityHostPin']>;
   install: NonNullable<Desktop['installFriendsCommonCommunityHostPin']>;
+  available?: NonNullable<Desktop['readFriendsCommonCommunityAvailability']>;
   activate?: NonNullable<Desktop['activateFriendsCommonCommunity']>;
   revoke?: NonNullable<Desktop['revokeFriendsCommonCommunity']>;
   card?: NonNullable<Desktop['readFriendsCommonCommunityCard']>;
@@ -429,6 +430,16 @@ function CommunityHostPinDialog({ row, access, onClose }: {
   const [disclosure, setDisclosure] = useState<'idle' | 'working' | 'waiting' | 'unavailable'>('idle');
   const [card, setCard] = useState<{ serverId: string; expiresAtMs: number }>();
   const [revoked, setRevoked] = useState(false);
+  const [stockAvailable, setStockAvailable] = useState(false);
+  useEffect(() => {
+    let current = true;
+    if (access.available && access.activate && access.revoke && access.card) {
+      void access.available().then(result => {
+        if (current) setStockAvailable(result.status === 'ready');
+      }).catch(() => { if (current) setStockAvailable(false); });
+    }
+    return () => { current = false; };
+  }, [access.available, access.activate, access.revoke, access.card]);
   useEffect(() => {
     if (!card) return;
     const clear = () => setCard(undefined);
@@ -517,11 +528,11 @@ function CommunityHostPinDialog({ row, access, onClose }: {
       <Button type="button" disabled={!bundle.trim() || status === 'working'} onClick={() => void inspect()}>{t('Проверить сохранённый ключ')}</Button>
       <Button type="button" variant="primary" disabled={!bundle.trim() || !fingerprint.trim() || status === 'working' || status === 'installed'}
         onClick={() => void install()}>{t('Подтвердить ключ')}</Button>
-      {access.activate && pinned && <Button type="button" disabled={disclosure === 'working'}
+      {stockAvailable && access.activate && pinned && <Button type="button" disabled={disclosure === 'working'}
         onClick={() => void activate()}>{t('Разрешить показ общих Community')}</Button>}
-      {access.revoke && pinned && <Button type="button" disabled={disclosure === 'working'}
+      {stockAvailable && access.revoke && pinned && <Button type="button" disabled={disclosure === 'working'}
         onClick={() => void revoke()}>{t('Отозвать показ общих Community')}</Button>}
-      {access.card && pinned && <Button type="button" disabled={disclosure === 'working'}
+      {stockAvailable && access.card && pinned && <Button type="button" disabled={disclosure === 'working'}
         onClick={() => void inspectCard()}>{t('Проверить общую Community')}</Button>}
     </div>
   </Modal>;
