@@ -35,6 +35,7 @@ class FriendDecisionRuntimeTests(unittest.TestCase):
                          'currentDeviceId': 'd' * 64, 'epoch': 1, 'headDigest': 'e' * 64,
                          'phase': 'ACTIVE', 'pendingDigest': '', 'ackDigest': '', 'closedAtMs': 0}
         self.calls = []
+        self.policy_changed = False
         self.authority._friend_decision_verifier = self.verify_row
         self.authority._friend_decision_signer = self.sign
 
@@ -68,7 +69,8 @@ class FriendDecisionRuntimeTests(unittest.TestCase):
             req = request
         class Policy:
             def _read(_self):
-                return {'generation': self.binding['generation'], 'head': self.head, 'pending': None}
+                return {'generation': self.binding['generation'], 'head': self.head,
+                        'pending': self.head if self.policy_changed else None}
             def _require_confirmed_anchor(_self, generation, head):
                 self.assertEqual((generation, head), (self.binding['generation'], self.head))
         with patch('pawtalk_manager.relay_deny_policy_bootstrap.read_key', return_value=b'k' * 32), \
@@ -101,6 +103,16 @@ class FriendDecisionRuntimeTests(unittest.TestCase):
                 self.observe()
             self.assertNotIn('sign', self.calls)
             self.floor = prior
+
+    def test_policy_change_between_worker_and_response_is_rejected(self):
+        original = self.sign
+        def changed(*args):
+            artifact = original(*args)
+            self.policy_changed = True
+            return artifact
+        self.authority._friend_decision_signer = changed
+        with self.assertRaisesRegex(ValueError, 'policy changed'):
+            self.observe()
 
 
 if __name__ == '__main__':

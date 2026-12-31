@@ -23,7 +23,8 @@ from pathlib import Path
 from threading import Event
 from time import monotonic
 from .config import atomic, lock, read_config, remove, save, validate, write_config
-from .release import (DIGEST, FLOOR_FILE, IMAGE, RELAY_DENY_POLICY_PROTOCOL, RELAY_PROVISIONED_FILE,
+from .release import (DIGEST, FLOOR_FILE, IMAGE, RELAY_DENY_POLICY_PROTOCOL, RELAY_DECISION_PROTOCOL,
+                      RELAY_PROVISIONED_FILE,
                       _read_relay_file, _read_relay_record, has_relay_capacity_evidence, has_relay_native_host_evidence,
                       has_relay_recovery_evidence, loads, read_relay_installation,
                       read_relay_provisioning_marker, read_relay_recovery_floor, require_compatible_relay_server,
@@ -1050,6 +1051,9 @@ class RelayRecoveryAuthority:
             if self._read(scope['project'], scope['generationId'], require_artifact=True,
                           relay_id=scope['relayId']) != current:
                 raise ValueError('Friend decision Host floor changed while signing')
+            policy._require_confirmed_anchor(scope['generationId'], head)
+            if policy._read() != protected:
+                raise ValueError('Friend decision Host deny policy changed while signing')
             _require_live()
             _remaining_relay_host_window(deadline, 'friend decision')
             return response(request, fields, secret, artifact)
@@ -2399,6 +2403,15 @@ class Controller:
                     disclosure_plan = None
                 if disclosure_plan is not None:
                     launch_options['community_disclosure_plan'] = disclosure_plan
+                if floor['minimumProtocol'] == RELAY_DECISION_PROTOCOL and authority['pending'] is None:
+                    from .relay_community_disclosure_attestation import read_host_key_identity
+                    try:
+                        launch_options['friend_decision_issuer_public'] = read_host_key_identity(
+                            self.directory)['publicKey']
+                    except (OSError, ValueError):
+                        # The signer is independently provisioned. Missing or
+                        # damaged key closes only decision observation.
+                        pass
                 if launch_options:
                     launch_options['capacity_observation_only'] = capacity_observation_only
                 try:
@@ -2413,7 +2426,9 @@ class Controller:
                     capacity_options = {}
                     capacity_wire_factory = None
                     launched = self.runtime.start_relay(state, config, run_directory, binding,
-                                                        **bootstrap, **stage_options)
+                                                        **bootstrap, **stage_options,
+                                                        **{key: launch_options[key] for key in ('friend_decision_issuer_public',)
+                                                           if key in launch_options})
                 if type(launched) is dict and launched.get(RELAY_CAPACITY_FALLBACK_MARKER) is True:
                     capacity_options = {}
                     capacity_wire_factory = None

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from .config import lock, lock_held_by_current_thread
 from .release import (DIGEST, IMAGE, RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL,
+                      RELAY_DECISION_PROTOCOL,
                       community_start_mode, record_community_only_bridge,
                       loads, read_relay_installation,
                       read_relay_recovery_floor, require_compatible_relay_server, require_legacy_relay_authority,
@@ -1574,6 +1575,7 @@ class Runtime:
 
     def start_relay(self, state, config, run_directory, binding, *, genesis_operation=None, checkpoint_directory=None,
                     community_disclosure_plan=None,
+                    friend_decision_issuer_public=None,
                     capacity_directory=None, capacity_observation_only=False,
                     capacity_plan_bytes=None, checkpoint_state_binding=None, terminal_checkpoint=False):
         """Recreate the Server with read-only Relay authority and optional isolated staging."""
@@ -1617,6 +1619,17 @@ class Runtime:
                      type(plan['migrationOperationId']) is not str or
                      not re.fullmatch(r'[a-f0-9]{64}', plan['migrationOperationId']))):
                 raise ValueError('Invalid Community disclosure migration operation')
+        if friend_decision_issuer_public is not None:
+            if (type(friend_decision_issuer_public) is not str or
+                    not re.fullmatch(r'[A-Za-z0-9_-]{43}', friend_decision_issuer_public)):
+                raise ValueError('Invalid friend decision Host issuer key')
+            try:
+                raw_issuer = base64.urlsafe_b64decode(friend_decision_issuer_public + '=')
+            except (ValueError, base64.binascii.Error):
+                raise ValueError('Invalid friend decision Host issuer key') from None
+            if (len(raw_issuer) != 32 or base64.urlsafe_b64encode(raw_issuer).rstrip(b'=').decode('ascii')
+                    != friend_decision_issuer_public):
+                raise ValueError('Invalid friend decision Host issuer key')
         require_compatible_relay_server(self.control, state, windows=False)
         floor = read_relay_recovery_floor(self.control)
         if floor is None or floor['schema'] != 2 or floor['authority'].get('generation') != binding['generation']:
@@ -1656,6 +1669,10 @@ class Runtime:
         if community_disclosure_plan is not None:
             environment['PAWTALK_RELAY_COMMUNITY_DISCLOSURE_PLAN'] = json.dumps(
                 community_disclosure_plan, sort_keys=True, separators=(',', ':'))
+        if friend_decision_issuer_public is not None:
+            if floor['minimumProtocol'] != RELAY_DECISION_PROTOCOL or authority['pending'] is not None:
+                raise ValueError('Friend decision Host issuer requires clean v5 floor')
+            environment['PAWTALK_RELAY_DECISION_ISSUER_PUBLIC'] = friend_decision_issuer_public
         if checkpoint_state_binding is not None:
             environment[_RELAY_CHECKPOINT_STATE_ENV] = checkpoint_state_binding
         # The trusted supervisor has already validated the fresh directory.
