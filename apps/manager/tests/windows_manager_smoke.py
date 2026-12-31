@@ -255,7 +255,8 @@ def await_managed_relay_open(phase, expected_revision, community_status, command
 
 def verify_managed_friends_clients(relay_id, generation, cutover_digest, community_status, command,
                                    database, base_command_revision, operator_device_id, project,
-                                   service_pid, server_name, community_server_id, host_issuer_key_id):
+                                   service_pid, server_name, community_server_id, host_issuer_key_id,
+                                   pre_invite_bundle_exit):
     def relay_health(phase):
         return run_client('relay-health', phase=phase, cutoverDigest=cutover_digest)
 
@@ -281,7 +282,9 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
     assert re.fullmatch(r'[a-f0-9]{32}', community_server_id)
     exported = subprocess.run(command+['relay-community-disclosure-bundle-native', str(root)],
                               capture_output=True, timeout=30)
-    assert exported.returncode == 0, 'Installed Community Host bundle unavailable after genesis'
+    assert exported.returncode == 0, (
+        'Installed Community Host bundle unavailable after genesis: '
+        f'preInviteExit={pre_invite_bundle_exit}, postInviteExit={exported.returncode}')
     host_bundle = exported.stdout.decode().strip()
     parsed_bundle = json.loads(host_bundle)
     assert parsed_bundle['scope'] == scope and parsed_bundle['issuerKeyId'] == host_issuer_key_id
@@ -1532,6 +1535,15 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
         raise AssertionError('Installed Relay OPEN was not confirmed before F mutation: '
                              f'host={last_confirmation!r}, serverEvents={events!r}')
 
+    # A read-only probe before the first post-restart invitation distinguishes
+    # failure to activate genesis from a later authority-projection change.
+    # Keep only the exit code: the bundle and operator diagnostics are private.
+    pre_invite_bundle_exit = None
+    if friends_managed_e2e:
+        bundle_probe = subprocess.run(command+['relay-community-disclosure-bundle-native', str(root)],
+                                      capture_output=True, timeout=30)
+        pre_invite_bundle_exit = bundle_probe.returncode
+
     # Assign the actual Community administrator device through the installed
     # Manager command path. The earlier Client-only Go fixture injects this
     # assignment into a test database and cannot qualify the Host boundary.
@@ -1741,7 +1753,8 @@ def native_capacity_cutover_qa(controller, archive_sha, operator_device_id):
         verify_managed_friends_clients(relay_id, generation, cutover_digest, community_status, command,
                                        database, previous_capacity_revision+4, operator_device_id,
                                        installed['project'], service_pid, server_name,
-                                       invitation['serverId'], community_issuer_key_id)
+                                       invitation['serverId'], community_issuer_key_id,
+                                       pre_invite_bundle_exit)
     else:
         next_target = secrets.token_hex(32)
         second = run_client('relay-invite', targetProfileId=next_target, cutoverDigest=cutover_digest)
@@ -2329,6 +2342,7 @@ finally:
                                              re.fullmatch(r'relay-checkpoint-stage-[0-9a-f]{32}',p.name)) and
                                             os.path.lexists(p) and not p.is_symlink() and not p.is_junction())
                     for evidence in (target/'var/lib/pawtalk-manager/relay-host-authority',
+                                     target/'var/lib/pawtalk-community-disclosure-host',
                                      target/'var/lib/pawtalk-host-identity',
                                      target/'var/lib/pawtalk-relay-capacity-schema',
                                      target/'var/lib/pawtalk-relay-capacity-operator-plan',
