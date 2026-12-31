@@ -2027,11 +2027,28 @@ class Controller:
         floor = read_relay_recovery_floor(self.directory)
         if state is None or floor is None or floor['schema'] != 2:
             raise ValueError('Relay reset requires an installed room and a registered recovery floor')
-        require_legacy_relay_authority(self.directory, floor)
+        protected_windows = windows and floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL
+        if protected_windows:
+            if not has_relay_native_host_evidence(self.directory):
+                raise ValueError('Protected Windows Relay reset requires native Host authority')
+        else:
+            require_legacy_relay_authority(self.directory, floor)
         require_relay_recovery_artifact(floor, state, windows=windows)
-        scope = {'schema': 1, 'project': state['project'], 'image': state['image'], 'volume': state['volume'],
+        schema = 2 if protected_windows and floor['minimumProtocol'] > RELAY_DENY_POLICY_PROTOCOL else 1
+        scope = {'schema': schema,
+                 'project': state['project'], 'image': state['image'], 'volume': state['volume'],
                  'previousRelayId': previous_relay_id, 'previousGeneration': previous_generation,
                  'relayId': relay_id, 'generation': generation}
+        if schema == 2:
+            committed = _relay_authority_head(floor['authority']['committed'])
+            # The journal retains the old checkpoint after Host has committed
+            # the new generation; compare against that retained scope only
+            # when the exact terminal generation and head are already present.
+            completed = (operation is not None and floor['authority'].get('generation') == generation
+                         and floor['authority'].get('pending') is None
+                         and committed == operation.get('head'))
+            previous_head = _relay_authority_head(operation.get('previousHead')) if completed else committed
+            scope.update(resetProtocol=floor['minimumProtocol'], previousHead=previous_head)
         receipt = self._relay_restore_for_reset(state, previous_relay_id, previous_generation, operation)
         if receipt is not None:
             scope['restoreOperation'] = receipt['restoreOperation']
@@ -2083,6 +2100,9 @@ class Controller:
         head = _relay_reset_head(decision['head'])
         _, scope, _ = self._validate_relay_reset_locked(relay_id, offer['previousGeneration'], relay_id,
                                                        decision['generation'], None, windows=True)
+        if scope['schema'] == 2 and (offer.get('resetProtocol') != scope['resetProtocol']
+                                      or offer.get('previousHead') != scope['previousHead']):
+            raise RelayResetProposalChanged('Windows Relay reset authority changed before approval')
         operation = {**scope, 'head': head, 'resume': False,
                      'windowsConsent': {'proposal': offer['proposal'], 'witness': witness}}
         save(self.relay_reset_journal, operation)

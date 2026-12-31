@@ -24,7 +24,8 @@ from pawtalk_manager.controller import (
 )
 from pawtalk_manager.platforms import secure
 
-from pawtalk_manager.release import (FLOOR_FILE, RELAY_DENY_POLICY_PROTOCOL, _read_relay_file, _read_relay_record,
+from pawtalk_manager.release import (FLOOR_FILE, RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL,
+                                     RELAY_DECISION_PROTOCOL, _read_relay_file, _read_relay_record,
                                      has_relay_deny_policy_evidence, has_relay_native_host_evidence,
                                      loads, read_relay_installation, read_relay_recovery_floor,
                                      require_relay_recovery_artifact, verify_snapshot)
@@ -386,7 +387,8 @@ def _windows_protected_reset_offer_locked(controller, stopped, request):
     state = loads(installed.decode('utf-8')) if installed is not None else None
     floor = read_relay_recovery_floor(controller.directory)
     if (not isinstance(state, dict) or floor is None or floor['schema'] != 2 or
-            floor['minimumProtocol'] != RELAY_DENY_POLICY_PROTOCOL or floor['project'] != state.get('project') or
+            floor['minimumProtocol'] not in (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL,
+                                             RELAY_DECISION_PROTOCOL) or floor['project'] != state.get('project') or
             controller.journal.exists()):
         raise ValueError('Protected Windows reset has no exact stopped proposal')
     authority = floor['authority']
@@ -395,7 +397,8 @@ def _windows_protected_reset_offer_locked(controller, stopped, request):
             not _relay_observation_matches(authority.get('relayId'), r'[a-f0-9]{64}') or
             not _relay_observation_matches(authority.get('generation'), r'[a-f0-9]{64}')):
         raise ValueError('Protected Windows reset requires clean quarantine')
-    _relay_authority_head(authority['committed'])
+    previous_head = _relay_authority_head(authority['committed'])
+    protocol = floor['minimumProtocol']
     require_relay_recovery_artifact(floor, state, windows=True)
     room = controller.runtime.data(state)
     restore = state.get('relayRoomRestoreOperation', '')
@@ -408,7 +411,10 @@ def _windows_protected_reset_offer_locked(controller, stopped, request):
         witness = {'fence': fence_identity, 'room': identity, 'installed': plan['installedSHA256'], 'server': plan['serverSHA256']}
         # This marker is only a transport correlation token. The native Host
         # computes the operator proposal from its authenticated F and policy.
-        marker = hashlib.sha256(json.dumps({'plan': plan, 'witness': witness, 'restore': restore},
+        correlation = {'plan': plan, 'witness': witness, 'restore': restore}
+        if protocol > RELAY_DENY_POLICY_PROTOCOL:
+            correlation.update(resetProtocol=protocol, previousHead=previous_head)
+        marker = hashlib.sha256(json.dumps(correlation,
                                             sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         operation = controller._read_relay_reset_operation()
         if _windows_completed_protected_reset(controller.directory, operation, state, authority):
@@ -420,13 +426,18 @@ def _windows_protected_reset_offer_locked(controller, stopped, request):
         if operation is not None:
             expected = {'schema', 'project', 'image', 'volume', 'previousRelayId', 'previousGeneration',
                         'relayId', 'generation', 'head', 'resume', 'windowsConsent'}
+            if protocol > RELAY_DENY_POLICY_PROTOCOL:
+                expected.update(('resetProtocol', 'previousHead'))
             if restore:
                 expected.add('restoreOperation')
             consent = operation.get('windowsConsent') if type(operation) is dict else None
             if (type(operation) is not dict or operation.keys() != expected or
                     type(consent) is not dict or consent.keys() != {'proposal', 'witness'} or
                     consent['witness'] != witness or not _relay_observation_matches(consent['proposal'], r'[a-f0-9]{64}') or
-                    operation['schema'] != 1 or operation['resume'] is not False or
+                    operation['schema'] != (1 if protocol == RELAY_DENY_POLICY_PROTOCOL else 2) or
+                    (protocol > RELAY_DENY_POLICY_PROTOCOL and
+                     (operation.get('resetProtocol') != protocol or operation.get('previousHead') != previous_head)) or
+                    operation['resume'] is not False or
                     operation['project'] != state['project'] or operation['volume'] != state['volume'] or
                     operation['image'] != state['image'] or operation['previousRelayId'] != authority['relayId'] or
                     operation['previousGeneration'] != authority['generation'] or
@@ -439,6 +450,8 @@ def _windows_protected_reset_offer_locked(controller, stopped, request):
             marker, mode = consent['proposal'], 'resume'
         offer = {'proposal': marker, 'mode': mode, 'previousGeneration': authority['generation'],
                  'plan': plan, 'room': identity, 'restoreOperation': restore}
+        if protocol > RELAY_DENY_POLICY_PROTOCOL:
+            offer.update(resetProtocol=protocol, previousHead=previous_head)
         yield offer, witness
 
 
@@ -456,7 +469,13 @@ def _windows_completed_protected_reset(directory, operation, state, authority):
     witness = consent.get('witness') if type(consent) is dict else None
     fence = witness.get('fence') if type(witness) is dict else None
     room = witness.get('room') if type(witness) is dict else None
-    if (operation.keys() != expected or operation.get('schema') != 1 or
+    protocol = operation.get('resetProtocol', RELAY_DENY_POLICY_PROTOCOL)
+    if type(protocol) is not int or protocol not in (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL,
+                                                    RELAY_DECISION_PROTOCOL):
+        return False
+    if protocol > RELAY_DENY_POLICY_PROTOCOL:
+        expected.update(('resetProtocol', 'previousHead'))
+    if (operation.keys() != expected or operation.get('schema') != (1 if protocol == RELAY_DENY_POLICY_PROTOCOL else 2) or
             type(consent) is not dict or consent.keys() != {'proposal', 'witness'} or
             not _relay_observation_matches(consent['proposal'], r'[a-f0-9]{64}') or
             type(witness) is not dict or witness.keys() != {'fence', 'room', 'installed', 'server'} or
@@ -477,6 +496,9 @@ def _windows_completed_protected_reset(directory, operation, state, authority):
         return False
     try:
         operation_id = _relay_reset_head(head)['operation']
+        if protocol > RELAY_DENY_POLICY_PROTOCOL and _relay_authority_head(
+                operation['previousHead'])['operation'] == operation_id:
+            return False
         archived_path = Path(directory) / ('relay-reset-result-' + operation_id + '.json')
         if not archived_path.is_file():
             return False

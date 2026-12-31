@@ -13,7 +13,7 @@ from .controller import (_RELAY_HOST_SOCKET_LIMIT, _RESET_WORKER_ISOLATED_DOMAIN
                          _remaining_relay_host_window, _require_relay_host_secret, _require_reset_worker_receipt,
                          _verify_relay_deny_policy_request)
 from .relay_deny_policy import _encoded
-from .release import (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL,
+from .release import (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL,
                       _read_relay_file, read_relay_installation)
 
 
@@ -48,7 +48,7 @@ def _validate_plan(plan, generation, windows):
             or (windows and not _relay_observation_matches(plan.retirement_digest, r'[a-f0-9]{64}'))
             or (not windows and plan.retirement_digest is not None)
             or type(plan.protocol) is not int or plan.protocol not in
-            (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL)):
+            (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL)):
         raise ValueError('Invalid isolated Relay deny policy scope')
     return RelayDenyPolicyResetPlan(plan.previous_generation, previous_head, head, plan.policy_digest,
                                     plan.worker_nonce, plan.restore_operation, plan.retirement_digest, plan.protocol)
@@ -76,9 +76,12 @@ def _read_reset_permit_locked(manager, scope, plan, windows, phase):
             or receipt is not None and receipt['phase'] != 'complete'
             or plan.restore_operation != (receipt['restoreOperation'] if receipt is not None else None)):
         raise ValueError('Relay deny policy reset restore proof changed')
-    expected = {'schema': 1, 'project': project, 'image': installed['image'], 'volume': installed['volume'],
+    expected = {'schema': 2 if windows and plan.protocol > RELAY_DENY_POLICY_PROTOCOL else 1,
+                'project': project, 'image': installed['image'], 'volume': installed['volume'],
                 'previousRelayId': relay_id, 'previousGeneration': plan.previous_generation,
                 'relayId': relay_id, 'generation': generation, 'head': plan.head}
+    if expected['schema'] == 2:
+        expected.update(resetProtocol=plan.protocol, previousHead=plan.previous_head)
     if receipt is not None:
         expected['restoreOperation'] = receipt['restoreOperation']
     extra = {'resume', 'windowsConsent'} if windows else {'resume'}

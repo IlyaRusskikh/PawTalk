@@ -11,6 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager import relay_host_worker, release
 from pawtalk_manager import native
+from pawtalk_manager.controller import Controller
 
 
 class WindowsResetProtocolGateTests(unittest.TestCase):
@@ -89,6 +90,12 @@ class WindowsResetProtocolGateTests(unittest.TestCase):
                 incomplete.pop('image')
                 self.assertFalse(relay_host_worker._windows_completed_protected_reset(
                     directory, incomplete, state, authority))
+                v5 = operation | {'schema': 2, 'resetProtocol': 5,
+                                  'previousHead': {'revision': 9, 'operation': 'a' * 64, 'digest': 'b' * 64}}
+                self.assertTrue(relay_host_worker._windows_completed_protected_reset(
+                    directory, v5, state, authority))
+                self.assertFalse(relay_host_worker._windows_completed_protected_reset(
+                    directory, v5 | {'previousHead': operation['head']}, state, authority))
                 (directory / ('relay-reset-result-' + operation_id + '.json')).unlink()
                 self.assertFalse(relay_host_worker._windows_completed_protected_reset(
                     directory, operation, state, authority))
@@ -144,6 +151,88 @@ class WindowsResetProtocolGateTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'clean quarantine'):
                     with relay_host_worker._windows_protected_reset_offer_locked(controller, 1, {}):
                         self.fail('Protected proposal ignored pending Host authority')
+
+    def test_decision_reset_offer_binds_exact_protocol_and_old_head(self):
+        with TemporaryDirectory() as root:
+            directory = Path(root)
+            project, relay_id, generation = 'pawtalk-' + '1' * 12, '2' * 64, '3' * 64
+            head = {'revision': 7, 'operation': '4' * 64, 'digest': '5' * 64}
+            state = {'project': project, 'volume': project, 'image': 'pinned-image',
+                     'relayRoomRestoreOperation': ''}
+            floor = {'schema': 2, 'project': project, 'minimumProtocol': 5,
+                     'authority': {'relayId': relay_id, 'generation': generation,
+                                   'quarantined': True, 'pending': None, 'committed': head}}
+            holder = {'operation': None}
+            controller = SimpleNamespace(directory=directory, state_file=directory / 'installed.json',
+                                         journal=SimpleNamespace(exists=lambda: False),
+                                         _read_relay_reset_operation=lambda: holder['operation'],
+                                         runtime=SimpleNamespace(data=lambda _: directory / 'room'))
+
+            @contextmanager
+            def pinned(_):
+                yield {'volumeSerial': 'a' * 8, 'fileIndex': 'b' * 16}
+
+            with (patch.object(relay_host_worker, 'has_relay_native_host_evidence', return_value=True),
+                  patch.object(relay_host_worker, '_read_relay_file', return_value=b'{}'),
+                  patch.object(relay_host_worker, 'loads', return_value=state),
+                  patch.object(relay_host_worker, 'read_relay_recovery_floor', return_value=floor),
+                  patch.object(relay_host_worker, 'require_relay_recovery_artifact'),
+                  patch.object(relay_host_worker, '_windows_kernel', return_value=object()),
+                  patch.object(native, '_windows_file_information', return_value=SimpleNamespace(
+                      serial=1, indexHigh=2, indexLow=3)),
+                  patch.object(native, '_pin_candidate_directory', pinned),
+                  patch.object(relay_host_worker, '_windows_installed_plan_locked', return_value={
+                      'relayId': relay_id, 'generation': generation,
+                      'installedSHA256': '6' * 64, 'serverSHA256': '7' * 64})):
+                with relay_host_worker._windows_protected_reset_offer_locked(controller, 1, {}) as (offer, witness):
+                    self.assertEqual((offer['resetProtocol'], offer['previousHead']), (5, head))
+                holder['operation'] = {'schema': 2, 'project': project, 'image': state['image'],
+                                       'volume': project, 'previousRelayId': relay_id,
+                                       'previousGeneration': generation, 'relayId': relay_id,
+                                       'generation': '8' * 64, 'head': {'revision': 1, 'operation': '9' * 64,
+                                                                      'digest': 'a' * 64}, 'resume': False,
+                                       'resetProtocol': 5, 'previousHead': head,
+                                       'windowsConsent': {'proposal': offer['proposal'], 'witness': witness}}
+                with relay_host_worker._windows_protected_reset_offer_locked(controller, 1, {}) as (retry, _):
+                    self.assertEqual((retry['mode'], retry['proposal']), ('resume', offer['proposal']))
+                floor['authority']['committed'] = {'revision': 8, 'operation': 'b' * 64, 'digest': 'c' * 64}
+                with self.assertRaisesRegex(ValueError, 'consent changed'):
+                    with relay_host_worker._windows_protected_reset_offer_locked(controller, 1, {}):
+                        self.fail('Stale v5 authority was accepted')
+
+    def test_decision_reset_journal_preserves_old_head_and_protocol(self):
+        with TemporaryDirectory() as root:
+            project, relay_id, previous, generation = ('pawtalk-' + '1' * 12, '2' * 64,
+                                                       '3' * 64, '4' * 64)
+            old_head = {'revision': 8, 'operation': '5' * 64, 'digest': '6' * 64}
+            new_head = {'revision': 1, 'operation': '7' * 64, 'digest': '8' * 64}
+            authority = {'relayId': relay_id, 'generation': previous, 'quarantined': True,
+                         'pending': None, 'committed': old_head}
+            floor = {'schema': 2, 'project': project, 'minimumProtocol': 5, 'authority': authority}
+            state = {'project': project, 'image': 'pinned-image', 'volume': project}
+            manager = SimpleNamespace(directory=Path(root), journal=SimpleNamespace(exists=lambda: False),
+                                      _relay_restore_for_reset=lambda *_: None,
+                                      relay_recovery=SimpleNamespace(_read_reset_locked=lambda *_: {'authority': authority}))
+            with (patch('pawtalk_manager.controller.read_relay_installation', return_value=state),
+                  patch('pawtalk_manager.controller.read_relay_recovery_floor', return_value=floor),
+                  patch('pawtalk_manager.controller.has_relay_native_host_evidence', return_value=True),
+                  patch('pawtalk_manager.controller.require_relay_recovery_artifact')):
+                _, scope, _ = Controller._validate_relay_reset_locked(
+                    manager, relay_id, previous, relay_id, generation, None, windows=True)
+                self.assertEqual((scope['schema'], scope['resetProtocol'], scope['previousHead']),
+                                 (2, 5, old_head))
+                operation = {**scope, 'head': new_head, 'resume': False,
+                             'windowsConsent': {'proposal': '9' * 64, 'witness': {}}}
+                Controller._validate_relay_reset_locked(
+                    manager, relay_id, previous, relay_id, generation, operation, windows=True)
+                with self.assertRaisesRegex(ValueError, 'different managed room or scope'):
+                    Controller._validate_relay_reset_locked(
+                        manager, relay_id, previous, relay_id, generation,
+                        operation | {'resetProtocol': 4}, windows=True)
+                with self.assertRaisesRegex(ValueError, 'different managed room or scope'):
+                    Controller._validate_relay_reset_locked(
+                        manager, relay_id, previous, relay_id, generation,
+                        operation | {'previousHead': new_head}, windows=True)
 
     def test_protected_offer_is_refused_before_any_reset_proposal(self):
         with TemporaryDirectory() as root:
