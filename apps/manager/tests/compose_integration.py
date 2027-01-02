@@ -316,7 +316,7 @@ def ear24_test_only_host_genesis(c, installed, runtime_root, relay_id, generatio
 def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                     reconcile_v2=False, kill_f_v2=False, kill_after_f_v2=False,
                     kill_after_closed_v2=False, kill_twice_v2=False,
-                    changed_epoch_v2=False, foreign_f_v2=False):
+                    changed_epoch_v2=False, foreign_f_v2=False, b38_qa=False):
     """Use the ordinary Supervisor path and a real sibling Compose Server.
 
     This is a Linux test: Docker must see the same runtime mount source as
@@ -331,6 +331,36 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
     image_digest = installed['image'].split('@', 1)[1]
     assert release.DIGEST.fullmatch(image_digest)
     relay_id, generation = (hashlib.sha256(os.urandom(32)).hexdigest() for _ in range(2))
+    authority = None
+    enrolled_parties = None
+    b38_guest_file = client_file.with_name('b38-guest-credentials.json')
+    def b38_enrollment(phase):
+        certificate = ssl.get_server_certificate(('127.0.0.1', int(config['PAWTALK_PORT'])), timeout=10)
+        request = {'phase': phase, 'ownerFile': str(client_file), 'guestFile': str(b38_guest_file),
+                   'origin': 'https://127.0.0.1:' + str(config['PAWTALK_PORT']),
+                   'certPem': certificate, 'serverId': client.server_id,
+                   'cutoverDigest': cutover_digest, 'relayId': relay_id,
+                   'generationId': generation}
+        run = subprocess.run(['node', str(source/'tests/integration/b38-enrollment.cjs')],
+                             input=json.dumps(request), capture_output=True, text=True, timeout=90)
+        if run.returncode:
+            state = c.runtime.container(installed, config)
+            logs = subprocess.run(['docker', 'logs', state['Id']], capture_output=True, timeout=10)
+            relay_lines = [line[:300] for line in (logs.stdout + logs.stderr).decode(errors='replace').splitlines()
+                           if 'DM Relay' in line or 'pressure' in line.lower()]
+            raise AssertionError('B38 public enrollment ' + phase + ' failed: ' + run.stderr[-1200:]
+                                 + '\nRelay diagnostic: ' + repr(relay_lines[-8:]))
+        result = json.loads(run.stdout)
+        if phase == 'enroll':
+            qa = result.pop('qa')
+            assert type(qa['firstGrantElapsedMs']) is int and qa['firstGrantElapsedMs'] >= 0
+            print(f'B38 installed first grant after {qa["firstGrantElapsedMs"]} ms from enrollment start')
+        assert set(result) == {'first', 'second'}
+        return result
+    if b38_qa:
+        prepared_parties = b38_enrollment('prepare')
+        assert prepared_parties['first']['communityProfileId'] != prepared_parties['second']['communityProfileId']
+        print('PASS B38 installed API 3 second Community member before Host arm')
 
     def assert_community_http(expected_relay=404):
         certificate = ssl.get_server_certificate(('127.0.0.1', int(config['PAWTALK_PORT'])), timeout=10)
@@ -522,6 +552,7 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                     return wire
 
                 def first_policy(_operator, current):
+                    nonlocal enrolled_parties
                     exact = observe_relay_checkpoint_operator(Path(runtime_root), os.getpid())
                     # The ordinary Server reports its first pinned F/S/C
                     # asynchronously. Wait for this exact process observation
@@ -609,11 +640,20 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
 
                 capacity_supervisor(first_policy, capture_installed_owner,
                                     expected_relay=200)
+                if b38_qa:
+                    from pawtalk_manager.relay_community_disclosure_attestation import provision_host_key
+                    from pawtalk_manager.relay_community_disclosure_authority import CommunityDisclosureAuthority
+                    issuer = provision_host_key(c.directory)
+                    authority = CommunityDisclosureAuthority(c.directory, installed['project'],
+                        client.server_id, cutover_digest, relay_id, generation)
+                    authority.arm_initialization(hashlib.sha256(os.urandom(32)).hexdigest())
+                    assert issuer['publicKey']
                 assert store.read()['status'] == 'ready'
                 assert CapacityCommandJournal(c.directory, installed['project'], identity).read()[-1]['phase'] == 'OPEN_CONFIRMED'
                 print('PASS EAR-24 exact staged Host P v2 and ordinary installed Relay OPEN; Community healthy')
 
                 def retired_restart(_operator, current):
+                    nonlocal enrolled_parties
                     journal = CapacityCommandJournal(c.directory, installed['project'], identity)
                     deadline = time.monotonic() + (120 if reopen_v2 else 1)
                     while True:
@@ -632,6 +672,27 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                                 'POLICY_COMMITTED', 'OPEN_INTENT', 'OPEN_CONFIRMED'], phases
                             assert store.read()['revision'] == 2
                             assert_community_http(200)
+                            if b38_qa:
+                                try:
+                                    active_guard = authority._read()
+                                except ValueError as error:
+                                    output = subprocess.run(['docker', 'logs', current['Id']],
+                                                            capture_output=True, timeout=10)
+                                    lines = [line[:300] for line in
+                                             (output.stdout + output.stderr).decode(errors='replace').splitlines()
+                                             if 'disclosure' in line.lower() or 'DM Relay' in line]
+                                    plan_present = any(value.startswith('PAWTALK_RELAY_COMMUNITY_DISCLOSURE_PLAN=')
+                                                       for value in current['Config']['Env'])
+                                    raise AssertionError('B38 Host genesis did not finalize: '
+                                        + str(error) + '; plan present=' + str(plan_present)
+                                        + '; Server lines=' + repr(lines[-12:])) from error
+                                assert (active_guard['phase'] == 'clean' and active_guard['runtimeId'] is not None
+                                        and active_guard['committed']['sequence'] >= 1)
+                                print('PASS B38 installed Host genesis and active writer guard')
+                                enrolled_parties = b38_enrollment('enroll')
+                                assert all(party['grantId'] and party['friendsRosterHead']
+                                           for party in enrolled_parties.values())
+                                print('PASS B38 installed bilateral Community-backed Relay grants and rosters')
                             break
                         if time.monotonic() >= deadline:
                             relay_logs = subprocess.run(['docker', 'logs', current['Id']],
@@ -827,7 +888,8 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                     assert interrupted['once'], 'Installed Host reconciliation fault did not fire'
                     print('PASS EAR-24 interrupted P2 reused retained DRAIN and completed OPEN')
                 else:
-                    capacity_supervisor(retired_restart, installed_closed_observer_factory(c.directory),
+                    capacity_supervisor(retired_restart, installed_closed_observer_factory(c.directory,
+                        runtime_root=runtime_root if b38_qa else None),
                                         expected_relay=200 if reopen_v2 else 503)
                 if not (kill_f_v2 or kill_after_f_v2 or kill_after_closed_v2 or kill_twice_v2):
                     print('PASS EAR-24 exact retired runtime and second OPEN' if reopen_v2 else
@@ -912,8 +974,9 @@ def main():
     kill_twice_v2 = '--ear24-v2-host-kill-twice' in sys.argv[1:]
     changed_epoch_v2 = '--ear24-v2-changed-epoch' in sys.argv[1:]
     foreign_f_v2 = '--ear24-v2-foreign-f' in sys.argv[1:]
+    b38_qa_base = '--b38-qa-compose-base' in sys.argv[1:]
     ear24_open = ('--ear24-v2-open' in sys.argv[1:] or
-                  '--ear24-v2-reopen' in sys.argv[1:] or reconcile_v2 or kill_f_v2 or
+                  '--ear24-v2-reopen' in sys.argv[1:] or b38_qa_base or reconcile_v2 or kill_f_v2 or
                   kill_after_f_v2 or kill_after_closed_v2 or kill_twice_v2 or
                   changed_epoch_v2 or foreign_f_v2)
     reopen_v2 = ear24_open
@@ -928,7 +991,9 @@ def main():
             raise SystemExit('Prepared OCI archive is not a file')
     base = prefix+'-source:relay' if ear23 or ear24 else os.environ.get('PAWTALK_COMPOSE_TEST_IMAGE','pawtalk-server:local')
     if exact_archive is None and (ear23 or ear24 or not subprocess.run(['docker','image','inspect',base],capture_output=True).returncode == 0):
-        docker('build','-f',str(source/'apps/server/deploy/standalone.Dockerfile'),'-t',base,str(source))
+        dockerfile = source/('tests/integration/b38-qa.Dockerfile' if b38_qa_base else
+                             'apps/server/deploy/standalone.Dockerfile')
+        docker('build','-f',str(dockerfile),'-t',base,str(source))
     registry,project = prefix+'-registry',None
     fixture = ReleaseTests()
     fixture.setUp()
@@ -1062,13 +1127,26 @@ def main():
             prepare_migration = '--protected-migration-prepare' in sys.argv[1:]
             if prepare_migration or '--protected-migration' in sys.argv[1:] or ear23 or ear24:
                 if ear24:
-                    ear24_v3_closed(c, root/'client-keys.json', source, open_v2=ear24_open,
-                                    reopen_v2=reopen_v2, reconcile_v2=reconcile_v2,
-                                    kill_f_v2=kill_f_v2, kill_after_f_v2=kill_after_f_v2,
-                                    kill_after_closed_v2=kill_after_closed_v2,
-                                    kill_twice_v2=kill_twice_v2,
-                                    changed_epoch_v2=changed_epoch_v2,
-                                    foreign_f_v2=foreign_f_v2)
+                    def qa_compose_run(*args, **kwargs):
+                        result = ordinary_run(*args, **kwargs)
+                        command = args[0] if args else None
+                        if (b38_qa_base and result.returncode and isinstance(command, list)
+                                and command and Path(str(command[0])).name == 'docker'
+                                and 'compose' in command[:8]):
+                            lines = result.stderr.decode(errors='replace').splitlines()
+                            reasons = [line[:300] for line in lines if any(word in line.lower()
+                                for word in ('error response', 'invalid mount', 'failed', 'denied', 'not found'))]
+                            print('B38 QA Compose failure: ' + ' | '.join(reasons[-4:]), file=sys.stderr)
+                        return result
+                    ordinary_run = subprocess.run
+                    with patch.object(subprocess, 'run', qa_compose_run) if b38_qa_base else contextlib.nullcontext():
+                        ear24_v3_closed(c, root/'client-keys.json', source, open_v2=ear24_open,
+                                        reopen_v2=reopen_v2, reconcile_v2=reconcile_v2,
+                                        kill_f_v2=kill_f_v2, kill_after_f_v2=kill_after_f_v2,
+                                        kill_after_closed_v2=kill_after_closed_v2,
+                                        kill_twice_v2=kill_twice_v2,
+                                        changed_epoch_v2=changed_epoch_v2,
+                                        foreign_f_v2=foreign_f_v2, b38_qa=b38_qa_base)
                 else:
                     with lock(c.directory/'operation.lock'):
                         if ear23:
