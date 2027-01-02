@@ -202,6 +202,20 @@ class FriendsIdentity {
         ? sign(null, friendsRosterWriterFrame(profileKey, approval), root.privateKey).toString('base64url') : null);
   }
 
+  // Renewal is a new root-approved writer authority, linked to the exact
+  // protected head. A linked or recovered root cannot manufacture it.
+  async renewLocalRoster({ profileId, expectedRosterHead, expiresAtMs, writerValidUntilMs,
+    devices, rosters, lifecycleArchive, requireCurrent, clock = Date.now }) {
+    if (typeof requireCurrent !== 'function' || typeof clock !== 'function' ||
+        requireCurrent() !== true) return null;
+    const root = await this.#loadBoundRoot(profileId);
+    if (!root.privateKey || root.recovered) return null;
+    return devices.renewRootOwnedRoster({ profileId, expectedRosterHead, expiresAtMs,
+      writerValidUntilMs, rosters, lifecycleArchive, requireCurrent, clock },
+    (profileKey, approval) => profileKey === root.profileKey && requireCurrent() === true
+      ? sign(null, friendsRosterWriterFrame(profileKey, approval), root.privateKey).toString('base64url') : null);
+  }
+
   async canIssuePresencePublisher(input) {
     try { return await presenceAssignment.canIssuePresencePublisher(await this.#loadBoundRoot(input.profileId), input); }
     catch { return false; }

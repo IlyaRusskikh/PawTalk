@@ -409,6 +409,64 @@ class FriendsDeviceIdentity {
     });
   }
 
+  async renewRootOwnedRoster({ profileId, expectedRosterHead, expiresAtMs, writerValidUntilMs,
+    rosters, lifecycleArchive, requireCurrent, clock = Date.now }, signApproval) {
+    if (typeof requireCurrent !== 'function' || typeof signApproval !== 'function' ||
+        typeof lifecycleArchive?.archive !== 'function' || typeof lifecycleArchive.confirm !== 'function' ||
+        typeof clock !== 'function' || !Number.isSafeInteger(expiresAtMs) ||
+        !Number.isSafeInteger(writerValidUntilMs)) return null;
+    return this.#use(profileId, async (_slot, key) => {
+      if (!key || requireCurrent() !== true) return null;
+      const root = await this.#friendsIdentity.get();
+      if (root?.profileId !== profileId || root.recoveryRequired) return null;
+      const startedAt = clock();
+      if (!Number.isSafeInteger(startedAt) || expiresAtMs <= startedAt ||
+          expiresAtMs > startedAt + 60_000 || writerValidUntilMs < expiresAtMs ||
+          writerValidUntilMs > startedAt + 90_000) return null;
+      const scope = { localProfileId: profileId, pinnedRoot: root.profileKey };
+      const local = publicIdentity(profileId, key);
+      const prior = rosterPublicationWire(await rosters.readStoredProof({ ...scope, nowMs: startedAt }));
+      const current = readSignedRosterDevice({ ...scope, proof: prior, deviceId: local.deviceId, nowMs: startedAt });
+      if (!current || current.rosterHead !== expectedRosterHead || current.deviceKey !== local.deviceKey ||
+          prior.approval.writerDevice !== local.deviceId || prior.approval.writerKey !== local.deviceKey ||
+          prior.record.revision === Number.MAX_SAFE_INTEGER || expiresAtMs <= prior.record.expiresAtMs ||
+          await rosterWriterFenced(this.#credentials, profileId, root.profileKey, prior.approval)) return null;
+      const live = () => {
+        const now = clock();
+        return requireCurrent() === true && Number.isSafeInteger(now) && now >= startedAt &&
+          now < prior.record.expiresAtMs && now < expiresAtMs;
+      };
+      const prepared = await rosters.useCurrentDevice({ ...scope, proof: prior, deviceId: local.deviceId, nowMs: startedAt }, held => {
+        if (!live() || held.rosterHead !== expectedRosterHead || held.deviceKey !== local.deviceKey) return null;
+        const approval = { writerDevice: local.deviceId, writerKey: local.deviceKey,
+          afterRevision: prior.record.revision, afterDigest: expectedRosterHead,
+          formerAuthority: rosterWriterAuthorityId(root.profileKey, prior.approval), validUntilMs: writerValidUntilMs };
+        approval.signature = signApproval(root.profileKey, approval);
+        if (typeof approval.signature !== 'string') return null;
+        const record = { revision: prior.record.revision + 1, predecessor: expectedRosterHead,
+          expiresAtMs, devices: prior.record.devices.map(device => ({ ...device })) };
+        record.signature = sign(null, friendsRosterRecordFrame(root.profileKey,
+          rosterWriterAuthorityId(root.profileKey, approval), record), key).toString('base64url');
+        const successor = { version: 2, root: root.profileKey, approval, record };
+        const verified = readSignedRosterDevice({ ...scope, proof: successor, deviceId: local.deviceId, nowMs: clock() });
+        if (!verified || !live() || verified.deviceKey !== local.deviceKey) return null;
+        return { successor, verified };
+      });
+      if (!prepared || !live() ||
+          await rosterWriterFenced(this.#credentials, profileId, root.profileKey, prior.approval)) return null;
+      const { successor, verified } = prepared;
+      const saved = await rosters.observeChain({ ...scope, proof: successor, chain: [prior], nowMs: clock(),
+        retainedDevice: local, withCommit: async persist =>
+          !await rosterWriterFenced(this.#credentials, profileId, root.profileKey, prior.approval) && live()
+            ? archiveBeforeRosterCommit({ lifecycleArchive, profileId, proofs: [prior, successor],
+              nowMs: clock(), requireCurrent: live, persist }) : false });
+      if (saved.decision !== 'accepted' || saved.head.digest !== verified.rosterHead || !live()) return null;
+      const confirmed = await confirmRosterArchive({ lifecycleArchive, profileId,
+        rosterHead: verified.rosterHead, requireCurrent: live });
+      return confirmed && live() ? { status: 'renewed', rosterHead: verified.rosterHead, proof: successor } : null;
+    });
+  }
+
   async acceptRosterWriterTransfer({ profileId, handoff, confirmedFingerprint, rosters,
     lifecycleArchive, requireCurrent, clock = Date.now }) {
     return this.#use(profileId, (_slot, key) => key ? acceptRosterWriterTransfer({ credentials: this.#credentials,

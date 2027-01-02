@@ -10,6 +10,7 @@ import membershipModule from '../electron/membership-client.cjs';
 import admissionsModule from '../electron/friends-relay-admissions.cjs';
 import enrollmentModule from '../electron/friends-native-enrollment.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
+import writerTransfer from '../electron/friends-roster-writer-transfer.cjs';
 
 const { FriendsIdentity } = identityModule;
 const { FriendsDeviceIdentity } = deviceModule;
@@ -19,6 +20,7 @@ const { MembershipClient } = membershipModule;
 const { FriendsRelayAdmissions } = admissionsModule;
 const { enrollCurrentFriendsDevice } = enrollmentModule;
 const { DMTransactionalState } = transactional;
+const { rosterWriterAuthorityId } = writerTransfer;
 const rootSlot = 'pawtalk:friends:root:v1';
 const now = 1_800_000_000_000;
 
@@ -52,6 +54,54 @@ test('only a fresh root creates one device and signed genesis, and a reopened pr
   assert.deepEqual(await reopened.initialize(profileId, { expiresAtMs: now + 45_000 }), first);
   assert.equal((await reopened.initialize(profileId, { clock: () => now + 31_000 })).status, 'roster-expired');
   assert.equal((await reopened.devices.get(profileId)).deviceId, first.deviceId);
+});
+
+test('root-owned writer renews the exact protected roster without changing devices', async () => {
+  const fixture = open();
+  const { profileId, profileKey } = await fixture.identity.create();
+  const initial = await fixture.initialize(profileId);
+  const scope = { localProfileId: profileId, pinnedRoot: profileKey };
+  const before = await fixture.rosters.readStoredProof({ ...scope, nowMs: now });
+  const archive = { async archive({ proofs }) { assert.equal(proofs.length, 2); return 'archived'; },
+    async confirm() { return true; } };
+  const renewed = await fixture.identity.renewLocalRoster({ profileId, expectedRosterHead: initial.rosterHead,
+    expiresAtMs: now + 45_000, writerValidUntilMs: now + 90_000, devices: fixture.devices,
+    rosters: fixture.rosters, lifecycleArchive: archive, requireCurrent: () => true, clock: () => now });
+  assert.equal(renewed?.status, 'renewed');
+  assert.equal(renewed.proof.record.revision, 2);
+  assert.equal(renewed.proof.record.predecessor, initial.rosterHead);
+  assert.deepEqual(renewed.proof.record.devices, before.record.devices);
+  assert.equal(renewed.proof.approval.writerDevice, before.approval.writerDevice);
+  assert.equal(renewed.proof.approval.formerAuthority, rosterWriterAuthorityId(profileKey, before.approval));
+  assert.equal(renewed.proof.approval.afterDigest, initial.rosterHead);
+  assert.equal((await open(fixture.records).rosters.readStoredProof({ ...scope, nowMs: now + 31_000 })).record.revision, 2);
+  assert.equal(await fixture.identity.renewLocalRoster({ profileId, expectedRosterHead: initial.rosterHead,
+    expiresAtMs: now + 55_000, writerValidUntilMs: now + 90_000, devices: fixture.devices,
+    rosters: fixture.rosters, lifecycleArchive: archive, requireCurrent: () => true, clock: () => now }), null);
+});
+
+test('roster renewal fails closed on expiry, changed checkpoint, missing archive and writer revocation', async () => {
+  const fixture = open();
+  const { profileId, profileKey } = await fixture.identity.create();
+  const initial = await fixture.initialize(profileId);
+  const scope = { localProfileId: profileId, pinnedRoot: profileKey };
+  const before = await fixture.rosters.readStoredProof({ ...scope, nowMs: now });
+  const base = { profileId, expectedRosterHead: initial.rosterHead, expiresAtMs: now + 45_000,
+    writerValidUntilMs: now + 90_000, devices: fixture.devices, rosters: fixture.rosters,
+    requireCurrent: () => true, clock: () => now };
+  assert.equal(await fixture.identity.renewLocalRoster(base), null);
+  assert.equal(await fixture.identity.renewLocalRoster({ ...base, clock: () => now + 31_000 }), null);
+  assert.equal(await fixture.identity.renewLocalRoster({ ...base, expectedRosterHead: 'f'.repeat(64),
+    lifecycleArchive: { archive: async () => 'archived', confirm: async () => true } }), null);
+  assert.equal((await fixture.rosters.readCheckpoint(scope)).head.revision, 1);
+  assert.equal(await fixture.identity.renewLocalRoster({ ...base,
+    lifecycleArchive: { archive: async () => 'unavailable', confirm: async () => true } }), null);
+  assert.equal((await fixture.rosters.readCheckpoint(scope)).head.revision, 1);
+  const fence = `pawtalk:friends:roster-writer-fence:v1:${profileId}:${rosterWriterAuthorityId(profileKey, before.approval)}`;
+  fixture.records.set(fence, 'revoked');
+  assert.equal(await fixture.identity.renewLocalRoster({ ...base,
+    lifecycleArchive: { archive: async () => 'archived', confirm: async () => true } }), null);
+  assert.equal((await fixture.rosters.readCheckpoint(scope)).head.revision, 1);
 });
 
 test('legacy and recovered root-only credentials cannot silently create a replacement roster', async () => {
