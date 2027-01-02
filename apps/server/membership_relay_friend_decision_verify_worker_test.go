@@ -3,6 +3,7 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -119,7 +120,7 @@ func TestFriendDecisionVerifyWorkerRequiresPinnedV5ProjectionAndExactRequest(t *
 	verify(false)
 }
 
-func TestFriendDecisionVerifyWorkerV6RefusesV5Projection(t *testing.T) {
+func TestFriendDecisionVerifyWorkerV6AndV7RefuseOlderProjections(t *testing.T) {
 	ctx := t.Context()
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	authority := fixture.gate.authority
@@ -208,5 +209,72 @@ func TestFriendDecisionVerifyWorkerV6RefusesV5Projection(t *testing.T) {
 	raw, _ = json.Marshal(request)
 	if _, err := verifyFriendDecisionSnapshotProtocol(ctx, path, raw, 6); err == nil {
 		t.Fatal("stale Host F6 head accepted")
+	}
+	stream, err := relaypolicy.DeviceMailboxBrokerStreamID(fixture.scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2Stream, err := relaypolicy.DeviceMailboxBrokerStreamV2ID(fixture.scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Budget := relaypolicy.DeviceMailboxBrokerBudget{StreamID: stream, MaxRecords: 2,
+		MaxBytes: 4096, PayloadOverheadBytes: 10, MarkerBytes: 20}
+	v2Budget := v1Budget
+	v2Budget.StreamID = v2Stream
+	tx, err = authority.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := relaypolicy.ProvisionDeviceMailboxBrokerBudget(ctx, tx, fixture.scope, v1Budget); err != nil {
+		t.Fatal(err)
+	}
+	projection, err = authority.authorityDigest(ctx, tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f6Head := relayHostAuthorityHead{Revision: current.Revision + 1,
+		Operation: strings.Repeat("a", 64), Digest: projection}
+	if _, err := tx.ExecContext(ctx, `UPDATE main.relay_server_authority SET revision=?,operation=?,digest=? WHERE id=1`,
+		f6Head.Revision, f6Head.Operation, f6Head.Digest); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	approved := relaypolicy.DeviceMailboxBudgetSplitApproval{PreviousV1: v1Budget, NextV1: v1Budget, V2: v2Budget,
+		MailboxBytes: v1Budget.MaxBytes + v2Budget.MaxBytes, QueueMaxReservations: 4,
+		QueueMaxRetainedReservations: 4, QueueMaxReservedBytes: 4096,
+		FirstContactBytes: 512, TotalStoreBytes: v1Budget.MaxBytes + v2Budget.MaxBytes + 512,
+		AuthorityEvidenceBytes: 65536}
+	approved.DecisionDigest, err = relaypolicy.DeviceMailboxBudgetSplitDigest(fixture.scope, approved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, err := authority.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f7Head, err := authority.planRelayV2BudgetMigration(ctx, read, f6Head, strings.Repeat("b", 64), approved)
+	_ = read.Rollback()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := authority.commitPreparedRelayV2BudgetMigration(ctx, f6Head, f7Head, approved); err != nil {
+		t.Fatal(err)
+	}
+	request.Head = f7Head
+	raw, _ = json.Marshal(request)
+	if receipt, err := verifyFriendDecisionSnapshotProtocol(ctx, path, raw, 7); err != nil ||
+		receipt.Schema != 3 || receipt.Head != f7Head || receipt.Decision.RequestID != requestID {
+		t.Fatalf("F7 read denied: %+v %v", receipt, err)
+	}
+	if _, err := verifyFriendDecisionSnapshotProtocol(ctx, path, raw, 6); err == nil {
+		t.Fatal("F6 worker accepted F7 projection")
+	}
+	request.Head = f6Head
+	raw, _ = json.Marshal(request)
+	if _, err := verifyFriendDecisionSnapshotProtocol(ctx, path, raw, 7); err == nil {
+		t.Fatal("stale Host F7 head accepted")
 	}
 }

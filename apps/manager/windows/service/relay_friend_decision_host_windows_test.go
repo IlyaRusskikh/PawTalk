@@ -228,6 +228,16 @@ func TestWindowsFriendDecisionWorkerReceiptRejectsWrongHeadAndRow(t *testing.T) 
 	if _, err := decodeWindowsFriendDecisionVerifyReceipt(raw, request, nonce); err == nil {
 		t.Fatal("v5 receipt accepted for v6 request")
 	}
+	request.Version = 3
+	receipt.Schema = 3
+	v7, _ := json.Marshal(receipt)
+	v7 = append(v7, '\n')
+	if _, err := decodeWindowsFriendDecisionVerifyReceipt(v7, request, nonce); err != nil {
+		t.Fatal("v7 worker receipt rejected", err)
+	}
+	if _, err := decodeWindowsFriendDecisionVerifyReceipt(v6, request, nonce); err == nil {
+		t.Fatal("v6 receipt accepted for v7 request")
+	}
 	request.Version = 1
 	for name, changed := range map[string][]byte{
 		"old head":        bytes.Replace(raw, []byte(request.Head.Digest), []byte(strings.Repeat("0", 64)), 1),
@@ -237,6 +247,27 @@ func TestWindowsFriendDecisionWorkerReceiptRejectsWrongHeadAndRow(t *testing.T) 
 	} {
 		if _, err := decodeWindowsFriendDecisionVerifyReceipt(changed, request, nonce); err == nil {
 			t.Fatalf("%s accepted", name)
+		}
+	}
+}
+
+func TestWindowsFriendDecisionWorkerArgumentRejectsUnknownProtocol(t *testing.T) {
+	for _, candidate := range []struct {
+		version int
+		want    string
+	}{
+		{1, "relay-friend-decision-verify"},
+		{2, "relay-friend-decision-verify-v6"},
+		{3, "relay-friend-decision-verify-v7"},
+	} {
+		got, err := windowsFriendDecisionVerifyWorkerArgument(candidate.version)
+		if err != nil || got != candidate.want {
+			t.Fatalf("version %d selected %q: %v", candidate.version, got, err)
+		}
+	}
+	for _, version := range []int{-1, 0, 4, 7} {
+		if got, err := windowsFriendDecisionVerifyWorkerArgument(version); err == nil || got != "" {
+			t.Fatalf("unsupported version %d selected %q: %v", version, got, err)
 		}
 	}
 }

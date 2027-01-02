@@ -96,9 +96,9 @@ func (active *windowsRelayPinnedCommunitySession) verifyFriendDecisionSnapshot(c
 	workerRequest = append(workerRequest, '\n')
 	call, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	argument := "relay-friend-decision-verify"
-	if request.Version == 2 {
-		argument = "relay-friend-decision-verify-v6"
+	argument, err := windowsFriendDecisionVerifyWorkerArgument(request.Version)
+	if err != nil {
+		return denied, err
 	}
 	command := exec.CommandContext(call, plan.serverImage, "serve", argument)
 	command.Dir = plan.workDir
@@ -109,4 +109,17 @@ func (active *windowsRelayPinnedCommunitySession) verifyFriendDecisionSnapshot(c
 		return denied, errWindowsFriendDecisionVerify
 	}
 	return decodeWindowsFriendDecisionVerifyReceipt(response, request, nonce)
+}
+
+func windowsFriendDecisionVerifyWorkerArgument(version int) (string, error) {
+	switch version {
+	case 1:
+		return "relay-friend-decision-verify", nil
+	case 2:
+		return "relay-friend-decision-verify-v6", nil
+	case 3:
+		return "relay-friend-decision-verify-v7", nil
+	default:
+		return "", errWindowsFriendDecisionVerify
+	}
 }
