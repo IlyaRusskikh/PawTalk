@@ -1,12 +1,17 @@
 """Live broker status is a one-use Host challenge, not a retained checkpoint."""
 
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
 import tempfile
+from threading import Event
+import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
+from pawtalk_manager.config import lock
 from pawtalk_manager.controller import RelayRecoveryAuthority, _relay_host_mac
 from pawtalk_manager.relay_v2_broker_status_runtime import (
     BEGIN_REQUEST_DOMAIN, FINISH_REQUEST_DOMAIN, LiveBrokerStatus,
@@ -105,3 +110,60 @@ class BrokerStatusRuntimeTests(unittest.TestCase):
                                         _finish_fields(binding, finish, self.now))
         self.assertEqual(finish['mac'],
                          '6ca985f50538b09e779ba84a73f888246a2e01defe4bb492dd572eda4086e650')
+
+    def test_interleaved_begin_never_leaves_previous_finish_ready(self):
+        begin, challenge = self.begin()
+        entered, second_entered, release = Event(), Event(), Event()
+        calls = 0
+
+        def current(head):
+            nonlocal calls
+            self.assertEqual(head, self.head)
+            calls += 1
+            if calls == 1:
+                entered.set()
+                self.assertTrue(release.wait(2))
+            else:
+                second_entered.set()
+            return self.physical
+
+        self.status.require_current = current
+        later = {**begin, 'nonce': '9' * 64, 'issuedAtMs': self.now + 1,
+                 'expiresAtMs': self.now + 5001}
+        later['mac'] = _relay_host_mac(self.secret, BEGIN_REQUEST_DOMAIN,
+                                       _begin_fields(self.binding, later, self.now + 1))
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            finished = workers.submit(self.status.finish,
+                                      self.finish(begin, challenge), self.now + 1)
+            self.assertTrue(entered.wait(2))
+            started = workers.submit(self.status.begin, later, self.now + 1)
+            self.assertTrue(second_entered.wait(2))
+            release.set()
+            self.assertTrue(finished.result(timeout=2)['brokerReady'])
+            self.assertEqual(started.result(timeout=2)['nonce'], later['nonce'])
+        self.assertFalse(self.status.consume(self.head, self.physical, self.now + 2))
+
+    def test_enabled_dispatch_can_take_host_lock_without_reentry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            now = time.time_ns() // 1_000_000
+            request = {'version': 1, 'binding': self.binding, 'head': self.head,
+                       'nonce': '8' * 64, 'issuedAtMs': now,
+                       'expiresAtMs': now + 5000, 'mac': '0' * 64}
+            request['mac'] = _relay_host_mac(self.secret, BEGIN_REQUEST_DOMAIN,
+                                             _begin_fields(self.binding, request, now))
+
+            def current(head):
+                with lock(Path(directory) / 'operation.lock', timeout=1):
+                    self.assertEqual(head, self.head)
+                    return self.physical
+
+            authority = RelayRecoveryAuthority(directory)
+            authority._broker_status_state = LiveBrokerStatus(self.binding, self.secret, current)
+            frame = json.dumps({'operation': 'relay-v2-broker-status-begin-v1',
+                                'request': request}).encode('utf-8')
+            with patch('pawtalk_manager.controller._F8_LIVE_BROKER_STATUS_QUALIFIED', True):
+                result = json.loads(authority.handle_runtime_request(
+                    frame, self.binding, self.secret, time.monotonic() + 5,
+                    lambda: None))
+            self.assertEqual(result['nonce'], request['nonce'])
+            self.assertEqual(len(result['challenge']), 64)

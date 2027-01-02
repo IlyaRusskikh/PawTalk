@@ -89,33 +89,33 @@ class LiveBrokerStatus:
             return result
 
     def finish(self, request, now_ms):
-        # Consume the challenge even when the caller supplied an invalid frame.
+        # Keep verification and publication in one critical section. Otherwise
+        # another begin can replace pending before an older finish sets ready.
         with self.lock:
             pending = self.pending
             self.pending = None
             self.ready = None
-        fields = _finish_fields(self.binding, request, now_ms)
-        if (pending is None or now_ms >= pending['expiresAtMs'] or
-                request['head'] != pending['request']['head'] or
-                request['nonce'] != pending['request']['nonce'] or
-                request['challenge'] != pending['challenge'] or
-                request['issuedAtMs'] != pending['request']['issuedAtMs'] or
-                request['expiresAtMs'] != pending['expiresAtMs'] or
-                request['physicalDigest'] != pending['physicalDigest'] or
-                not hmac.compare_digest(request['mac'],
-                    _relay_host_mac(self.secret, FINISH_REQUEST_DOMAIN, fields))):
-            raise ValueError('Live broker challenge changed')
-        physical = self.require_current(request['head'])
-        if physical != pending['physicalDigest']:
-            raise ValueError('Live broker Host checkpoint changed')
-        result = {'version': 1, 'nonce': request['nonce'],
-                  'challenge': request['challenge'], 'physicalDigest': physical,
-                  'brokerReady': True}
-        result['mac'] = _relay_host_mac(self.secret, FINISH_RESPONSE_DOMAIN, fields)
-        with self.lock:
+            fields = _finish_fields(self.binding, request, now_ms)
+            if (pending is None or now_ms >= pending['expiresAtMs'] or
+                    request['head'] != pending['request']['head'] or
+                    request['nonce'] != pending['request']['nonce'] or
+                    request['challenge'] != pending['challenge'] or
+                    request['issuedAtMs'] != pending['request']['issuedAtMs'] or
+                    request['expiresAtMs'] != pending['expiresAtMs'] or
+                    request['physicalDigest'] != pending['physicalDigest'] or
+                    not hmac.compare_digest(request['mac'],
+                        _relay_host_mac(self.secret, FINISH_REQUEST_DOMAIN, fields))):
+                raise ValueError('Live broker challenge changed')
+            physical = self.require_current(request['head'])
+            if physical != pending['physicalDigest']:
+                raise ValueError('Live broker Host checkpoint changed')
+            result = {'version': 1, 'nonce': request['nonce'],
+                      'challenge': request['challenge'], 'physicalDigest': physical,
+                      'brokerReady': True}
+            result['mac'] = _relay_host_mac(self.secret, FINISH_RESPONSE_DOMAIN, fields)
             self.ready = {'head': request['head'], 'physicalDigest': physical,
                           'expiresAtMs': pending['expiresAtMs']}
-        return result
+            return result
 
     def consume(self, head, physical, now_ms):
         with self.lock:
