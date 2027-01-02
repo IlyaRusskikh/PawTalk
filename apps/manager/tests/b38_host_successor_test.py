@@ -3,6 +3,7 @@
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 path = Path(__file__).resolve().parents[3] / 'tests/integration/b38-host-successor.py'
 spec = importlib.util.spec_from_file_location('b38_host_successor_qa', path)
@@ -11,6 +12,17 @@ spec.loader.exec_module(module)
 
 
 class B38HostSuccessorTests(unittest.TestCase):
+    def test_rejects_replaced_image_before_reading_host_identity(self):
+        request = {'hostDirectory': str(path.parent), 'hostCommandRevision': 7,
+                   'hostContainerID': 'c' * 64, 'project': 'qa',
+                   'relayId': 'a' * 64, 'generationId': 'b' * 64,
+                   'hostImageDigest': 'sha256:' + 'd' * 64}
+        installed = {'image': module.release.IMAGE + '@sha256:' + 'e' * 64, 'project': 'qa'}
+        with patch.object(module.release, 'read_relay_installation', return_value=installed), \
+                patch.object(module, 'InstalledCapacityHostIdentity') as identity:
+            self.assertEqual(module.observe(request), {'status': 'invalid'})
+            identity.assert_not_called()
+
     def test_exact_newer_open_requires_same_process_and_current_f(self):
         request = {'hostCommandRevision': 7, 'relayId': 'a' * 64,
                    'generationId': 'b' * 64, 'hostContainerID': 'c' * 64}
