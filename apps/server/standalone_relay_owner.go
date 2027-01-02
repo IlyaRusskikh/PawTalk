@@ -473,9 +473,8 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 		}
 		mailbox.broker = broker
 		if policy.f8V2LiveExchange != nil {
-			limits := *policy.preaccept
-			mailbox.opaqueFriendLimits = &limits
-			if !broker.V2Ready() || !mailbox.qualifiedOpaqueFriendCapacityBase() {
+			mailbox.opaqueFriendLimits, err = qualifiedF8QAOpaqueLimits(policy.preaccept)
+			if err != nil || !broker.V2Ready() || !mailbox.qualifiedOpaqueFriendCapacityBase() {
 				broker.Close()
 				payload.close()
 				return nil, nil, errRelayHostObservationDenied
@@ -607,6 +606,22 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 	}, nil
 }
 
+// The signed P ceilings already cover this QA holder path. Its local
+// per-request bound is derived only after proving room for the largest
+// 17-holder lease; older signed P formats and ordinary builds stay closed.
+func qualifiedF8QAOpaqueLimits(selected *relaypolicy.OpaqueFriendLimits) (*relaypolicy.OpaqueFriendLimits, error) {
+	const slots, eventsPerSlot = int64(37), int64(16)
+	if !relayF8IssuerQAQualified || !relayStockCommonCommunityNativeQualified || selected == nil ||
+		selected.MaxCapabilities < slots || selected.MaxRetainedEvents < slots*eventsPerSlot ||
+		selected.MaxEventsPerCapability < eventsPerSlot || selected.MaxEnvelopeBytes <= 0 ||
+		selected.MaxReservedBytes/selected.MaxEnvelopeBytes/eventsPerSlot < slots {
+		return nil, errRelayHostObservationDenied
+	}
+	copy := *selected
+	copy.MaxCapabilitiesPerRequest = slots
+	return &copy, nil
+}
+
 // Resolve the exact stream and both broker budgets without changing the launch
 // policy. Managed owner composition and broker opening use the same plan.
 func relayBrokerBudgetPlan(scope relaypolicy.FriendCodeScope,
@@ -705,6 +720,7 @@ func prepareStandaloneEmbeddedBroker(ctx context.Context, gate *relayAuthorityGa
 				scope, f8Head, f8Approved, 8)
 		}
 		if err != nil || f8Approved.PreviousV1 != budget || f8Envelope != policy.queue.MaxEnvelopeBytes ||
+			policy.preaccept.MaxReservedBytes > f8Approved.V2.MaxBytes ||
 			firstContact == nil || f8First != *firstContact {
 			payload.close()
 			return nil, empty, errRelayV2BrokerStatus

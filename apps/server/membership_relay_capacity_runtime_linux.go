@@ -23,6 +23,15 @@ const (
 	relayCapacitySessionDomain = "pawtalk/relay-capacity/session-nonce/v1\n"
 )
 
+func selectedF8LiveBrokerExchange(protocol int, limits *relaypolicy.OpaqueFriendLimits,
+	exchange exchangeRelayV2BrokerStatus) exchangeRelayV2BrokerStatus {
+	if protocol != 8 || limits == nil || exchange == nil ||
+		!relayF8IssuerQAQualified || !relayStockCommonCommunityNativeQualified {
+		return nil
+	}
+	return exchange
+}
+
 // The neutral session is bound to the exact Compose launch and its short-lived
 // transport key. Neither identifier is an authority or capacity grant.
 func relayCapacityRuntimeIDs(binding relayHostBinding, key [32]byte) (string, string, error) {
@@ -316,7 +325,11 @@ func installedRelayCapacityStarterWithPlan(base standaloneRelayPolicy, launch *r
 		}
 		policy := copyRelayCapacityOwnerPolicy(base)
 		if relayF8IssuerQAQualified && relayStockCommonCommunityNativeQualified && policy.preaccept != nil {
-			policy.f8V2LiveExchange = transport.exchangeCommunityDisclosureHost
+			if installed, checkErr := selectStartupRelayAuthority(ctx, runtime.store, binding); checkErr == nil &&
+				installed.protocol == 8 {
+				policy.f8V2LiveExchange = selectedF8LiveBrokerExchange(installed.protocol,
+					policy.preaccept, transport.exchangeCommunityDisclosureHost)
+			}
 		}
 		policy.openEmbeddedPayload = func(scope relaypolicy.FriendCodeScope) (standaloneRelayEmbeddedPayload, error) {
 			return openLinuxStandaloneRelayPayload(roomDir, scope)
