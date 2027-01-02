@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"database/sql"
+	"encoding/json"
 	"os"
 	"time"
 )
@@ -77,6 +78,15 @@ func attachFriendDecisionHostIssuer(handler *relayMailboxHTTPHandler, binding re
 		requesterID, requestID, digest, nonce string) (relayFriendDecisionHostAttestation, error) {
 		return queryFriendDecisionHostObserveProtocol(ctx, binding, scope, head, requesterID, requestID,
 			digest, nonce, secret, public, clock, exchange, handler.mailbox.gate.authority.protocol)
+	}
+	if handler.mailbox.gate.authority.protocol == 7 {
+		handler.mailbox.friendDecisionV7LeaseQuery = func(ctx context.Context, head relayHostAuthorityHead,
+			requesterID, requestID, digest string, genesis json.RawMessage,
+			holderID, bearer, nonce string) (relayFriendDecisionV7HolderLease, error) {
+			return queryFriendDecisionV7HolderLeaseHost(ctx, binding, scope, head,
+				requesterID, requestID, digest, genesis, holderID, bearer, nonce,
+				secret, public, clock, exchange)
+		}
 	}
 	return nil
 }

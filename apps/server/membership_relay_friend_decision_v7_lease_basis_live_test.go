@@ -344,6 +344,69 @@ func TestFriendDecisionV7LeaseBasisUsesSignedOriginAndCurrentHolder(t *testing.T
 		receipt.ExpiresAtMS <= fixture.now.UnixMilli() {
 		t.Fatalf("positive pinned F7 worker = %+v, %v", receipt, err)
 	}
+	issuer := ed25519.NewKeyFromSeed(bytesRepeated(0x74, 32))
+	bearer := base64.RawURLEncoding.EncodeToString(bytesRepeated(0x75, 32))
+	bearerDigest, err := opaqueFriendBearerDigest(bearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease := relayFriendDecisionV7HolderLease{Schema: 1, Scope: workerRequest.Scope,
+		Head: currentHostHead, Lineage: relayFriendDecisionHostLineage{
+			PredecessorHead: f6Head, TransitionHead: f7Head, ApprovalDigest: approved.DecisionDigest},
+		Decision: receipt.Decision, Holder: receipt.Holder,
+		Budget: relayFriendDecisionV7LeaseBudget{AudienceCount: 2, MaxCapabilitiesPerRequest: 7,
+			MaxEventsPerCapability: 16, MaxEnvelopeBytes: 3072,
+			MaxReservedBytes: 1048576, MaxCapabilityLifetimeMS: 900000},
+		CapabilityDigest: hex.EncodeToString(bearerDigest[:]), ClientNonce: nonce,
+		IssuedAtMS: fixture.now.UnixMilli(), ExpiresAtMS: fixture.now.Add(30 * time.Second).UnixMilli(),
+		IssuerKeyID: publicKeyID(issuer.Public().(ed25519.PublicKey))}
+	leaseFrame, err := lease.frame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(issuer, leaseFrame))
+	opaqueLimits := relaypolicy.OpaqueFriendLimits{MaxCapabilities: 64, MaxCapabilitiesPerRequest: 3,
+		MaxRetainedEvents: 256, MaxEventsPerCapability: 16, MaxEnvelopeBytes: 3072,
+		MaxReservedBytes: 1048576, MaxLifetime: 15 * time.Minute}
+	recordTx := fixture.tx(t)
+	defer recordTx.Rollback()
+	record := func(candidate relayFriendDecisionV7HolderLease, limits relaypolicy.OpaqueFriendLimits) error {
+		return recordFriendDecisionV7HolderCapability(ctx, recordTx, authority, workerRequest.Scope,
+			candidate, issuer.Public().(ed25519.PublicKey), genesisRaw, requesterID, requesterGrant,
+			bearer, fixture.now.Add(30*time.Second), fixture.now, limits)
+	}
+	if err = recordFriendDecisionV7HolderCapability(nil, recordTx, authority, workerRequest.Scope,
+		lease, issuer.Public().(ed25519.PublicKey), genesisRaw, requesterID, requesterGrant,
+		bearer, fixture.now.Add(30*time.Second), fixture.now, opaqueLimits); err == nil {
+		t.Fatal("nil context admitted F7 capability")
+	}
+	wrongLease := lease
+	wrongLease.Head = f7Head
+	if err = record(wrongLease, opaqueLimits); err == nil {
+		t.Fatal("stale signed Host head admitted F7 capability")
+	}
+	wrongLease = lease
+	wrongLease.Holder.GrantCommitment = strings.Repeat("f", 64)
+	if err = record(wrongLease, opaqueLimits); err == nil {
+		t.Fatal("altered holder grant commitment admitted F7 capability")
+	}
+	underprovisioned := opaqueLimits
+	underprovisioned.MaxCapabilities = 6
+	if err = record(lease, underprovisioned); err == nil {
+		t.Fatal("Host budget shortfall admitted F7 capability")
+	}
+	if err = record(lease, opaqueLimits); err != nil {
+		t.Fatal("signed current F7 capability rejected", err)
+	}
+	var recorded int
+	if err = recordTx.QueryRowContext(ctx, `SELECT COUNT(*) FROM relay_friend_opaque_capabilities
+		WHERE relay_id=? AND generation_id=? AND request_id=? AND recipient_device_id=?`,
+		fixture.scope.RelayID, fixture.scope.GenerationID, requestID, holderID).Scan(&recorded); err != nil || recorded != 1 {
+		t.Fatalf("durable exact holder capability count = %d, %v", recorded, err)
+	}
+	if err = recordTx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
 	workerRequest.Head = f7Head
 	workerRaw, _ = json.Marshal(workerRequest)
 	if _, err = verifyFriendDecisionV7LeaseSnapshot(ctx, path, workerRaw, func() time.Time { return fixture.now }); err == nil {

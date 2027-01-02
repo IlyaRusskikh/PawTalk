@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -53,6 +54,7 @@ type relayDeviceMailbox struct {
 	commonCommunityHostObserve func(context.Context, relayCommunityAuthorityHead, string, string, int64) (relayCommunityClientAttestation, error)
 	commonCommunityHostKey     ed25519.PublicKey // pinned independently; nil keeps public proof closed
 	friendDecisionHostObserve  func(context.Context, relayHostAuthorityHead, string, string, string, string) (relayFriendDecisionHostAttestation, error)
+	friendDecisionV7LeaseQuery func(context.Context, relayHostAuthorityHead, string, string, string, json.RawMessage, string, string, string) (relayFriendDecisionV7HolderLease, error)
 	friendDecisionHostKey      ed25519.PublicKey
 	friendDecisionHostScope    relayCommunityAuthorityScope
 	friendDecisionV7Qualified  bool                            // default false until the full Host/Client F7 route is accepted
