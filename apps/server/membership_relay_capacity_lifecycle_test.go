@@ -496,6 +496,50 @@ func TestRelayCapacityManagedDriverWaitsClosedForLiveAuthoritySuccessor(t *testi
 	if err := driver.step(t.Context()); err != nil || lifecycle.active == nil || lifecycle.managedClosed {
 		t.Fatalf("exact confirmed OPEN did not recover after Host refresh: %v", err)
 	}
+	// A neutral poll can fail between a guarded F commit and Manager's
+	// successor DRAIN. Only an already fenced exact old owner may wait for
+	// that command; a live owner or an unchanged F must fail terminally.
+	for _, tc := range []struct {
+		name, cause              string
+		latched, changedF, owner bool
+		readErr                  error
+		want                     bool
+	}{
+		{"fenced changed F", "neutral", true, true, true, nil, true},
+		{"live old owner", "neutral", false, true, true, nil, false},
+		{"unchanged F", "neutral", true, false, true, nil, false},
+		{"missing old owner", "neutral", true, true, false, nil, false},
+		{"unreadable F", "neutral", true, true, true, errRelayCapacityLifecycle, false},
+		{"bad proof", "bad-proof", true, true, true, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := newManagedRelayLifecycleHTTP(http.NotFoundHandler())
+			candidate.managedClosed = tc.latched
+			candidate.managedAction = "OPEN"
+			candidate.managedRevision = command.revision
+			if tc.owner {
+				candidate.active = &relayLifecycleInstance{handler: http.NotFoundHandler(), release: func() {},
+					drained: make(chan struct{}), released: make(chan struct{})}
+			}
+			observedF := fixture.initial
+			if tc.changedF {
+				observedF.Digest = strings.Repeat("9", 64)
+			}
+			candidateDriver := &relayCapacityManagedDriver{lifecycle: candidate, store: store,
+				allowLiveAuthorityRefresh: true,
+				readF:                     func(context.Context) (relayHostAuthorityHead, error) { return observedF, tc.readErr }}
+			cause := errRelayCapacityNeutral
+			if tc.cause == "bad-proof" {
+				cause = errRelayDenyPolicyWire
+			}
+			if got := candidateDriver.waitForLiveAuthoritySuccessor(t.Context(), cause); got != tc.want {
+				t.Fatalf("neutral successor wait = %v, want %v", got, tc.want)
+			}
+			if tc.want && (candidate.active != nil || !candidate.managedClosed || candidate.managedAction != "REFRESH") {
+				t.Fatal("fenced old owner was not drained before awaiting fresh Host proof")
+			}
+		})
+	}
 	host.before = func(index int) {
 		if index == 4 {
 			if lifecycle.active != nil || !lifecycle.managedClosed {

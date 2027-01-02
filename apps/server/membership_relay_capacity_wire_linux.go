@@ -9,7 +9,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"io"
 	"net"
 	"os"
@@ -37,7 +36,6 @@ const (
 	relayCapacityNeutralRestartFDomain     = "pawtalk/relay-capacity/restart-f-request/v1"
 )
 
-var errRelayCapacityNeutral = errors.New("unqualified neutral Relay capacity channel")
 var relayCapacityNeutralRequestFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "mac"}
 var relayCapacityNeutralResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "mac"}
 var relayCapacityNeutralProofResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "proof", "mac"}

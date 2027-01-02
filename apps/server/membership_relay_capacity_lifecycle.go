@@ -20,6 +20,7 @@ import (
 // supply that policy; production OPEN remains closed until the installer
 // qualifies P/H/M/F, aggregate quotas and S/C.
 var errRelayCapacityLifecycle = errors.New("managed Relay capacity lifecycle is not qualified")
+var errRelayCapacityNeutral = errors.New("unqualified neutral Relay capacity channel")
 var errRelayCapacityFirstConfirmationPending = errors.New("first Relay capacity confirmation is pending")
 var errRelayCapacityHostRefreshPending = errors.New("managed Relay Host policy refresh is pending")
 
@@ -493,6 +494,9 @@ func relayCapacityDriverStateCode(err error) string {
 	if errors.Is(err, errRelayCapacityFirstConfirmationPending) {
 		return "CONFIRM_PENDING"
 	}
+	if errors.Is(err, errRelayCapacityNeutral) {
+		return "CAPACITY_NEUTRAL"
+	}
 	code := "OTHER"
 	for _, part := range strings.Split(err.Error(), ":") {
 		value := strings.TrimSpace(part)
@@ -516,8 +520,22 @@ func (driver *relayCapacityManagedDriver) waitForLiveAuthoritySuccessor(ctx cont
 		return false
 	}
 	if !errors.Is(cause, errRelayCapacityHostRefreshPending) && !errors.Is(cause, errRelayDenyPolicyTransport) {
-		if !errors.Is(cause, errRelayCapacityLifecycle) {
+		neutral := errors.Is(cause, errRelayCapacityNeutral)
+		if !errors.Is(cause, errRelayCapacityLifecycle) && !neutral {
 			return false
+		}
+		if neutral {
+			// A malformed or unavailable neutral channel is never itself an
+			// authority proof. Retry it only after this exact old owner has
+			// already been synchronously fenced by a writer transition.
+			driver.lifecycle.mu.Lock()
+			fencedOwner := driver.lifecycle.managed && driver.lifecycle.active != nil &&
+				driver.lifecycle.managedClosed && driver.lifecycle.managedAction == "OPEN" &&
+				!driver.lifecycle.managedDraining
+			driver.lifecycle.mu.Unlock()
+			if !fencedOwner {
+				return false
+			}
 		}
 		currentF, err := driver.readF(ctx)
 		if err != nil || !currentF.valid() {
