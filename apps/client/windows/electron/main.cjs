@@ -34,6 +34,7 @@ const { registerFriendsDeviceRosterIPC } = require('./friends-device-roster-ipc.
 const { registerFriendsOwnDeviceRelayIPC } = require('./friends-own-device-relay-ipc.cjs');
 const { registerPersistentOwnDeviceTransportVoteIPC } = require('./friends-persistent-own-device-transport-ipc.cjs');
 const { registerPersistentOwnDeviceContentVoteIPC } = require('./friends-persistent-own-device-content-ipc.cjs');
+const { registerPersistentOwnPreviewTransferIPC } = require('./friends-persistent-own-preview-ipc.cjs');
 const { registerTemporaryFriendsOwnDeviceSyncIPC } = require('./friends-temporary-own-device-ipc.cjs');
 const { registerTemporaryFriendsRelationshipIPC } = require('./friends-temporary-relationship-ipc.cjs');
 const { registerTemporarySiblingRenewalIPC } = require('./friends-temporary-sibling-renewal-ipc.cjs');
@@ -950,6 +951,23 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
           t('Другое устройство') + ' ' + peerDeviceId,
           t('ID Relay') + ' ' + terms.relayId,
           t('Контрольный код') + ' ' + approvalDigest].join('\n'),
+        buttons: [t('Отмена'), t('Подтвердить')], cancelId: 0, defaultId: 0, noLink: true });
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
+  });
+  registerPersistentOwnPreviewTransferIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
+    captureForeground, withSelectionAccess: withRelaySelection, identity, devices: relayDevice,
+    rosters: rosterReader, enabled: nativeSignal?.ownDeviceSync?.persistentContentTransport === true,
+    onChanged(peerDeviceId) { ownDeviceRelay?.wake(peerDeviceId); },
+    async confirmTransfer({ role, peerId, messageId, peerDeviceId, episodeId }) {
+      const title = t(role === 'sender' ? 'Передать выбранную миниатюру своему устройству' :
+        'Принять миниатюру со своего устройства');
+      const result = await dialog.showMessageBox(win, { type: 'question', title, message: title,
+        detail: [t('Оригинал файла не переносится. Оба устройства должны отдельно разрешить эту категорию и диалог.'),
+          t('Другое устройство') + ' ' + peerDeviceId, t('ID контакта') + ' ' + peerId,
+          t('Эпизод дружбы') + ' ' + episodeId,
+          ...(messageId ? [t('ID сообщения') + ' ' + messageId] : [])].join('\n'),
         buttons: [t('Отмена'), t('Подтвердить')], cancelId: 0, defaultId: 0, noLink: true });
       await new Promise(resolve => setImmediate(resolve));
       return result.response === 1;

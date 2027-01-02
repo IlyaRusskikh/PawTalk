@@ -54,6 +54,9 @@ type FriendsOwnDeviceTransportVoteResult = { status: 'signed'; code: string } |
   { status: 'cancelled' | 'locked' | 'unavailable' };
 type FriendsOwnDeviceContentVoteResult = { status: 'signed'; code: string; approvalDigest: string } |
   { status: 'cancelled' | 'locked' | 'unavailable' };
+type FriendsOwnPreviewConsentResult = { status: 'ready'; approvalDigest: string } |
+  { status: 'locked' | 'unavailable' };
+type FriendsOwnPreviewTransferResult = { status: 'queued' | 'cancelled' | 'locked' | 'unavailable' };
 type FriendsOwnInviteRoutes = { status: 'ready'; routes: FriendsRelayChoice[]; nextCursor: string | null } |
   { status: 'unavailable' };
 type FriendsOwnInviteList = { status: 'ready'; invites: { token: string; createdAtMs: number; expiresAtMs: number | null }[];
@@ -348,6 +351,10 @@ interface Window {
       reviewText: string): Promise<FriendsOwnDeviceTransportVoteResult>;
     signPersistentOwnDeviceContentVote?(profileId: string, peerDeviceId: string, rosterHead: string,
       peerId: string, category: string, reviewText: string | null): Promise<FriendsOwnDeviceContentVoteResult>;
+    checkPersistentOwnPreviewConsent?(profileId: string, peerDeviceId: string, rosterHead: string,
+      peerId: string): Promise<FriendsOwnPreviewConsentResult>;
+    queuePersistentOwnPreviewTransfer?(profileId: string, peerDeviceId: string, rosterHead: string,
+      peerId: string, approvalDigest: string, role: 'sender' | 'recipient', messageId: string | null): Promise<FriendsOwnPreviewTransferResult>;
     renameFriendsOwnDevice?(profileId: string, deviceId: string, rosterHead: string, name: string): Promise<FriendsDeviceRenameResult>;
     revokeFriendsOwnDevice?(profileId: string, deviceId: string, rosterHead: string): Promise<FriendsDeviceRevocationResult>;
     publishFriendsOwnRoster?(profileId: string, rosterHead: string): Promise<FriendsRosterPublicationResult>;

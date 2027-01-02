@@ -132,4 +132,6 @@ function registerPersistentOwnDeviceContentVoteIPC({ ipcMain, authorized, captur
   });
 }
 
-module.exports = { registerPersistentOwnDeviceContentVoteIPC, parsePersistentOwnDeviceContentReview: parseReview };
+module.exports = { registerPersistentOwnDeviceContentVoteIPC, parsePersistentOwnDeviceContentReview: parseReview,
+  readCurrentPersistentOwnDeviceContentSnapshot: currentSnapshot,
+  matchesCurrentPersistentOwnDeviceContentTerms: exactTerms };
