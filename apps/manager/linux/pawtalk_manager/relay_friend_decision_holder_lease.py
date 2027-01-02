@@ -1,0 +1,105 @@
+"""Type-neutral F7 holder lease frame and protected Host signer.
+
+This module does not issue a capability. A live Host operation must first
+independently verify the exact holder, current authority and approved budget.
+"""
+
+import base64
+import binascii
+import hashlib
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+
+from .controller import _relay_authority_head
+from .relay_community_disclosure_attestation import (
+    PUBLIC_DER_PREFIX, _frame, _host_private_key, _openssl, _scope)
+from .relay_friend_decision_runtime import lineage_fields
+from .relay_friend_decision_verify import _hex, decision_head
+
+
+DOMAIN = 'pawtalk-friend-decision-holder-lease-v1'
+_SCOPE = ('project', 'serverId', 'cutoverDigest', 'relayId', 'generationId')
+_DECISION = ('requesterId', 'requestId', 'friendRequestDigest', 'recipientId',
+             'currentDeviceId', 'epoch', 'headDigest', 'phase', 'pendingDigest',
+             'ackDigest', 'closedAtMs')
+_HOLDER = ('deviceId', 'deviceKey', 'rosterHead', 'signalPublicKey', 'grantId')
+
+
+def _key(encoded, length):
+    if type(encoded) is not str:
+        raise ValueError('Invalid F7 holder key')
+    try:
+        raw = base64.urlsafe_b64decode(encoded + '=' * ((-len(encoded)) % 4))
+    except (ValueError, TypeError, binascii.Error) as error:
+        raise ValueError('Invalid F7 holder key') from error
+    if len(raw) != length or base64.urlsafe_b64encode(raw).rstrip(b'=').decode('ascii') != encoded:
+        raise ValueError('Invalid F7 holder key')
+    return raw
+
+
+def lease_frame(artifact):
+    required = {'schema', 'scope', 'head', 'lineage', 'decision', 'holder',
+                'capabilityDigest', 'clientNonce', 'issuedAtMs', 'expiresAtMs', 'issuerKeyId'}
+    if (type(artifact) is not dict or set(artifact) != required or
+            type(artifact['schema']) is not int or artifact['schema'] != 1 or
+            any(not _hex(artifact[name]) for name in
+                ('capabilityDigest', 'clientNonce', 'issuerKeyId')) or
+            type(artifact['issuedAtMs']) is not int or type(artifact['expiresAtMs']) is not int or
+            not 0 < artifact['issuedAtMs'] < artifact['expiresAtMs'] <= 2**53 - 1 or
+            artifact['expiresAtMs'] - artifact['issuedAtMs'] > 30000):
+        raise ValueError('Invalid F7 holder lease')
+    scope = _scope(artifact['scope'])
+    head = _relay_authority_head(artifact['head'])
+    lineage = lineage_fields(artifact['lineage'], head)
+    decision = decision_head(artifact['decision'])
+    if decision['phase'] != 'ACTIVE' or decision['epoch'] < 1:
+        raise ValueError('F7 holder decision is not active')
+    holder = artifact['holder']
+    if (type(holder) is not dict or set(holder) != set(_HOLDER) or
+            any(not _hex(holder[name]) for name in ('deviceId', 'rosterHead', 'grantId'))):
+        raise ValueError('Invalid F7 holder identity')
+    device = _key(holder['deviceKey'], 32)
+    signal = _key(holder['signalPublicKey'], 33)
+    if hashlib.sha256(device).hexdigest() != holder['deviceId'] or signal[0] != 0x05:
+        raise ValueError('F7 holder identity changed')
+    return _frame((DOMAIN, *(scope[name] for name in _SCOPE), str(head['revision']),
+                   head['operation'], head['digest'], *lineage,
+                   *(str(decision[name]) if name in ('epoch', 'closedAtMs') else decision[name]
+                     for name in _DECISION), *(holder[name] for name in _HOLDER),
+                   artifact['capabilityDigest'], artifact['clientNonce'],
+                   str(artifact['issuedAtMs']), str(artifact['expiresAtMs']),
+                   artifact['issuerKeyId']))
+
+
+def sign_holder_lease(directory, scope, head, lineage, decision, holder,
+                      capability_digest, client_nonce, issued_at_ms, expires_at_ms, *, now_ms=None):
+    current = time.time_ns() // 1_000_000 if now_ms is None else now_ms
+    if type(current) is not int or not issued_at_ms <= current < expires_at_ms:
+        raise ValueError('F7 holder lease expired')
+    key = _host_private_key(directory, 'relay-community-disclosure-key.pem')
+    public = _openssl(['pkey', '-in', str(key), '-pubout', '-outform', 'DER'])
+    if len(public) != 44 or not public.startswith(PUBLIC_DER_PREFIX):
+        raise ValueError('Invalid F7 holder issuer')
+    artifact = {'schema': 1, 'scope': scope, 'head': head, 'lineage': lineage,
+                'decision': decision, 'holder': holder,
+                'capabilityDigest': capability_digest, 'clientNonce': client_nonce,
+                'issuedAtMs': issued_at_ms, 'expiresAtMs': expires_at_ms,
+                'issuerKeyId': hashlib.sha256(public[len(PUBLIC_DER_PREFIX):]).hexdigest()}
+    frame = lease_frame(artifact)
+    with TemporaryDirectory(prefix='.friend-holder-lease-', dir=directory) as temporary:
+        frame_path = Path(temporary) / 'frame'
+        descriptor = os.open(frame_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(descriptor, 'wb') as output:
+            output.write(frame)
+        signature = _openssl(['pkeyutl', '-sign', '-inkey', str(key), '-rawin', '-in', str(frame_path)])
+    if len(signature) != 64:
+        raise ValueError('Invalid F7 holder signature')
+    if now_ms is None and time.time_ns() // 1_000_000 >= expires_at_ms:
+        raise ValueError('F7 holder lease expired')
+    artifact['signature'] = base64.urlsafe_b64encode(signature).rstrip(b'=').decode('ascii')
+    return artifact
+
+
+__all__ = ['lease_frame', 'sign_holder_lease']
