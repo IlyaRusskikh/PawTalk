@@ -1,8 +1,12 @@
 # Friends и DM Relay: план завершения
 
-Обновлено: 31 декабря 2026 года. Этот документ — **единая отслеживаемая очередь** для интегратора и параллельных агентов. Он не объявляет релиз готовым и не заменяет `plans/friends-dm/PAWTALK-DM-SPEC.md`, `plans/friends-dm/PAWTALK-DEVELOPMENT-STANDARD.md`, решения владельца и код. Каталог `plans/` есть в текущей рабочей копии, но исключён из Git; в другом checkout эти исходные файлы нужно передать отдельно. [Краткий статус](friends-dm-execution-status.ru.md) хранит проверенные вехи, [таблица требований](friends-dm-requirements.tsv) пока содержит устаревшие статусы.
+Обновлено: 2 января 2027 года. Этот документ — **единая отслеживаемая очередь** для интегратора и параллельных агентов. Он не объявляет релиз готовым и не заменяет `plans/friends-dm/PAWTALK-DM-SPEC.md`, `plans/friends-dm/PAWTALK-DEVELOPMENT-STANDARD.md`, решения владельца и код. Каталог `plans/` есть в текущей рабочей копии, но исключён из Git; в другом checkout эти исходные файлы нужно передать отдельно. [Краткий статус](friends-dm-execution-status.ru.md) хранит проверенные вехи, [таблица требований](friends-dm-requirements.tsv) пока содержит устаревшие статусы.
 
-## Текущий интеграционный срез — 31 декабря
+## Текущий интеграционный срез — 2 января
+
+- **Срез `a9b80e84`:** после ревью объединены два UI-блока DM-07 и Linux B38/F7 continuity. Client build, два Chromium теста, Manager UI test/typecheck/build, три теста layout, `check-docs`, `check-agents` и `check:public` прошли в соответствующих срезах. Linux full Manager suite и установленный Compose ещё выполняются; В38, удалённая отмена и live typing выключены. Новый сгруппированный CI нужен на точном финальном SHA этого пакета.
+
+- **Срез `5a8acaef`:** Paw Lock QA, выключенные F7 Client helpers и корректная Windows-тестовая граница broker snapshot интегрированы. [CI 53245750262](https://github.com/IlyaRusskikh/PawTalk/actions/runs/53245750262) на старом `00aa89f3` прошёл infrastructure, Windows Server и Windows Client 2022/2025; Windows Manager отказал из-за уже исправленного теста, Linux x64/ARM ещё выполняются. Linux B38/F7 и два UI-блока разрабатываются в отдельных worktree. Ни В38, ни обязательная удалённая отмена, ни live typing не приняты. Итоговый объединённый CI и установленная приёмка впереди; нижние срезы исторические.
 
 - **Срез `7eac24a6`:** исправление повторного открытия В38, выключенный F7 Host read Server/Windows Manager и точная проверка закрытия guard в установленном QA объединены. Полный Linux Server suite прошёл на `f1fc30f8`; после него изменились только фиксированный код журнала и QA fixture. Адресные проверки, Windows Manager crosscompile, Python syntax, `check-docs` и `check:public` прошли в указанных областях. Установленный В38, Linux live-guard и полный Host/Client путь F7 остаются открытыми. Следующий сгруппированный CI нужен на точном объединённом SHA после локального пакета.
 
