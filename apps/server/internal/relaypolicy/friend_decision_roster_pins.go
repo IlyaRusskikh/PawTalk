@@ -67,26 +67,42 @@ func InsertFriendDecisionRosterPin(ctx context.Context, tx *sql.Tx, scope Friend
 		p.DecisionEpoch < 1 || p.DecisionEpoch > 17 {
 		return ErrFriendDecisionRosterPinDenied
 	}
-	var existing string
-	err := tx.QueryRowContext(ctx, `SELECT roster_proof_json FROM main.relay_friend_decision_roster_pins
-		WHERE relay_id=? AND generation_id=? AND profile_id=? AND roster_head=?`,
-		scope.RelayID, scope.GenerationID, p.ProfileID, p.RosterHead).Scan(&existing)
-	if err == sql.ErrNoRows {
-		_, err = tx.ExecContext(ctx, `INSERT INTO main.relay_friend_decision_roster_pins
-			(relay_id,generation_id,profile_id,roster_head,roster_proof_json) VALUES(?,?,?,?,?)`,
-			scope.RelayID, scope.GenerationID, p.ProfileID, p.RosterHead, p.RosterProofJSON)
-	} else if err == nil && existing != p.RosterProofJSON {
-		return ErrFriendDecisionRosterPinDenied
+	if err := StoreFriendDecisionRosterProof(ctx, tx, scope, p.ProfileID, p.RosterHead, p.RosterProofJSON); err != nil {
+		return err
 	}
-	if err != nil {
-		return ErrFriendDecisionRosterPinDenied
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO main.relay_friend_decision_roster_refs
+	_, err := tx.ExecContext(ctx, `INSERT INTO main.relay_friend_decision_roster_refs
 		(relay_id,generation_id,requester_id,request_id,event_digest,decision_epoch,
 		device_id,device_key,profile_id,roster_head,origin_protocol)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?)`, scope.RelayID, scope.GenerationID,
 		p.RequesterID, p.RequestID, p.EventDigest, p.DecisionEpoch,
 		p.DeviceID, p.DeviceKey, p.ProfileID, p.RosterHead, p.OriginProtocol)
+	if err != nil {
+		return ErrFriendDecisionRosterPinDenied
+	}
+	return nil
+}
+
+// The signed roster proof is retained for a decision genesis or handoff even
+// before any preaccept event exists. The caller verifies the exact root,
+// device key, head, and Host-pinned transition; this primitive never grants a
+// device access and refuses replacement with different bytes.
+func StoreFriendDecisionRosterProof(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	profileID, rosterHead, proofJSON string) error {
+	if tx == nil || !scope.valid() || !validDecisionHex(profileID) || !validDecisionHex(rosterHead) ||
+		len(proofJSON) < 2 || len(proofJSON) > FriendDecisionRosterPinMaxBytes {
+		return ErrFriendDecisionRosterPinDenied
+	}
+	var existing string
+	err := tx.QueryRowContext(ctx, `SELECT roster_proof_json FROM main.relay_friend_decision_roster_pins
+		WHERE relay_id=? AND generation_id=? AND profile_id=? AND roster_head=?`,
+		scope.RelayID, scope.GenerationID, profileID, rosterHead).Scan(&existing)
+	if err == sql.ErrNoRows {
+		_, err = tx.ExecContext(ctx, `INSERT INTO main.relay_friend_decision_roster_pins
+			(relay_id,generation_id,profile_id,roster_head,roster_proof_json) VALUES(?,?,?,?,?)`,
+			scope.RelayID, scope.GenerationID, profileID, rosterHead, proofJSON)
+	} else if err == nil && existing != proofJSON {
+		return ErrFriendDecisionRosterPinDenied
+	}
 	if err != nil {
 		return ErrFriendDecisionRosterPinDenied
 	}

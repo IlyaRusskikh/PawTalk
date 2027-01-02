@@ -104,7 +104,7 @@ func verifyRelayFriendDecisionGenesis(raw json.RawMessage, pending relaypolicy.F
 // holder. This ledger transition does not issue any ordinary DM route.
 func (mailbox relayDeviceMailbox) confirmFriendDecisionGenesis(ctx context.Context, binding [32]byte,
 	credential, requesterID, requestID string, raw json.RawMessage) error {
-	if mailbox.gate == nil || (mailbox.gate.authority.protocol != 5 && mailbox.gate.authority.protocol != 6) || mailbox.friendRequests == nil ||
+	if !mailbox.friendDecisionMutationAllowed() || mailbox.friendRequests == nil ||
 		mailbox.signalPreKeys == nil || binding == [32]byte{} || !validHexID(requesterID, 64) ||
 		!validHexID(requestID, 64) {
 		return errRelaySessionDenied
@@ -166,8 +166,19 @@ func (mailbox relayDeviceMailbox) confirmFriendDecisionGenesis(ctx context.Conte
 		// session is checked above; its expiry is not a bound on the proof.
 		until := min(requestUntil.UnixMilli(), candidate.ExpiresAtMS,
 			roster.proof.Record.ExpiresMS, grantUntil)
-		genesisDigest, err := verifyRelayFriendDecisionGenesis(raw, pending, roster, now, until,
-			gate.authority.protocol)
+		var genesisDigest string
+		if gate.authority.protocol == 7 {
+			checkPending := pending
+			if pending.Phase == "ACTIVE" && pending.Epoch == 1 {
+				checkPending.Phase = "PENDING"
+				checkPending.Epoch = 0
+			}
+			genesisDigest, err = verifyFriendDecisionV7Genesis(raw, checkPending, roster,
+				now.UnixMilli(), until)
+		} else {
+			genesisDigest, err = verifyRelayFriendDecisionGenesis(raw, pending, roster, now, until,
+				gate.authority.protocol)
+		}
 		if err != nil {
 			return err
 		}
@@ -177,6 +188,13 @@ func (mailbox relayDeviceMailbox) confirmFriendDecisionGenesis(ctx context.Conte
 		if pending.Phase != "PENDING" || pending.HeadDigest != commitmentDigest ||
 			!gate.runtime.matchesHostObservation(gate.project, observation.head, observation) {
 			return errRelaySessionDenied
+		}
+		if gate.authority.protocol == 7 {
+			encoded, err := json.Marshal(roster.proof)
+			if err != nil || relaypolicy.StoreFriendDecisionRosterProof(ctx, tx, gate.authority.scope,
+				pending.RecipientID, roster.head, string(encoded)) != nil {
+				return errRelaySessionDenied
+			}
 		}
 		return relaypolicy.ConfirmFriendDecisionGenesis(ctx, tx, gate.authority.scope, pending, genesisDigest)
 	})

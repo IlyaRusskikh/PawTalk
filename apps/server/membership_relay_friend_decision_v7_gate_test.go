@@ -1,0 +1,62 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"strings"
+	"testing"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+func TestFriendDecisionV7MutationRequiresSeparateQualifiedRoute(t *testing.T) {
+	project := "pawtalk-012345abcdef"
+	relayID, generationID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	scope := relayCommunityAuthorityScope{Project: project, ServerID: strings.Repeat("c", 32),
+		CutoverDigest: strings.Repeat("d", 64), RelayID: relayID, GenerationID: generationID}
+	gate := &relayAuthorityGate{project: project, authority: relayAuthorityDatabase{
+		protocol: 7, scope: relaypolicy.FriendCodeScope{RelayID: relayID, GenerationID: generationID}}}
+	mailbox := relayDeviceMailbox{gate: gate, friendRequests: &relayFriendRequestPolicy{},
+		friendDecisionHostScope: scope, friendDecisionHostKey: make(ed25519.PublicKey, ed25519.PublicKeySize),
+		friendDecisionHostObserve: func(context.Context, relayHostAuthorityHead, string, string, string, string) (
+			relayFriendDecisionHostAttestation, error) {
+			return relayFriendDecisionHostAttestation{}, nil
+		}}
+	if mailbox.friendDecisionMutationAllowed() {
+		t.Fatal("read-only F7 Host observation opened decision mutation")
+	}
+	mailbox.friendDecisionV7Qualified = true
+	if !mailbox.friendDecisionMutationAllowed() {
+		t.Fatal("qualified F7 route did not allow decision mutation")
+	}
+	mailbox.friendDecisionHostKey = nil
+	if mailbox.friendDecisionMutationAllowed() {
+		t.Fatal("missing signed Host issuer allowed F7 mutation")
+	}
+	mailbox.friendDecisionHostKey = make(ed25519.PublicKey, ed25519.PublicKeySize)
+	mailbox.friendDecisionHostScope.GenerationID = strings.Repeat("e", 64)
+	if mailbox.friendDecisionMutationAllowed() {
+		t.Fatal("foreign Host generation allowed F7 mutation")
+	}
+}
+
+func TestFriendDecisionV7TransferHTTPRequiresBothExactProofs(t *testing.T) {
+	base := `{"op":"beginFriendDecisionTransferV7","requesterId":"` + strings.Repeat("a", 64) +
+		`","requestId":"` + strings.Repeat("b", 64) + `","decisionGenesis":{},"decisionTransfer":{}}`
+	request, err := readRelayMailboxHTTPRequest(strings.NewReader(base))
+	if err != nil || request.op != "beginFriendDecisionTransferV7" {
+		t.Fatalf("exact v7 body rejected: %v", err)
+	}
+	for _, body := range []string{
+		strings.Replace(base, `,"decisionGenesis":{}`, "", 1),
+		strings.Replace(base, `,"decisionTransfer":{}`, "", 1),
+		strings.Replace(base, `"decisionGenesis":{}`, `"decisionGenesis":null`, 1),
+		strings.Replace(base, `"decisionTransfer":{}`, `"decisionTransfer":null`, 1),
+		strings.Replace(base, `"decisionGenesis":{}`, `"decisionGenesis":{},"decisionGenesis":{}`, 1),
+		strings.Replace(base, `"decisionTransfer":{}`, `"decisionTransfer":{},"decisionAck":{}`, 1),
+	} {
+		if _, err := readRelayMailboxHTTPRequest(strings.NewReader(body)); err == nil {
+			t.Fatalf("invalid v7 body accepted: %s", body)
+		}
+	}
+}

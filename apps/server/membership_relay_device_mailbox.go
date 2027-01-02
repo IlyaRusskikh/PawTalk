@@ -55,6 +55,7 @@ type relayDeviceMailbox struct {
 	friendDecisionHostObserve  func(context.Context, relayHostAuthorityHead, string, string, string, string) (relayFriendDecisionHostAttestation, error)
 	friendDecisionHostKey      ed25519.PublicKey
 	friendDecisionHostScope    relayCommunityAuthorityScope
+	friendDecisionV7Qualified  bool                            // default false until the full Host/Client F7 route is accepted
 	opaqueFriendLimits         *relaypolicy.OpaqueFriendLimits // nil until Host v4 and receipt path qualify
 	ownRosterRead              bool
 	ownDeviceRevision          int64  // set only on the per-operation own-device mailbox view
