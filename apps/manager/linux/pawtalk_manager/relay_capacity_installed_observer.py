@@ -434,7 +434,7 @@ def installed_closed_observer_factory(control_root, runtime_root=None):
                             # An interrupted Host transition leaves the Relay
                             # closed. It must not be interpreted as permission
                             # to reconstruct a different DRAIN or OPEN.
-                            reason = str(error) if isinstance(error, CapacityWireError) else type(error).__name__
+                            reason = str(error) if isinstance(error, (CapacityWireError, CapacityUnavailable)) else type(error).__name__
                             logging.warning('DM Relay live F refresh remains closed: %s', reason)
                             return
                         except Exception as error:

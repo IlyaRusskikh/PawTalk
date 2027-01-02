@@ -710,8 +710,14 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                                             assert_community_http(200)
                                             return
                                         time.sleep(0.25)
+                                    output = subprocess.run(['docker', 'logs', current['Id']],
+                                                            capture_output=True, timeout=10)
+                                    lines = [line[:300] for line in
+                                             (output.stdout + output.stderr).decode(errors='replace').splitlines()
+                                             if 'DM Relay' in line or 'disclosure' in line.lower()]
                                     raise AssertionError('B38 live F refresh did not confirm current Host head: '
-                                        + repr([record['phase'] for record in journal.read()[-8:]]))
+                                        + repr([record['phase'] for record in journal.read()[-8:]])
+                                        + '; Server lines=' + repr(lines[-12:]))
 
                                 enrolled_parties = {}
                                 for participant in ('first', 'second'):
