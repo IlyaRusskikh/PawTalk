@@ -434,6 +434,18 @@ func TestFriendDecisionV7LeaseBasisUsesSignedOriginAndCurrentHolder(t *testing.T
 	}
 	_ = read.Rollback()
 	authority.protocol = 8
+	workerRequest.Head = leaseHead
+	workerRaw, _ = json.Marshal(workerRequest)
+	liveReceipt, err := verifyFriendDecisionV7LeaseSnapshot(ctx, path, workerRaw, func() time.Time { return fixture.now })
+	if err != nil || liveReceipt.Head != leaseHead || liveReceipt.Holder != receipt.Holder ||
+		liveReceipt.Decision != receipt.Decision || liveReceipt.AudienceCount != receipt.AudienceCount {
+		t.Fatal("live protocol-8 holder basis changed", err)
+	}
+	workerRequest.Head = currentHostHead
+	workerRaw, _ = json.Marshal(workerRequest)
+	if _, err = verifyFriendDecisionV7LeaseSnapshot(ctx, path, workerRaw, func() time.Time { return fixture.now }); err == nil {
+		t.Fatal("protocol-8 worker accepted the previous F7 head")
+	}
 	verifyRoom := t.TempDir()
 	if _, err = authority.db.ExecContext(ctx, `VACUUM INTO ?`, filepath.Join(verifyRoom, membershipDatabaseFile)); err != nil {
 		t.Fatal(err)

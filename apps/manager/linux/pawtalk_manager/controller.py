@@ -1099,7 +1099,9 @@ class RelayRecoveryAuthority:
                 lineage = {'predecessorHead': original['predecessor'],
                            'transitionHead': original['successor'],
                            'approvalDigest': original['approvalDigest']}
-                if request['lineage'] != lineage:
+                # The live Server may omit the hint. Only the authenticated
+                # Host migration records supply the signed response lineage.
+                if 'lineage' in request and request['lineage'] != lineage:
                     raise ValueError('Friend decision F8 lineage changed')
             arguments = (scope, head, request['requesterId'], request['requestId'],
                          request['friendRequestDigest'], request['clientNonce'])

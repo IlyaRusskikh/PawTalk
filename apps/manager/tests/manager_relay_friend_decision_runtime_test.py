@@ -112,9 +112,20 @@ class FriendDecisionRuntimeTests(unittest.TestCase):
                                                        (*fields, attestation['signature'])))
         with self.assertRaises(ValueError):
             request_fields(self.binding, {**request, 'version': 3}, self.secret, self.now)
+        without_hint = {key: value for key, value in request.items() if key != 'lineage'}
         with self.assertRaises(ValueError):
-            request_fields(self.binding, {key: value for key, value in request.items()
-                                          if key != 'lineage'}, self.secret, self.now)
+            request_fields(self.binding, without_hint, self.secret, self.now)
+        # Live Go requests omit this hint. The MAC covers the exact shorter
+        # frame and the Host's response must still carry its signed lineage.
+        short_fields = (*fields[:9], *fields[16:])
+        without_hint['mac'] = _relay_host_mac(self.secret, REQUEST_DOMAIN_V4, short_fields)
+        self.assertEqual(request_fields(self.binding, without_hint, self.secret, self.now),
+                         (self.scope, self.head, short_fields))
+        signed = response(without_hint, short_fields, self.secret, attestation)
+        self.assertEqual(signed['attestation']['lineage'], lineage)
+        with self.assertRaises(ValueError):
+            response(without_hint, short_fields, self.secret,
+                     {key: value for key, value in attestation.items() if key != 'lineage'})
         with self.assertRaises(ValueError):
             response(request, fields, self.secret, {**attestation, 'schema': 3})
         with self.assertRaises(ValueError):

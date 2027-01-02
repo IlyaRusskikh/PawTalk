@@ -89,8 +89,19 @@ func verifyFriendDecisionV7LeaseSnapshot(ctx context.Context, path string, raw [
 	}
 	scope := relaypolicy.FriendCodeScope{RelayID: request.Scope.RelayID,
 		GenerationID: request.Scope.GenerationID}
+	// The same read-only worker verifies the stopped F7 basis and its live
+	// F8 successor. The full authority projection still checks the exact
+	// schema, marker table and independently supplied Host head together.
+	markers, err := relayStrictRouteTablePresent(ctx, tx, relaypolicy.FriendDecisionV7LeaseMarkerTable)
+	if err != nil {
+		return denied, errFriendDecisionVerifyWorker
+	}
+	protocol := 7
+	if markers {
+		protocol = 8
+	}
 	authority := relayAuthorityDatabase{db: db, scope: scope,
-		maxRows: relayStartupMaxAuthorityRows, protocol: 7}
+		maxRows: relayStartupMaxAuthorityRows, protocol: protocol}
 	observed, err := authority.current(ctx, tx)
 	if err != nil || observed != request.Head {
 		return denied, errFriendDecisionVerifyWorker

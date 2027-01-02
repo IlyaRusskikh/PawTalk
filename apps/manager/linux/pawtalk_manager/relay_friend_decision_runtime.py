@@ -45,7 +45,6 @@ def request_fields(binding, request, secret, now_ms):
             type(request.get('version')) is not int or request['version'] not in (1, 2, 3, 4) or
             set(request) != (_REQUEST_FIELDS | ({'lineage'} if 'lineage' in request else set())) or
             (request['version'] < 3 and 'lineage' in request) or
-            (request['version'] == 4 and 'lineage' not in request) or
             type(request['binding']) is not dict or request['binding'] != binding):
         raise ValueError('Invalid friend decision Host request')
     scope = _scope(request['scope'])
