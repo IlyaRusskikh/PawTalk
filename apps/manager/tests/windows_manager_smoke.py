@@ -274,8 +274,11 @@ def community_guard_codes(since_offset=None):
                 recent = stream.read(length-since_offset)
     except OSError:
         return ['B38_GUARD_LOG_UNAVAILABLE'] if since_offset is not None else []
-    return [code.decode('ascii') for code in
-            re.findall(rb'\bB38_(?:GUARD|ISSUER)_[A-Z_]{1,40}\b', recent)][-8:]
+    codes = [code.decode('ascii') for code in
+             re.findall(rb'\bB38_(?:GUARD|ISSUER)_[A-Z_]{1,40}\b', recent)]
+    if since_offset is not None:
+        return codes if len(codes) <= 32 else ['B38_GUARD_LOG_UNAVAILABLE']
+    return codes[-8:]
 
 def verify_managed_friends_clients(relay_id, generation, cutover_digest, community_status, command,
                                    database, base_command_revision, operator_device_id, project,
