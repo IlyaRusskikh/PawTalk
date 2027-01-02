@@ -15,6 +15,8 @@ assert.equal(process.env.GITHUB_EVENT_NAME, 'workflow_dispatch');
 assert.equal(process.env.PAWTALK_FRIENDS_STOCK_QA, 'qualified-native-candidate');
 const sourceStage = process.env.PAWTALK_FRIENDS_SOURCE_ACTIVE_QA === 'source-stage-e2e';
 const ordinaryStage = process.env.PAWTALK_FRIENDS_ORDINARY_ACTIVE_QA === 'source-stage-e2e';
+const ownContentQA = process.env.PAWTALK_DM03_INSTALLED_QA === 'persistent-content';
+assert.ok(!ownContentQA || !ordinaryStage, 'DM-03 requires an unpublished QA profile');
 assert.ok(process.env.PAWTALK_FRIENDS_SOURCE_ACTIVE_QA === undefined || sourceStage,
   'Unqualified Friends source-stage QA request');
 assert.ok(process.env.PAWTALK_FRIENDS_ORDINARY_ACTIVE_QA === undefined || ordinaryStage,
@@ -231,9 +233,10 @@ try {
     assert.equal(lookup.status, 0, `Disposable DNS mapping failed: ${lookup.stderr}`);
     assert.ok(JSON.parse(lookup.stdout.trim()).some(answer => answer.address === alias && answer.family === 4),
       `The ordinary absolute-name resolver did not return the disposable alias: ${lookup.stdout}`);
-    const relayCheck = spawnSync('go', ['test', '.', '-run', '^TestStockInstalledFriendsRelayWindows$', '-count=1', '-v', '-timeout=7m'], {
-      cwd: path.join(root, 'apps/server'), encoding: 'utf8', windowsHide: true, timeout: 540000, maxBuffer: 8 * 1024 * 1024,
+    const relayCheck = spawnSync('go', ['test', '.', '-run', '^TestStockInstalledFriendsRelayWindows$', '-count=1', '-v', ownContentQA ? '-timeout=10m' : '-timeout=7m'], {
+      cwd: path.join(root, 'apps/server'), encoding: 'utf8', windowsHide: true, timeout: ownContentQA ? 660000 : 540000, maxBuffer: 8 * 1024 * 1024,
       env: { ...process.env, PAWTALK_FRIENDS_STOCK_RELAY_E2E: '1', PAWTALK_FRIENDS_STOCK_INSTALLED: installed,
+        ...(ownContentQA && { PAWTALK_DM03_INSTALLED_SIBLING_PROFILE: path.join(work, 'profile-sibling') }),
         PAWTALK_FRIENDS_STOCK_PROFILE_ONE: path.join(work, 'profile'), PAWTALK_FRIENDS_STOCK_PROFILE_TWO: secondProfileDir },
     });
     if (relayCheck.error) throw relayCheck.error;
@@ -246,6 +249,11 @@ try {
       .find(line => line.includes('{"result":"FRIENDS_STOCK_INSTALLED_RELAY_E2E_PASS"'));
     assert.ok(reportLine, 'Installed stock Relay did not report rendered conversation evidence');
     const report = JSON.parse(reportLine.slice(reportLine.indexOf('{')));
+    if (ownContentQA) {
+      assert.match(report.linkedSibling?.siblingDeviceId ?? '', /^[a-f0-9]{64}$/u);
+      assert.notEqual(report.linkedSibling.siblingDeviceId, report.linkedSibling.firstDeviceId);
+      assert.equal(report.linkedSibling.profileId, initialProfileId);
+    }
     assert.equal(report.renderedConversationUIQualified, true,
       'Installed stock Relay did not render the authenticated text in Friends');
     assert.equal(report.pendingPreviewIPCQualified, true,
@@ -256,6 +264,7 @@ try {
       assert.equal(report[field], true, `Installed stock Relay did not qualify ${field}`);
     }
     installedRelayEvidence = Object.fromEntries(requiredRelayE2EFields.map(field => [field, report[field]]));
+    if (ownContentQA) installedRelayEvidence.installedSiblingRouteQualified = true;
   } finally {
     await writeFile(hostsFile, originalHosts);
   }
