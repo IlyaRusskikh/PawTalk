@@ -267,7 +267,8 @@ if (process.env.PAWTALK_EAR16_INTERACTIVE === '1') {
     cancelled: ear16Report.cancelled, verified: ear16Report.verified },
   { result: 'PASS', installedQa: true, cancelled: 'cancelled', verified: 'verified' });
   if (lifecycle) assert.deepEqual(ear16Report.lifecycle,
-    { unlock: 'verified', manualLock: true, lateVerified: 'stale', accessAfterRevoke: false });
+    { unlock: 'verified', manualLock: true, protectedCaptureRevoked: true, settingsClosedAfterLock: true,
+      lateVerified: 'stale', accessAfterRevoke: false });
 }
 const installedResources = path.join(installed, 'resources');
 const hashes = {

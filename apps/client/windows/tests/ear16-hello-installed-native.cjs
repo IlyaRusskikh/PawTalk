@@ -8,6 +8,7 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const { createPawLockNativeAdapter } = require('../electron/paw-lock-native-adapter.cjs');
 const { createPawLockController } = require('../electron/paw-lock-controller.cjs');
+const { createPawLockAccess } = require('../electron/paw-lock-access.cjs');
 
 const reportPath = process.env.PAWTALK_EAR16_RESULT_PATH;
 if (process.env.PAWTALK_INSTALLED_QA_FIXTURE !== '1' ||
@@ -39,6 +40,7 @@ async function verifyLifecycle(window, bridge) {
   const scope = { profile, window: 'ear16-installed', session: 'ear16-qa-session' };
   let revokeOnNextNativeResult = false;
   let controller;
+  let access;
   const adapter = {
     availability: () => bridge.availability(),
     verify(input) {
@@ -50,27 +52,38 @@ async function verifyLifecycle(window, bridge) {
       return pending;
     },
   };
-  const systemAccess = { status: () => 'available', capture: () => () => {} };
-  controller = createPawLockController({ adapter, idleSeconds: () => 0, systemAccess });
+  const systemAccess = { status: () => 'available', capture: () => () => {}, dispose() {} };
+  controller = createPawLockController({ adapter, idleSeconds: () => 0, systemAccess,
+    onRevoke() { access?.revokeTransition(); } });
   try {
-    controller.select({ ...scope, savedSetting: 'on', idleMinutes: 1 });
-    assert.equal(controller.status().access, false);
+    access = createPawLockAccess({ systemAccess, lock: controller,
+      migration: { resolve: async () => ({ state: 'on', profileId: profile, idleMinutes: 1 }),
+        repair: async () => { throw new Error('repair is not part of this fixture'); } },
+      settings: { save: async () => { throw new Error('settings are not changed in this fixture'); } },
+      scope: { window: scope.window, session: scope.session },
+      focused: () => window.isFocused(), waitForFocus: () => waitForFocus(window) });
+    assert.equal(await access.reload(), 'paw-locked');
     await showStep(window, 'Approve the third Windows Hello prompt to unlock Paw.');
-    const unlock = await controller.verify({ ...scope, purpose: 'unlock', focused: () => window.isFocused(),
-      waitForFocus: () => waitForFocus(window) });
+    const unlock = await access.unlock();
     assert.equal(unlock, 'verified');
-    assert.equal(controller.status().access, true);
-    controller.revoke();
-    const manualLock = controller.status().access === false;
+    const protectedRead = access.capture();
+    protectedRead();
+    assert.deepEqual(await access.configuration(),
+      { state: 'on', idleMinutes: 1, availability: 'available' });
+    const manualLock = access.manualLock();
     assert.equal(manualLock, true);
+    assert.equal(access.status(), 'paw-locked');
+    assert.throws(protectedRead, /PAW_ACCESS_CLOSED|PAW_LOCK_CLOSED/);
+    assert.throws(() => access.capture(), /PAW_ACCESS_CLOSED/);
+    await assert.rejects(access.configuration(), /PAW_ACCESS_CLOSED/);
     await showStep(window, 'Approve the fourth Windows Hello prompt. Paw will revoke the pending result before it returns.');
     revokeOnNextNativeResult = true;
-    const lateVerified = await controller.verify({ ...scope, purpose: 'unlock', focused: () => window.isFocused(),
-      waitForFocus: () => waitForFocus(window) });
+    const lateVerified = await access.unlock();
     assert.equal(lateVerified, 'stale');
-    assert.equal(controller.status().access, false);
-    return { unlock, manualLock, lateVerified, accessAfterRevoke: controller.status().access };
-  } finally { controller.dispose(); }
+    assert.equal(access.status(), 'paw-locked');
+    return { unlock, manualLock, protectedCaptureRevoked: true, settingsClosedAfterLock: true, lateVerified,
+      accessAfterRevoke: access.status() === 'available' };
+  } finally { if (access) access.dispose(); else controller.dispose(); }
 }
 
 async function main() {
