@@ -1240,6 +1240,74 @@ class Runtime:
         return self._run_relay_migration_worker(state, request, image, commit=False,
                                                 lane='v2-budget', verify_head=True)
 
+    def run_relay_f7_lease_marker_plan_worker(self, state, request):
+        from .release import (RELAY_F7_LEASE_PROTOCOL, RELAY_RECOVERY_ARTIFACTS,
+                              has_relay_v2_budget_evidence)
+
+        image, floor = self._relay_reset_image(state)
+        authority = floor['authority']
+        binding, head = request.get('binding'), request.get('head')
+        protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image.split('@', 1)[1], 0)
+        if (floor['minimumProtocol'] != 7 or protocol < RELAY_F7_LEASE_PROTOCOL or
+                not has_relay_v2_budget_evidence(self.control) or
+                type(binding) is not dict or type(head) is not dict or
+                binding.get('project') != state['project'] or
+                binding.get('relayId') != authority.get('relayId') or
+                binding.get('generation') != authority.get('generation') or
+                authority.get('committed') != head or authority.get('pending') is not None or
+                authority.get('quarantined') is True or 'reset' in authority or
+                'genesisAvailable' in authority):
+            raise ValueError('F7 lease-marker plan requires clean exact protocol-7 Host authority')
+        return self._run_relay_migration_worker(state, request, image, commit=False,
+                                                lane='f7-lease-marker')
+
+    def run_relay_f7_lease_marker_commit_worker(self, state, request):
+        from .release import (RELAY_F7_LEASE_PROTOCOL, RELAY_RECOVERY_ARTIFACTS,
+                              has_relay_f7_lease_marker_evidence)
+
+        image, floor = self._relay_reset_image(state)
+        authority = floor['authority']
+        binding, head, successor = (request.get(name) for name in ('binding', 'head', 'successor'))
+        protocol = RELAY_RECOVERY_ARTIFACTS['compose'].get(image.split('@', 1)[1], 0)
+        if (floor['minimumProtocol'] != 7 or protocol < RELAY_F7_LEASE_PROTOCOL or
+                not has_relay_f7_lease_marker_evidence(self.control) or
+                type(binding) is not dict or type(head) is not dict or type(successor) is not dict or
+                binding.get('project') != state['project'] or
+                binding.get('relayId') != authority.get('relayId') or
+                binding.get('generation') != authority.get('generation') or
+                authority.get('committed') != head or authority.get('pending') != successor or
+                authority.get('quarantined') is True or 'reset' in authority or
+                'genesisAvailable' in authority):
+            raise ValueError('F7 lease-marker commit requires exact prepared Host authority')
+        return self._run_relay_migration_worker(state, request, image, commit=True,
+                                                lane='f7-lease-marker')
+
+    def run_relay_f7_lease_marker_verify_head_worker(self, state, request):
+        image, floor = self._relay_reset_image(state)
+        authority = floor['authority']
+        binding, head = request.get('binding'), request.get('head')
+        if (floor['minimumProtocol'] != 8 or authority.get('committed') != head or
+                authority.get('pending') is not None or authority.get('quarantined') is True or
+                type(binding) is not dict or binding.get('project') != state['project'] or
+                binding.get('relayId') != authority.get('relayId') or
+                binding.get('generation') != authority.get('generation')):
+            raise ValueError('F7 lease-marker head requires exact finalized Host authority')
+        return self._run_relay_migration_worker(state, request, image, commit=False,
+                                                lane='f7-lease-marker', verify_head=True)
+
+    def run_relay_f7_lease_marker_broker_verify_worker(self, state, request):
+        image, floor = self._relay_reset_image(state)
+        authority = floor['authority']
+        binding, head = request.get('binding'), request.get('head')
+        if (floor['minimumProtocol'] != 8 or authority.get('committed') != head or
+                authority.get('pending') is not None or authority.get('quarantined') is True or
+                type(binding) is not dict or binding.get('project') != state['project'] or
+                binding.get('relayId') != authority.get('relayId') or
+                binding.get('generation') != authority.get('generation')):
+            raise ValueError('F7 lease-marker broker requires exact finalized Host authority')
+        return self._run_relay_migration_worker(state, request, image, commit=False,
+                                                lane='f7-lease-marker', verify_broker=True)
+
     def run_relay_v2_budget_broker_verify_worker(self, state, request):
         from .relay_v2_budget_migration import qualified_host_checkpoint
 
@@ -1268,10 +1336,10 @@ class Runtime:
         from .relay_preaccept_plan import FRAME_LIMIT
         from .relay_v2_budget_wire import FRAME_LIMIT as V2_FRAME_LIMIT
 
-        if (lane not in ('preaccept', 'decision', 'successor-prekey', 'v2-budget') or
-                verify_head and (lane != 'v2-budget' or commit or broker or verify_broker) or
+        if (lane not in ('preaccept', 'decision', 'successor-prekey', 'v2-budget', 'f7-lease-marker') or
+                verify_head and (lane not in ('v2-budget', 'f7-lease-marker') or commit or broker or verify_broker) or
                 broker and (lane != 'v2-budget' or not commit or verify_broker) or
-                verify_broker and (lane != 'v2-budget' or commit or verify_head)):
+                verify_broker and (lane not in ('v2-budget', 'f7-lease-marker') or commit or verify_head)):
             raise ValueError('Invalid Relay migration worker lane')
 
         with self.relay_reset_daemon():
@@ -1283,7 +1351,8 @@ class Runtime:
             mount = 'type=volume,source=' + state['volume'] + ',target=/data,volume-nocopy'
             if not commit:
                 mount += ',readonly'
-            worker_command = ('relay-v2-budget-broker-verify' if verify_broker else
+            worker_command = (('relay-v2-budget-broker-verify' if lane == 'v2-budget' else
+                               'relay-f7-lease-marker-broker-verify') if verify_broker else
                               'relay-' + lane + '-' + mode + '-worker')
             args = ['create', '--name', name, '-i', *self._relay_reset_container_options(),
                     '--label', 'io.pawtalk.project=' + state['project'], '--mount', mount,
@@ -1300,7 +1369,9 @@ class Runtime:
                 child = subprocess.Popen(_docker_args('start', '-a', '-i', container_id), stdin=subprocess.PIPE,
                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, env=_docker_cli_env())
                 try:
-                    pipe = _RelayResetPipe(child, deadline, limit=V2_FRAME_LIMIT if lane == 'v2-budget' else FRAME_LIMIT)
+                    frame_limit = (V2_FRAME_LIMIT if lane == 'v2-budget' or
+                                   lane == 'f7-lease-marker' and verify_broker else FRAME_LIMIT)
+                    pipe = _RelayResetPipe(child, deadline, limit=frame_limit)
                     pipe.write_frame(request)
                     child.stdin.close()
                     response = pipe.read_frame()

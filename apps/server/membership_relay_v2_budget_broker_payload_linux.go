@@ -26,3 +26,10 @@ func runStandaloneRelayV2BrokerVerifyWorker(args []string) error {
 	}
 	return runStandaloneRelayV2BrokerVerifyWorkerWithPayload(openStoppedRelayV2BrokerPayload)
 }
+
+func runStandaloneRelayF7LeaseMarkerBrokerVerifyWorker(args []string) error {
+	if len(args) != 0 {
+		return errRelayServerAuthorityMismatch
+	}
+	return runStandaloneRelayF7LeaseMarkerBrokerVerifyWorkerWithPayload(openStoppedRelayV2BrokerPayload)
+}

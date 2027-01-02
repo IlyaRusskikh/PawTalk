@@ -122,6 +122,36 @@ class RecoveryFloorTests(unittest.TestCase):
             self.assertEqual(recovery.community_start_mode(self.control, selected, windows=False),
                              'community-only')
 
+    def test_f8_intent_and_floor_fence_protocol7_community_bridge(self):
+        old = 'sha256:' + 'a' * 64
+        current = 'sha256:' + 'c' * 64
+        qualified = {'compose': {old, current}, 'windows': {self.archive, 'c' * 64}}
+        protocols = {'compose': {old: 7, current: 8},
+                     'windows': {self.archive: 7, 'c' * 64: 8}}
+        self.write_floor(protocol=7)
+        marker = self.control / recovery.RELAY_F7_LEASE_MARKER
+        marker.write_bytes(b'pending F8 intent')
+        with patch.object(controller, 'admin', return_value=True):
+            with self.assertRaisesRegex(ValueError, 'closes Relay startup'):
+                controller.RelayRecoveryAuthority(self.control).require_deny_policy_startup(
+                    self.state, {'project': self.project, 'relayId': 'd' * 64,
+                                 'generation': 'e' * 64}, {'minimumProtocol': 7})
+        with (patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS', qualified),
+              patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', protocols)):
+            self.assertTrue(recovery.has_relay_f7_lease_marker_evidence(self.control))
+            for windows in (False, True):
+                with self.assertRaises(ValueError):
+                    recovery.community_start_mode(self.control, self.state, windows=windows)
+                selected = (dict(self.state, windows={'sha256': 'c' * 64}) if windows else
+                            dict(self.state, image=IMAGE + '@' + current))
+                self.assertEqual(recovery.community_start_mode(self.control, selected, windows=windows),
+                                 'community-only')
+            marker.unlink()
+            self.write_floor(protocol=8)
+            for windows in (False, True):
+                with self.assertRaises(ValueError):
+                    recovery.community_start_mode(self.control, self.state, windows=windows)
+
     def test_f7_supervisor_fallback_keeps_only_exact_community_bridge(self):
         self.write_floor(protocol=7)
         (self.control / 'relay-v2-broker-checkpoint-v1.json').write_bytes(b'damaged checkpoint')
@@ -281,7 +311,7 @@ class RecoveryFloorTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'protocol floor'):
                 recovery.community_start_mode(self.control, self.state, windows=windows)
         qualified = {'compose': {self.digest}, 'windows': {self.archive}}
-        protocols = {'compose': {self.digest: 7}, 'windows': {self.archive: 7}}
+        protocols = {'compose': {self.digest: 8}, 'windows': {self.archive: 8}}
         with (patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS', qualified),
               patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', protocols)):
             for windows in (False, True):
@@ -304,7 +334,7 @@ class RecoveryFloorTests(unittest.TestCase):
         selected = dict(self.state, version='1.2.3')
         (self.control / 'runtime.json').write_text(json.dumps({'state': selected, 'config': {}}), encoding='utf-8')
         qualified = {'compose': {self.digest}, 'windows': {self.archive}}
-        protocols = {'compose': {self.digest: 7}, 'windows': {self.archive: 7}}
+        protocols = {'compose': {self.digest: 8}, 'windows': {self.archive: 8}}
         with (patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS', qualified),
               patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', protocols)):
             compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
@@ -440,7 +470,7 @@ class RecoveryFloorTests(unittest.TestCase):
         self.write_floor(protocol=99)
         (self.control / recovery.RELAY_V2_BUDGET_APPROVAL).write_bytes(b'pending F7 plan')
         qualified = {'compose': set(), 'windows': {self.archive}}
-        protocols = {'compose': {}, 'windows': {self.archive: 7}}
+        protocols = {'compose': {}, 'windows': {self.archive: 8}}
         windows = native.NativeRuntime(self.root)
         with (patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS', qualified),
               patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', protocols),

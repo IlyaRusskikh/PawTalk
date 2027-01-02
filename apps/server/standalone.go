@@ -286,6 +286,9 @@ func standaloneWithRelayOwner(args []string, relayOwner standaloneRelayOwner) er
 	if len(args) > 0 && args[0] == "relay-v2-budget-broker-verify" {
 		return runStandaloneRelayV2BrokerVerifyWorker(args[1:])
 	}
+	if len(args) > 0 && args[0] == "relay-f7-lease-marker-broker-verify" {
+		return runStandaloneRelayF7LeaseMarkerBrokerVerifyWorker(args[1:])
+	}
 	if len(args) == 1 && args[0] == "relay-preaccept-verify-head-worker" {
 		return runStandaloneRelayPreacceptVerifyHeadWorker()
 	}

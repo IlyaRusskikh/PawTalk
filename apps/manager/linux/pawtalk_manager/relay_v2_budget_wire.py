@@ -139,7 +139,7 @@ def _broker_verify_fields(request):
 
 
 def make_broker_verify_request(binding, head, policy, max_envelope_bytes, physical_digest,
-                               secret, *, nonce=None):
+                               secret, *, nonce=None, protocol=7):
     from .relay_v2_budget_broker_checkpoint import physical_digest as expected_digest
     _require_relay_host_secret(secret, 'v2 broker verify')
     digest = split_digest({'relayId': binding['relayId'], 'generation': binding['generation']}, policy)
@@ -149,12 +149,16 @@ def make_broker_verify_request(binding, head, policy, max_envelope_bytes, physic
                'nonce': nonce or secrets.token_hex(32), 'key': secret.hex(), 'policy': policy,
                'policyDigest': digest, 'maxEnvelopeBytes': max_envelope_bytes,
                'expectedPhysicalDigest': physical_digest}
-    request['mac'] = _relay_host_mac(secret, 'pawtalk-relay-v2-broker-verify-request-v1',
+    if protocol not in (7, 8):
+        raise ValueError('Unsupported stopped broker verification protocol')
+    domain = ('pawtalk-relay-v2-broker-verify-request-v1' if protocol == 7 else
+              'pawtalk-relay-f7-lease-marker-broker-verify-request-v1')
+    request['mac'] = _relay_host_mac(secret, domain,
                                     _broker_verify_fields(request))
     return request
 
 
-def verify_broker_verify_response(request, response, secret):
+def verify_broker_verify_response(request, response, secret, *, protocol=7):
     _require_relay_host_secret(secret, 'v2 broker verify')
     expected = {'version', 'binding', 'head', 'nonce', 'policyDigest', 'maxEnvelopeBytes',
                 'physicalDigest', 'manifestDigest', 'brokerReady', 'mac'}
@@ -168,7 +172,10 @@ def verify_broker_verify_response(request, response, secret):
             not _HEX64.fullmatch(response['mac'])):
         raise ValueError('Stopped F7 broker verify receipt changed')
     fields = (*_broker_verify_fields(request), response['manifestDigest'], '1')
-    if not hmac.compare_digest(response['mac'], _relay_host_mac(secret,
-            'pawtalk-relay-v2-broker-verify-response-v1', fields)):
+    if protocol not in (7, 8):
+        raise ValueError('Unsupported stopped broker verification protocol')
+    domain = ('pawtalk-relay-v2-broker-verify-response-v1' if protocol == 7 else
+              'pawtalk-relay-f7-lease-marker-broker-verify-response-v1')
+    if not hmac.compare_digest(response['mac'], _relay_host_mac(secret, domain, fields)):
         raise ValueError('Stopped F7 broker verify MAC changed')
     return response['manifestDigest']

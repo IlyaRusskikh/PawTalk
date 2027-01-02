@@ -27,6 +27,10 @@ func runStandaloneRelayV2BrokerVerifyWorker(args []string) error {
 	return runWindowsRelayV2BudgetScopedWorker(args, runStandaloneRelayV2BrokerVerifyWorkerWithPayload)
 }
 
+func runStandaloneRelayF7LeaseMarkerBrokerVerifyWorker(args []string) error {
+	return runWindowsRelayV2BudgetScopedWorker(args, runStandaloneRelayF7LeaseMarkerBrokerVerifyWorkerWithPayload)
+}
+
 func runWindowsRelayV2BudgetScopedWorker(args []string, worker func(relayV2BudgetOpenPayload) error) error {
 	if len(args) != 3 || os.Getenv("PAWTALK_MANAGED_STDIN") != "true" {
 		return errRelayHostObservationDenied

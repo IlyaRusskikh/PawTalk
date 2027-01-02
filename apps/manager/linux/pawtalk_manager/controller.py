@@ -25,6 +25,7 @@ from time import monotonic
 from .config import atomic, lock, read_config, remove, save, validate, write_config
 from .release import (DIGEST, FLOOR_FILE, IMAGE, RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL,
                       RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL, RELAY_V2_BUDGET_PROTOCOL,
+                      RELAY_F7_LEASE_PROTOCOL,
                       RELAY_PROVISIONED_FILE,
                       _read_relay_file, _read_relay_record, has_relay_capacity_evidence, has_relay_native_host_evidence,
                       has_relay_recovery_evidence, loads, read_relay_installation,
@@ -44,6 +45,7 @@ _MANAGER_TIMER_NAMES = ('pawtalk-health.timer', 'pawtalk-update.timer')
 # A retained stopped F7 checkpoint is not a live physical broker attestation.
 # Keep the v7 issuer closed until that runtime qualification is implemented.
 _F7_FRIEND_DECISION_HOST_QUALIFIED = False
+_F8_FRIEND_DECISION_HOST_QUALIFIED = False
 
 
 def _manager_timer_snapshot():
@@ -392,7 +394,8 @@ def _decode_relay_host_request(data):
             or type(envelope['operation']) is not str
             or (envelope['operation'] not in ('observe', 'transition', 'genesis', 'reset',
                                               'community-disclosure', 'friend-decision-observe',
-                                              'friend-decision-observe-v6', 'friend-decision-observe-v7')
+                                              'friend-decision-observe-v6', 'friend-decision-observe-v7',
+                                              'friend-decision-observe-v8')
                 and envelope['operation'] not in _DENY_POLICY_REQUEST_FIELDS)
             or type(envelope['request']) is not dict):
         raise ValueError('Invalid Relay host socket envelope')
@@ -1021,8 +1024,13 @@ class RelayRecoveryAuthority:
         if WINDOWS or not callable(_require_live):
             raise ValueError('Linux friend decision Host runtime unavailable')
         scope, head, fields = request_fields(binding, request, secret, now_ms)
+        from .release import has_relay_f7_lease_marker_evidence
+        if request['version'] < 4 and has_relay_f7_lease_marker_evidence(self.directory):
+            raise ValueError('Friend decision Host is stopped for F8 transition')
         if request['version'] == 3 and not _F7_FRIEND_DECISION_HOST_QUALIFIED:
             raise ValueError('Friend decision F7 live Host issuer is not qualified')
+        if request['version'] == 4 and not _F8_FRIEND_DECISION_HOST_QUALIFIED:
+            raise ValueError('Friend decision F8 live Host issuer is not qualified')
         deadline = started + (request['expiresAtMs'] - now_ms) / 1000
         if _connection_deadline is not None:
             deadline = min(deadline, _connection_deadline)
@@ -1038,7 +1046,8 @@ class RelayRecoveryAuthority:
             authority = current['authority']
             expected_protocol = (RELAY_DECISION_PROTOCOL if request['version'] == 1 else
                                  RELAY_SUCCESSOR_PREKEY_PROTOCOL if request['version'] == 2 else
-                                 RELAY_V2_BUDGET_PROTOCOL)
+                                 RELAY_V2_BUDGET_PROTOCOL if request['version'] == 3 else
+                                 RELAY_F7_LEASE_PROTOCOL)
             if (current['minimumProtocol'] != expected_protocol or
                     authority['committed'] != head or authority['pending'] is not None or
                     authority.get('genesisAvailable') is True or 'reset' in authority or
@@ -1070,6 +1079,21 @@ class RelayRecoveryAuthority:
                 lineage_fields(lineage, head)
                 if 'lineage' in request and request['lineage'] != lineage:
                     raise ValueError('Friend decision F7 lineage changed')
+            if request['version'] == 4:
+                from .relay_f7_lease_marker_migration import qualified_host_marker
+                from .relay_v2_budget_migration import _marker as v2_marker
+                state = read_relay_installation(self.directory)
+                if state is None or state['project'] != scope['project']:
+                    raise ValueError('Friend decision F8 installation changed')
+                marker, _, _, _, _ = qualified_host_marker(self.directory, state, current)
+                original = v2_marker(self.directory, state, current)
+                if original is None or original['successor'] != marker['predecessor']:
+                    raise ValueError('Friend decision F8 source lineage changed')
+                lineage = {'predecessorHead': original['predecessor'],
+                           'transitionHead': original['successor'],
+                           'approvalDigest': original['approvalDigest']}
+                if request['lineage'] != lineage:
+                    raise ValueError('Friend decision F8 lineage changed')
             arguments = (scope, head, request['requesterId'], request['requestId'],
                          request['friendRequestDigest'], request['clientNonce'])
             decision = verifier(*arguments) if request['version'] == 1 else verifier(*arguments, request['version'])
@@ -1078,7 +1102,8 @@ class RelayRecoveryAuthority:
             arguments = (scope, head, decision, request['clientNonce'], request['expiresAtMs'])
             artifact = (signer(*arguments) if request['version'] == 1 else
                         signer(*arguments, 2) if request['version'] == 2 else
-                        signer(*arguments, 3, lineage))
+                        signer(*arguments, 3, lineage) if request['version'] == 3 else
+                        signer(*arguments, 4, lineage))
             if self._read(scope['project'], scope['generationId'], require_artifact=True,
                           relay_id=scope['relayId']) != current:
                 raise ValueError('Friend decision Host floor changed while signing')
@@ -1414,10 +1439,11 @@ class RelayRecoveryAuthority:
                 time.time_ns() // 1_000_000, verifier,
                 require_live, getattr(self, '_community_disclosure_signer', None))
         elif operation in ('friend-decision-observe', 'friend-decision-observe-v6',
-                           'friend-decision-observe-v7'):
+                           'friend-decision-observe-v7', 'friend-decision-observe-v8'):
             expected_version = {'friend-decision-observe': 1,
                                 'friend-decision-observe-v6': 2,
-                                'friend-decision-observe-v7': 3}[operation]
+                                'friend-decision-observe-v7': 3,
+                                'friend-decision-observe-v8': 4}[operation]
             if type(request) is not dict or request.get('version') != expected_version:
                 raise ValueError('Friend decision Host operation version changed')
             response = self.observe_friend_decision_runtime(binding, request, secret,
@@ -1623,22 +1649,28 @@ class RelayRecoveryAuthority:
         from .relay_deny_policy_bootstrap import read_key
         from .release import (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL,
                               has_relay_preaccept_evidence, has_relay_decision_evidence,
-                              has_relay_successor_prekey_evidence, has_relay_v2_budget_evidence)
+                              has_relay_successor_prekey_evidence, has_relay_v2_budget_evidence,
+                              has_relay_f7_lease_marker_evidence)
 
         self._require_admin()
         protocol = floor['minimumProtocol']
+        if protocol < RELAY_F7_LEASE_PROTOCOL and has_relay_f7_lease_marker_evidence(self.directory):
+            raise ValueError('F8 stopped migration intent closes Relay startup')
         if (floor['minimumProtocol'] not in
                 (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL,
-                 RELAY_SUCCESSOR_PREKEY_PROTOCOL, RELAY_V2_BUDGET_PROTOCOL)
+                 RELAY_SUCCESSOR_PREKEY_PROTOCOL, RELAY_V2_BUDGET_PROTOCOL,
+                 RELAY_F7_LEASE_PROTOCOL)
                 or floor['minimumProtocol'] >= RELAY_PREACCEPT_PROTOCOL
                 and not has_relay_preaccept_evidence(self.directory)
                 or floor['minimumProtocol'] >= RELAY_DECISION_PROTOCOL
                 and not has_relay_decision_evidence(self.directory)
                 or protocol >= RELAY_SUCCESSOR_PREKEY_PROTOCOL
                 and not has_relay_successor_prekey_evidence(self.directory)
-                or protocol == RELAY_V2_BUDGET_PROTOCOL
+                or protocol >= RELAY_V2_BUDGET_PROTOCOL
                 and not has_relay_v2_budget_evidence(self.directory)):
             raise ValueError('Unsupported Relay deny policy startup protocol')
+        if protocol == RELAY_F7_LEASE_PROTOCOL and not has_relay_f7_lease_marker_evidence(self.directory):
+            raise ValueError('F8 Host marker is missing')
         project, relay_id, generation = (binding[field] for field in ('project', 'relayId', 'generation'))
         if state.get('project') != project:
             raise ValueError('Relay deny policy startup project changed')
@@ -1667,12 +1699,21 @@ class RelayRecoveryAuthority:
             if protocol == RELAY_SUCCESSOR_PREKEY_PROTOCOL:
                 if previous['successor'] != head:
                     raise ValueError('Relay successor-prekey startup head changed')
-            else:
+            elif protocol == RELAY_V2_BUDGET_PROTOCOL:
                 from .relay_v2_budget_migration import qualified_host_checkpoint
                 marker, _, _, _, _ = qualified_host_checkpoint(self.directory, state, current)
                 if (previous['successor'] != marker['predecessor'] or
                         marker['denyPolicyDigest'] != protected['policyDigest']):
                     raise ValueError('Relay v2 broker startup lineage changed')
+            else:
+                from .relay_f7_lease_marker_migration import qualified_host_marker
+                from .relay_v2_budget_migration import _marker as v2_marker
+                marker, _, _, _, _ = qualified_host_marker(self.directory, state, current)
+                original = v2_marker(self.directory, state, current)
+                if (original is None or previous['successor'] != original['predecessor'] or
+                        original['successor'] != marker['predecessor'] or
+                        marker['denyPolicyDigest'] != protected['policyDigest']):
+                    raise ValueError('F8 Host startup lineage changed')
         return head
 
     @staticmethod
@@ -1965,6 +2006,11 @@ class Controller:
         # physical broker checkpoint is mandatory before Host FINALIZE.
         from .relay_v2_budget_migration import establish
         return establish(self, policy, operation)
+
+    def establish_relay_f7_lease_marker_migration(self, operation=None):
+        # Candidate only: no CLI invokes it before exact installed qualification.
+        from .relay_f7_lease_marker_migration import establish
+        return establish(self, operation)
 
     def stage_relay_preaccept_reset(self):
         from .relay_preaccept_reset import stage
@@ -2387,13 +2433,15 @@ class Controller:
         barrier and replaces any prior container without Relay mounts. An
         unqualified image cannot use this fallback.
         """
-        from .release import community_start_mode, has_relay_v2_budget_evidence
+        from .release import (community_start_mode, has_relay_v2_budget_evidence,
+                              has_relay_f7_lease_marker_evidence)
         self.relay_recovery._require_admin()
         if sys.platform != 'linux':
             return False
         with lock(self.directory / 'relay-supervisor.lock', timeout=0), \
                 lock(self.relay_recovery.lock_file, timeout=5):
-            retained_f7 = has_relay_v2_budget_evidence(self.directory)
+            retained_f7 = (has_relay_v2_budget_evidence(self.directory) or
+                           has_relay_f7_lease_marker_evidence(self.directory))
             if not retained_f7:
                 try:
                     raw_floor = _read_relay_record(self.directory / FLOOR_FILE, 4096,
@@ -2584,6 +2632,13 @@ class Controller:
                     marker, approved, key, max_envelope, _ = qualified_host_checkpoint(
                         self.directory, state, floor)
                     verify_stopped_broker_checkpoint(self, state, marker, approved, key, max_envelope)
+                if floor['minimumProtocol'] == RELAY_F7_LEASE_PROTOCOL:
+                    from .relay_f7_lease_marker_migration import (qualified_host_marker,
+                        verify_stopped_f8_broker)
+                    marker, approved, _, max_envelope, checkpoint = qualified_host_marker(
+                        self.directory, state, floor)
+                    verify_stopped_f8_broker(self, state, floor, marker, approved,
+                                             max_envelope, checkpoint)
                 _invalidate_checkpoint_for_writer_launch_locked(self, monotonic() + 5)
                 launch_options = dict(capacity_options)
                 from .relay_community_disclosure_authority import read_community_disclosure_launch_plan

@@ -9,3 +9,7 @@ func openStoppedRelayV2BrokerPayload(string, relayHostBinding) (string, func(), 
 }
 
 func runStandaloneRelayV2BudgetBrokerWorker([]string) error { return errRelayServerAuthorityMismatch }
+
+func runStandaloneRelayF7LeaseMarkerBrokerVerifyWorker([]string) error {
+	return errRelayServerAuthorityMismatch
+}

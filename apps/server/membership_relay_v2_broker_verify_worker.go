@@ -20,6 +20,8 @@ import (
 
 const relayV2BrokerVerifyRequestDomain = "pawtalk-relay-v2-broker-verify-request-v1"
 const relayV2BrokerVerifyResponseDomain = "pawtalk-relay-v2-broker-verify-response-v1"
+const relayF7LeaseMarkerBrokerVerifyRequestDomain = "pawtalk-relay-f7-lease-marker-broker-verify-request-v1"
+const relayF7LeaseMarkerBrokerVerifyResponseDomain = "pawtalk-relay-f7-lease-marker-broker-verify-response-v1"
 
 type relayV2BrokerVerifyFrame struct {
 	Version                int                    `json:"version"`
@@ -62,9 +64,28 @@ func runStandaloneRelayV2BrokerVerifyWorkerWithPayload(open relayV2BudgetOpenPay
 	return runRelayV2BrokerVerifyWorkerWithPayload(ctx, stateDir(), os.Stdin, os.Stdout, open)
 }
 
+func runStandaloneRelayF7LeaseMarkerBrokerVerifyWorkerWithPayload(open relayV2BudgetOpenPayload) error {
+	ctx, stop := standaloneOneShotWorkerContext()
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	return runRelayBrokerVerifyWorkerWithPayload(ctx, stateDir(), os.Stdin, os.Stdout, open, 8,
+		relayF7LeaseMarkerBrokerVerifyRequestDomain, relayF7LeaseMarkerBrokerVerifyResponseDomain)
+}
+
 func runRelayV2BrokerVerifyWorkerWithPayload(ctx context.Context, dataDir string, input io.Reader,
 	output io.Writer, open relayV2BudgetOpenPayload) error {
-	if open == nil {
+	return runRelayBrokerVerifyWorkerWithPayload(ctx, dataDir, input, output, open, 7,
+		relayV2BrokerVerifyRequestDomain, relayV2BrokerVerifyResponseDomain)
+}
+
+func runRelayBrokerVerifyWorkerWithPayload(ctx context.Context, dataDir string, input io.Reader,
+	output io.Writer, open relayV2BudgetOpenPayload, protocol int, requestDomain, responseDomain string) error {
+	if open == nil ||
+		(protocol != 7 || requestDomain != relayV2BrokerVerifyRequestDomain ||
+			responseDomain != relayV2BrokerVerifyResponseDomain) &&
+			(protocol != 8 || requestDomain != relayF7LeaseMarkerBrokerVerifyRequestDomain ||
+				responseDomain != relayF7LeaseMarkerBrokerVerifyResponseDomain) {
 		return errRelayV2BrokerStatus
 	}
 	reader := bufio.NewReaderSize(input, relayV2BudgetFrameLimit+1)
@@ -107,7 +128,7 @@ func runRelayV2BrokerVerifyWorkerWithPayload(ctx context.Context, dataDir string
 	if secret == [32]byte{} {
 		return errRelayV2BrokerStatus
 	}
-	want, err := relayHostMAC(secret, append([]string{relayV2BrokerVerifyRequestDomain}, request.fields()...)...)
+	want, err := relayHostMAC(secret, append([]string{requestDomain}, request.fields()...)...)
 	proof, proofErr := hex.DecodeString(request.MAC)
 	if err != nil || proofErr != nil || !hmac.Equal(want, proof) {
 		return errRelayV2BrokerStatus
@@ -141,7 +162,7 @@ func runRelayV2BrokerVerifyWorkerWithPayload(ctx context.Context, dataDir string
 		return err
 	}
 	defer db.Close()
-	first, err := verifyStoppedRelayV2BrokerVerifySQL(ctx, db, scope, request.Head, approved)
+	first, err := verifyStoppedRelayBrokerVerifySQL(ctx, db, scope, request.Head, approved, protocol)
 	if err != nil {
 		return err
 	}
@@ -156,7 +177,7 @@ func runRelayV2BrokerVerifyWorkerWithPayload(ctx context.Context, dataDir string
 	if err != nil || !os.SameFile(info, currentFile) {
 		return errRelayV2BrokerStatus
 	}
-	if _, err := verifyStoppedRelayV2BrokerVerifySQL(ctx, db, scope, request.Head, approved); err != nil {
+	if _, err := verifyStoppedRelayBrokerVerifySQL(ctx, db, scope, request.Head, approved, protocol); err != nil {
 		return err
 	}
 	maxSnapshot := approved.TotalStoreBytes*4 + (64 << 20)
@@ -172,7 +193,7 @@ func runRelayV2BrokerVerifyWorkerWithPayload(ctx context.Context, dataDir string
 	if err != nil || !sameRelayV2BrokerSnapshotManifest(before, after) || !sameRelayV2BrokerSnapshotIdentity(before, after) {
 		return errRelayV2BrokerStatus
 	}
-	if _, err := verifyStoppedRelayV2BrokerVerifySQL(ctx, db, scope, request.Head, approved); err != nil {
+	if _, err := verifyStoppedRelayBrokerVerifySQL(ctx, db, scope, request.Head, approved, protocol); err != nil {
 		return err
 	}
 	manifestDigest := relayV2BrokerSnapshotDigest(after)
@@ -180,7 +201,7 @@ func runRelayV2BrokerVerifyWorkerWithPayload(ctx context.Context, dataDir string
 		Nonce: request.Nonce, PolicyDigest: request.PolicyDigest, MaxEnvelopeBytes: request.MaxEnvelopeBytes,
 		PhysicalDigest: physicalDigest, ManifestDigest: hex.EncodeToString(manifestDigest[:]), BrokerReady: true}
 	fields := append(request.fields(), response.ManifestDigest, "1")
-	responseMAC, err := relayHostMAC(secret, append([]string{relayV2BrokerVerifyResponseDomain}, fields...)...)
+	responseMAC, err := relayHostMAC(secret, append([]string{responseDomain}, fields...)...)
 	if err != nil {
 		return err
 	}
@@ -195,6 +216,11 @@ func runRelayV2BrokerVerifyWorkerWithPayload(ctx context.Context, dataDir string
 
 func verifyStoppedRelayV2BrokerVerifySQL(ctx context.Context, db *sql.DB, scope relaypolicy.FriendCodeScope,
 	head relayHostAuthorityHead, approved relaypolicy.DeviceMailboxBudgetSplitApproval) (relaypolicy.FirstContactBrokerBudget, error) {
+	return verifyStoppedRelayBrokerVerifySQL(ctx, db, scope, head, approved, 7)
+}
+
+func verifyStoppedRelayBrokerVerifySQL(ctx context.Context, db *sql.DB, scope relaypolicy.FriendCodeScope,
+	head relayHostAuthorityHead, approved relaypolicy.DeviceMailboxBudgetSplitApproval, protocol int) (relaypolicy.FirstContactBrokerBudget, error) {
 	var first relaypolicy.FirstContactBrokerBudget
 	var version int
 	if db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version) != nil ||
@@ -206,7 +232,10 @@ func verifyStoppedRelayV2BrokerVerifySQL(ctx context.Context, db *sql.DB, scope 
 		return first, err
 	}
 	defer tx.Rollback()
-	authority := relayAuthorityDatabase{db: db, scope: scope, protocol: 7, maxRows: relayStartupMaxAuthorityRows}
+	if protocol != 7 && protocol != 8 {
+		return first, errRelayV2BrokerStatus
+	}
+	authority := relayAuthorityDatabase{db: db, scope: scope, protocol: protocol, maxRows: relayStartupMaxAuthorityRows}
 	current, err := authority.current(ctx, tx)
 	if err != nil || current != head {
 		return first, errRelayV2BrokerStatus
