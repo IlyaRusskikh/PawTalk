@@ -117,12 +117,19 @@ class LiveBrokerStatus:
                           'expiresAtMs': pending['expiresAtMs']}
             return result
 
-    def consume(self, head, physical, now_ms):
+    def consume_head(self, head, now_ms):
+        """Take one sample before acquiring the Host operation lock."""
         with self.lock:
             ready = self.ready
             self.ready = None
-        return (ready is not None and type(now_ms) is int and now_ms < ready['expiresAtMs'] and
-                ready['head'] == head and ready['physicalDigest'] == physical)
+        if (ready is None or type(now_ms) is not int or now_ms >= ready['expiresAtMs'] or
+                ready['head'] != head):
+            return None
+        return ready['physicalDigest']
+
+    def consume(self, head, physical, now_ms):
+        taken = self.consume_head(head, now_ms)
+        return taken is not None and taken == physical
 
     def close(self):
         with self.lock:

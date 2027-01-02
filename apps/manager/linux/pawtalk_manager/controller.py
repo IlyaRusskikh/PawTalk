@@ -47,6 +47,7 @@ _MANAGER_TIMER_NAMES = ('pawtalk-health.timer', 'pawtalk-update.timer')
 _F7_FRIEND_DECISION_HOST_QUALIFIED = False
 _F8_FRIEND_DECISION_HOST_QUALIFIED = False
 _F8_LIVE_BROKER_STATUS_QUALIFIED = False
+_F8_HOLDER_LEASE_QUALIFIED = False
 
 
 def _manager_timer_snapshot():
@@ -398,7 +399,8 @@ def _decode_relay_host_request(data):
                                               'friend-decision-observe-v6', 'friend-decision-observe-v7',
                                               'friend-decision-observe-v8',
                                               'relay-v2-broker-status-begin-v1',
-                                              'relay-v2-broker-status-finish-v1')
+                                              'relay-v2-broker-status-finish-v1',
+                                              'friend-decision-holder-lease-v7')
                 and envelope['operation'] not in _DENY_POLICY_REQUEST_FIELDS)
             or type(envelope['request']) is not dict):
         raise ValueError('Invalid Relay host socket envelope')
@@ -1461,6 +1463,18 @@ class RelayRecoveryAuthority:
             now_ms = time.time_ns() // 1_000_000
             response = (status.begin(request, now_ms) if operation.endswith('begin-v1')
                         else status.finish(request, now_ms))
+        elif operation == 'friend-decision-holder-lease-v7':
+            if (not _F8_LIVE_BROKER_STATUS_QUALIFIED or
+                    not _F8_HOLDER_LEASE_QUALIFIED or require_live is None):
+                raise ValueError('F8 holder lease is unavailable')
+            status = getattr(self, '_broker_status_state', None)
+            verifier = getattr(self, '_holder_lease_verifier', None)
+            if status is None or not callable(verifier):
+                raise ValueError('F8 holder lease is unavailable')
+            from .relay_friend_decision_holder_lease_issue import issue_holder_lease
+            response = issue_holder_lease(self, binding, request, secret,
+                time.time_ns() // 1_000_000, deadline, require_live,
+                status.consume_head, verifier)
         elif operation in _DENY_POLICY_REQUEST_FIELDS:
             response = self.deny_policy_runtime(operation, binding, request, secret, deadline, require_live)
         else:
@@ -2847,6 +2861,19 @@ class Controller:
                             self.relay_recovery._broker_status_state = None
 
                     capacity_resources.callback(clear_broker_status)
+                if _F8_HOLDER_LEASE_QUALIFIED:
+                    if (not _F8_LIVE_BROKER_STATUS_QUALIFIED or
+                            getattr(self.relay_recovery, '_holder_lease_verifier', None) is not None):
+                        raise ValueError('F8 holder lease Host verifier is unavailable')
+                    from .relay_friend_decision_holder_lease_verify import verify_live_friend_decision_holder
+                    self.relay_recovery._holder_lease_verifier = lambda scope, head, requester, request_id, digest, genesis, holder, nonce, now: verify_live_friend_decision_holder(
+                        self.runtime, state, config, process, binding, scope, head,
+                        requester, request_id, digest, genesis, holder, nonce, now)
+
+                    def clear_holder_lease():
+                        self.relay_recovery._holder_lease_verifier = None
+
+                    capacity_resources.callback(clear_holder_lease)
                 def serve_authority():
                     if on_ready is not None:
                         process.require_live()
