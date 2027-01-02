@@ -56,7 +56,7 @@ async function index(tx, scope) {
 async function updateIndex(tx, scope, t, add) {
   const kept = [];
   for (const entry of await index(tx, scope)) {
-    if (entry.t === t) continue;
+    if (entry.t === t && add) continue;
     if (entry.e > scope.nowMs) kept.push(entry);
     else await tx.removeState(rowSpace, rowKey(scope, entry.t));
   }
@@ -107,12 +107,12 @@ async function recordAck(tx, scope, t, s) {
   const prior = await read(tx, scope, t);
   if (prior?.s !== s) return null;
   const saved = await write(tx, scope, t, s, true);
-  await updateIndex(tx, scope, t, false);
   return saved;
 }
 
 async function due(tx, scope) {
   const result = [];
+  await updateIndex(tx, scope, null, false);
   for (const entry of await index(tx, scope)) {
     const row = await read(tx, scope, entry.t);
     if (row && row.nextAtMs <= scope.nowMs &&
@@ -129,7 +129,6 @@ async function recordSent(tx, scope, t, s, packetExpiresAtMs) {
   const row = { ...prior, attempt: prior.attempt + 1,
     nextAtMs: Math.max(packetExpiresAtMs, scope.nowMs) };
   await save(tx, rowSpace, rowKey(scope, t), row);
-  if (scope.role === 'sender' && row.attempt >= 2) await updateIndex(tx, scope, t, false);
   return row;
 }
 

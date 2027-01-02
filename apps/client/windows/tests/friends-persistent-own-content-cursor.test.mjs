@@ -7,7 +7,7 @@ import test from 'node:test';
 const id = value => createHash('sha256').update(value).digest('hex');
 const source = readFileSync(new URL('../electron/friends-persistent-own-device-content-control.cjs', import.meta.url), 'utf8');
 
-test('unacknowledged protected content resets pending cursor for exact retry', async () => {
+async function verifyCursor(count) {
   const devices = [id('device-a'), id('device-b')].sort();
   const route = { origin: 'https://relay.example', relayId: id('relay'),
     generationId: id('generation'), tlsFingerprint: id('tls') };
@@ -25,7 +25,8 @@ test('unacknowledged protected content resets pending cursor for exact retry', a
   let receives = 0;
   const transport = { async pending(cursor) {
     cursors.push(cursor);
-    return { items: [{ id: id('envelope') }], nextCursor: 'cursor-1' };
+    return { items: Array.from({ length: count }, (_, index) => ({ id: id(`envelope-${index}`) })),
+      nextCursor: 'cursor-1' };
   } };
   const noOp = () => null;
   const mocks = {
@@ -55,6 +56,11 @@ test('unacknowledged protected content resets pending cursor for exact retry', a
       dispatchPersistentOwnTransferReceiptSend: noOp },
     './friends-persistent-own-preview-send.cjs': { dispatchPersistentOwnPreviewSend: noOp },
     './friends-persistent-own-text-send.cjs': { dispatchPersistentOwnTextSend: noOp },
+    './friends-persistent-own-interactive-inbox.cjs': { createPersistentOwnInteractiveInbox: noOp },
+    './friends-persistent-own-interactive-receipt.cjs': { createPersistentOwnInteractiveReceipt: noOp },
+    './friends-persistent-own-interactive-send.cjs': { dispatchPersistentOwnInteractiveSend: noOp },
+    './friends-persistent-own-interactive-receipt-send.cjs': { dispatchPersistentOwnInteractiveReceipts: noOp },
+    './friends-persistent-own-interactive-author.cjs': { scanPersistentOwnInteractiveAuthors: noOp },
   };
   const module = { exports: {} };
   runInNewContext(source, { module, AbortSignal,
@@ -68,6 +74,16 @@ test('unacknowledged protected content resets pending cursor for exact retry', a
   await module.exports.dispatchPersistentOwnDeviceContentControl(args);
   assert.equal(progress.cursor, null);
   await module.exports.dispatchPersistentOwnDeviceContentControl(args);
-  assert.deepEqual(cursors, [null, null]);
+  if (count > 8) {
+    assert.deepEqual(cursors, [null]);
+    assert.equal(progress.cursor, null);
+    await module.exports.dispatchPersistentOwnDeviceContentControl(args);
+    assert.deepEqual(cursors, [null, null]);
+    assert.equal(progress.cursor, null);
+    await module.exports.dispatchPersistentOwnDeviceContentControl(args);
+  }
   assert.equal(progress.cursor, 'cursor-1');
-});
+}
+
+test('unacknowledged protected content resets pending cursor for exact retry', () => verifyCursor(1));
+test('failed ACK in first of two batches cannot advance cursor past it', () => verifyCursor(9));

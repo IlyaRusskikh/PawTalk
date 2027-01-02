@@ -24,7 +24,8 @@ function fixture() {
     states.clear(); for (const [key, value] of staged) states.set(key, value);
     return result;
   } };
-  return { storage, sender, recipient, t: id('transfer').slice(0, 32), s: id('snapshot') };
+  return { storage, sender, recipient, states,
+    t: id('transfer').slice(0, 32), s: id('snapshot') };
 }
 
 test('applied receipt retries after broker TTL, ack stops recipient, duplicate applied restarts sender ack', async () => {
@@ -53,4 +54,20 @@ test('conflicting digest cannot replace an applied transfer', async () => {
     recipient, t, id('different'))), null);
   assert.equal((await storage.transaction(tx => receipts.readPersistentOwnTransferReceipt(tx,
     recipient, t))).s, s);
+});
+
+test('completed tombstones remain indexed for replay and are physically pruned after expiry', async () => {
+  const { storage, sender, recipient, states, t, s } = fixture();
+  await storage.transaction(tx => receipts.recordPersistentOwnTransferApplied(tx, recipient, t, s));
+  await storage.transaction(tx => receipts.recordPersistentOwnTransferAck(tx, recipient, t, s));
+  await storage.transaction(tx => receipts.recordPersistentOwnTransferAppliedReceipt(tx, sender, t, s));
+  await storage.transaction(tx => receipts.recordPersistentOwnTransferReceiptSent(tx, sender, t, s, 1200));
+  await storage.transaction(tx => receipts.recordPersistentOwnTransferReceiptSent(tx,
+    { ...sender, nowMs: 1200 }, t, s, 1500));
+  assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-transfer-receipt.')).length, 2);
+  await storage.transaction(tx => receipts.listDuePersistentOwnTransferReceipts(tx,
+    { ...sender, nowMs: 2000 }));
+  await storage.transaction(tx => receipts.listDuePersistentOwnTransferReceipts(tx,
+    { ...recipient, nowMs: 2000 }));
+  assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-transfer-receipt.')).length, 0);
 });

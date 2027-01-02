@@ -157,20 +157,24 @@ async function dispatchPersistentOwnDeviceContentControl({ api, storage, sender,
     progress.transport = transport;
     progress.cursor = null;
     progress.references = [];
+    progress.unacknowledged = false;
   }
   if (!progress.references.length) {
     const { items, nextCursor } = await transport.pending(progress.cursor, { signal });
     progress.references = [...items];
     progress.nextCursor = nextCursor;
+    progress.unacknowledged = false;
   }
-  let unacknowledged = false;
   for (const reference of progress.references.splice(0, maxReceivePerPass)) {
     if (signal.aborted || !inbound.current()) return;
     const result = await receive.receive({ reference, transport, signal });
-    if (result?.acknowledged !== true) unacknowledged = true;
+    if (result?.acknowledged !== true) progress.unacknowledged = true;
   }
-  if (!progress.references.length) progress.cursor = unacknowledged ? null :
-    progress.nextCursor !== progress.cursor ? progress.nextCursor : null;
+  if (!progress.references.length) {
+    progress.cursor = progress.unacknowledged ? null :
+      progress.nextCursor !== progress.cursor ? progress.nextCursor : null;
+    progress.unacknowledged = false;
+  }
   await refreshInteractive();
   progress.transferReason = null;
   for (const [approvalDigest, terms] of termsByDigest) {
