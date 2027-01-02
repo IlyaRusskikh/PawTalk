@@ -533,6 +533,7 @@ class RelaySupervisorCommandTests(unittest.TestCase):
     def test_f7_late_supervisor_fault_closes_operator_before_community(self):
         class ClosedController(SimpleNamespace):
             def start_f7_community_only(self):
+                self.operator.close.assert_called_once()
                 self.closed_calls += 1
                 return True
 
@@ -545,6 +546,7 @@ class RelaySupervisorCommandTests(unittest.TestCase):
             stack.enter_context(patch.object(cli, '_relay_supervisor_notify_address', return_value='\0/relay-testing'))
             operator = stack.enter_context(patch.object(relay_checkpoint_operator,
                                                         'RelayCheckpointOperator')).return_value
+            self.controller.operator = operator
             self.assertEqual(cli.relay_authority_command(self.controller, self.arguments('supervise')), 0)
         self.assertEqual(self.controller.closed_calls, 1)
         operator.close.assert_called_once()

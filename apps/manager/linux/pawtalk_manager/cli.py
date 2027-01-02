@@ -3166,6 +3166,7 @@ def relay_authority_command(controller, args):
         _notify_relay_supervisor_ready(notify_address)
 
     previous = signal.signal(signal.SIGTERM, terminate)
+    relay_failure = None
     try:
         # An existing independently witnessed capacity identity may receive
         # fresh Server observations. Missing or damaged capacity state leaves
@@ -3176,19 +3177,19 @@ def relay_authority_command(controller, args):
             capacity_factory = installed_closed_observer_factory(controller.directory)
         except (OSError, ValueError, CapacityRecordError):
             capacity_factory = None
-        try:
-            controller.serve_relay_authority(_RELAY_SUPERVISOR_RUNTIME, relay_id, preserve_mount=True, on_ready=ready,
-                                             checkpoint_stage=operator.prepare_stage, checkpoint_job=operator.serve,
-                                             operator_checkpoint=True,
-                                             launch_guard=lambda: _linux_require_no_stop_intent(controller),
-                                             capacity_wire_factory=capacity_factory,
-                                             capacity_observation_only=capacity_factory is not None)
-        except (OSError, RuntimeError, ValueError):
-            if not start_f7_closed_community():
-                raise
+        controller.serve_relay_authority(_RELAY_SUPERVISOR_RUNTIME, relay_id, preserve_mount=True, on_ready=ready,
+                                         checkpoint_stage=operator.prepare_stage, checkpoint_job=operator.serve,
+                                         operator_checkpoint=True,
+                                         launch_guard=lambda: _linux_require_no_stop_intent(controller),
+                                         capacity_wire_factory=capacity_factory,
+                                         capacity_observation_only=capacity_factory is not None)
+    except (OSError, RuntimeError, ValueError) as error:
+        relay_failure = error
     finally:
         signal.signal(signal.SIGTERM, previous)
         operator.close()
+    if relay_failure is not None and not start_f7_closed_community():
+        raise relay_failure
     return 0
 
 def arguments(argv):
