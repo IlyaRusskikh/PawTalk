@@ -68,13 +68,17 @@ async function participant(input, side) {
   const device = await devices.get(root.profileId);
   assert.equal(root.profileId, info.friendsProfileId);
   assert.equal(device.deviceId, info.friendsDeviceId);
+  const rosterProof = await rosters.readStoredProof({ localProfileId: root.profileId,
+    pinnedRoot: root.profileKey, nowMs: Date.now() });
+  assert.equal(rosterProof?.record?.expiresAtMs > Date.now() + 5000, true,
+    'installed signed roster has less than five seconds left');
   return { info, file, membership, fingerprint, approvedOrigin, openTLS, record, route,
     openConnection: async () => {
       const connection = await membership.openFriendsRelayCommunity({ route,
         serverId: input.serverId, requireCurrent: () => true, withSend: withCurrentCommunity });
       assert.ok(connection);
       return connection;
-    }, identity, devices, rosters };
+    }, identity, devices, rosters, rosterExpiresAtMs: rosterProof.record.expiresAtMs };
 }
 
 async function mailboxAction(input, party, work, { denied = false, allowClosed = false } = {}) {
@@ -103,7 +107,12 @@ async function mailboxAction(input, party, work, { denied = false, allowClosed =
 }
 
 async function establishRoute(input, first, second) {
-  const requestId = id(), expiresAtMs = Date.now() + 45_000;
+  let stage = 'prepare-prekey';
+  try {
+  const requestId = id();
+  const expiresAtMs = Math.min(Date.now() + 45_000,
+    first.rosterExpiresAtMs - 1000, second.rosterExpiresAtMs - 1000);
+  assert.ok(expiresAtMs > Date.now() + 5000, 'first-contact roster window too short');
   const sample = length => Buffer.concat([Buffer.from([length === 1569 ? 0x08 : 0x05]),
     randomBytes(length - 1)]).toString('base64url');
   const recipientKey = await deviceKey(second.file, second.info.friendsProfileId);
@@ -116,9 +125,12 @@ async function establishRoute(input, first, second) {
     ecPreKeyId: 3, ecPreKeyPublic: sample(33), pqPreKeyId: 4,
     pqPreKeyPublic: sample(1569), pqPreKeySignature: randomBytes(64).toString('base64url'),
     classification: 'ordinary' });
+  stage = 'publish-prekey';
   await mailboxAction(input, second, (box, send) => box.publishSignalPreKey(prekey, send));
   const codeId = id();
+  stage = 'issue-code';
   const code = await mailboxAction(input, second, (box, send) => box.issueFriendCode(codeId, send));
+  stage = 'claim-prekey';
   const claimed = await mailboxAction(input, first, (box, send) => box.claimSignalPreKey({
     recipientId: second.info.friendsProfileId, recipientDeviceId: second.info.friendsDeviceId,
     requestId, friendCode: code.friendCode }, send));
@@ -128,29 +140,39 @@ async function establishRoute(input, first, second) {
     profileId: first.info.friendsProfileId, deviceId: first.info.friendsDeviceId,
     rosterHead: first.info.friendsRosterHead, signalPublicKey: sample(33) });
   const requestCiphertext = Buffer.from('opaque B38 route-only first-contact request');
+  stage = 'submit-friend';
   await mailboxAction(input, first, (box, send) => box.submitDeviceFriendRequest({
     recipientId: second.info.friendsProfileId, recipientDeviceId: second.info.friendsDeviceId,
     requestId, friendCode: code.friendCode, expiresAtMs,
     ciphertext: requestCiphertext, senderProof }, send));
+  stage = 'fetch-friend';
   const delivered = await mailboxAction(input, second, (box, send) => box.fetchFriendRequest({
     senderId: first.info.friendsProfileId, requestId }, send));
   assert.deepEqual(delivered.ciphertext, requestCiphertext);
+  stage = 'ack-friend';
   await mailboxAction(input, second, (box, send) => box.acknowledgeFriendRequest({
     senderId: first.info.friendsProfileId, requestId, digest: digest(requestCiphertext) }, send));
   const responseCiphertext = Buffer.from('opaque B38 route-only first-contact response');
+  stage = 'submit-resolution';
   await mailboxAction(input, second, (box, send) => box.submitFriendResolution({
     requesterId: first.info.friendsProfileId, requestId, expiresAtMs,
     ciphertext: responseCiphertext }, send));
+  stage = 'fetch-resolution';
   const response = await mailboxAction(input, first, (box, send) => box.fetchFriendResolution({ requestId }, send));
   assert.deepEqual(response.ciphertext, responseCiphertext);
+  stage = 'ack-resolution';
   await mailboxAction(input, first, (box, send) => box.acknowledgeFriendResolution({
     requestId, digest: digest(responseCiphertext) }, send));
   const issue = { requesterId: first.info.friendsProfileId, requestId };
+  stage = 'issue-first-consent';
   const offerFirst = await mailboxAction(input, first, (box, send) => box.issueDirectConsent(issue, send));
+  stage = 'issue-second-consent';
   const offerSecond = await mailboxAction(input, second, (box, send) => box.issueDirectConsent(issue, send));
   assert.equal(offerFirst.digest, offerSecond.digest);
+  stage = 'confirm-first-consent';
   const firstVote = await mailboxAction(input, first, (box, send) => box.confirmDirectConsent({ digest: offerFirst.digest }, send));
   assert.equal(firstVote.committed, false);
+  stage = 'confirm-second-consent';
   const secondVote = await mailboxAction(input, second, (box, send) => box.confirmDirectConsent({ digest: offerFirst.digest }, send));
   assert.equal(secondVote.committed, true);
   const state = { serverId: input.serverId, relayId: input.relayId,
@@ -158,12 +180,16 @@ async function establishRoute(input, first, second) {
     firstRevision: 0, secondRevision: 0 };
   saveState(input, state);
   return state;
+  } catch (error) {
+    throw new Error(`B38 QA ${stage}: ${error?.message ?? String(error)}`, { cause: error });
+  }
 }
 
 async function recordConsent(input, owner, peer, side, state, revision, consentState) {
   const active = consentState === 'active';
   const issuedAtMs = Date.now();
   const expiresAtMs = Math.min(issuedAtMs + 45_000,
+    owner.rosterExpiresAtMs - 1000,
     Number.isSafeInteger(owner.connection.expiresAt) ? owner.connection.expiresAt - 1000 : 0);
   assert.ok(expiresAtMs > issuedAtMs + 5000, 'current Community session too short for signed consent');
   const action = { version: 1, serverId: input.serverId, cutoverDigest: input.cutoverDigest,
