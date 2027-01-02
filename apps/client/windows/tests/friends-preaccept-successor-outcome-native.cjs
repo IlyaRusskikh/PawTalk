@@ -16,7 +16,8 @@ async function outcome(home, input, keyFor) {
   const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
   const { saveFriendsRelationshipRequestFromTransaction } = require('../electron/friends-relationship-proof.cjs');
   const { verifyVersionedRequest } = require('../electron/friends-request-versioned.cjs');
-  const { prepareDeadlineRevision } = require('../electron/friends-preaccept-deadline-prototype.cjs');
+  const { prepareDeadlineRevision, prepareDeadlineDeviceFrame } =
+    require('../electron/friends-preaccept-deadline-prototype.cjs');
   const { preparePreacceptWithdrawalDeviceV2, preparePreacceptWithdrawalV2 } =
     require('../electron/friends-preaccept-withdraw-v2.cjs');
   const { stagePreacceptEvent, createPreacceptSignalSealer } =
@@ -81,9 +82,12 @@ async function outcome(home, input, keyFor) {
       peerProfileId: parties[0].local.profileId, requestId: request.requestId,
       relayId: input.relayId, generationId: input.generationId };
     const at = now();
-    const prepared = input.kind === 'shorten' ? prepareDeadlineRevision({ request,
-      senderRoot: publicKey(senderRoot), issuedAtMs: at, revision: 1,
-      expiresAtMs: request.expiresAtMs - 1000 }) : (() => {
+    const prepared = input.kind === 'shorten' ? (() => {
+      const deadline = { request, senderRoot: publicKey(senderRoot), issuedAtMs: at,
+        revision: 1, expiresAtMs: request.expiresAtMs - 1000 };
+      return prepareDeadlineRevision({ ...deadline, deviceSignature: sign(null,
+        prepareDeadlineDeviceFrame(deadline), senderKey).toString('base64url') });
+    })() : (() => {
       const deviceFrame = preparePreacceptWithdrawalDeviceV2({ request, issuedAtMs: at });
       return preparePreacceptWithdrawalV2({ request, issuedAtMs: at,
         deviceSignature: sign(null, deviceFrame, senderKey).toString('base64url') });

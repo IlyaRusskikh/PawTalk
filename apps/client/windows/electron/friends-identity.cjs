@@ -515,10 +515,8 @@ class FriendsIdentity {
         root.profileKey !== request.senderRoot || requireCurrent() !== true) {
       return { status: 'root-authority-required' };
     }
-    const prepared = prepareDeadlineRevision({ request, senderRoot: root.profileKey,
-      issuedAtMs, revision, expiresAtMs });
     const deviceFrame = prepareDeadlineDeviceFrame({ request, issuedAtMs, revision, expiresAtMs });
-    if (!prepared || !deviceFrame) return { status: 'invalid-deadline' };
+    if (!deviceFrame) return { status: 'invalid-deadline' };
     const deviceSignature = await signDeviceFrame(deviceFrame);
     if (requireCurrent() !== true) return { status: 'device-authority-required' };
     let deviceVerified = false;
@@ -531,6 +529,9 @@ class FriendsIdentity {
         verify(null, deviceFrame, key, signatureBytes);
     } catch { /* No original-device proof means no root issuance. */ }
     if (!deviceVerified) return { status: 'device-authority-required' };
+    const prepared = prepareDeadlineRevision({ request, senderRoot: root.profileKey,
+      issuedAtMs, revision, expiresAtMs, deviceSignature });
+    if (!prepared) return { status: 'invalid-deadline' };
     const signature = sign(null, prepared.frame, root.privateKey).toString('base64url');
     if (requireCurrent() !== true) return { status: 'device-authority-required' };
     return { status: 'issued-deadline', proof: Object.freeze({ ...prepared.event, signature }) };

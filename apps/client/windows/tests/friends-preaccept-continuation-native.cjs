@@ -27,7 +27,8 @@ async function worker(home, kind, version, liveInput = null) {
   const { saveFriendsRelationshipRequestFromTransaction } = require('../electron/friends-relationship-proof.cjs');
   const { preparePrivateFriendRequest, preparePrivateFriendResolution,
     verifyPrivateFriendRequest } = require('../electron/friends-request-proof.cjs');
-  const { prepareDeadlineRevision } = require('../electron/friends-preaccept-deadline-prototype.cjs');
+  const { prepareDeadlineRevision, prepareDeadlineDeviceFrame } =
+    require('../electron/friends-preaccept-deadline-prototype.cjs');
   const { preparePrivateFriendRequestDeviceV2, preparePrivateFriendRequestV2 } =
     require('../electron/friends-request-v2.cjs');
   const { preparePreacceptWithdrawalDeviceV2, preparePreacceptWithdrawalV2 } =
@@ -243,8 +244,13 @@ async function worker(home, kind, version, liveInput = null) {
     });
     assert.equal(originalWire[0], api.CiphertextMessageType.PreKey);
     let prepared;
-    if (kind === 'shorten') prepared = prepareDeadlineRevision({ request, senderRoot: roots[1].root,
-      issuedAtMs: at, revision: 1, expiresAtMs: at + 30_000 });
+    if (kind === 'shorten') {
+      const deadline = { request, senderRoot: roots[1].root, issuedAtMs: at,
+        revision: 1, expiresAtMs: at + 30_000 };
+      prepared = prepareDeadlineRevision({ ...deadline,
+        ...(version === '2' && { deviceSignature: sign(null,
+          prepareDeadlineDeviceFrame(deadline), senderKey.privateKey).toString('base64url') }) });
+    }
     else if (version === '2') {
       const deviceFrame = preparePreacceptWithdrawalDeviceV2({ request, issuedAtMs: at });
       prepared = preparePreacceptWithdrawalV2({ request, issuedAtMs: at,

@@ -76,9 +76,14 @@ async function fixture(kind) {
     eventProof = { ...preparedEvent.proof,
       signature: sign(null, preparedEvent.frame, sender.privateKey).toString('base64url') };
   } else {
+    const expiresAtMs = kind === 'shorten-expired' ? nowMs - 500 : nowMs + 20_000;
+    const issuedAtMs = nowMs - 1000;
+    const deviceFrame = deadline.prepareDeadlineDeviceFrame({ request: verified.request,
+      issuedAtMs, revision: 1, expiresAtMs });
     const preparedEvent = deadline.prepareDeadlineRevision({ request: verified.request,
-      senderRoot: sender.publicKeyString, issuedAtMs: nowMs - 1000,
-      revision: 1, expiresAtMs: kind === 'shorten-expired' ? nowMs - 500 : nowMs + 20_000 });
+      senderRoot: sender.publicKeyString, issuedAtMs,
+      revision: 1, expiresAtMs,
+      deviceSignature: sign(null, deviceFrame, senderDevice.privateKey).toString('base64url') });
     eventProof = { ...preparedEvent.event,
       signature: sign(null, preparedEvent.frame, sender.privateKey).toString('base64url') };
   }

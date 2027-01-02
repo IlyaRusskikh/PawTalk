@@ -12,17 +12,27 @@ const exact = (value, fields) => value && typeof value === 'object' && !Array.is
   Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 const fields = ['version', 'kind', 'requestId', 'requestDigest', 'senderProfileId', 'senderRoot',
   'recipientProfileId', 'issuedAtMs', 'revision', 'expiresAtMs', 'signature'];
+const deviceFields = ['senderDeviceId', 'senderRosterHead', 'deviceSignature'];
+const v2Fields = [...fields.slice(0, -1), ...deviceFields, 'signature'];
+const canonicalSignature = value => {
+  if (typeof value !== 'string') return null;
+  const bytes = Buffer.from(value, 'base64url');
+  return bytes.length === 64 && bytes.toString('base64url') === value ? bytes : null;
+};
 
 function frame(event) {
-  return signatureFrame('pawtalk-friends-preaccept-deadline-prototype-v1',
+  return signatureFrame(event.version === 2 ?
+    'pawtalk-friends-preaccept-deadline-prototype-v2' :
+    'pawtalk-friends-preaccept-deadline-prototype-v1',
     String(event.version), event.kind, event.requestId, event.requestDigest,
     event.senderProfileId, event.senderRoot, event.recipientProfileId,
-    String(event.issuedAtMs), String(event.revision), String(event.expiresAtMs));
+    String(event.issuedAtMs), String(event.revision), String(event.expiresAtMs),
+    ...(event.version === 2 ? [event.senderDeviceId, event.senderRosterHead,
+      event.deviceSignature] : []));
 }
 
-// The root signer may issue a v2 deadline only after the original request
-// device signs this separate authorization frame. The device signature is a
-// local issuance gate; the existing recipient-visible event format is unchanged.
+// For a v2 request the recipient verifies this original-device signature
+// before applying the deadline. The root signature below binds its exact bytes.
 function prepareDeadlineDeviceFrame({ request, issuedAtMs, revision, expiresAtMs }) {
   if (request?.version !== 2 || request.decisionFloor !== 'decision-epoch-v2' ||
       !hex(request.senderDeviceId) || !hex(request.senderRosterHead) ||
@@ -30,36 +40,47 @@ function prepareDeadlineDeviceFrame({ request, issuedAtMs, revision, expiresAtMs
   const keyBytes = Buffer.from(request.senderDeviceKey, 'base64url');
   if (keyBytes.length !== 32 || keyBytes.toString('base64url') !== request.senderDeviceKey ||
       createHash('sha256').update(keyBytes).digest('hex') !== request.senderDeviceId) return null;
-  const prepared = prepareDeadlineRevision({ request, senderRoot: request.senderRoot,
-    issuedAtMs, revision, expiresAtMs });
-  if (!prepared) return null;
+  if (!validDeadline({ request, senderRoot: request.senderRoot,
+    issuedAtMs, revision, expiresAtMs })) return null;
   return signatureFrame('pawtalk-friends-preaccept-deadline-device-v1',
     request.senderDeviceId, request.senderRosterHead, request.senderDeviceKey,
-    prepared.event.requestId, prepared.event.requestDigest,
-    prepared.event.senderProfileId, prepared.event.recipientProfileId,
+    request.requestId, request.requestDigest,
+    request.senderProfileId, request.recipientProfileId,
     String(issuedAtMs), String(revision), String(expiresAtMs));
 }
 
-function prepareDeadlineRevision({ request, senderRoot, issuedAtMs, revision, expiresAtMs }) {
-  if (!request || !hex(request.requestId) || !hex(request.requestDigest) || !hex(request.senderProfileId) ||
-      !hex(request.recipientProfileId) || senderRoot !== request.senderRoot ||
-      friendsProfileIdForRoot(senderRoot) !== request.senderProfileId ||
-      !tick(request.issuedAtMs) || !tick(request.expiresAtMs) ||
-      request.expiresAtMs <= request.issuedAtMs ||
-      !tick(issuedAtMs) || !tick(revision) || !tick(expiresAtMs) ||
-      issuedAtMs < request.issuedAtMs || issuedAtMs >= request.expiresAtMs ||
-      expiresAtMs <= issuedAtMs || expiresAtMs >= request.expiresAtMs) return null;
-  const event = { version: 1, kind: 'shorten', requestId: request.requestId,
+function validDeadline({ request, senderRoot, issuedAtMs, revision, expiresAtMs }) {
+  return Boolean(request && hex(request.requestId) && hex(request.requestDigest) &&
+    hex(request.senderProfileId) && hex(request.recipientProfileId) &&
+    senderRoot === request.senderRoot &&
+    friendsProfileIdForRoot(senderRoot) === request.senderProfileId &&
+    tick(request.issuedAtMs) && tick(request.expiresAtMs) &&
+    request.expiresAtMs > request.issuedAtMs && tick(issuedAtMs) &&
+    tick(revision) && tick(expiresAtMs) &&
+    issuedAtMs >= request.issuedAtMs && issuedAtMs < request.expiresAtMs &&
+    expiresAtMs > issuedAtMs && expiresAtMs < request.expiresAtMs);
+}
+
+function prepareDeadlineRevision({ request, senderRoot, issuedAtMs, revision, expiresAtMs,
+  deviceSignature }) {
+  if (!validDeadline({ request, senderRoot, issuedAtMs, revision, expiresAtMs })) return null;
+  const v2 = request.version === 2;
+  if (v2 && (!prepareDeadlineDeviceFrame({ request, issuedAtMs, revision, expiresAtMs }) ||
+      !canonicalSignature(deviceSignature))) return null;
+  const event = { version: v2 ? 2 : 1, kind: 'shorten', requestId: request.requestId,
     requestDigest: request.requestDigest, senderProfileId: request.senderProfileId, senderRoot,
-    recipientProfileId: request.recipientProfileId, issuedAtMs, revision, expiresAtMs };
+    recipientProfileId: request.recipientProfileId, issuedAtMs, revision, expiresAtMs,
+    ...(v2 && { senderDeviceId: request.senderDeviceId,
+      senderRosterHead: request.senderRosterHead, deviceSignature }) };
   return { event, frame: frame(event) };
 }
 
 function verifyDeadlineRevision({ request, proof, pinnedSenderRoot, nowMs }) {
-  if (!exact(proof, fields) || !request || !tick(nowMs) || !hex(request.requestId) ||
+  const v2 = request?.version === 2;
+  if (!exact(proof, v2 ? v2Fields : fields) || !request || !tick(nowMs) || !hex(request.requestId) ||
       !hex(request.requestDigest) || !hex(request.senderProfileId) || !hex(request.recipientProfileId) ||
       !tick(request.issuedAtMs) || !tick(request.expiresAtMs) ||
-      proof.version !== 1 || proof.kind !== 'shorten' ||
+      proof.version !== (v2 ? 2 : 1) || proof.kind !== 'shorten' ||
       proof.requestId !== request.requestId || proof.requestDigest !== request.requestDigest ||
       proof.senderProfileId !== request.senderProfileId || proof.recipientProfileId !== request.recipientProfileId ||
       proof.senderRoot !== request.senderRoot || proof.senderRoot !== pinnedSenderRoot ||
@@ -69,10 +90,18 @@ function verifyDeadlineRevision({ request, proof, pinnedSenderRoot, nowMs }) {
       proof.issuedAtMs < request.issuedAtMs || proof.issuedAtMs > nowMs ||
       proof.issuedAtMs >= request.expiresAtMs || nowMs >= request.expiresAtMs ||
       proof.expiresAtMs <= proof.issuedAtMs || proof.expiresAtMs >= request.expiresAtMs ||
-      typeof proof.signature !== 'string') return null;
-  const signature = Buffer.from(proof.signature, 'base64url');
-  if (signature.length !== 64 || signature.toString('base64url') !== proof.signature ||
-      !verifyFriendsRootSignature(proof.senderRoot, frame(proof), signature)) return null;
+      !canonicalSignature(proof.signature)) return null;
+  if (v2) {
+    if (proof.senderDeviceId !== request.senderDeviceId ||
+        proof.senderRosterHead !== request.senderRosterHead ||
+        !canonicalSignature(proof.deviceSignature)) return null;
+    const deviceFrame = prepareDeadlineDeviceFrame({ request, issuedAtMs: proof.issuedAtMs,
+      revision: proof.revision, expiresAtMs: proof.expiresAtMs });
+    if (!deviceFrame || !verifyFriendsRootSignature(request.senderDeviceKey,
+      deviceFrame, canonicalSignature(proof.deviceSignature))) return null;
+  }
+  if (!verifyFriendsRootSignature(proof.senderRoot, frame(proof),
+      canonicalSignature(proof.signature))) return null;
   return Object.freeze({ revision: proof.revision, expiresAtMs: proof.expiresAtMs });
 }
 

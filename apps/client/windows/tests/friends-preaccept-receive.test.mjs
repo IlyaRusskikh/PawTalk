@@ -24,6 +24,14 @@ const { commitPreacceptEventAndReceipt, commitPreacceptHandoffAckAndReceipt,
 const { verifyPreacceptReceipt } = receipts;
 const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = requests;
 const { prepareDeadlineRevision } = deadlines;
+function prepareV2Deadline(f, issuedAtMs, expiresAtMs) {
+  const revision = 1;
+  const deviceFrame = deadlines.prepareDeadlineDeviceFrame({ request: f.request,
+    issuedAtMs, revision, expiresAtMs });
+  return prepareDeadlineRevision({ request: f.request, senderRoot: f.senderRoot,
+    issuedAtMs, revision, expiresAtMs,
+    deviceSignature: sign(null, deviceFrame, f.senderDevice.privateKey).toString('base64url') });
+}
 const { FriendsPairStore } = pairs;
 const { saveFriendsRelationshipRequestFromTransaction } = relationship;
 const { DMTransactionalState } = transactional;
@@ -292,9 +300,8 @@ test('versioned receiver applies v2 shortening and refuses legacy root-only with
     const f = await handoffFixture();
     try {
       const eventId = id('8');
-      const prepared = kind === 'shorten' ? prepareDeadlineRevision({ request: f.request,
-        senderRoot: f.senderRoot, revision: 1, issuedAtMs: at + 5,
-        expiresAtMs: at + 30_000 }) : preparePrivateFriendResolution({ request: f.request,
+      const prepared = kind === 'shorten' ? prepareV2Deadline(f, at + 5,
+        at + 30_000) : preparePrivateFriendResolution({ request: f.request,
         kind: 'withdraw', actorProfileId: f.scope.peerProfileId,
         actorRoot: f.senderRoot, issuedAtMs: at + 5 });
       if (kind === 'withdraw') {
@@ -400,8 +407,7 @@ test('accepted v2 request produces the same encrypted receipt path for shorten a
         return withdrawalV2.preparePreacceptWithdrawalV2({ request: f.request,
           issuedAtMs: at + 5, deviceSignature: sign(null, deviceFrame,
             f.senderDevice.privateKey).toString('base64url') });
-      })() : prepareDeadlineRevision({ request: f.request, senderRoot: f.senderRoot,
-        revision: 1, issuedAtMs: at + 5, expiresAtMs: at + 30_000 });
+      })() : prepareV2Deadline(f, at + 5, at + 30_000);
       const proof = { ...(prepared.proof ?? prepared.event),
         signature: sign(null, prepared.frame, f.sender.privateKey).toString('base64url') };
       const eventId = id('8');
