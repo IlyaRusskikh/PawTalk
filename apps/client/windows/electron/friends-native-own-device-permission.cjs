@@ -6,12 +6,14 @@ const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
+const contentRevisionFloor = 2 ** 50;
 
 // A trusted caller selects an exact pair and an existing admitted route. The
 // Relay checks the independent permission; a signed roster alone never opens it.
 async function readAdmittedOwnDeviceSyncPermission({ identity, devices, rosters, admissions, storage, api,
   profileId, deviceId, senderDeviceId, recipientDeviceId, role, route: selected, signal, requireCurrent,
-  withCurrentRoute = work => work(), openTLS, clock = Date.now, publishIdentity = true, query = queryOwnDeviceRelayPermission }) {
+  withCurrentRoute = work => work(), openTLS, clock = Date.now, publishIdentity = true, content = false,
+  query = queryOwnDeviceRelayPermission }) {
   const route = readPrivateContactCardRoutes([selected])?.[0];
   if (!route || !isId(route.generationId) || ![profileId, senderDeviceId, recipientDeviceId].every(isId) ||
       senderDeviceId === recipientDeviceId || !['sender', 'recipient'].includes(role) ||
@@ -63,14 +65,16 @@ async function readAdmittedOwnDeviceSyncPermission({ identity, devices, rosters,
   let response;
   try {
     response = await query({ route, profileId, deviceId, role, senderDeviceId, recipientDeviceId, rosterHead,
-      localSignalProof, devices, authority, publishIdentity,
+      localSignalProof, devices, authority, publishIdentity, content,
       signal: admission.policySignal ? AbortSignal.any([signal, admission.policySignal].filter(Boolean)) : signal, clock, openTLS });
   } catch (error) {
     if (!live() || error?.code?.startsWith('DM_RELAY_MAILBOX_')) return null;
     throw error;
   }
   if (!current() || response?.rosterHead !== rosterHead || !Number.isSafeInteger(response.routeRevision) ||
-      response.routeRevision < 1 || !Number.isSafeInteger(response.expiresAtMs) || response.expiresAtMs > expiresAtMs ||
+      response.routeRevision < 1 || (content ? response.routeRevision <= contentRevisionFloor :
+        response.routeRevision >= contentRevisionFloor) ||
+      !Number.isSafeInteger(response.expiresAtMs) || response.expiresAtMs > expiresAtMs ||
       !verifyFriendsSignalIdentityProof({ api, proof: response.peerSignalProof, peerProfileId: profileId,
         device: { ...peer, peerProfileId: profileId }, nowMs: observedAt })) return null;
   expiresAtMs = response.expiresAtMs;

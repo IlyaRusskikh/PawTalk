@@ -32,6 +32,8 @@ const (
 	relayDirectReceive
 	relayOwnDeviceSend
 	relayOwnDeviceReceive
+	relayOwnDeviceContentSend
+	relayOwnDeviceContentReceive
 )
 
 func (scope relayRequestScope) valid() bool {
@@ -39,7 +41,12 @@ func (scope relayRequestScope) valid() bool {
 }
 
 func (scope relayRequestScope) ownDevice() bool {
-	return scope == relayOwnDeviceSend || scope == relayOwnDeviceReceive
+	return scope == relayOwnDeviceSend || scope == relayOwnDeviceReceive ||
+		scope == relayOwnDeviceContentSend || scope == relayOwnDeviceContentReceive
+}
+
+func (scope relayRequestScope) ownDeviceContent() bool {
+	return scope == relayOwnDeviceContentSend || scope == relayOwnDeviceContentReceive
 }
 
 type relaySessionClaim struct {
@@ -152,6 +159,7 @@ type relaySessionRuntime struct {
 	authorize              authorizeRelaySession
 	authorizeSelected      authorizeSelectedRelaySession // Optional verified owner policy, set before serving.
 	ownDeviceSync          bool                          // qualified owner sets before serving; disabled by default
+	ownDeviceContent       bool                          // content transport remains closed until installed qualification
 	closed                 bool
 	lastMS                 int64
 	pending                map[string]relaySessionChallenge
@@ -229,7 +237,8 @@ func (runtime *relaySessionRuntime) begin(claim relaySessionClaim, binding [32]b
 }
 
 func (runtime *relaySessionRuntime) beginWithGrant(claim relaySessionClaim, binding [32]byte, admissionGrantID string) (relaySessionChallenge, error) {
-	if !claim.valid() || binding == [32]byte{} || (claim.Scopes.ownDevice() && !runtime.ownDeviceSync) {
+	if !claim.valid() || binding == [32]byte{} || (claim.Scopes.ownDevice() && !runtime.ownDeviceSync) ||
+		(claim.Scopes.ownDeviceContent() && !runtime.ownDeviceContent) {
 		return relaySessionChallenge{}, errRelaySessionDenied
 	}
 	nonce, err := randomHex(32)
@@ -275,7 +284,8 @@ func (runtime *relaySessionRuntime) checkAuthority(ctx context.Context, tx membe
 	var authority relaySessionAuthority
 	var err error
 	if claim.Scopes.ownDevice() {
-		if !runtime.ownDeviceSync || scope != claim.Scopes {
+		if !runtime.ownDeviceSync || scope != claim.Scopes ||
+			(scope.ownDeviceContent() && !runtime.ownDeviceContent) {
 			return relaySessionAuthority{}, errRelaySessionDenied
 		}
 		authority, err = runtime.authorizeOwnDeviceSession(ctx, tx, runtime.scope, claim, scope, now)

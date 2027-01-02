@@ -15,7 +15,9 @@ const packetFields = ['address', 'expiresAtMs', 'routeRevision'];
 const maxPacketBytes = 2048;
 
 async function openOwnDeviceRelaySession({ selected, origin, authority, devices, openTLS, signal, clock, terminalLookup = false }) {
-  if (typeof devices?.signRelayOwnDeviceChallenge !== 'function' || typeof openTLS !== 'function' ||
+  const content = selected.scopes === 64 || selected.scopes === 128;
+  const challengeSigner = content ? devices?.signRelayOwnDeviceContentChallenge : devices?.signRelayOwnDeviceChallenge;
+  if (typeof challengeSigner !== 'function' || typeof openTLS !== 'function' ||
       typeof clock !== 'function' || !(signal instanceof AbortSignal) || !authority.current()) throw mailboxError('DENIED');
   const { profileId, deviceId, rosterHead, scopes } = selected;
   const target = mailboxTarget(origin, selected);
@@ -89,8 +91,10 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
           const release = response.headersDistinct['pawtalk-relay-session-release'];
           supportsSessionRelease = release?.length === 1 && release[0] === '1';
         }
-        const allowBusy = payload.op === 'begin' || payload.op === 'finish' || payload.op === 'claimOwnDeviceSyncPreKey' ||
-          (payload.op === 'submitOwnDeviceSync' && credential !== undefined && scopes === 16);
+        const allowBusy = payload.op === 'begin' || payload.op === 'finish' ||
+          payload.op === 'claimOwnDeviceSyncPreKey' || payload.op === 'claimOwnDeviceContentPreKey' ||
+          ((payload.op === 'submitOwnDeviceSync' && scopes === 16 ||
+            payload.op === 'submitOwnDeviceContent' && scopes === 64) && credential !== undefined);
         readMailboxResponse(response, socket, limit, resolve, reject, allowBusy);
       });
       request.once('socket', actual => {
@@ -164,7 +168,7 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
   try {
     const challenge = await run({ op: 'begin', profileId, deviceId, rosterHead, scopes },
       reply => challengeFrom(reply, selected), handshakeSend);
-    const proof = await devices.signRelayOwnDeviceChallenge({ socket, expected: selected, challenge, clock });
+    const proof = await challengeSigner.call(devices, { socket, expected: selected, challenge, clock });
     if (!isShape(proof, ['nonce', 'signature']) || proof.nonce !== challenge.nonce ||
         typeof proof.signature !== 'string' || proof.signature.length !== 86 ||
         Buffer.from(proof.signature, 'base64url').toString('base64url') !== proof.signature) throw mailboxError('PROTOCOL');
@@ -178,26 +182,28 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
 
 async function queryOwnDeviceRelayPermission({ route, profileId, deviceId, role, senderDeviceId, recipientDeviceId,
   rosterHead, localSignalProof, authority, devices, signal, openTLS = openAutomaticRelayTLS, clock = Date.now,
-  publishIdentity = true, terminalLookup = !publishIdentity }) {
+  publishIdentity = true, terminalLookup = !publishIdentity, content = false }) {
   if (!['sender', 'recipient'].includes(role) || ![senderDeviceId, recipientDeviceId].every(value => hex(value)) ||
       senderDeviceId === recipientDeviceId || deviceId !== (role === 'sender' ? senderDeviceId : recipientDeviceId) ||
       typeof authority?.current !== 'function' || typeof authority?.withCurrent !== 'function' ||
+      typeof content !== 'boolean' ||
       typeof publishIdentity !== 'boolean' || typeof terminalLookup !== 'boolean' || (publishIdentity && (localSignalProof?.profileId !== profileId ||
         localSignalProof.deviceId !== deviceId || localSignalProof.rosterHead !== rosterHead))) throw mailboxError('INVALID');
   const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
-  const scopes = role === 'sender' ? 16 : 32;
+  const scopes = content ? role === 'sender' ? 64 : 128 : role === 'sender' ? 16 : 32;
   const selected = Object.freeze({ profileId, deviceId, rosterHead, relayId, generationId, scopes, fingerprint });
   const { run, handshakeSend, release } = await openOwnDeviceRelaySession({ selected, origin, authority, devices, openTLS,
     signal, clock, terminalLookup });
   try {
     if (publishIdentity) {
-      await run({ op: 'publishOwnDeviceSyncIdentity', scopes, rosterHead,
+      await run({ op: content ? 'publishOwnDeviceContentIdentity' : 'publishOwnDeviceSyncIdentity', scopes, rosterHead,
         signalPublicKey: localSignalProof.signalPublicKey, signature: localSignalProof.signature }, reply => {
         if (!isShape(reply, ['ok']) || reply.ok !== true) throw mailboxError('PROTOCOL');
         return true;
       }, handshakeSend);
     }
-    return await run({ op: 'lookupOwnDeviceSync', scopes, senderDeviceId, recipientDeviceId }, reply => {
+    return await run({ op: content ? 'lookupOwnDeviceContent' : 'lookupOwnDeviceSync', scopes,
+      senderDeviceId, recipientDeviceId }, reply => {
       if (!isShape(reply, ['rosterHead', 'routeRevision', 'expiresAtMs', 'peerSignalProof']) ||
           reply.rosterHead !== rosterHead || !timestamp(reply.routeRevision) || !timestamp(reply.expiresAtMs)) throw mailboxError('PROTOCOL');
       return Object.freeze(reply);
@@ -207,9 +213,10 @@ async function queryOwnDeviceRelayPermission({ route, profileId, deviceId, role,
   }
 }
 
-async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAutomaticRelayTLS, signal, clock = Date.now }) {
+async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAutomaticRelayTLS, signal,
+  clock = Date.now, content = false }) {
   const authority = readOwnDeviceSyncAuthority(capability);
-  if (!authority) throw mailboxError('DENIED');
+  if (!authority || typeof content !== 'boolean' || content && authority.contentConsent !== true) throw mailboxError('DENIED');
   const { context, role, deviceId } = capability;
   const { profileId, rosterHead, senderDeviceId, recipientDeviceId, routeRevision, expiresAtMs } = context;
   const temporary = authority.temporaryTransport;
@@ -220,7 +227,7 @@ async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAu
   }
   const route = temporary?.route ?? context.route;
   const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
-  const scopes = role === 'sender' ? 16 : 32;
+  const scopes = content ? role === 'sender' ? 64 : 128 : role === 'sender' ? 16 : 32;
   const selected = Object.freeze({ profileId, deviceId, rosterHead, relayId, generationId, scopes, fingerprint });
   const { run, handshakeSend, requireCurrent, supportsPreKey, close, release } = await openOwnDeviceRelaySession({
     selected, origin, authority, devices, openTLS, signal, clock,
@@ -241,7 +248,8 @@ async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAu
     async claimSignalPreKey(attemptId, { signal, withSend } = {}) {
       if (!supportsPreKey) throw mailboxError('DENIED');
       if (!hex(attemptId)) throw mailboxError('INVALID');
-      return run({ op: 'claimOwnDeviceSyncPreKey', senderDeviceId, recipientDeviceId, routeRevision, attemptId }, reply => {
+      return run({ op: content ? 'claimOwnDeviceContentPreKey' : 'claimOwnDeviceSyncPreKey',
+        senderDeviceId, recipientDeviceId, routeRevision, attemptId }, reply => {
         if (!isShape(reply, ['proof'])) throw mailboxError('PROTOCOL');
         if (reply.proof === null) return null;
         const verified = authority.verifyPreKey(reply.proof);
@@ -252,7 +260,8 @@ async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAu
     async submit(input, { signal, withSend } = {}) {
       const envelopeId = exactPacket(input, 'ciphertext');
       if (!Buffer.isBuffer(input.ciphertext) || !input.ciphertext.length || input.ciphertext.length > maxPacketBytes) throw mailboxError('INVALID');
-      return run({ op: 'submitOwnDeviceSync', recipientId: profileId, recipientDeviceId, envelopeId, expiresAtMs: input.expiresAtMs,
+      return run({ op: content ? 'submitOwnDeviceContent' : 'submitOwnDeviceSync',
+        recipientId: profileId, recipientDeviceId, envelopeId, expiresAtMs: input.expiresAtMs,
         ciphertext: input.ciphertext.toString('base64'), routeRevision }, reply => {
         sequenceFrom(reply);
         return { status: 'accepted' };
@@ -267,11 +276,13 @@ async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAu
       if (publication?.profileId !== profileId || publication.deviceId !== deviceId ||
           publication.relayId !== relayId || publication.generationId !== generationId ||
           publication.rosterHead !== rosterHead) throw mailboxError('INVALID');
-      await run({ op: 'publishOwnDeviceSyncPreKey', proof: publication }, acknowledgementFrom, withSend, signal);
+      await run({ op: content ? 'publishOwnDeviceContentPreKey' : 'publishOwnDeviceSyncPreKey',
+        proof: publication }, acknowledgementFrom, withSend, signal);
     },
     async pending(cursor = null, { signal } = {}) {
       if (cursor !== null && !hex(cursor)) throw mailboxError('INVALID');
-      return run({ op: 'pendingOwnDeviceSync', senderDeviceId, routeRevision, cursor }, reply => {
+      return run({ op: content ? 'pendingOwnDeviceContent' : 'pendingOwnDeviceSync',
+        senderDeviceId, routeRevision, cursor }, reply => {
         const page = pendingFrom(reply, cursor);
         const items = page.items.map(row => {
           if (row.senderId !== profileId || row.senderDeviceId !== senderDeviceId || row.expiresAtMs > expiresAtMs) {
@@ -286,7 +297,8 @@ async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAu
     },
     async fetch(input, { signal, withSend } = {}) {
       const envelopeId = exactPacket(input);
-      return run({ op: 'fetchOwnDeviceSync', senderId: profileId, senderDeviceId, envelopeId, routeRevision }, reply => {
+      return run({ op: content ? 'fetchOwnDeviceContent' : 'fetchOwnDeviceSync',
+        senderId: profileId, senderDeviceId, envelopeId, routeRevision }, reply => {
         const packet = envelopeFrom(reply);
         if (packet.ciphertext.length > maxPacketBytes || packet.expiresAtMs !== input.expiresAtMs) throw mailboxError('PROTOCOL');
         return packet;
@@ -295,7 +307,8 @@ async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAu
     async acknowledge(input, { signal, withSend } = {}) {
       const envelopeId = exactPacket(input, 'digest');
       if (!hex(input.digest)) throw mailboxError('INVALID');
-      return run({ op: 'acknowledgeOwnDeviceSync', senderId: profileId, senderDeviceId, envelopeId, routeRevision, digest: input.digest },
+      return run({ op: content ? 'acknowledgeOwnDeviceContent' : 'acknowledgeOwnDeviceSync',
+        senderId: profileId, senderDeviceId, envelopeId, routeRevision, digest: input.digest },
         reply => {
           acknowledgementFrom(reply);
           return { status: 'acknowledged' };

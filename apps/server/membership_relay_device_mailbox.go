@@ -62,6 +62,7 @@ type relayDeviceMailbox struct {
 	ownRosterRead              bool
 	ownDeviceRevision          int64  // set only on the per-operation own-device mailbox view
 	ownDeviceSender            string // exact sender for own-device receive/discovery
+	ownDeviceContent           bool   // distinct transport purpose; never inferred from ciphertext
 }
 
 type relayDeviceSubmission struct {

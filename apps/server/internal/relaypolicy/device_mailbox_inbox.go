@@ -6,6 +6,7 @@ import (
 )
 
 const DeviceInboxPageLimit = 16
+const OwnDeviceContentRevisionFloor int64 = 1 << 50
 
 type DeviceInboxCandidate struct {
 	DeviceEnvelopeKey
@@ -16,7 +17,7 @@ type DeviceInboxCandidate struct {
 // allows even a fully filtered page to advance without reading broker payloads.
 func DeviceInboxCandidates(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
 	profileID, deviceID, grantID string, after DeviceEnvelopeKey) ([]DeviceInboxCandidate, error) {
-	return deviceInboxCandidates(ctx, tx, scope, profileID, deviceID, grantID, "", after)
+	return deviceInboxCandidates(ctx, tx, scope, profileID, deviceID, grantID, "", after, 0)
 }
 
 func OwnDeviceInboxCandidates(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
@@ -24,11 +25,19 @@ func OwnDeviceInboxCandidates(ctx context.Context, tx *sql.Tx, scope FriendCodeS
 	if !validGrantID(senderDevice) || senderDevice == deviceID {
 		return nil, ErrDeviceEnvelopeUnavailable
 	}
-	return deviceInboxCandidates(ctx, tx, scope, profileID, deviceID, grantID, senderDevice, after)
+	return deviceInboxCandidates(ctx, tx, scope, profileID, deviceID, grantID, senderDevice, after, 1)
+}
+
+func OwnDeviceContentInboxCandidates(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
+	profileID, deviceID, grantID, senderDevice string, after DeviceEnvelopeKey) ([]DeviceInboxCandidate, error) {
+	if !validGrantID(senderDevice) || senderDevice == deviceID {
+		return nil, ErrDeviceEnvelopeUnavailable
+	}
+	return deviceInboxCandidates(ctx, tx, scope, profileID, deviceID, grantID, senderDevice, after, 2)
 }
 
 func deviceInboxCandidates(ctx context.Context, tx *sql.Tx, scope FriendCodeScope,
-	profileID, deviceID, grantID, senderDevice string, after DeviceEnvelopeKey) ([]DeviceInboxCandidate, error) {
+	profileID, deviceID, grantID, senderDevice string, after DeviceEnvelopeKey, purpose int) ([]DeviceInboxCandidate, error) {
 	if tx == nil || !scope.valid() || !validGrantID(profileID) || !validGrantID(deviceID) || !validGrantID(grantID) {
 		return nil, ErrDeviceEnvelopeUnavailable
 	}
@@ -40,14 +49,19 @@ func deviceInboxCandidates(ctx context.Context, tx *sql.Tx, scope FriendCodeScop
 		    USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
 		  LEFT JOIN main.relay_device_mailbox_released AS r
 		    USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
+		  LEFT JOIN main.relay_device_mailbox_route_revision AS v
+		    USING (relay_id, generation_id, sender_id, sender_device_id, envelope_id)
 		 WHERE m.relay_id = ? AND m.generation_id = ? AND m.recipient_id = ? AND m.recipient_device_id = ?
 		   AND m.recipient_grant_id = ?
-		   AND ((? = '' AND substr(m.envelope_id,1,4) <> 'own-')
-		     OR (? <> '' AND m.sender_id = m.recipient_id AND m.sender_device_id = ? AND substr(m.envelope_id,1,4) = 'own-'))
+		   AND ((? = 0 AND substr(m.envelope_id,1,4) <> 'own-')
+		     OR (? IN (1,2) AND m.sender_id = m.recipient_id AND m.sender_device_id = ?
+		       AND substr(m.envelope_id,1,4) = 'own-' AND v.route_revision IS NOT NULL
+		       AND ((? = 1 AND v.route_revision < ?) OR (? = 2 AND v.route_revision > ?))))
 		   AND (m.sender_id, m.sender_device_id, m.envelope_id) > (?, ?, ?)
 		 ORDER BY m.sender_id, m.sender_device_id, m.envelope_id
 		 LIMIT ?`, scope.RelayID, scope.GenerationID, profileID, deviceID, grantID,
-		senderDevice, senderDevice, senderDevice,
+		purpose, purpose, senderDevice, purpose, OwnDeviceContentRevisionFloor,
+		purpose, OwnDeviceContentRevisionFloor,
 		after.SenderID, after.SenderDeviceID, after.EnvelopeID, DeviceInboxPageLimit)
 	if err != nil {
 		return nil, err

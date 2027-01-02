@@ -24,8 +24,13 @@ func (handler *relayMailboxHTTPHandler) handleOwnDeviceSyncHTTP(ctx context.Cont
 		return errRelaySessionDenied
 	}
 	mailbox.ownDeviceRevision = request.routeRevision
+	mailbox.ownDeviceContent = request.op == "submitOwnDeviceContent" || request.op == "pendingOwnDeviceContent" ||
+		request.op == "fetchOwnDeviceContent" || request.op == "acknowledgeOwnDeviceContent"
+	if mailbox.ownDeviceContent && !mailbox.gate.runtime.ownDeviceContent {
+		return errRelaySessionDenied
+	}
 	mailbox.ownDeviceSender = request.senderDeviceID
-	if request.op == "pendingOwnDeviceSync" {
+	if request.op == "pendingOwnDeviceSync" || request.op == "pendingOwnDeviceContent" {
 		if !validHexID(request.senderDeviceID, 64) {
 			return errRelaySessionDenied
 		}
@@ -42,7 +47,7 @@ func (handler *relayMailboxHTTPHandler) handleOwnDeviceSyncHTTP(ctx context.Cont
 		return errRelaySessionDenied
 	}
 	storedID := relayOwnDeviceEnvelopePrefix + request.envelopeID
-	if request.op == "submitOwnDeviceSync" {
+	if request.op == "submitOwnDeviceSync" || request.op == "submitOwnDeviceContent" {
 		if !validHexID(request.recipientID, 64) || !validHexID(request.recipientDeviceID, 64) || request.expiresAtMS <= 0 {
 			return errRelaySessionDenied
 		}
@@ -66,7 +71,7 @@ func (handler *relayMailboxHTTPHandler) handleOwnDeviceSyncHTTP(ctx context.Cont
 		return errRelaySessionDenied
 	}
 	key := relaypolicy.DeviceEnvelopeKey{SenderID: request.senderID, SenderDeviceID: request.senderDeviceID, EnvelopeID: storedID}
-	if request.op == "acknowledgeOwnDeviceSync" {
+	if request.op == "acknowledgeOwnDeviceSync" || request.op == "acknowledgeOwnDeviceContent" {
 		if !validHexID(request.digest, 64) {
 			return errRelaySessionDenied
 		}

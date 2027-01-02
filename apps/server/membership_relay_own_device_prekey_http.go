@@ -24,12 +24,21 @@ func (mailbox relayDeviceMailbox) handleOwnDeviceSyncPreKeyHTTP(ctx context.Cont
 	if !mailbox.ownDeviceSyncPreKeyEnabled() {
 		return errRelaySessionDenied
 	}
-	if request.op == "publishOwnDeviceSyncPreKey" {
+	content := request.op == "publishOwnDeviceContentPreKey" || request.op == "claimOwnDeviceContentPreKey"
+	if content && !mailbox.gate.runtime.ownDeviceContent {
+		return errRelaySessionDenied
+	}
+	mailbox.ownDeviceContent = content
+	if request.op == "publishOwnDeviceSyncPreKey" || request.op == "publishOwnDeviceContentPreKey" {
 		proof, err := readRelaySignalPreKeyProof(request.preKeyProof)
 		if err != nil {
 			return err
 		}
-		return mailbox.publishSignalPreKeyForScope(ctx, binding, credential, relayOwnDeviceReceive, proof, func(handoff context.Context) error {
+		required := relayOwnDeviceReceive
+		if content {
+			required = relayOwnDeviceContentReceive
+		}
+		return mailbox.publishSignalPreKeyForScope(ctx, binding, credential, required, proof, func(handoff context.Context) error {
 			return relayMailboxHandoff(handoff, controller, func() error { return reply(map[string]bool{"ok": true}) })
 		})
 	}
@@ -43,7 +52,11 @@ func (mailbox relayDeviceMailbox) handleOwnDeviceSyncPreKeyHTTP(ctx context.Cont
 }
 
 func ownDeviceSignalPreKeyClaimDigest(permission relayOwnDevicePermission) string {
-	frame := fmt.Sprintf("pawtalk/own-device/ordinary-prekey/v1\n%s\n%s\n%s\n%s\n%d",
+	domain := "pawtalk/own-device/ordinary-prekey/v1"
+	if permission.Content {
+		domain = "pawtalk/own-device/content-prekey/v1"
+	}
+	frame := fmt.Sprintf("%s\n%s\n%s\n%s\n%s\n%d", domain,
 		permission.ProfileID, permission.SenderDevice, permission.RecipientDevice, permission.RosterHead, permission.Revision)
 	digest := sha256.Sum256([]byte(frame))
 	return hex.EncodeToString(digest[:])
@@ -75,12 +88,17 @@ func (mailbox relayDeviceMailbox) claimOwnDeviceSyncPreKey(ctx context.Context, 
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
 		}
-		session, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayOwnDeviceSend)
+		required := relayOwnDeviceSend
+		if mailbox.ownDeviceContent {
+			required = relayOwnDeviceContentSend
+		}
+		session, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, required)
 		if err != nil || session.Claim.DeviceID != request.senderDeviceID {
 			return errRelaySessionDenied
 		}
 		now := gate.clock()
-		permission, err := readRelayOwnDevicePermission(ctx, tx, scope, session.Claim.ProfileID, request.senderDeviceID, request.recipientDeviceID)
+		permission, err := readRelayOwnDevicePermissionForPurpose(ctx, tx, scope, session.Claim.ProfileID,
+			request.senderDeviceID, request.recipientDeviceID, mailbox.ownDeviceContent)
 		if err != nil || permission.Revision != request.routeRevision || permission.RosterHead != session.Claim.RosterHead ||
 			permission.GrantID != session.GrantID {
 			return errRelaySessionDenied

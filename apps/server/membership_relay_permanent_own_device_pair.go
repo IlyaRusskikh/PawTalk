@@ -45,12 +45,17 @@ type relayPermanentOwnDeviceTerms struct {
 }
 
 func (terms relayPermanentOwnDeviceTerms) digest(scope relaypolicy.FriendCodeScope) (string, error) {
+	if terms.category == relayOwnDeviceContentPurpose {
+		return relayOwnDeviceContentDigest(terms, scope)
+	}
 	if !terms.pair.valid() || terms.category != relayPermanentOwnDevicePairCategory ||
 		!validHexID(scope.RelayID, 64) || !validHexID(scope.GenerationID, 64) ||
 		!validHexID(terms.rosterHead, 64) || !validHexID(terms.nonce, 64) ||
 		len(terms.grant) == 0 || len(terms.grant) > 128 ||
 		terms.confirmUntilMS <= 0 || terms.confirmUntilMS > terms.expiresMS || terms.expiresMS > relayHostSafeInteger ||
-		!validPermanentOwnDeviceRevisions(terms.revisions) {
+		!validPermanentOwnDeviceRevisions(terms.revisions) ||
+		terms.revisions[0] >= relayOwnDeviceContentRevisionFloor-1 ||
+		terms.revisions[1] >= relayOwnDeviceContentRevisionFloor-1 {
 		return "", errRelayDirectRouteDenied
 	}
 	return relayDirectConsentDigest("pawtalk-permanent-own-device-shared-unpin-v1", scope.RelayID, scope.GenerationID,
@@ -211,6 +216,9 @@ func revokeRelayPermanentOwnDevicePair(ctx context.Context, tx *sql.Tx, scope re
 // a missing row or opposite direction cannot become a legacy authorization.
 func requireRelayPermanentOwnDevicePair(ctx context.Context, tx membershipIdentityQuery, scope relaypolicy.FriendCodeScope,
 	permission relayOwnDevicePermission) error {
+	if permission.Content || permission.Revision >= relayOwnDeviceContentRevisionFloor {
+		return errRelayDirectRouteDenied
+	}
 	present, err := relayPermanentOwnDevicePairTablePresent(ctx, tx)
 	if err != nil || !present {
 		return err

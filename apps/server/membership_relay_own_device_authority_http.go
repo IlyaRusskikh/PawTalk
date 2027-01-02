@@ -19,10 +19,12 @@ type relayOwnDeviceSyncAuthorityReply struct {
 func (mailbox relayDeviceMailbox) handleOwnDeviceSyncAuthorityHTTP(ctx context.Context, controller *http.ResponseController,
 	request relayMailboxHTTPRequest, binding [32]byte, credential string, reply func(any) error) error {
 	gate := mailbox.gate
-	if gate == nil || gate.runtime == nil || !gate.runtime.ownDeviceSync || !request.scopes.ownDevice() {
+	content := request.op == "lookupOwnDeviceContent" || request.op == "publishOwnDeviceContentIdentity"
+	if gate == nil || gate.runtime == nil || !gate.runtime.ownDeviceSync || !request.scopes.ownDevice() ||
+		content != request.scopes.ownDeviceContent() || content && !gate.runtime.ownDeviceContent {
 		return errRelaySessionDenied
 	}
-	if request.op == "publishOwnDeviceSyncIdentity" {
+	if request.op == "publishOwnDeviceSyncIdentity" || request.op == "publishOwnDeviceContentIdentity" {
 		if err := mailbox.publishSignalIdentityForScope(ctx, binding, credential, request.scopes,
 			request.rosterHead, request.signalPublicKey, request.signature); err != nil {
 			return err
@@ -61,14 +63,15 @@ func (mailbox relayDeviceMailbox) handleOwnDeviceSyncAuthorityHTTP(ctx context.C
 		// retire this entry when the request declares the connection terminal.
 		authorizedSession = true
 		local, peer := request.senderDeviceID, request.recipientDeviceID
-		if request.scopes == relayOwnDeviceReceive {
+		if request.scopes == relayOwnDeviceReceive || request.scopes == relayOwnDeviceContentReceive {
 			local, peer = peer, local
 		}
 		if session.Claim.DeviceID != local {
 			return errRelaySessionDenied
 		}
 		scope := gate.authority.scope
-		permission, err := readRelayOwnDevicePermission(ctx, tx, scope, session.Claim.ProfileID, request.senderDeviceID, request.recipientDeviceID)
+		permission, err := readRelayOwnDevicePermissionForPurpose(ctx, tx, scope, session.Claim.ProfileID,
+			request.senderDeviceID, request.recipientDeviceID, content)
 		if err != nil || permission.GrantID != session.GrantID || permission.RosterHead != session.Claim.RosterHead {
 			return errRelaySessionDenied
 		}

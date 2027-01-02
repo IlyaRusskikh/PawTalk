@@ -16,6 +16,9 @@ const relayOwnDeviceEnvelopePrefix = relaypolicy.OwnDeviceEnvelopePrefix
 
 func (mailbox relayDeviceMailbox) sendScope() relayRequestScope {
 	if mailbox.ownDeviceRevision != 0 {
+		if mailbox.ownDeviceContent {
+			return relayOwnDeviceContentSend
+		}
 		return relayOwnDeviceSend
 	}
 	return relayDirectSend
@@ -23,6 +26,9 @@ func (mailbox relayDeviceMailbox) sendScope() relayRequestScope {
 
 func (mailbox relayDeviceMailbox) receiveScope() relayRequestScope {
 	if mailbox.ownDeviceRevision != 0 {
+		if mailbox.ownDeviceContent {
+			return relayOwnDeviceContentReceive
+		}
 		return relayOwnDeviceReceive
 	}
 	return relayDirectReceive
@@ -32,6 +38,7 @@ type relayOwnDevicePermission struct {
 	ProfileID, SenderDevice, RecipientDevice, RosterHead, GrantID string
 	Revision, ExpiresMS                                           int64
 	Revoked                                                       bool
+	Content                                                       bool
 }
 
 func ownDeviceWireEnvelopeID(stored string) (string, bool) {
@@ -41,12 +48,23 @@ func ownDeviceWireEnvelopeID(stored string) (string, bool) {
 
 func readRelayOwnDevicePermission(ctx context.Context, tx membershipIdentityQuery, scope relaypolicy.FriendCodeScope,
 	profile, sender, recipient string) (relayOwnDevicePermission, error) {
+	return readRelayOwnDevicePermissionForPurpose(ctx, tx, scope, profile, sender, recipient, false)
+}
+
+func readRelayOwnDevicePermissionForPurpose(ctx context.Context, tx membershipIdentityQuery, scope relaypolicy.FriendCodeScope,
+	profile, sender, recipient string, content bool) (relayOwnDevicePermission, error) {
 	permission := relayOwnDevicePermission{ProfileID: profile, SenderDevice: sender, RecipientDevice: recipient}
-	err := tx.QueryRowContext(ctx, `
+	permission.Content = content
+	query := `
 		SELECT roster_head,grant_id,revision,expires_at_ms,revoked
 		FROM main.relay_own_device_permissions
-		WHERE relay_id=? AND generation_id=? AND profile_id=? AND sender_device_id=? AND recipient_device_id=?`,
-		scope.RelayID, scope.GenerationID, profile, sender, recipient).
+		WHERE relay_id=? AND generation_id=? AND profile_id=? AND sender_device_id=? AND recipient_device_id=?`
+	if content {
+		query = `SELECT roster_head,grant_id,revision,expires_at_ms,revoked
+			FROM main.relay_own_device_content_permissions
+			WHERE relay_id=? AND generation_id=? AND profile_id=? AND sender_device_id=? AND recipient_device_id=?`
+	}
+	err := tx.QueryRowContext(ctx, query, scope.RelayID, scope.GenerationID, profile, sender, recipient).
 		Scan(&permission.RosterHead, &permission.GrantID, &permission.Revision, &permission.ExpiresMS, &permission.Revoked)
 	return permission, err
 }
@@ -94,7 +112,11 @@ func (runtime *relaySessionRuntime) ownDeviceRoster(ctx context.Context, tx memb
 		}
 		return relayTemporaryOwnDeviceRoster(ctx, transaction, runtime.store, scope, permission, now)
 	}
-	if err := requireRelayPermanentOwnDevicePair(ctx, tx, scope, permission); err != nil {
+	if permission.Content {
+		if err := requireRelayPermanentOwnDeviceContentPair(ctx, tx, scope, permission); err != nil {
+			return relayRosterProof{}, err
+		}
+	} else if err := requireRelayPermanentOwnDevicePair(ctx, tx, scope, permission); err != nil {
 		return relayRosterProof{}, err
 	}
 	return relayOwnDeviceRoster(ctx, tx, scope, permission, now)
@@ -168,20 +190,29 @@ func (runtime *relaySessionRuntime) authorizeOwnDeviceSession(ctx context.Contex
 	}
 	// The signed roster caps both columns at ten distinct devices; use the
 	// same bounded candidate count before checking the current roster proof.
-	rows, err := transaction.QueryContext(ctx, `
+	query := `
 		SELECT sender_device_id,recipient_device_id,grant_id,revision,expires_at_ms
 		FROM main.relay_own_device_permissions
 		WHERE relay_id=? AND generation_id=? AND profile_id=? AND roster_head=? AND revoked=0 AND expires_at_ms>?
 		  AND (CASE WHEN ? THEN sender_device_id ELSE recipient_device_id END)=?
-		ORDER BY sender_device_id,recipient_device_id LIMIT 10`,
+		ORDER BY sender_device_id,recipient_device_id LIMIT 10`
+	if required.ownDeviceContent() {
+		query = `SELECT sender_device_id,recipient_device_id,grant_id,revision,expires_at_ms
+			FROM main.relay_own_device_content_permissions
+			WHERE relay_id=? AND generation_id=? AND profile_id=? AND roster_head=? AND revoked=0 AND expires_at_ms>?
+			  AND (CASE WHEN ? THEN sender_device_id ELSE recipient_device_id END)=?
+			ORDER BY sender_device_id,recipient_device_id LIMIT 10`
+	}
+	rows, err := transaction.QueryContext(ctx, query,
 		scope.RelayID, scope.GenerationID, claim.ProfileID, claim.RosterHead, now.UnixMilli(),
-		required == relayOwnDeviceSend, claim.DeviceID)
+		required == relayOwnDeviceSend || required == relayOwnDeviceContentSend, claim.DeviceID)
 	if err != nil {
 		return relaySessionAuthority{}, errRelaySessionDenied
 	}
 	var permissions []relayOwnDevicePermission
 	for rows.Next() {
-		permission := relayOwnDevicePermission{ProfileID: claim.ProfileID, RosterHead: claim.RosterHead}
+		permission := relayOwnDevicePermission{ProfileID: claim.ProfileID, RosterHead: claim.RosterHead,
+			Content: required.ownDeviceContent()}
 		if err := rows.Scan(&permission.SenderDevice, &permission.RecipientDevice, &permission.GrantID,
 			&permission.Revision, &permission.ExpiresMS); err != nil {
 			rows.Close()
@@ -228,7 +259,8 @@ func (runtime *relaySessionRuntime) ownDeviceCredential(credential string, bindi
 
 func (mailbox relayDeviceMailbox) ownDeviceRoute(ctx context.Context, tx membershipIdentityQuery, scope relaypolicy.FriendCodeScope,
 	address relaypolicy.DeviceEnvelopeAddress, now time.Time) (relayDirectRouteWindow, error) {
-	permission, err := readRelayOwnDevicePermission(ctx, tx, scope, address.SenderID, address.SenderDeviceID, address.RecipientDeviceID)
+	permission, err := readRelayOwnDevicePermissionForPurpose(ctx, tx, scope, address.SenderID,
+		address.SenderDeviceID, address.RecipientDeviceID, mailbox.ownDeviceContent)
 	if err != nil || permission.Revision != mailbox.ownDeviceRevision {
 		return relayDirectRouteWindow{}, errRelayDirectRouteDenied
 	}

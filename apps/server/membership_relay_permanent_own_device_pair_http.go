@@ -12,8 +12,10 @@ import (
 )
 
 const (
-	relayOperatorOwnDevicePairIssuePath  = "/api/v3/relay/operator/own-device-pairs/issue"
-	relayOperatorOwnDevicePairRevokePath = "/api/v3/relay/operator/own-device-pairs/revoke"
+	relayOperatorOwnDevicePairIssuePath     = "/api/v3/relay/operator/own-device-pairs/issue"
+	relayOperatorOwnDevicePairRevokePath    = "/api/v3/relay/operator/own-device-pairs/revoke"
+	relayOperatorOwnDeviceContentIssuePath  = "/api/v3/relay/operator/own-device-content-pairs/issue"
+	relayOperatorOwnDeviceContentRevokePath = "/api/v3/relay/operator/own-device-content-pairs/revoke"
 )
 
 type relayPermanentOwnDevicePairRequest struct {
@@ -22,6 +24,7 @@ type relayPermanentOwnDevicePairRequest struct {
 	head                           relayHostAuthorityHead
 	untilMS                        int64
 	revoke                         bool
+	content                        bool
 	terms                          relayPermanentOwnDeviceTerms
 	approvalDigest                 string
 	confirmations                  [2]string
@@ -41,6 +44,12 @@ func (request relayPermanentOwnDevicePairRequest) frame() ([]byte, error) {
 	domain := "pawtalk-protected-relay-own-device-pair-issue-v1"
 	if request.revoke {
 		domain = "pawtalk-protected-relay-own-device-pair-revoke-v1"
+	}
+	if request.content {
+		domain = "pawtalk-protected-relay-own-device-content-pair-issue-v1"
+		if request.revoke {
+			domain = "pawtalk-protected-relay-own-device-content-pair-revoke-v1"
+		}
 	}
 	return signatureFrame(domain, request.serverID, actor.CutoverDigest, actor.Room.RelayID, actor.Room.GenerationID,
 		actor.OriginalProfileID, actor.EffectiveProfileID, actor.DeviceID, strconv.FormatInt(request.head.Revision, 10),
@@ -67,8 +76,8 @@ func (gate *relayAuthorityGate) permanentOwnDevicePairAvailable() bool {
 		gate.runtime.store.temporaryRelayActivation == nil && gate.operatorAccess != nil && gate.transition != nil && gate.clock != nil
 }
 
-func (handler *protectedRelayOperatorHTTP) mutatePermanentOwnDevicePair(r *http.Request, revoke bool) (relayPermanentOwnDevicePairReply, error) {
-	request := relayPermanentOwnDevicePairRequest{revoke: revoke}
+func (handler *protectedRelayOperatorHTTP) mutatePermanentOwnDevicePair(r *http.Request, revoke, content bool) (relayPermanentOwnDevicePairReply, error) {
+	request := relayPermanentOwnDevicePairRequest{revoke: revoke, content: content}
 	terms, actor := &request.terms, &request.actor
 	var revisions [2]*int64
 	fields := map[string]any{
@@ -95,6 +104,10 @@ func (handler *protectedRelayOperatorHTTP) mutatePermanentOwnDevicePair(r *http.
 		return relayPermanentOwnDevicePairReply{}, memberError(http.StatusBadRequest, "INVALID_JSON")
 	}
 	terms.revisions = [2]int64{*revisions[0], *revisions[1]}
+	if !revoke && (content != (terms.category == relayOwnDeviceContentPurpose) ||
+		!content && terms.category != relayPermanentOwnDevicePairCategory) {
+		return relayPermanentOwnDevicePairReply{}, errRelayDirectRouteDenied
+	}
 	if !revoke {
 		var err error
 		request.approvalDigest, err = terms.digest(actor.Room)
@@ -126,7 +139,7 @@ func (handler *protectedRelayOperatorHTTP) mutatePermanentOwnDevicePair(r *http.
 	switch {
 	case errors.Is(err, errRelayOperatorHeadChanged):
 		return reply, memberError(http.StatusConflict, "RELAY_OPERATOR_HEAD_CHANGED")
-	case errors.Is(err, errRelayPermanentOwnDevicePairChanged):
+	case errors.Is(err, errRelayPermanentOwnDevicePairChanged), errors.Is(err, errRelayOwnDeviceContentPairChanged):
 		return reply, memberError(http.StatusConflict, "RELAY_OWN_DEVICE_PAIR_CHANGED")
 	case errors.Is(err, errRelayIngressPaused), errors.Is(err, errRelayResourcePressure):
 		return reply, memberError(http.StatusServiceUnavailable, "RELAY_UNAVAILABLE")
@@ -139,7 +152,8 @@ func (gate *relayAuthorityGate) changeRelayPermanentOwnDevicePair(ctx context.Co
 	authorize relayAuthorityMutation) (relayPermanentOwnDevicePairReply, error) {
 	scope := request.actor.Room
 	empty := relayPermanentOwnDevicePairReply{}
-	if !gate.permanentOwnDevicePairAvailable() || gate.authority.scope != scope || authorize == nil {
+	if !gate.permanentOwnDevicePairAvailable() || request.content && !gate.runtime.ownDeviceContent ||
+		gate.authority.scope != scope || authorize == nil {
 		return empty, errRelayHostObservationDenied
 	}
 	if _, err := request.frame(); err != nil {
@@ -174,10 +188,31 @@ func (gate *relayAuthorityGate) changeRelayPermanentOwnDevicePair(ctx context.Co
 			return err
 		}
 		present, err := relayPermanentOwnDevicePairTablePresent(ctx, tx)
-		if err != nil || !present {
+		if request.content {
+			present, err = relayStrictRouteTablePresent(ctx, tx, relayOwnDeviceContentPermissionTable)
+		}
+		if err != nil {
 			return err
 		}
-		result, err = readRelayPermanentOwnDeviceApproval(ctx, tx, scope, request.terms.pair)
+		if !present {
+			if request.content {
+				return errRelayOwnDeviceContentPairChanged
+			}
+			return nil // Legacy pair table is created by the first protected issue.
+		}
+		if request.content {
+			var contentPair relayOwnDeviceContentPair
+			contentPair, err = readRelayOwnDeviceContentPair(ctx, tx, scope, request.terms.pair)
+			if err == nil {
+				result = relayPermanentOwnDeviceApproval{digest: contentPair.digest, issueOperation: contentPair.issueOperation,
+					revokeOperation: contentPair.revokeOperation,
+					revisions:       [2]int64{contentPair.permissions[0].Revision, contentPair.permissions[1].Revision},
+					rosterHead:      contentPair.permissions[0].RosterHead, grant: contentPair.permissions[0].GrantID,
+					expiresMS: contentPair.permissions[0].ExpiresMS}
+			}
+		} else {
+			result, err = readRelayPermanentOwnDeviceApproval(ctx, tx, scope, request.terms.pair)
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -196,11 +231,20 @@ func (gate *relayAuthorityGate) changeRelayPermanentOwnDevicePair(ctx context.Co
 			request.revoke != (result.revokeOperation != "") {
 			return errRelayPermanentOwnDevicePairChanged
 		}
-		if err := result.checkDirections(ctx, tx, scope, request.terms.pair); err != nil {
-			return err
+		if !request.content {
+			if err := result.checkDirections(ctx, tx, scope, request.terms.pair); err != nil {
+				return err
+			}
+		} else {
+			pair, pairErr := readRelayOwnDeviceContentPair(ctx, tx, scope, request.terms.pair)
+			if pairErr != nil || pair.digest != result.digest {
+				return errRelayOwnDeviceContentPairChanged
+			}
 		}
 		if !request.revoke {
-			if _, err := relayOwnDeviceRoster(ctx, tx, scope, result.permission(request.terms.pair, 0), gate.clock()); err != nil {
+			permission := result.permission(request.terms.pair, 0)
+			permission.Content = request.content
+			if _, err := relayOwnDeviceRoster(ctx, tx, scope, permission, gate.clock()); err != nil {
 				return err
 			}
 		}
@@ -225,15 +269,24 @@ func (gate *relayAuthorityGate) changeRelayPermanentOwnDevicePair(ctx context.Co
 		}
 	}
 	head, err := gate.changeObserved(held, observation, request.operation, func(ctx context.Context, tx *sql.Tx) error {
-		if err := verifyRelayWriteBoundary(ctx, tx,
-			[]string{relayOwnDevicePermissionTable, relayPermanentOwnDevicePairTable, "relay_server_authority"}, true); err != nil {
+		tables := []string{relayOwnDevicePermissionTable, relayPermanentOwnDevicePairTable, "relay_server_authority"}
+		if request.content {
+			tables = []string{relayOwnDeviceContentPermissionTable, "relay_server_authority"}
+		}
+		if err := verifyRelayWriteBoundary(ctx, tx, tables, true); err != nil {
 			return err
 		}
 		if err := authorize(ctx, tx); err != nil {
 			return err
 		}
 		var mutationErr error
-		if request.revoke {
+		if request.content && request.revoke {
+			result, mutationErr = revokeRelayOwnDeviceContentPair(ctx, tx, scope, request.terms.pair,
+				request.terms.revisions, request.approvalDigest, request.operation, gate.clock())
+		} else if request.content {
+			result, mutationErr = issueRelayOwnDeviceContentPair(ctx, tx, scope, gate.clock(),
+				request.terms, request.confirmations, request.operation)
+		} else if request.revoke {
 			result, mutationErr = revokeRelayPermanentOwnDevicePair(ctx, tx, scope, gate.clock(), request.terms.pair,
 				request.terms.revisions, request.approvalDigest, request.operation)
 		} else {

@@ -75,6 +75,21 @@ test('persistent content vote signs only the reviewed exact scope under a curren
   assert.equal(await device.signPersistentOwnDeviceContentVote(input), null);
 });
 
+test('content transport challenge uses its own exact scope without widening the legacy signer', async t => {
+  const { device } = deviceFixture();
+  const local = await device.create(profileId);
+  const fixture = syntheticChallenge(t, local);
+  const expected = { ...fixture.expected, scopes: 64 };
+  const challenge = { ...fixture.challenge, scopes: 64 };
+  const proof = await device.signRelayOwnDeviceContentChallenge({ ...fixture, expected, challenge });
+  const frame = signatureFrame('pawtalk-relay-device-session-prototype-v1', expected.relayId,
+    expected.generationId, challenge.runtimeId, expected.profileId, expected.deviceId, expected.rosterHead,
+    '64', challenge.nonce, String(challenge.issuedMs), String(challenge.expiresMs), Buffer.alloc(32, 8).toString('hex'));
+  assert.equal(verify(null, frame, publicVerifier(local.deviceKey), Buffer.from(proof.signature, 'base64url')), true);
+  await assert.rejects(device.signRelayOwnDeviceChallenge({ ...fixture, expected, challenge }),
+    { code: 'DM_RELAY_CHALLENGE_DENIED' });
+});
+
 test('preaccept receipt signer loads the device key before protected work and cannot escape its lease', async () => {
   const credentials = credentialFixture();
   const friendsIdentity = new FriendsIdentity(credentials);

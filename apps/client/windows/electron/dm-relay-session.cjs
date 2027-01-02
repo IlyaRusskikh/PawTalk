@@ -74,6 +74,10 @@ function signRelayOwnDeviceChallenge(input) {
   return signDeviceChallenge(input, scope => scope === 16 || scope === 32);
 }
 
+function signRelayOwnDeviceContentChallenge(input) {
+  return signDeviceChallenge(input, scope => scope === 64 || scope === 128);
+}
+
 function validRelayPublicationGrant(value) {
   return typeof value === 'string' && value.length > 0 && value.length <= 128 && !/[^A-Za-z0-9_-]/.test(value);
 }
@@ -137,5 +141,5 @@ function signRelayInvitationRedemption({ socket, expected, deviceKey }) {
   }
 }
 
-module.exports = { signRelayDeviceChallenge, signRelayOwnDeviceChallenge, signRelayRosterPublication,
+module.exports = { signRelayDeviceChallenge, signRelayOwnDeviceChallenge, signRelayOwnDeviceContentChallenge, signRelayRosterPublication,
   signRelayOwnRosterRead, signRelayInvitationRedemption, validRelayPublicationGrant };

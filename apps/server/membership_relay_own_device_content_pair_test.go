@@ -1,0 +1,281 @@
+//go:build linux || windows
+
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+func TestOwnDeviceContentTransportDefaultOff(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	fixture := newOwnDeviceRelayFixture(t, ctx, 8, false)
+	fixture.base.gate.runtime.ownDeviceSync = true
+	peer := startRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(fixture.mailbox, 8))(ctx)
+	readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, map[string]any{
+		"op": "begin", "profileId": fixture.permission.ProfileID,
+		"deviceId": fixture.permission.SenderDevice, "rosterHead": fixture.permission.RosterHead,
+		"scopes": relayOwnDeviceContentSend,
+	}), http.StatusForbidden, nil)
+}
+
+func TestOwnDeviceContentHTTPSKeepsExistingOwnMailboxPrivate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	fixture := newOwnDeviceRelayFixture(t, ctx, 20, true)
+	gate, permission := fixture.base.gate, fixture.permission
+	gate.runtime.ownDeviceSync, gate.runtime.ownDeviceContent = true, true
+	key := relayPermanentOwnDevicePairKey{profile: permission.ProfileID,
+		devices: [2]string{permission.SenderDevice, permission.RecipientDevice}}
+	signers := [2]ed25519.PrivateKey{fixture.writer, fixture.replica}
+	if key.devices[0] > key.devices[1] {
+		key.devices[0], key.devices[1] = key.devices[1], key.devices[0]
+		signers[0], signers[1] = signers[1], signers[0]
+	}
+	terms := relayPermanentOwnDeviceTerms{pair: key, category: relayOwnDeviceContentPurpose,
+		rosterHead: permission.RosterHead, grant: permission.GrantID, nonce: strings.Repeat("d", 64),
+		revisions: [2]int64{relayOwnDeviceContentRevisionFloor, relayOwnDeviceContentRevisionFloor},
+		expiresMS: permission.ExpiresMS, confirmUntilMS: fixture.base.now.Add(30 * time.Second).UnixMilli()}
+	digest, err := terms.digest(fixture.base.scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var votes [2]string
+	for i, device := range key.devices {
+		frame, err := relayOwnDeviceContentConfirmationFrame(digest, device)
+		if err != nil {
+			t.Fatal(err)
+		}
+		votes[i] = b64.EncodeToString(ed25519.Sign(signers[i], frame))
+	}
+	if _, err := gate.change(ctx, strings.Repeat("9", 64), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := issueRelayOwnDeviceContentPair(ctx, tx, fixture.base.scope, fixture.base.now, terms,
+			votes, strings.Repeat("9", 64))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const contentRevision = relayOwnDeviceContentRevisionFloor + 1
+	handler := newRelayMailboxHTTPHandler(fixture.mailbox, 12)
+	dial := startRelayAttachmentHTTPTestServer(t, handler)
+	open := func(key ed25519.PrivateKey, role relayRequestScope) *relayAttachmentHTTPTestPeer {
+		t.Helper()
+		peer := dial(ctx)
+		signInRelayAttachmentHTTPTestPeer(t, ctx, peer, fixture.base, permission.ProfileID,
+			publicKeyID(key.Public().(ed25519.PublicKey)), role, key, "")
+		return peer
+	}
+	oldSend, oldReceive := open(fixture.writer, relayOwnDeviceSend), open(fixture.replica, relayOwnDeviceReceive)
+	contentSend, contentReceive := open(fixture.writer, relayOwnDeviceContentSend), open(fixture.replica, relayOwnDeviceContentReceive)
+	reverseSend, reverseReceive := open(fixture.replica, relayOwnDeviceContentSend), open(fixture.writer, relayOwnDeviceContentReceive)
+	expiry := fixture.base.now.Add(40 * time.Second).UnixMilli()
+	send := func(peer *relayAttachmentHTTPTestPeer, op, recipient, id, body string, revision int64, status int) string {
+		t.Helper()
+		var result struct {
+			Sequence string `json:"sequence"`
+		}
+		readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, map[string]any{
+			"op": op, "recipientId": permission.ProfileID, "recipientDeviceId": recipient,
+			"envelopeId": id, "routeRevision": revision, "expiresAtMs": expiry,
+			"ciphertext": base64.StdEncoding.EncodeToString([]byte(body)),
+		}), status, &result)
+		return result.Sequence
+	}
+	oldID, contentID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	oldSequence := send(oldSend, "submitOwnDeviceSync", permission.RecipientDevice, oldID, "old", 1, http.StatusOK)
+	contentSequence := send(contentSend, "submitOwnDeviceContent", permission.RecipientDevice, contentID,
+		"content", contentRevision, http.StatusOK)
+	if oldSequence == "" || contentSequence == "" || oldSequence == contentSequence {
+		t.Fatal("two purposes collided")
+	}
+	if replay := send(contentSend, "submitOwnDeviceContent", permission.RecipientDevice, contentID,
+		"content", contentRevision, http.StatusOK); replay != contentSequence {
+		t.Fatal("content retry changed the exact broker sequence")
+	}
+	// The opposite direction may use the same logical ID as the old purpose.
+	send(reverseSend, "submitOwnDeviceContent", permission.SenderDevice, oldID, "reverse", contentRevision, http.StatusOK)
+	// The same direction may not reuse one logical ID across purposes.
+	send(contentSend, "submitOwnDeviceContent", permission.RecipientDevice, oldID, "different", contentRevision, http.StatusForbidden)
+	list := func(peer *relayAttachmentHTTPTestPeer, op, sender, want string, revision int64) {
+		t.Helper()
+		var page struct {
+			Items []relayPendingEnvelope `json:"items"`
+		}
+		readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, map[string]any{
+			"op": op, "senderDeviceId": sender, "routeRevision": revision, "cursor": nil,
+		}), http.StatusOK, &page)
+		if len(page.Items) != 1 || page.Items[0].EnvelopeID != want || page.Items[0].SenderDeviceID != sender {
+			t.Fatalf("%s leaked a foreign purpose or direction: %+v", op, page.Items)
+		}
+	}
+	list(oldReceive, "pendingOwnDeviceSync", permission.SenderDevice, oldID, 1)
+	list(contentReceive, "pendingOwnDeviceContent", permission.SenderDevice, contentID, contentRevision)
+	list(reverseReceive, "pendingOwnDeviceContent", permission.RecipientDevice, oldID, contentRevision)
+	address := func(op, sender, id string, revision int64) map[string]any {
+		return map[string]any{"op": op, "senderId": permission.ProfileID,
+			"senderDeviceId": sender, "envelopeId": id, "routeRevision": revision}
+	}
+	readRelayAttachmentHTTPTestResponse(t, oldReceive.post(t, ctx,
+		address("fetchOwnDeviceSync", permission.SenderDevice, contentID, 1)), http.StatusForbidden, nil)
+	readRelayAttachmentHTTPTestResponse(t, contentReceive.post(t, ctx,
+		address("fetchOwnDeviceContent", permission.SenderDevice, oldID, contentRevision)), http.StatusForbidden, nil)
+	var delivered relayMailboxCiphertextReply
+	readRelayAttachmentHTTPTestResponse(t, contentReceive.post(t, ctx,
+		address("fetchOwnDeviceContent", permission.SenderDevice, contentID, contentRevision)), http.StatusOK, &delivered)
+	if string(delivered.Ciphertext) != "content" {
+		t.Fatalf("wrong content: %q", delivered.Ciphertext)
+	}
+	ack := address("acknowledgeOwnDeviceContent", permission.SenderDevice, contentID, contentRevision)
+	hash := sha256.Sum256([]byte("content"))
+	ack["digest"] = hex.EncodeToString(hash[:])
+	readRelayAttachmentHTTPTestResponse(t, contentReceive.post(t, ctx, ack), http.StatusOK, nil)
+	readRelayAttachmentHTTPTestResponse(t, contentReceive.post(t, ctx, ack), http.StatusOK, nil)
+	readRelayAttachmentHTTPTestResponse(t, oldReceive.post(t, ctx, ack), http.StatusForbidden, nil)
+	readRelayAttachmentHTTPTestResponse(t, contentReceive.post(t, ctx,
+		address("fetchOwnDeviceContent", permission.SenderDevice, contentID, contentRevision)), http.StatusForbidden, nil)
+	list(oldReceive, "pendingOwnDeviceSync", permission.SenderDevice, oldID, 1)
+}
+
+func TestOwnDeviceContentPurposeDoesNotReplaceSharedUnpin(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	ctx, gate := t.Context(), fixture.gate
+	gate.runtime.ownDeviceSync = true
+	gate.runtime.ownDeviceContent = true // test-only opt-in; production default is false
+	policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4})
+	gate.operatorAccess = &policy
+	friends := newTestMemberSigner(71)
+	sibling := newTestMemberSigner(72).device
+	proof := signTestRelayRoster(t, friends.root, friends.device, verifiedRelayRoster{}, fixture.clock, sibling)
+	roster := verifiedTestRelayRoster(t, proof)
+	key := relayPermanentOwnDevicePairKey{profile: roster.profileID,
+		devices: [2]string{proof.Record.Devices[0].DeviceID, proof.Record.Devices[1].DeviceID}}
+	signers := [2]ed25519.PrivateKey{friends.device, sibling}
+	if publicKeyID(friends.device.Public().(ed25519.PublicKey)) != key.devices[0] {
+		signers[0], signers[1] = signers[1], signers[0]
+	}
+	const grantID = "fixture-content-pair"
+	stamp := fixture.clock
+	if _, err := gate.change(ctx, strings.Repeat("1", 64), func(ctx context.Context, tx *sql.Tx) error {
+		if err := relaypolicy.EnsureRelayOperatorSchema(ctx, tx); err != nil {
+			return err
+		}
+		operator, err := fixture.runtime.store.relayOperatorBinding(ctx, tx, fixture.scope, fixture.member.DeviceID)
+		if err != nil {
+			return err
+		}
+		if _, _, err := relaypolicy.SetRelayOperatorScopes(ctx, tx, operator, 0, relayOperatorMutationScopes); err != nil {
+			return err
+		}
+		if err := relaypolicy.IssueGrant(ctx, tx, stamp, policy, relaypolicy.GrantRequest{ID: grantID,
+			ProfileID: key.profile, Source: relaypolicy.OperatorGrant, ExpiresAt: stamp.Add(5 * time.Minute)}); err != nil {
+			return err
+		}
+		_, err = observeRelayRoster(ctx, tx, fixture.scope, key.profile, stamp, 15*time.Minute, 4, proof,
+			func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope, string, time.Time) error {
+				return nil
+			})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	until := fixture.clock.Add(30 * time.Second).UnixMilli()
+	legacy := relayPermanentOwnDeviceTerms{pair: key, category: relayPermanentOwnDevicePairCategory,
+		rosterHead: roster.head, grant: grantID, nonce: strings.Repeat("a", 64),
+		expiresMS: fixture.clock.Add(3 * time.Minute).UnixMilli(), confirmUntilMS: until}
+	content := legacy
+	content.category = relayOwnDeviceContentPurpose
+	content.nonce = strings.Repeat("b", 64)
+	content.revisions = [2]int64{relayOwnDeviceContentRevisionFloor, relayOwnDeviceContentRevisionFloor}
+	legacyDigest, err := legacy.digest(fixture.scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contentDigest, err := content.digest(fixture.scope)
+	if err != nil || contentDigest == legacyDigest {
+		t.Fatalf("purpose digest: %s %v", contentDigest, err)
+	}
+	legacyVotes, contentVotes := [2]string{}, [2]string{}
+	for i, device := range key.devices {
+		frame, err := relayPermanentOwnDeviceConfirmationFrame(legacyDigest, device)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyVotes[i] = b64.EncodeToString(ed25519.Sign(signers[i], frame))
+		frame, err = relayOwnDeviceContentConfirmationFrame(contentDigest, device)
+		if err != nil {
+			t.Fatal(err)
+		}
+		contentVotes[i] = b64.EncodeToString(ed25519.Sign(signers[i], frame))
+	}
+	stamp = fixture.clock
+	if _, err := gate.change(ctx, strings.Repeat("2", 64), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := issueRelayPermanentOwnDevicePair(ctx, tx, fixture.scope, stamp, legacy,
+			legacyVotes, strings.Repeat("2", 64))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stamp = fixture.clock
+	if _, err := gate.change(ctx, strings.Repeat("3", 64), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := issueRelayOwnDeviceContentPair(ctx, tx, fixture.scope, stamp, content,
+			contentVotes, strings.Repeat("3", 64))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		for i, device := range key.devices {
+			old, err := readRelayOwnDevicePermission(ctx, tx, fixture.scope, key.profile, device, key.devices[1-i])
+			if err != nil || old.Content || old.Revision != 1 ||
+				requireRelayPermanentOwnDevicePair(ctx, tx, fixture.scope, old) != nil {
+				t.Fatalf("shared-unpin direction changed: %+v %v", old, err)
+			}
+			fresh, err := readRelayOwnDevicePermissionForPurpose(ctx, tx, fixture.scope,
+				key.profile, device, key.devices[1-i], true)
+			if err != nil || !fresh.Content || fresh.Revision != relayOwnDeviceContentRevisionFloor+1 ||
+				requireRelayPermanentOwnDeviceContentPair(ctx, tx, fixture.scope, fresh) != nil ||
+				requireRelayPermanentOwnDevicePair(ctx, tx, fixture.scope, fresh) == nil {
+				t.Fatalf("content direction crossed purpose: %+v %v", fresh, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stamp = fixture.clock
+	if _, err := gate.change(ctx, strings.Repeat("4", 64), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := revokeRelayOwnDeviceContentPair(ctx, tx, fixture.scope, key,
+			[2]int64{relayOwnDeviceContentRevisionFloor + 1, relayOwnDeviceContentRevisionFloor + 1},
+			contentDigest, strings.Repeat("4", 64), stamp)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		old, err := readRelayOwnDevicePermission(ctx, tx, fixture.scope, key.profile, key.devices[0], key.devices[1])
+		if err != nil || requireRelayPermanentOwnDevicePair(ctx, tx, fixture.scope, old) != nil {
+			t.Fatal("content revoke changed shared-unpin", err)
+		}
+		fresh, err := readRelayOwnDevicePermissionForPurpose(ctx, tx, fixture.scope,
+			key.profile, key.devices[0], key.devices[1], true)
+		if err != nil || !fresh.Revoked || !errors.Is(requireRelayPermanentOwnDeviceContentPair(ctx, tx,
+			fixture.scope, fresh), errRelayDirectRouteDenied) {
+			t.Fatalf("content revoke did not close the lane: %+v %v", fresh, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

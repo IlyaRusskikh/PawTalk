@@ -1,11 +1,99 @@
 package relaypolicy
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 )
+
+func TestOwnDeviceInboxPurposeRevisionPartition(t *testing.T) {
+	f := newDeviceMailboxFixture(t)
+	f.limits.MaxReservations, f.limits.MaxReservedBytes = 8, 1024
+	makeEnvelope := func(id string) DeviceEnvelope {
+		envelope := f.envelope
+		envelope.SenderID = f.envelope.SenderID
+		envelope.RecipientID = envelope.SenderID
+		envelope.RecipientDeviceID = "other-own-device"
+		envelope.RecipientGrantID = envelope.SenderGrantID
+		envelope.EnvelopeID = OwnDeviceEnvelopePrefix + strings.Repeat(id, 64)
+		return envelope
+	}
+	legacy, content := makeEnvelope("a"), makeEnvelope("b")
+	// The wire ID is also valid in the opposite direction. Its composite
+	// journal key must not make it visible to the original recipient.
+	reverse := makeEnvelope("a")
+	reverse.SenderDeviceID, reverse.RecipientDeviceID = legacy.RecipientDeviceID, legacy.SenderDeviceID
+	f.reserve(t, legacy, nil)
+	f.reserve(t, content, nil)
+	f.reserve(t, reverse, nil)
+	if err := grantTxn(t.Context(), f.db, func(tx *sql.Tx) error {
+		for i, envelope := range []DeviceEnvelope{legacy, content, reverse} {
+			revision := int64(7)
+			if i != 0 {
+				revision = OwnDeviceContentRevisionFloor + 1
+			}
+			if _, err := tx.ExecContext(t.Context(), `INSERT INTO relay_device_mailbox_route_revision
+				(relay_id,generation_id,sender_id,sender_device_id,envelope_id,route_revision) VALUES (?,?,?,?,?,?)`,
+				f.scope.RelayID, f.scope.GenerationID, envelope.SenderID, envelope.SenderDeviceID,
+				envelope.EnvelopeID, revision); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(t.Context(), `UPDATE relay_device_mailbox SET broker_sequence=1`); err != nil {
+			return err
+		}
+		for _, caseOf := range []struct {
+			name string
+			read func(context.Context, *sql.Tx, FriendCodeScope, string, string, string, string, DeviceEnvelopeKey) ([]DeviceInboxCandidate, error)
+			want string
+		}{
+			{"legacy", OwnDeviceInboxCandidates, legacy.EnvelopeID},
+			{"content", OwnDeviceContentInboxCandidates, content.EnvelopeID},
+		} {
+			rows, err := caseOf.read(t.Context(), tx, f.scope, legacy.SenderID, legacy.RecipientDeviceID,
+				legacy.RecipientGrantID, legacy.SenderDeviceID, DeviceEnvelopeKey{})
+			if err != nil || len(rows) != 1 || rows[0].EnvelopeID != caseOf.want {
+				t.Fatalf("%s purpose leaked a foreign candidate/cursor: %+v %v", caseOf.name, rows, err)
+			}
+			if next, err := caseOf.read(t.Context(), tx, f.scope, legacy.SenderID, legacy.RecipientDeviceID,
+				legacy.RecipientGrantID, legacy.SenderDeviceID, rows[0].DeviceEnvelopeKey); err != nil || len(next) != 0 {
+				t.Fatalf("%s cursor entered another purpose or direction: %+v %v", caseOf.name, next, err)
+			}
+		}
+		reversed, err := OwnDeviceContentInboxCandidates(t.Context(), tx, f.scope, reverse.SenderID,
+			reverse.RecipientDeviceID, reverse.RecipientGrantID, reverse.SenderDeviceID, DeviceEnvelopeKey{})
+		if err != nil || len(reversed) != 1 || reversed[0].EnvelopeID != reverse.EnvelopeID {
+			t.Fatalf("same logical ID in opposite direction was lost: %+v %v", reversed, err)
+		}
+		// ACK and release are terminal only for their exact composite key.
+		for table, envelope := range map[string]DeviceEnvelope{
+			"relay_device_mailbox_ack": legacy, "relay_device_mailbox_released": content,
+		} {
+			if _, err := tx.ExecContext(t.Context(), "INSERT INTO "+table+
+				" (relay_id,generation_id,sender_id,sender_device_id,envelope_id) VALUES (?,?,?,?,?)",
+				f.scope.RelayID, f.scope.GenerationID, envelope.SenderID, envelope.SenderDeviceID,
+				envelope.EnvelopeID); err != nil {
+				return err
+			}
+		}
+		for _, check := range []struct {
+			read func(context.Context, *sql.Tx, FriendCodeScope, string, string, string, string, DeviceEnvelopeKey) ([]DeviceInboxCandidate, error)
+			want string
+		}{{OwnDeviceInboxCandidates, legacy.EnvelopeID}, {OwnDeviceContentInboxCandidates, content.EnvelopeID}} {
+			rows, err := check.read(t.Context(), tx, f.scope, legacy.SenderID, legacy.RecipientDeviceID,
+				legacy.RecipientGrantID, legacy.SenderDeviceID, DeviceEnvelopeKey{})
+			if err != nil || len(rows) != 1 || rows[0].EnvelopeID != check.want || rows[0].Pending {
+				t.Fatalf("terminal journal record crossed purpose: %+v %v", rows, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestDeviceInboxCandidatePartitionAndBound(t *testing.T) {
 	f := newDeviceMailboxFixture(t)

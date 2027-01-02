@@ -7,6 +7,8 @@ const { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, rel
   hasScope, readRelayOperatorAccess, validHead } = require('./protected-relay-operator.cjs');
 
 const category = 'shared-unpin';
+const contentCategory = 'content-transfer';
+const contentRevisionFloor = 2 ** 50;
 const verifiedReceipts = new WeakMap();
 const maxConfirmationMs = 10 * 60_000;
 const operatorScopes = relayOperatorView | relayOperatorUsersView | relayOperatorUsersManage;
@@ -45,14 +47,18 @@ function readTerms(input) {
   const deviceIds = readPair(input.deviceIds);
   const permissionRevisions = pair(input.permissionRevisions, priorRevision);
   if (![relayId, generationId, profileId, rosterHead, nonce].every(value => hex(value)) || !deviceIds || !permissionRevisions ||
-      purpose !== category || !validRelayPublicationGrant(grantId) ||
+      ![category, contentCategory].includes(purpose) ||
+      (purpose === category && permissionRevisions.some(value => value >= contentRevisionFloor - 1)) ||
+      (purpose === contentCategory && permissionRevisions.some(value => value < contentRevisionFloor)) ||
+      !validRelayPublicationGrant(grantId) ||
       !time(expiresAtMs) || !time(confirmUntilMs) || confirmUntilMs > expiresAtMs) return null;
-  return Object.freeze({ relayId, generationId, profileId, deviceIds, category, rosterHead, grantId, nonce,
+  return Object.freeze({ relayId, generationId, profileId, deviceIds, category: purpose, rosterHead, grantId, nonce,
     permissionRevisions, expiresAtMs, confirmUntilMs });
 }
 
 function digestTerms(terms) {
-  return createHash('sha256').update(signatureFrame('pawtalk-permanent-own-device-shared-unpin-v1',
+  return createHash('sha256').update(signatureFrame(terms.category === contentCategory
+    ? 'pawtalk-permanent-own-device-content-transfer-v1' : 'pawtalk-permanent-own-device-shared-unpin-v1',
     terms.relayId, terms.generationId, terms.profileId, ...terms.deviceIds, terms.category, terms.rosterHead, terms.grantId,
     terms.nonce, ...terms.permissionRevisions.map(String), String(terms.expiresAtMs), String(terms.confirmUntilMs))).digest('hex');
 }
@@ -72,7 +78,9 @@ function preparePermanentOwnDeviceConfirmation(input, { expected, reviewedDigest
   const revisions = pair(expected.permissionRevisions, priorRevision);
   const digest = digestTerms(terms);
   if (!revisions || !samePair(revisions, terms.permissionRevisions) || reviewedDigest !== digest) return null;
-  return Object.freeze({ terms, digest, frame: signatureFrame('pawtalk-permanent-own-device-confirm-v1', digest, expected.deviceId) });
+  return Object.freeze({ terms, digest, frame: signatureFrame(terms.category === contentCategory
+    ? 'pawtalk-permanent-own-device-content-confirm-v1' : 'pawtalk-permanent-own-device-confirm-v1',
+    digest, expected.deviceId) });
 }
 
 function preparePermanentOwnDevicePairOperatorAction(access, review, operationId, nowMs) {
@@ -87,9 +95,12 @@ function preparePermanentOwnDevicePairOperatorAction(access, review, operationId
 
   const revoke = review.kind === 'revoke';
   const issueFields = ['kind', 'openedAtMs', 'validUntilMs', 'terms', 'reviewedDigest', 'confirmations'];
-  const revokeFields = ['kind', 'openedAtMs', 'validUntilMs', 'profileId', 'deviceIds', 'permissionRevisions', 'approvalDigest', 'expiresAtMs'];
+  const revokeFields = ['kind', 'openedAtMs', 'validUntilMs', 'profileId', 'deviceIds', 'permissionRevisions', 'approvalDigest', 'expiresAtMs',
+    ...(Object.hasOwn(review, 'purpose') ? ['purpose'] : [])];
   if (!exact(review, revoke ? revokeFields : issueFields) || (!revoke && review.kind !== 'issue')) return null;
   const terms = revoke ? null : readTerms(review.terms);
+  const content = revoke ? review.purpose === contentCategory : terms?.category === contentCategory;
+  if (revoke && review.purpose !== undefined && !content) return null;
   if (!revoke && (!terms || terms.relayId !== relayId || terms.generationId !== generationId ||
       terms.confirmUntilMs < review.validUntilMs || terms.confirmUntilMs - nowMs > maxConfirmationMs)) return null;
   const { profileId, expiresAtMs } = terms ?? review;
@@ -113,11 +124,12 @@ function preparePermanentOwnDevicePairOperatorAction(access, review, operationId
     ...(revoke ? { approvalDigest } : { category: terms.category, rosterHead: terms.rosterHead, grantId: terms.grantId,
       nonce: terms.nonce, expiresAtMs, confirmUntilMs: terms.confirmUntilMs, firstConfirmation: signatures[0], secondConfirmation: signatures[1] }) });
   const action = revoke ? 'revoke' : 'issue';
-  const frame = signatureFrame('pawtalk-protected-relay-own-device-pair-' + action + '-v1',
+  const frame = signatureFrame('pawtalk-protected-relay-own-device-' + (content ? 'content-' : '') + 'pair-' + action + '-v1',
     serverId, cutoverDigest, relayId, generationId, originalProfileId, effectiveProfileId, deviceId,
     String(head.revision), head.operation, head.digest, operationId, profileId, firstDeviceId, secondDeviceId,
     String(firstRevision), String(secondRevision), approvalDigest, String(review.validUntilMs));
-  return Object.freeze({ path: 'own-device-pairs/' + action, body, frame, approvalDigest, expiresAtMs, revoke });
+  return Object.freeze({ path: (content ? 'own-device-content-pairs/' : 'own-device-pairs/') + action,
+    body, frame, approvalDigest, expiresAtMs, revoke });
 }
 
 function readPermanentOwnDevicePairOperatorReceipt(input, prepared, pinnedSession) {

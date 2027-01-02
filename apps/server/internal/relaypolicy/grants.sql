@@ -353,6 +353,25 @@ CREATE TABLE IF NOT EXISTS relay_own_device_permissions (
     PRIMARY KEY (relay_id, generation_id, profile_id, sender_device_id, recipient_device_id)
 ) STRICT;
 
+-- Independent transport purpose. The legacy row above remains the authority
+-- for shared-unpin; neither purpose can overwrite the other direction.
+CREATE TABLE IF NOT EXISTS relay_own_device_content_permissions (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    sender_device_id TEXT NOT NULL,
+    recipient_device_id TEXT NOT NULL CHECK (sender_device_id <> recipient_device_id),
+    roster_head TEXT NOT NULL,
+    grant_id TEXT NOT NULL REFERENCES relay_admission_grants(grant_id),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > 0),
+    revoked INTEGER NOT NULL CHECK (revoked IN (0, 1)),
+    approval_digest TEXT NOT NULL,
+    issue_operation TEXT NOT NULL,
+    revoke_operation TEXT NOT NULL,
+    PRIMARY KEY (relay_id, generation_id, profile_id, sender_device_id, recipient_device_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS relay_device_mailbox (
     relay_id TEXT NOT NULL,
     generation_id TEXT NOT NULL,

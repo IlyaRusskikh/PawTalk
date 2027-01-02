@@ -154,6 +154,37 @@ func reconcileCleanupTest(t *testing.T, f deviceMailboxFixture, broker *deviceCl
 	}
 }
 
+func TestOwnDevicePurposeMigrationCleanupKeepsOppositeDirectionWithSameWireID(t *testing.T) {
+	f := newDeviceBrokerBudgetFixture(t)
+	provisionTestDeviceBrokerBudget(t, f, nil)
+	legacy := f.envelope
+	legacy.RecipientID = legacy.SenderID
+	legacy.RecipientDeviceID = "other-own-device"
+	legacy.RecipientGrantID = legacy.SenderGrantID
+	legacy.EnvelopeID = OwnDeviceEnvelopePrefix + strings.Repeat("a", 64)
+	content := legacy
+	content.SenderDeviceID, content.RecipientDeviceID = legacy.RecipientDeviceID, legacy.SenderDeviceID
+	broker := &deviceCleanupBroker{}
+	legacyRow := cleanupTestPublish(t, f, broker, legacy)
+	contentRow := cleanupTestPublish(t, f, broker, content)
+	if legacyRow.Sequence == contentRow.Sequence || len(broker.records) != 2 {
+		t.Fatal("opposite-direction logical IDs collided in the broker")
+	}
+	cleanupTestAcknowledge(t, f, legacyRow)
+	reconcileCleanupTest(t, f, broker, 1, 1)
+	if got := f.read(t, content.DeviceEnvelopeAddress, nil); got != contentRow {
+		t.Fatalf("cleanup of old purpose changed the other direction: %+v", got)
+	}
+	if len(broker.records) != 1 {
+		t.Fatalf("cleanup removed the other purpose's payload: %d", len(broker.records))
+	}
+	cleanupTestAcknowledge(t, f, contentRow)
+	reconcileCleanupTest(t, f, broker, 2, 1)
+	if len(broker.records) != 0 {
+		t.Fatalf("cleanup retained an acknowledged payload: %d", len(broker.records))
+	}
+}
+
 func TestDeviceMailboxV2CleanupRetiresPhysicalSlotWithoutLosingExactRetry(t *testing.T) {
 	f := newDeviceBrokerBudgetFixture(t)
 	provisionTestDeviceBrokerBudget(t, f, nil)

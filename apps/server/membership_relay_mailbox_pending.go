@@ -129,8 +129,13 @@ func (mailbox relayDeviceMailbox) discover(ctx context.Context, binding [32]byte
 				return errRelayDirectRouteDenied
 			}
 			deadline = earlierRelayDeadline(deadline, route.ExpiresAt)
-			candidates, err = relaypolicy.OwnDeviceInboxCandidates(ctx, tx, gate.authority.scope,
-				session.Claim.ProfileID, session.Claim.DeviceID, session.GrantID, mailbox.ownDeviceSender, after)
+			if mailbox.ownDeviceContent {
+				candidates, err = relaypolicy.OwnDeviceContentInboxCandidates(ctx, tx, gate.authority.scope,
+					session.Claim.ProfileID, session.Claim.DeviceID, session.GrantID, mailbox.ownDeviceSender, after)
+			} else {
+				candidates, err = relaypolicy.OwnDeviceInboxCandidates(ctx, tx, gate.authority.scope,
+					session.Claim.ProfileID, session.Claim.DeviceID, session.GrantID, mailbox.ownDeviceSender, after)
+			}
 		} else {
 			candidates, err = relaypolicy.DeviceInboxCandidates(ctx, tx, gate.authority.scope,
 				session.Claim.ProfileID, session.Claim.DeviceID, session.GrantID, after)

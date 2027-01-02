@@ -19,6 +19,7 @@ const (
 	relayClosureControlTable               = "relay_closure_control"
 	relayDirectRoutePermissionTable        = "relay_direct_route_permissions"
 	relayOwnDevicePermissionTable          = "relay_own_device_permissions"
+	relayOwnDeviceContentPermissionTable   = "relay_own_device_content_permissions"
 	relaySignalIdentityTable               = "relay_signal_identities"
 	relayDeviceMailboxTable                = "relay_device_mailbox"
 	relayDeviceMailboxAckTable             = "relay_device_mailbox_ack"
@@ -69,6 +70,7 @@ var relayOptionalMailboxTables = []string{
 	relayDirectConsentTable,
 	relayDirectRoutePermissionTable,
 	relayOwnDevicePermissionTable,
+	relayOwnDeviceContentPermissionTable,
 	relayTemporaryOwnDeviceApprovalTable,
 	relayPermanentOwnDevicePairTable,
 	relayTemporaryEnrollmentTable,
@@ -130,6 +132,7 @@ var relayResetTables = []string{
 	relayDirectConsentTable,
 	relayDirectRoutePermissionTable,
 	relayOwnDevicePermissionTable,
+	relayOwnDeviceContentPermissionTable,
 	relayTemporaryOwnDeviceApprovalTable,
 	relayPermanentOwnDevicePairTable,
 	relayTemporaryEnrollmentTable,
@@ -207,6 +210,7 @@ var relayScopedResetTables = []string{
 	relayDirectConsentTable,
 	relayDirectRoutePermissionTable,
 	relayOwnDevicePermissionTable,
+	relayOwnDeviceContentPermissionTable,
 	relayTemporaryOwnDeviceApprovalTable,
 	relayPermanentOwnDevicePairTable,
 	relayTemporaryEnrollmentTable,

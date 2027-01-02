@@ -4,7 +4,7 @@ const { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, rand
 const { friendsRosterRecordFrame, friendsRosterWriterFrame } = require('../../../../shared/friends-device-roster.mjs');
 const { friendsDeviceLinkLifetimeMs, prepareFriendsDeviceLinkInvitation, readFriendsDeviceLinkPair,
   prepareFriendsDeviceLinkResult } = require('./friends-device-link-proof.cjs');
-const { signRelayDeviceChallenge, signRelayOwnDeviceChallenge, signRelayRosterPublication,
+const { signRelayDeviceChallenge, signRelayOwnDeviceChallenge, signRelayOwnDeviceContentChallenge, signRelayRosterPublication,
   signRelayOwnRosterRead, signRelayInvitationRedemption } = require('./dm-relay-session.cjs');
 const { readSignedRosterDevice, rosterPublicationWire } = require('./dm-roster-reader.cjs');
 const { prepareCommunityRelayEnrollment } = require('./dm-community-enrollment.cjs');
@@ -203,6 +203,10 @@ class FriendsDeviceIdentity {
 
   async signRelayOwnDeviceChallenge(input) {
     return this.#signRelayChallenge(input, signRelayOwnDeviceChallenge);
+  }
+
+  async signRelayOwnDeviceContentChallenge(input) {
+    return this.#signRelayChallenge(input, signRelayOwnDeviceContentChallenge);
   }
 
   async #signRelayChallenge({ socket, expected, challenge, maxChallengeMs, maxClockSkewMs, clock, withCurrent }, signChallenge) {

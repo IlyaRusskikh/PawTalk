@@ -255,15 +255,15 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"senderId", "senderDeviceId", "consentDigest", "ticket"}
 	case "ackClosureControl":
 		expected = []string{"senderId", "senderDeviceId", "consentDigest", "ticket", "digest"}
-	case "submitOwnDeviceSync":
+	case "submitOwnDeviceSync", "submitOwnDeviceContent":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext", "routeRevision"}
-	case "claimOwnDeviceSyncPreKey":
+	case "claimOwnDeviceSyncPreKey", "claimOwnDeviceContentPreKey":
 		expected = []string{"senderDeviceId", "recipientDeviceId", "routeRevision", "attemptId"}
-	case "publishOwnDeviceSyncPreKey":
+	case "publishOwnDeviceSyncPreKey", "publishOwnDeviceContentPreKey":
 		expected = []string{"proof"}
-	case "lookupOwnDeviceSync":
+	case "lookupOwnDeviceSync", "lookupOwnDeviceContent":
 		expected = []string{"scopes", "senderDeviceId", "recipientDeviceId"}
-	case "publishOwnDeviceSyncIdentity":
+	case "publishOwnDeviceSyncIdentity", "publishOwnDeviceContentIdentity":
 		expected = []string{"scopes", "rosterHead", "signalPublicKey", "signature"}
 	case "submitWithAttachments":
 		expected = []string{"recipientId", "recipientDeviceId", "envelopeId", "expiresAtMs", "ciphertext", "attachmentIds"}
@@ -426,7 +426,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"recipientId", "friendCode", "requestId", "knownRevision", "knownHead", "recipientDeviceId"}
 	case "pending", "pendingFriend":
 		expected = []string{"cursor"}
-	case "pendingOwnDeviceSync":
+	case "pendingOwnDeviceSync", "pendingOwnDeviceContent":
 		expected = []string{"senderDeviceId", "routeRevision"}
 		if seen["cursor"] {
 			expected = append(expected, "cursor")
@@ -454,11 +454,11 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"rosterHead", "signalPublicKey", "signature"}
 	case "fetch", "getIdentity":
 		expected = []string{"senderId", "senderDeviceId", "envelopeId"}
-	case "fetchOwnDeviceSync":
+	case "fetchOwnDeviceSync", "fetchOwnDeviceContent":
 		expected = []string{"senderId", "senderDeviceId", "envelopeId", "routeRevision"}
 	case "acknowledge":
 		expected = []string{"senderId", "senderDeviceId", "envelopeId", "digest"}
-	case "acknowledgeOwnDeviceSync":
+	case "acknowledgeOwnDeviceSync", "acknowledgeOwnDeviceContent":
 		expected = []string{"senderId", "senderDeviceId", "envelopeId", "digest", "routeRevision"}
 	case "confirmDirectConsent", "confirmAlternateConsent", "lookupDirectConsent", "lookupDirectConsentV2", "getConsentSignalIdentity":
 		expected = []string{"digest"}
@@ -642,7 +642,7 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 	}
 	body := http.MaxBytesReader(w, r.Body, maxRequest)
 	request, parseErr := readRelayMailboxHTTPRequest(body)
-	request.terminalOwnDeviceLookup = r.Close && request.op == "lookupOwnDeviceSync"
+	request.terminalOwnDeviceLookup = r.Close && (request.op == "lookupOwnDeviceSync" || request.op == "lookupOwnDeviceContent")
 	if request.op != "submitWithAttachments" && r.ContentLength > relayMailboxRequestLimit {
 		parseErr = errRelaySessionDenied
 	}
@@ -926,11 +926,12 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		return mailbox.readSharedCommunityConsentHTTP(ctx, controller, request.sharedCommunityConsentQuery, binding, credential, reply)
 	case "prepareTemporaryOwnDeviceConsent", "confirmTemporaryOwnDeviceConsent", "revokeTemporaryOwnDeviceConsent":
 		return handler.handleTemporaryOwnDeviceConsentHTTP(ctx, request, binding, credential, reply)
-	case "publishOwnDeviceSyncPreKey", "claimOwnDeviceSyncPreKey":
+	case "publishOwnDeviceSyncPreKey", "claimOwnDeviceSyncPreKey", "publishOwnDeviceContentPreKey", "claimOwnDeviceContentPreKey":
 		return mailbox.handleOwnDeviceSyncPreKeyHTTP(ctx, controller, request, binding, credential, reply)
-	case "lookupOwnDeviceSync", "publishOwnDeviceSyncIdentity":
+	case "lookupOwnDeviceSync", "publishOwnDeviceSyncIdentity", "lookupOwnDeviceContent", "publishOwnDeviceContentIdentity":
 		return mailbox.handleOwnDeviceSyncAuthorityHTTP(ctx, controller, request, binding, credential, reply)
-	case "submitOwnDeviceSync", "pendingOwnDeviceSync", "fetchOwnDeviceSync", "acknowledgeOwnDeviceSync":
+	case "submitOwnDeviceSync", "pendingOwnDeviceSync", "fetchOwnDeviceSync", "acknowledgeOwnDeviceSync",
+		"submitOwnDeviceContent", "pendingOwnDeviceContent", "fetchOwnDeviceContent", "acknowledgeOwnDeviceContent":
 		return handler.handleOwnDeviceSyncHTTP(ctx, controller, request, binding, credential, reply)
 	}
 	if request.op == "confirmDirectConsent" || request.op == "invalidateDirectConsent" {
