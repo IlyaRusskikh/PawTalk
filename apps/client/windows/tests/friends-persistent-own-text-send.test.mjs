@@ -11,12 +11,11 @@ const rows = Array.from({ length: 800 }, (_, index) => ({ direction: 'incoming',
   messageId: id(`outbound-${index}`), text: `Original ${index}`, timeMs: 1000 + index }));
 const source = readFileSync(new URL('../electron/friends-persistent-own-text-send.cjs', import.meta.url), 'utf8');
 
-function fixture() {
-  const states = new Map();
-  const outboxes = new Map();
-  const sent = [];
+function fixture(persisted = { states: new Map(), outboxes: new Map(), sent: [] }) {
+  const { states, outboxes, sent } = persisted;
   let accept = false;
   let sourceCurrent = true;
+  let failProgressOnce = false;
   const terms = { category: 'text-history', profileId: id('profile'), peerId: id('peer'),
     episodeId: id('episode'), rosterHead: id('roster'), relayId: id('relay'), generationId: id('generation'),
     transportDigest: id('transport'), permissionRevisions: [4, 4],
@@ -27,18 +26,31 @@ function fixture() {
   const sender = { role: 'sender', deviceId: terms.deviceIds[0], context: {
     route: { relayId: terms.relayId }, expiresAtMs: 1900 } };
   const recipient = { role: 'recipient', deviceId: terms.deviceIds[0], context: { expiresAtMs: 1900 } };
-  const storage = { transaction: work => work({
-    async getState(space, key) { const data = states.get(`${space}.${key}`); return data ? Buffer.from(data) : null; },
-    async putState(space, key, bytes) { states.set(`${space}.${key}`, Buffer.from(bytes)); },
-  }) };
+  const storage = { async transaction(work) {
+    const stagedStates = new Map(states);
+    const stagedOutboxes = new Map(outboxes);
+    const result = await work({ outboxes: stagedOutboxes,
+      async getState(space, key) { const data = stagedStates.get(`${space}.${key}`); return data ? Buffer.from(data) : null; },
+      async putState(space, key, bytes) {
+        if (space === 'own-device-persistent-text-send-progress' && failProgressOnce) {
+          failProgressOnce = false;
+          throw new Error('injected progress commit failure');
+        }
+        stagedStates.set(`${space}.${key}`, Buffer.from(bytes));
+      },
+    });
+    states.clear(); for (const [key, value] of stagedStates) states.set(key, value);
+    outboxes.clear(); for (const [key, value] of stagedOutboxes) outboxes.set(key, value);
+    return result;
+  } };
   const mocks = {
     './dm-own-device-sync.cjs': { createDMOwnDeviceSync({ contentOutbox }) {
       const state = outboxes.get(contentOutbox.keyId) ?? { status: 'progress', revision: 0, accepted: true };
       outboxes.set(contentOutbox.keyId, state);
       return { readContentProgress: async () => ({ ...state }),
-        async retireAcceptedContentInTransaction() {
+        async retireAcceptedContentInTransaction(tx) {
           if (!state.accepted || state.revision !== 1) return false;
-          outboxes.delete(contentOutbox.keyId);
+          tx.outboxes.delete(contentOutbox.keyId);
           return true;
         },
         async stageContentPacket() {
@@ -73,8 +85,11 @@ function fixture() {
   const args = { api: {}, storage, sender, recipient, terms, approvalDigest: id('consent'),
     openTransport: async () => ({}), signal: new AbortController().signal,
     requireCurrent: () => true, packetTTL: 500, clock: () => 1000 };
-  return { dispatch: () => module.exports.dispatchPersistentOwnTextSend(args), sent,
-    setAccept(value) { accept = value; }, setSource(value) { sourceCurrent = value; } };
+  return { dispatch: () => module.exports.dispatchPersistentOwnTextSend(args), sent, persisted,
+    setAccept(value) { accept = value; }, setSource(value) { sourceCurrent = value; },
+    failProgressOnce() { failProgressOnce = true; },
+    progress() { return [...states].filter(([key]) => key.startsWith('own-device-persistent-text-send-progress.'))
+      .map(([, bytes]) => JSON.parse(bytes.toString('utf8'))); } };
 }
 
 test('permanent 800-row worker retries manifest and advances four exact packets per pass', async () => {
@@ -91,4 +106,26 @@ test('permanent 800-row worker retries manifest and advances four exact packets 
   item.setSource(false);
   await item.dispatch();
   assert.equal(item.sent.length, 10, 'retired original cannot publish another page');
+});
+
+test('all 800 rows drain over repeated passes and an accepted packet survives a failed progress commit', async () => {
+  const first = fixture();
+  first.setAccept(true);
+  first.failProgressOnce();
+  await assert.rejects(first.dispatch(), /injected progress commit failure/);
+  assert.deepEqual(first.sent, ['text-manifest']);
+  const restarted = fixture(first.persisted);
+  restarted.setAccept(true);
+  await restarted.dispatch();
+  assert.deepEqual(restarted.sent.slice(0, 2), ['text-manifest', 'text-segment'],
+    'accepted manifest resumes without a second network submission');
+  for (let pass = 0; pass < 1000 && restarted.progress()[0]?.next < restarted.progress()[0]?.total; pass++) {
+    await restarted.dispatch();
+  }
+  const [progress] = restarted.progress();
+  assert.equal(progress.next, progress.total);
+  assert.equal(first.persisted.outboxes.size, 0, 'accepted ciphertext is retired after durable progress');
+  const sent = restarted.sent.length;
+  await restarted.dispatch();
+  assert.equal(restarted.sent.length, sent, 'completed transfer does not publish again');
 });
