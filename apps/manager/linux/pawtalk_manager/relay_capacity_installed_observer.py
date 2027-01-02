@@ -377,6 +377,11 @@ def installed_closed_observer_factory(control_root, runtime_root=None):
                             # The checkpoint endpoint may not yet be published.
                             # No observation means no new Host authority.
                             continue
+                        except Exception as error:
+                            # A malformed installed observation must not tear
+                            # down Community through the supervisor worker.
+                            logging.warning('DM Relay live F observer remains closed: %s', type(error).__name__)
+                            return
                         try:
                             with lock(identity.control_root / 'operation.lock', timeout=5):
                                 process.require_live()
@@ -424,6 +429,9 @@ def installed_closed_observer_factory(control_root, runtime_root=None):
                             # An interrupted Host transition leaves the Relay
                             # closed. It must not be interpreted as permission
                             # to reconstruct a different DRAIN or OPEN.
+                            logging.warning('DM Relay live F refresh remains closed: %s', type(error).__name__)
+                            return
+                        except Exception as error:
                             logging.warning('DM Relay live F refresh remains closed: %s', type(error).__name__)
                             return
 

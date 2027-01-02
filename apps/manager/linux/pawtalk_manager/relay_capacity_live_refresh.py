@@ -13,7 +13,8 @@ def live_refresh_candidate(records, state, observed, current_f, *,
     last = records[-1]
     command = last.get('command')
     policy = state.get('policy') if type(state) is dict else None
-    if (type(command) is not dict or type(policy) is not dict or
+    witness = state.get('witness') if type(state) is dict else None
+    if (type(command) is not dict or type(policy) is not dict or type(witness) is not dict or
             state.get('status') != 'ready' or policy.get('schemaVersion') != '2' or
             command.get('desiredState') != 'OPEN' or
             command.get('relayID') != relay_id or command.get('relayGeneration') != generation or
@@ -36,7 +37,7 @@ def live_refresh_candidate(records, state, observed, current_f, *,
                   'relayGeneration': generation,
                   'capacityRevision': policy['capacityRevision'],
                   'policyDigest': policy['policyDigest'],
-                  'capacityHeadDigest': state.get('witness', {}).get('capacityHeadDigest')}
+                  'capacityHeadDigest': witness.get('capacityHeadDigest')}
     expected_c = {'commandRevision': command['commandRevision'],
                   'commandDigest': last['commandDigest'], 'command': command}
     expected_scope = {'hostAuthorityID': policy.get('hostAuthorityID'),

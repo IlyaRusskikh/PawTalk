@@ -64,6 +64,17 @@ class LiveRefreshCandidateTest(unittest.TestCase):
         changed[-1]['observedServerDigest'] = 'f' * 64
         with self.assertRaises(ValueError):
             self.select(records=changed)
+
+    def test_interrupted_transition_and_malformed_witness_never_reopen(self):
+        for phase in ('DRAIN_INTENT', 'DRAINED', 'OPEN_INTENT'):
+            with self.subTest(phase=phase):
+                records = deepcopy(self.records)
+                records[-1]['phase'] = phase
+                self.assertIsNone(self.select(records=records))
+        state = deepcopy(self.state)
+        state['witness'] = None
+        with self.assertRaises(ValueError):
+            self.select(state=state)
         changed = deepcopy(self.records)
         changed[-1]['command']['runtimeInstanceID'] = 'e' * 64
         with self.assertRaises(ValueError):
