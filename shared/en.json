@@ -2615,5 +2615,22 @@
   "Код с первого устройства (для второго устройства)": "Code from the first device (for the second device)",
   "Подтвердить код переноса": "Approve transfer code",
   "Создать код переноса": "Create transfer code",
-  "Код категории для второго устройства": "Category code for the second device"
+  "Код категории для второго устройства": "Category code for the second device",
+  "Контакт для переноса": "Contact for transfer",
+  "Не выбран": "Not selected",
+  "Выбрать контакт": "Choose contact",
+  "Выбрать": "Choose",
+  "Проверить согласие на миниатюры": "Check thumbnail consent",
+  "Передать выбранную миниатюру своему устройству": "Transfer the selected thumbnail to your device",
+  "Принять миниатюру со своего устройства": "Receive a thumbnail from your device",
+  "Оригинал файла не переносится. Оба устройства должны отдельно разрешить эту категорию и диалог.": "The original file is not transferred. Both devices must approve this category and conversation separately.",
+  "Список контактов сейчас недоступен.": "The contact list is unavailable right now.",
+  "Оба устройства подтвердили перенос миниатюр для выбранного диалога.": "Both devices approved thumbnail transfer for this conversation.",
+  "Перенос миниатюр ждёт подтверждения категории на обоих устройствах.": "Thumbnail transfer is waiting for category approval on both devices.",
+  "Не удалось проверить согласие на миниатюры.": "Could not check thumbnail consent.",
+  "История миниатюр сейчас недоступна.": "Thumbnail history is unavailable right now.",
+  "Перенос поставлен в очередь для выбранного устройства.": "Transfer queued for the selected device.",
+  "Перенос отменён.": "Transfer cancelled.",
+  "Согласие или источник устарели. Обновите список.": "The consent or source is stale. Refresh the list.",
+  "Не удалось поставить перенос в очередь.": "Could not queue the transfer."
 }
