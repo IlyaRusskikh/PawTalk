@@ -112,9 +112,13 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 	if disclosureProbe == nil {
 		return handler, release, nil
 	}
+	releaseDisclosure := func() {
+		disclosureServing.Store(false)
+		release()
+	}
 	plan, present, err := configuredCommunityDisclosureLaunchPlan(binding)
 	if err != nil || !present || verifyCommunityDisclosureLaunchScope(ctx, store.db, plan.Scope) != nil {
-		return handler, release, nil
+		return handler, releaseDisclosure, nil
 	}
 	client := communityDisclosureHostRuntimeClient{scope: plan.Scope, runtimeID: binding.RuntimeID,
 		secret: secret, clock: time.Now, exchange: transport.exchangeCommunityDisclosureHost}
@@ -131,7 +135,7 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 	if err != nil || closeGuard == nil {
 		// A failed V38 Host operation is an independent quarantine. Ordinary
 		// Relay and Community stay available under their own Host rules.
-		return handler, release, nil
+		return handler, releaseDisclosure, nil
 	}
 	if err := attachCommonCommunityHostIssuer(handler, client, plan.IssuerPublicKey,
 		relayStockCommonCommunityNativeQualified, disclosureProbe); err != nil {
@@ -139,8 +143,7 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 		log.Printf("Community disclosure Host issuer unavailable: %v", err)
 	}
 	return handler, func() {
-		disclosureServing.Store(false)
-		release()
+		releaseDisclosure()
 		if err := closeGuard(context.Background()); err != nil {
 			log.Printf("Community disclosure Host runtime close failed: %v", err)
 		}
