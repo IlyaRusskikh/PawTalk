@@ -15,7 +15,7 @@ async function dispatchPersistentOwnTransferReceiptSend({ api, storage, sender, 
   terms, approvalDigest, role, openTransport, transportCurrent, requireCurrent,
   signal, packetTTL, clock = Date.now }) {
   if (!['sender', 'recipient'].includes(role) ||
-      !['text-history', 'thumbnail'].includes(terms?.category)) return;
+      !['text-history', 'thumbnail', 'poll', 'checklist'].includes(terms?.category)) return;
   const localDeviceId = sender.deviceId;
   const current = () => !signal.aborted && requireCurrent(terms) === true &&
     clock() < terms.expiresAtMs;

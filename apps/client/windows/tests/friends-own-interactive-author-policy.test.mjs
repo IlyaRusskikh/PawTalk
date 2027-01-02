@@ -6,9 +6,11 @@ const { createOwnInteractiveAuthorPolicy } = policy;
 const limits = Object.freeze({ maxEventBytes: 2048, maxEvents: 64, maxJournalBytes: 8192 });
 const interactive = { limits: { journal: limits } };
 const original = () => ({ eventId: 'original' });
+const originals = () => ({ sources: [], cursor: 0 });
 const lifecycleControl = { forStorage: storage => storage.freshness };
 const direct = { lifecycleFreshness: { request: input => input },
-  interactiveOutbox: { readLocalAuthoredSourceFromTransaction: original } };
+  interactiveOutbox: { readLocalAuthoredSourceFromTransaction: original,
+    listLocalAuthoredSourcesFromTransaction: originals } };
 
 test('stock interactive author requires live lifecycle control and protected original source', () => {
   const complete = { lifecycleControl, interactive, direct };
@@ -24,6 +26,7 @@ test('stock interactive author requires live lifecycle control and protected ori
   const storage = { freshness: { authorizeEpisode: () => () => true } };
   assert.equal(ready.forStorage(storage), storage.freshness);
   assert.equal(ready.readOriginal, original);
+  assert.equal(ready.listOriginals, originals);
   assert.deepEqual(ready.requestFreshness({ operationId: 'exact' }), { operationId: 'exact' });
   assert.equal(ready.limits, limits);
   assert.equal(Object.isFrozen(ready), true);

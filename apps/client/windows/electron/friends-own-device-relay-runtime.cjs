@@ -311,7 +311,8 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
           packetTTL: policy.packetTTL, preKeyTTL: policy.preKeyTTL, signal: workerSignal,
           contentTransport: true,
           ...(candidate.contentVotesPending && { contentControl: { deviceKeys: candidate.deviceKeys,
-            requireCurrent: exactContent, progress: content.state } }),
+            requireCurrent: exactContent, progress: content.state,
+            interactiveAuthor: policy.interactiveAuthor } }),
           selection: { profileId, deviceId: localDeviceId, peerDeviceId, route: choice.route,
             requireCurrent: current, withCurrent } });
         // Category control may still be waiting for its distinct transport

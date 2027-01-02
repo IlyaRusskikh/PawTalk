@@ -17,7 +17,7 @@ function scopeKey(scope) {
   if (!['sender', 'recipient'].includes(role) || !id(localDeviceId) || !id(approvalDigest) ||
       !terms?.deviceIds?.includes(localDeviceId) ||
       ![terms.profileId, terms.relayId, terms.generationId, terms.peerId, terms.episodeId].every(id) ||
-      !['text-history', 'thumbnail'].includes(terms.category)) throw invalid();
+      !['text-history', 'thumbnail', 'poll', 'checklist'].includes(terms.category)) throw invalid();
   return hash(['pawtalk-own-transfer-receipt-scope-v1', terms.profileId, localDeviceId,
     terms.deviceIds, terms.relayId, terms.generationId, terms.peerId, terms.episodeId,
     terms.category, approvalDigest, role]);

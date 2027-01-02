@@ -16,8 +16,13 @@ const { createPersistentOwnTextInbox } = require('./friends-persistent-own-text-
 const { createPersistentOwnTextReceipt } = require('./friends-persistent-own-text-receipt.cjs');
 const { createPersistentOwnPreviewReceipt } = require('./friends-persistent-own-preview-receipt.cjs');
 const { dispatchPersistentOwnTransferReceiptSend } = require('./friends-persistent-own-transfer-receipt-send.cjs');
+const { createPersistentOwnInteractiveInbox } = require('./friends-persistent-own-interactive-inbox.cjs');
+const { createPersistentOwnInteractiveReceipt } = require('./friends-persistent-own-interactive-receipt.cjs');
 const { dispatchPersistentOwnPreviewSend } = require('./friends-persistent-own-preview-send.cjs');
 const { dispatchPersistentOwnTextSend } = require('./friends-persistent-own-text-send.cjs');
+const { dispatchPersistentOwnInteractiveSend } = require('./friends-persistent-own-interactive-send.cjs');
+const { dispatchPersistentOwnInteractiveReceipts } = require('./friends-persistent-own-interactive-receipt-send.cjs');
+const { scanPersistentOwnInteractiveAuthors } = require('./friends-persistent-own-interactive-author.cjs');
 
 const maxSendPerPass = 3;
 const maxReceivePerPass = 8;
@@ -39,7 +44,7 @@ function exactDirection(terms, context) {
 // friendship episode. All E2EE votes are applied inside the protected writer.
 async function dispatchPersistentOwnDeviceContentControl({ api, storage, sender, recipient,
   profileId, localDeviceId, deviceKeys, requireCurrent, openTransport, signal, progress,
-  packetTTL, clock = Date.now }) {
+  interactiveAuthor, packetTTL, clock = Date.now }) {
   const outbound = readOwnDeviceSyncAuthority(sender);
   const inbound = readOwnDeviceSyncAuthority(recipient);
   if (outbound?.contentTransport !== true || inbound?.contentTransport !== true ||
@@ -67,6 +72,14 @@ async function dispatchPersistentOwnDeviceContentControl({ api, storage, sender,
     [approvalDigest, (terms.category === 'text-history' ? createPersistentOwnTextReceipt :
       createPersistentOwnPreviewReceipt)({ storage, localDeviceId, terms, approvalDigest,
       requireCurrent: live, clock })]));
+  const interactiveInboxes = new Map(typeof interactiveAuthor?.forStorage === 'function'
+    ? [...termsByDigest].filter(([, terms]) => ['poll', 'checklist'].includes(terms.category))
+      .map(([approvalDigest, terms]) => [approvalDigest, createPersistentOwnInteractiveInbox({
+        storage, localDeviceId, terms, approvalDigest, requireCurrent: live,
+        interactiveAuthor, clock })]) : []);
+  const interactiveReceipts = new Map([...interactiveInboxes].map(([approvalDigest]) =>
+    [approvalDigest, createPersistentOwnInteractiveReceipt({ storage, localDeviceId,
+      terms: termsByDigest.get(approvalDigest), approvalDigest, requireCurrent: live, clock })]));
   const currentTransport = async (tx, terms) => {
     const row = await readTransport(tx, { profileId, deviceId: localDeviceId,
       peerDeviceId: terms.deviceIds.find(deviceId => deviceId !== localDeviceId),
@@ -98,6 +111,20 @@ async function dispatchPersistentOwnDeviceContentControl({ api, storage, sender,
       if (sendTransport) await engine.sendPending({ transport: sendTransport, signal });
     }
   }
+  const refreshInteractive = async () => {
+    if (typeof interactiveAuthor?.requestFreshness !== 'function') return;
+    for (const [approvalDigest, inbox] of interactiveInboxes) {
+      const terms = termsByDigest.get(approvalDigest);
+      if (!live(terms)) continue;
+      const pending = await storage.transaction(tx => inbox.pendingTransfers(tx));
+      for (const t of pending.slice(0, 4)) {
+        if (!live(terms)) return;
+        await interactiveAuthor.requestFreshness({ storage, ...inbox.freshness(t),
+          signal, requireCurrent: () => live(terms) });
+      }
+    }
+  };
+  await refreshInteractive();
   const transport = await openTransport(recipient);
   if (!transport || signal.aborted) return;
   const receive = createDMOwnDeviceSync({ api, storage, capability: recipient, clock,
@@ -106,7 +133,9 @@ async function dispatchPersistentOwnDeviceContentControl({ api, storage, sender,
         const terms = termsByDigest.get(body.payload?.d);
         const inbox = body.kind === 'transfer-receipt' && body.payload?.phase === 'applied'
           ? appliedReceipts.get(body.payload?.d)
-          : previewInboxes.get(body.payload?.d) ?? textInboxes.get(body.payload?.d);
+          : body.kind === 'interactive-receipt' ? interactiveReceipts.get(body.payload?.d)
+            : previewInboxes.get(body.payload?.d) ?? textInboxes.get(body.payload?.d) ??
+              interactiveInboxes.get(body.payload?.d);
         return !!terms && !!inbox && live(terms) && await currentTransport(tx, terms) &&
           await inbox.authorized(tx, body);
       },
@@ -114,7 +143,9 @@ async function dispatchPersistentOwnDeviceContentControl({ api, storage, sender,
         if (body.kind !== 'consent-vote') {
           const inbox = body.kind === 'transfer-receipt' && body.payload?.phase === 'applied'
             ? appliedReceipts.get(body.payload?.d)
-            : previewInboxes.get(body.payload?.d) ?? textInboxes.get(body.payload?.d);
+            : body.kind === 'interactive-receipt' ? interactiveReceipts.get(body.payload?.d)
+              : previewInboxes.get(body.payload?.d) ?? textInboxes.get(body.payload?.d) ??
+                interactiveInboxes.get(body.payload?.d);
           return inbox ? inbox.apply(tx, body) : null;
         }
         const { approvalDigest, deviceId, signature } = body.payload;
@@ -140,8 +171,30 @@ async function dispatchPersistentOwnDeviceContentControl({ api, storage, sender,
   }
   if (!progress.references.length) progress.cursor = unacknowledged ? null :
     progress.nextCursor !== progress.cursor ? progress.nextCursor : null;
+  await refreshInteractive();
   progress.transferReason = null;
   for (const [approvalDigest, terms] of termsByDigest) {
+    if (live(terms) && ['poll', 'checklist'].includes(terms.category) &&
+        typeof interactiveAuthor?.listOriginals === 'function') {
+      try {
+        await scanPersistentOwnInteractiveAuthors({ storage, terms, localDeviceId,
+          requireCurrent: live, readOriginals: interactiveAuthor.listOriginals, clock });
+      } catch { progress.transferReason = 'transfer-failed'; }
+    }
+    if (live(terms) && interactiveInboxes.has(approvalDigest)) {
+      try {
+        await dispatchPersistentOwnTransferReceiptSend({ api, storage, sender, recipient,
+          terms, approvalDigest, role: 'sender', openTransport,
+          transportCurrent: currentTransport, requireCurrent: live, signal, packetTTL, clock });
+        await dispatchPersistentOwnInteractiveReceipts({ api, storage, sender, recipient,
+          terms, inbox: interactiveInboxes.get(approvalDigest), interactiveAuthor,
+          transportCurrent: currentTransport, openTransport, signal, requireCurrent: live,
+          packetTTL, clock });
+        await dispatchPersistentOwnInteractiveSend({ api, storage, sender, recipient,
+          terms, approvalDigest, openTransport, signal, requireCurrent: live,
+          interactiveAuthor, packetTTL, clock });
+      } catch { progress.transferReason = 'transfer-failed'; }
+    }
     if (!live(terms) || !['thumbnail', 'text-history'].includes(terms.category)) continue;
     try {
       await dispatchPersistentOwnTransferReceiptSend({ api, storage, sender, recipient,

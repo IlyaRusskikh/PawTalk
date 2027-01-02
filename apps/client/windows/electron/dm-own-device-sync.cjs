@@ -119,7 +119,8 @@ function readOfferPacket(bytes, binding, envelopeId, expiresAtMs) {
 function contentPacket(binding, envelopeId, expiresAtMs, kind, payload) {
   if (![binding, envelopeId].every(isId) || !positive(expiresAtMs) ||
       !['consent-vote', 'transfer-offer', 'transfer-page', 'transfer-receipt',
-        'text-manifest', 'text-segment', 'text-page'].includes(kind) ||
+        'text-manifest', 'text-segment', 'text-page',
+        'interactive-manifest', 'interactive-page', 'interactive-receipt'].includes(kind) ||
       payload === null || typeof payload !== 'object' || Array.isArray(payload)) throw invalid();
   if (kind === 'consent-vote' && (!exact(payload, ['approvalDigest', 'deviceId', 'signature']) ||
       ![payload.approvalDigest, payload.deviceId].every(isId) ||
@@ -275,7 +276,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       !exact(contentOutbox, ['kind', 'keyId', 'requireCurrent', 'capture', 'authorizeData', 'check']) ||
       !isId(contentOutbox.keyId) || typeof contentOutbox.kind !== 'string' ||
       !['consent-vote', 'transfer-offer', 'transfer-page', 'transfer-receipt',
-        'text-manifest', 'text-segment', 'text-page'].includes(contentOutbox.kind) ||
+        'text-manifest', 'text-segment', 'text-page',
+        'interactive-manifest', 'interactive-page', 'interactive-receipt'].includes(contentOutbox.kind) ||
       ['requireCurrent', 'capture', 'authorizeData', 'check'].some(field => typeof contentOutbox[field] !== 'function'))) throw invalid();
   const temporary = temporaryOwnDeviceStateBinding(context, authority.consentBinding);
   if (context.temporaryRoom && !temporary) throw invalid();

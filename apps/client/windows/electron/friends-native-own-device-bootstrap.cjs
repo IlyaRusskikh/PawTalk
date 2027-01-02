@@ -194,7 +194,8 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
             recipient: localInitiates ? session.reverse : session.forward,
             profileId, localDeviceId: deviceId, deviceKeys: contentControl.deviceKeys,
             requireCurrent: terms => live() && session === active && contentControl.requireCurrent(terms),
-            openTransport, signal, progress: contentControl.progress, packetTTL, clock });
+            openTransport, signal, progress: contentControl.progress,
+            interactiveAuthor: contentControl.interactiveAuthor, packetTTL, clock });
         } catch (error) {
           if (error?.code === 'DM_RELAY_MAILBOX_DENIED') {
             disconnect();
