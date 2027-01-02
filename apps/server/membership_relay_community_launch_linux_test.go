@@ -170,7 +170,8 @@ func TestLinuxCommunityDisclosureGuardPrecedesCapacityOwnerAttach(t *testing.T) 
 	before := len(actions)
 	handler := &relayMailboxHTTPHandler{mailbox: relayDeviceMailbox{gate: fixture.gate}}
 	attach(handler)
-	if read() != genesis || len(actions) != before || handler.mailbox.commonCommunityHostObserve == nil {
+	if read() != genesis || len(actions) != before ||
+		(handler.mailbox.commonCommunityHostObserve != nil) != relayStockCommonCommunityNativeQualified {
 		t.Fatal("mailbox issuer attach advanced Host authority or missed qualified issuer")
 	}
 	closeGuard()
