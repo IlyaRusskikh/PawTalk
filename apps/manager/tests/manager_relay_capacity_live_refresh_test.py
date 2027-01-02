@@ -3,7 +3,7 @@
 from copy import deepcopy
 import unittest
 
-from pawtalk_manager.relay_capacity_live_refresh import live_refresh_candidate
+from pawtalk_manager.relay_capacity_live_refresh import live_refresh_candidate, retire_live_predecessor
 
 
 class LiveRefreshCandidateTest(unittest.TestCase):
@@ -75,6 +75,24 @@ class LiveRefreshCandidateTest(unittest.TestCase):
         state['witness'] = None
         with self.assertRaises(ValueError):
             self.select(state=state)
+
+    def test_exact_old_open_must_be_retired_once_before_new_drain(self):
+        candidate = self.select()
+        class Wire:
+            pending = candidate['predecessor']['command']
+            def clear(self, command):
+                if self.pending != command:
+                    raise ValueError('Another capacity command is pending')
+                self.pending = None
+        wire = Wire()
+        retire_live_predecessor(wire, candidate)
+        self.assertIsNone(wire.pending)
+        with self.assertRaises(ValueError):
+            retire_live_predecessor(wire, candidate)
+        candidate = deepcopy(candidate)
+        candidate['predecessor']['phase'] = 'DRAIN_INTENT'
+        with self.assertRaises(ValueError):
+            retire_live_predecessor(Wire(), candidate)
         changed = deepcopy(self.records)
         changed[-1]['command']['runtimeInstanceID'] = 'e' * 64
         with self.assertRaises(ValueError):

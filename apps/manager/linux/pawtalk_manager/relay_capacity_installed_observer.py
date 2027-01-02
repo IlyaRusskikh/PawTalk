@@ -354,7 +354,7 @@ def installed_closed_observer_factory(control_root, runtime_root=None):
                     """Requalify changed F on this exact process; never reuse old OPEN."""
                     from .config import lock
                     from .relay_capacity_anchor import verify_anchor
-                    from .relay_capacity_live_refresh import live_refresh_candidate
+                    from .relay_capacity_live_refresh import live_refresh_candidate, retire_live_predecessor
                     from .relay_capacity_records import decimal, head_digest
                     from .relay_checkpoint_operator import (
                         observe_relay_checkpoint_operator, request_relay_capacity_observation)
@@ -420,6 +420,11 @@ def installed_closed_observer_factory(control_root, runtime_root=None):
                                     project=identity.record['project'], relay_id=binding['relayId'],
                                     generation=binding['generation'])
                                 process.require_live()
+                                # This process still has its former OPEN in the
+                                # neutral wire. The signed successor F proves
+                                # that OPEN is now closed; retire exactly that
+                                # command before publishing a new DRAIN.
+                                retire_live_predecessor(wire, candidate)
                             wire.installed_coordinator.apply_after_drain(
                                 binding['relayId'], binding['generation'], candidate['limits'],
                                 candidate['expected_revision'], secrets.token_hex(32), secrets.token_hex(32),

@@ -699,6 +699,7 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                                     # F. Wait for the product watcher, never issue
                                     # a QA Host command to bypass its closure.
                                     deadline = time.monotonic() + 60
+                                    assert_community_http(503)
                                     while time.monotonic() < deadline:
                                         refreshed = journal.read()
                                         floor = release.read_relay_recovery_floor(c.directory)
@@ -708,7 +709,6 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                                                 refreshed[-1]['command']['hostAuthorityHead'] == current_f):
                                             assert_community_http(200)
                                             return
-                                        assert_community_http(503)
                                         time.sleep(0.25)
                                     raise AssertionError('B38 live F refresh did not confirm current Host head: '
                                         + repr([record['phase'] for record in journal.read()[-8:]]))

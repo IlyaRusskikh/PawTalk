@@ -56,3 +56,12 @@ def live_refresh_candidate(records, state, observed, current_f, *,
     return {'expected_revision': revision, 'command_revision': next_command,
             'limits': policy['limits'], 'operator_plan': policy['operatorPlan'],
             'predecessor': last, 'new_f': current_f}
+
+
+def retire_live_predecessor(wire, candidate):
+    predecessor = candidate['predecessor']
+    if predecessor.get('phase') != 'OPEN_CONFIRMED' or predecessor['command'].get('desiredState') != 'OPEN':
+        raise ValueError('Live refresh has no confirmed OPEN to retire')
+    # The wire enforces exact equality with its still-pending old OPEN. A
+    # missing or changed occurrence must stop this transition, not be skipped.
+    wire.clear(predecessor['command'])
