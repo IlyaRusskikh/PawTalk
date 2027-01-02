@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { friendsRosterRecordFrame, friendsRosterWriterFrame } from '../../../../shared/friends-device-roster.mjs';
+import { signatureFrame } from '../../../../shared/framing.mjs';
 import { CredentialStore } from '../electron/credentials.cjs';
 import { DMRosterCheckpointStore } from '../electron/dm-roster-checkpoint-store.cjs';
 import { DMRosterReader } from '../electron/dm-roster-reader.cjs';
@@ -15,7 +16,8 @@ import { createAdmittedOwnDeviceSyncPermissionReader, readAdmittedOwnDeviceSyncP
 import { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority, sameOwnDeviceSyncContext,
   isPersistentOwnDeviceContentContext } from '../electron/friends-own-device-sync-authority.cjs';
 import { ownDeviceSignalState, permitsEstablishedOwnDeviceSync } from '../electron/dm-own-device-bootstrap.cjs';
-import { createDMOwnDeviceSync } from '../electron/dm-own-device-sync.cjs';
+import { createDMOwnDeviceSync, encodeOwnDeviceContentPacket, decodeOwnDeviceContentPacket } from
+  '../electron/dm-own-device-sync.cjs';
 import { openOwnDeviceRelayMailbox } from '../electron/dm-own-device-relay-mailbox.cjs';
 import { fixtureAdmissionStorage, fixtureProtector } from './dm-relay-roster-publication-client.cjs';
 import { registerFriendsOwnDeviceRelayIPC } from '../electron/friends-own-device-relay-ipc.cjs';
@@ -326,8 +328,122 @@ test('content transport has a separate protected ratchet and cannot authorize da
     storage: { transaction() {}, delivery() {} }, capability: content,
     history: { peerId: '4'.repeat(64), transferId: '5'.repeat(32), requireCurrent: () => true } }),
   /Invalid protected own-device sync record/);
+  const packet = encodeOwnDeviceContentPacket('6'.repeat(64), '7'.repeat(64),
+    input.clock() + 1000, 'consent-vote', { approvalDigest: '8'.repeat(64),
+      deviceId: input.deviceId, signature: Buffer.alloc(64, 4).toString('base64url') });
+  assert.deepEqual(decodeOwnDeviceContentPacket(Buffer.from(JSON.stringify(packet)), packet.binding,
+    packet.envelopeId, packet.expiresAtMs), packet);
+  assert.throws(() => decodeOwnDeviceContentPacket(Buffer.from(JSON.stringify({ ...packet,
+    kind: 'transfer-page' })), packet.binding, packet.envelopeId, packet.expiresAtMs));
+  const contentOutbox = createDMOwnDeviceSync({ api: { CiphertextMessageType: { Whisper: 2 } },
+    storage: { transaction() {}, delivery() {} }, capability: content,
+    contentOutbox: { kind: 'consent-vote', keyId: '8'.repeat(64), requireCurrent: () => true,
+      capture: () => packet.payload, authorizeData: () => false, check: () => true } });
+  assert.deepEqual(Object.keys(contentOutbox), ['stageContentPacket', 'sendPending', 'readContentProgress']);
+  assert.throws(() => createDMOwnDeviceSync({ api: { CiphertextMessageType: { Whisper: 2 } },
+    storage: { transaction() {}, delivery() {} }, capability: legacy,
+    contentInbox: { requireCurrent: () => true, apply: () => 'applied' } }));
   await assert.rejects(() => openOwnDeviceRelayMailbox({ capability: content, content: false,
     signal: input.signal }), { code: 'DM_RELAY_MAILBOX_DENIED' });
+});
+
+test('one protected content decrypt routes two consent digests and interleaved data without outer hints', async t => {
+  const { input, response, local, peer } = await fixture(t);
+  const currentResponse = { ...response, routeRevision: 2 ** 50 + 1 };
+  const recipientInput = { ...input, role: 'recipient', senderDeviceId: peer.deviceId,
+    recipientDeviceId: local.deviceId };
+  const permission = await readAdmittedOwnDeviceSyncPermission({ ...recipientInput, content: true,
+    query: () => currentResponse });
+  const capability = await createFriendsOwnDeviceSyncAuthority({ ...recipientInput, content: true,
+    readPermission: () => permission }).acquire({ profileId: input.profileId, role: 'recipient',
+    requireCurrent: () => true, signal: input.signal });
+  assert.ok(capability);
+  const context = capability.context;
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const boot = value => hash(JSON.stringify(['pawtalk-own-device-content-bootstrap-v1', value.profileId,
+    value.senderDeviceId, value.recipientDeviceId, value.rosterHead, value.route.relayId,
+    value.route.generationId, value.route.origin, value.route.tlsFingerprint,
+    value.routeRevision, value.expiresAtMs]));
+  const senderPermission = await readAdmittedOwnDeviceSyncPermission({ ...input, content: true,
+    query: () => currentResponse });
+  const senderCapability = await createFriendsOwnDeviceSyncAuthority({ ...input, content: true,
+    readPermission: () => senderPermission }).acquire({ profileId: input.profileId, role: 'sender',
+    requireCurrent: () => true, signal: input.signal });
+  assert.ok(senderCapability);
+  const peerSignalKey = hash(Buffer.concat([Buffer.of(5), Buffer.alloc(32, 6)]));
+  const packet = Buffer.of(2, 1);
+  const bootstrap = { version: 1, forward: boot(context), reverse: boot(senderCapability.context), peerSignalKey,
+    initiator: false, expiresAtMs: context.expiresAtMs, permissionExpiresAtMs: context.expiresAtMs,
+    attemptId: null, first: { envelopeId: '1'.repeat(64), digest: hash(packet) },
+    reply: { envelopeId: '2'.repeat(64), digest: hash(packet), ciphertext: packet.toString('base64'), accepted: true },
+    ready: true };
+  const states = new Map();
+  const storage = { async transaction(work, fence) {
+    const staged = new Map(states);
+    const tx = { getState: async (space, key) => space === 'own-device-signal-bootstrap'
+      ? Buffer.from(JSON.stringify(bootstrap)) : staged.has(`${space}/${key}`) ? Buffer.from(staged.get(`${space}/${key}`)) : null,
+    putState: async (space, key, value) => staged.set(`${space}/${key}`, Buffer.from(value)),
+    decryptMessage: async (_address, bytes) => Buffer.from(bytes.subarray(1)) };
+    const value = await work(tx);
+    fence?.();
+    states.clear();
+    for (const [key, bytes] of staged) states.set(key, bytes);
+    return value;
+  }, delivery() { return this; } };
+  const contextDigest = hash(signatureFrame('pawtalk-friends-own-device-nickname-v1',
+    context.profileId, context.senderDeviceId, context.recipientDeviceId, context.rosterHead,
+    context.route.origin, context.route.relayId, context.route.generationId,
+    context.route.tlsFingerprint, String(context.routeRevision), String(context.expiresAtMs)));
+  const binding = hash(signatureFrame('pawtalk-own-content-inbox-v1', contextDigest));
+  const expiresAtMs = input.clock() + 5000;
+  const transportOnlySender = createDMOwnDeviceSync({ api: { CiphertextMessageType: { Whisper: 2 } },
+    storage, capability: senderCapability, clock: input.clock, contentOutbox: {
+      kind: 'transfer-page', keyId: 'c'.repeat(64), requireCurrent: () => true,
+      capture: () => ({ page: 1 }), authorizeData: () => false, check: () => true } });
+  assert.deepEqual(await transportOnlySender.stageContentPacket({ operationId: 'd'.repeat(32),
+    expectedRevision: 0, expiresAtMs }), { status: 'unavailable' });
+  const payloads = [
+    ['consent-vote', { approvalDigest: 'a'.repeat(64), deviceId: peer.deviceId,
+      signature: Buffer.alloc(64, 1).toString('base64url') }],
+    ['unsupported', { approvalDigest: 'a'.repeat(64) }],
+    ['transfer-page', { approvalDigest: 'a'.repeat(64), page: 1 }],
+    ['consent-vote', { approvalDigest: 'b'.repeat(64), deviceId: peer.deviceId,
+      signature: Buffer.alloc(64, 2).toString('base64url') }],
+  ];
+  const applied = [];
+  const engine = createDMOwnDeviceSync({ api: { CiphertextMessageType: { Whisper: 2 } },
+    storage, capability, clock: input.clock, contentInbox: { requireCurrent: () => true,
+      authorizeData: () => true,
+      async apply(tx, body) {
+        if (body.kind === 'unsupported') return null;
+        applied.push([body.kind, body.payload.approvalDigest]);
+        await tx.putState('qualified-content-operations', body.envelopeId, Buffer.from(body.digest));
+        return 'applied';
+      } } });
+  for (const [index, [kind, payload]] of payloads.entries()) {
+    const envelopeId = String(index + 3).repeat(64);
+    const body = encodeOwnDeviceContentPacket(binding, envelopeId, expiresAtMs,
+      kind === 'unsupported' ? 'transfer-page' : kind, payload);
+    if (kind === 'unsupported') body.kind = kind;
+    const ciphertext = Buffer.concat([Buffer.of(2), Buffer.from(JSON.stringify(body))]);
+    const reference = { address: { senderProfileId: context.profileId, senderDeviceId: peer.deviceId,
+      recipientProfileId: context.profileId, recipientDeviceId: local.deviceId, envelopeId },
+    expiresAtMs, routeRevision: context.routeRevision };
+    const transport = { context, role: 'recipient', deviceId: local.deviceId, requireCurrent: () => true,
+      async fetch(_ref, { withSend }) { await withSend(() => {}); return { expiresAtMs, ciphertext }; },
+      async acknowledge(_ref, { withSend }) { await withSend(() => {}); return { status: 'acknowledged' }; } };
+    if (kind === 'transfer-page') {
+      const denied = createDMOwnDeviceSync({ api: { CiphertextMessageType: { Whisper: 2 } },
+        storage, capability, clock: input.clock, contentInbox: { requireCurrent: () => true,
+          authorizeData: () => false, apply: () => assert.fail('transport-only pair applied data') } });
+      assert.deepEqual(await denied.receive({ reference, transport, signal: input.signal }), { status: 'retry' });
+    }
+    const outcome = await engine.receive({ reference, transport, signal: input.signal });
+    assert.deepEqual(outcome, kind === 'unsupported' ? { status: 'retry' } :
+      { status: 'applied', acknowledged: true });
+  }
+  assert.deepEqual(applied, [['consent-vote', 'a'.repeat(64)], ['transfer-page', 'a'.repeat(64)],
+    ['consent-vote', 'b'.repeat(64)]]);
 });
 
 test('the lookup rejects another device proof, extended expiry, wrong route and late foreground result', async t => {
