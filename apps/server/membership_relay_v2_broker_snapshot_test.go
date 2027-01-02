@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -133,6 +134,17 @@ func TestStoppedRelayV2SnapshotNeverOpensOriginalBroker(t *testing.T) {
 	if err := requestRelayV2BrokerLiveStatus(ctx, binding, head, hostKey, scope, approved, 4096,
 		first, broker, exchange, clock); err == nil || steps != 1 {
 		t.Fatalf("closed broker completed Host finish: %v, steps=%d", err, steps)
+	}
+	if runtime.GOOS == "windows" {
+		// Windows permits ciphertext copies only below the pinned installed
+		// Manager directory with LocalSystem/service ACLs. t.TempDir cannot
+		// satisfy that boundary; the LocalSystem SCM fixture covers the
+		// positive stopped-copy path on Windows.
+		if _, cleanup, err := copyStoppedRelayV2BrokerSnapshot(ctx, source, 16<<20); err == nil {
+			cleanup()
+			t.Fatal("unprotected Windows snapshot source accepted")
+		}
+		return
 	}
 	before, err := scanRelayV2BrokerSnapshot(ctx, source, 16<<20)
 	if err != nil {
