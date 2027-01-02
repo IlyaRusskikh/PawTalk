@@ -2,7 +2,9 @@ package main
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"strings"
 	"testing"
 )
@@ -29,7 +31,15 @@ func TestFriendEventFenceOutcomeRequiresExactHostSignatureAndAllReceipts(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	outcome.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(private, frame))
+	digest := sha256.Sum256(frame)
+	if hex.EncodeToString(digest[:]) != "d8ec1f68b90e6ccbc8c469bd0ee4ad71a80063a2dfdc9b9bd4761faa260940e9" {
+		t.Fatal("Windows/Server F7 outcome frame diverged")
+	}
+	const windowsSignature = "LylSQPjswikbtwXFJQJToxfCBZfXTgomu8f2W8I6IsHS3hWtBOeP5y3-BH2vDb8yCtb400J6P5w44l68RSybBg"
+	if base64.RawURLEncoding.EncodeToString(ed25519.Sign(private, frame)) != windowsSignature {
+		t.Fatal("Windows/Server deterministic signer diverged")
+	}
+	outcome.Signature = windowsSignature
 	if !outcome.verify(public, 1500) || outcome.verify(public, 2000) {
 		t.Fatal("exact Host outcome rejected or expired outcome accepted")
 	}
