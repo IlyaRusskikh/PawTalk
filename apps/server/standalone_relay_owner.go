@@ -188,6 +188,20 @@ type standaloneRelayHostTransport interface {
 // The owner independently verifies Manager before opening any Relay routes.
 type standaloneRelayOwner func(context.Context, *membershipStore, string) (*relayMailboxHTTPHandler, func(), error)
 
+// Qualified startup reports only its bounded local phase to the managed
+// driver. The underlying error remains available to errors.Is without
+// exposing Host frames, credentials or filesystem paths in lifecycle logs.
+type qualifiedRelayStartupError struct {
+	phase int
+	cause error
+}
+
+func (failure *qualifiedRelayStartupError) Error() string {
+	return fmt.Sprintf("qualified Relay startup phase %d: %v", failure.phase, failure.cause)
+}
+
+func (failure *qualifiedRelayStartupError) Unwrap() error { return failure.cause }
+
 func standaloneRelaySharesWriter(store *membershipStore, relay *relayMailboxHTTPHandler) bool {
 	if store == nil || store.db == nil || relay == nil {
 		return false
@@ -229,8 +243,8 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 		// A qualified installed owner has several independent fail-closed
 		// preconditions. Keep the public denial unchanged while making an
 		// otherwise bare denial attributable to one bounded local phase.
-		if policy.qualifiedCapacity != nil && resultErr == errRelayHostObservationDenied {
-			resultErr = fmt.Errorf("qualified Relay startup phase %d: %w", startupPhase, resultErr)
+		if policy.qualifiedCapacity != nil && resultErr != nil {
+			resultErr = &qualifiedRelayStartupError{phase: startupPhase, cause: resultErr}
 		}
 	}()
 	if policy.qualifiedCapacity != nil {

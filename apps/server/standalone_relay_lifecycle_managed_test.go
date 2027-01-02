@@ -290,3 +290,13 @@ func TestManagedRelaySuccessorReportsBoundedPreparationAndPersistStages(t *testi
 		})
 	}
 }
+
+func TestQualifiedRelayStartupFailureHasBoundedPhaseCode(t *testing.T) {
+	_, _, err := prepareStandaloneRelayWithStartup(t.Context(), t.Context(), nil,
+		relayHostBinding{}, "", [32]byte{}, nil,
+		standaloneRelayPolicy{qualifiedCapacity: &relayCapacitySnapshot{}})
+	if !errors.Is(err, errRelayCapacityApplication) ||
+		relayCapacityDriverStateCode(err) != "CAPACITY_OWNER_PREPARE_PHASE_0" {
+		t.Fatalf("qualified startup failure lost phase or cause: %v", err)
+	}
+}

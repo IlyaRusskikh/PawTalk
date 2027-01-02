@@ -494,6 +494,10 @@ func relayCapacityDriverStateCode(err error) string {
 	if errors.Is(err, errRelayCapacityFirstConfirmationPending) {
 		return "CONFIRM_PENDING"
 	}
+	var startup *qualifiedRelayStartupError
+	if errors.As(err, &startup) && startup.phase >= 0 && startup.phase <= 7 {
+		return fmt.Sprintf("CAPACITY_OWNER_PREPARE_PHASE_%d", startup.phase)
+	}
 	if errors.Is(err, errRelayCapacityNeutral) {
 		return "CAPACITY_NEUTRAL"
 	}
