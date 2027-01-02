@@ -4,6 +4,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"strings"
@@ -50,5 +51,32 @@ func TestWindowsFriendDecisionHolderLeaseHostRequestMAC(t *testing.T) {
 		`"nonce":"`+request.Nonce+`","nonce":"`+request.Nonce+`"`, 1)
 	if _, err = parseWindowsFriendDecisionHolderLeaseRequest([]byte(duplicate), binding, secret, request.IssuedAtMS); err == nil {
 		t.Fatal("duplicate Host nonce accepted")
+	}
+	signal := make([]byte, 33)
+	signal[0] = 5
+	receipt := windowsFriendDecisionHolderVerifyReceipt{Schema: 1, Nonce: strings.Repeat("d", 64),
+		ClientNonce: request.ClientNonce, Head: request.Head,
+		Decision: windowsFriendDecisionHead{RequesterID: request.RequesterID, RequestID: request.RequestID,
+			FriendRequestDigest: request.FriendRequestDigest, RecipientID: strings.Repeat("e", 64),
+			CurrentDeviceID: request.HolderDeviceID, Epoch: 1, HeadDigest: strings.Repeat("f", 64), Phase: "ACTIVE"},
+		Holder: windowsFriendDecisionLeaseHolder{DeviceID: request.HolderDeviceID,
+			DeviceKey:  base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("r", 32))),
+			RosterHead: strings.Repeat("1", 64), SignalPublicKey: base64.RawURLEncoding.EncodeToString(signal),
+			GrantCommitment: strings.Repeat("2", 64)}, ExpiresAtMS: request.IssuedAtMS + 30000}
+	receiptRaw, err := json.Marshal(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiptRaw = append(receiptRaw, '\n')
+	if got, err := decodeWindowsFriendDecisionHolderVerifyReceipt(receiptRaw, request, receipt.Nonce,
+		request.IssuedAtMS); err != nil || got != receipt {
+		t.Fatalf("exact pinned worker receipt: %v", err)
+	}
+	receipt.Holder.DeviceID = strings.Repeat("a", 64)
+	receiptRaw, _ = json.Marshal(receipt)
+	receiptRaw = append(receiptRaw, '\n')
+	if _, err = decodeWindowsFriendDecisionHolderVerifyReceipt(receiptRaw, request, receipt.Nonce,
+		request.IssuedAtMS); err == nil {
+		t.Fatal("wrong historical holder admitted")
 	}
 }

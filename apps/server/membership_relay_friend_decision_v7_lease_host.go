@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/hmac"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"strconv"
+	"time"
 )
 
 const friendDecisionV7LeaseRequestDomain = "pawtalk-relay-friend-decision-holder-lease-request-v1"
@@ -95,4 +98,60 @@ func (request relayFriendDecisionV7LeaseHostRequest) verifyResponse(secret [32]b
 	}
 	got, err := hex.DecodeString(response.MAC)
 	return err == nil && hmac.Equal(want, got)
+}
+
+func queryFriendDecisionV7HolderLeaseHost(ctx context.Context, binding relayHostBinding,
+	scope relayCommunityAuthorityScope, head relayHostAuthorityHead,
+	requesterID, requestID, requestDigest string, genesisRaw json.RawMessage,
+	holderDeviceID, bearer, clientNonce string, secret [32]byte,
+	public ed25519.PublicKey, clock func() time.Time,
+	exchange exchangeCommunityDisclosureHost) (relayFriendDecisionV7HolderLease, error) {
+	var denied relayFriendDecisionV7HolderLease
+	if ctx.Err() != nil || clock == nil || exchange == nil || len(public) != ed25519.PublicKeySize ||
+		len(genesisRaw) < 2 || len(genesisRaw) > 2048 || !json.Valid(genesisRaw) {
+		return denied, errFriendDecisionHostClient
+	}
+	digest, err := opaqueFriendBearerDigest(bearer)
+	if err != nil {
+		return denied, errFriendDecisionHostClient
+	}
+	issued := clock().UnixMilli()
+	if issued < 1 || issued > relayHostSafeInteger-relayHostObservationMaxMillis {
+		return denied, errFriendDecisionHostClient
+	}
+	nonce, err := randomHex(32)
+	if err != nil {
+		return denied, errFriendDecisionHostClient
+	}
+	request := relayFriendDecisionV7LeaseHostRequest{Version: 1, Binding: binding, Scope: scope, Head: head,
+		RequesterID: requesterID, RequestID: requestID, FriendRequestDigest: requestDigest,
+		GenesisBytes: base64.RawURLEncoding.EncodeToString(genesisRaw), HolderDeviceID: holderDeviceID,
+		CapabilityDigest: hex.EncodeToString(digest[:]), ClientNonce: clientNonce, Nonce: nonce,
+		IssuedAtMS: issued, ExpiresAtMS: issued + relayHostObservationMaxMillis}
+	mac, err := request.mac(secret, "")
+	if err != nil {
+		return denied, errFriendDecisionHostClient
+	}
+	request.MAC = hex.EncodeToString(mac)
+	wire, err := json.Marshal(struct {
+		Operation string                                `json:"operation"`
+		Request   relayFriendDecisionV7LeaseHostRequest `json:"request"`
+	}{"friend-decision-holder-lease-v7", request})
+	if err != nil {
+		return denied, errFriendDecisionHostClient
+	}
+	call, cancel := context.WithTimeout(ctx, relayHostObservationMaxMillis*time.Millisecond)
+	defer cancel()
+	reply, err := exchange(call, wire)
+	if err != nil || call.Err() != nil || len(reply) < 2 || len(reply) > 4096 {
+		return denied, errFriendDecisionHostClient
+	}
+	if _, err = decodeRelayDenyPolicyObject(reply, "version", "nonce", "lease", "mac"); err != nil {
+		return denied, errFriendDecisionHostClient
+	}
+	var response relayFriendDecisionV7LeaseHostResponse
+	if json.Unmarshal(reply, &response) != nil || !request.verifyResponse(secret, public, response, clock().UnixMilli()) {
+		return denied, errFriendDecisionHostClient
+	}
+	return response.Lease, nil
 }

@@ -1,0 +1,77 @@
+"""Pinned installed Server F7 holder receipt checks."""
+
+import json
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'apps/manager/linux'))
+from manager_relay_friend_decision_verify_test import Process, Runtime
+from manager_relay_friend_decision_holder_lease_test import fixture
+from pawtalk_manager.relay_friend_decision_holder_lease_verify import verify_live_friend_decision_holder
+
+
+class FriendDecisionHolderLeaseVerifyTests(unittest.TestCase):
+    def setUp(self):
+        self.value = fixture()
+        self.process = Process()
+        self.runtime = Runtime(self.process)
+        self.binding = {'project': self.value['scope']['project'],
+                        'relayId': self.value['scope']['relayId'],
+                        'generation': self.value['scope']['generationId'],
+                        'runtimeId': 'a' * 32}
+        self.state = {'project': self.binding['project'], 'volume': 'pawtalk-room'}
+        self.calls = []
+
+    def docker(self, *args, **options):
+        self.calls.append(args)
+        if args[:2] == ('image', 'inspect'):
+            return (self.runtime.image + '\n').encode('ascii')
+        request = json.loads(options['input'])
+        return json.dumps({'schema': 1, 'nonce': request['nonce'],
+                           'clientNonce': request['clientNonce'], 'head': request['head'],
+                           'decision': self.value['decision'], 'holder': self.value['holder'],
+                           'expiresAtMs': self.value['expiresAtMs']}).encode('ascii')
+
+    def verify(self, docker=None, **changes):
+        inputs = dict(runtime=self.runtime, state=self.state, config={}, process=self.process,
+                      binding=self.binding, scope=self.value['scope'], head=self.value['head'],
+                      requester_id=self.value['decision']['requesterId'],
+                      request_id=self.value['decision']['requestId'],
+                      request_digest=self.value['decision']['friendRequestDigest'],
+                      genesis_bytes=b'{}', holder_device_id=self.value['holder']['deviceId'],
+                      client_nonce=self.value['clientNonce'], now_ms=self.value['issuedAtMs'])
+        inputs.update(changes)
+        with patch('pawtalk_manager.relay_friend_decision_holder_lease_verify._docker_run', docker or self.docker):
+            return verify_live_friend_decision_holder(**inputs)
+
+    def test_exact_pinned_worker_and_holder(self):
+        decision, holder, expiry = self.verify()
+        self.assertEqual(decision, self.value['decision'])
+        self.assertEqual(holder, self.value['holder'])
+        self.assertEqual(expiry, self.value['expiresAtMs'])
+        self.assertEqual(self.calls[1][-1], 'relay-friend-decision-holder-verify-v7')
+        self.assertEqual(self.process.checks, 4)
+        self.assertEqual(self.runtime.volume_checks, 2)
+
+    def test_wrong_holder_or_changed_pinned_process_fails(self):
+        def altered(*args, **options):
+            answer = self.docker(*args, **options)
+            if args[0] == 'exec':
+                value = json.loads(answer)
+                value['holder']['deviceId'] = 'f' * 64
+                return json.dumps(value).encode()
+            return answer
+        with self.assertRaises(ValueError):
+            self.verify(docker=altered)
+        original = self.runtime.container(self.state, {})
+        self.process.compose_epoch = ('f' * 64, 4321, '2026-12-29T12:00:00Z')
+        self.runtime.container = lambda _state, _config: original
+        with self.assertRaises(ValueError):
+            self.verify()
+
+
+if __name__ == '__main__':
+    unittest.main()
