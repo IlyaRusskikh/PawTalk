@@ -185,6 +185,12 @@ test('F7 fanout stages exact bytes atomically only with every current holder lea
   leases.set(locators[0].deviceId, lease(locators[0]));
   assert.deepEqual(await stageF7PreacceptFanout(args), { status: 'unavailable' });
   leases.set(locators[1].deviceId, lease(locators[1]));
+  assert.deepEqual(await stageF7PreacceptFanout({ ...args, requireCurrent: () => Promise.resolve(false) }),
+    { status: 'unavailable' });
+  leases.set(locators[1].deviceId, { ...lease(locators[1]),
+    requireCurrent: () => Promise.resolve(false) });
+  assert.deepEqual(await stageF7PreacceptFanout(args), { status: 'unavailable' });
+  leases.set(locators[1].deviceId, lease(locators[1]));
   assert.deepEqual(await stageF7PreacceptFanout(args), { status: 'staged', count: 2, terminal: false });
   const firstRead = await readStagedF7Fanout({ storage, scope, logicalId,
     requireCurrent: () => true, now: () => at + 301 });
@@ -203,6 +209,20 @@ test('F7 fanout stages exact bytes atomically only with every current holder lea
   assert.deepEqual((await listStagedF7Fanout({ storage, scope, requireCurrent: () => true,
     now: () => at + 301 }))[0].devices.map(item => item.submission),
   ['relay-acknowledged', 'pending']);
+  leases.clear();
+  const secondPacket = firstRead.packets[1];
+  assert.deepEqual(await markF7RelayAcknowledged({ storage, scope, logicalId,
+    deviceId: secondPacket.recipientDeviceId, envelopeId: secondPacket.envelopeId,
+    ciphertextDigest: createHash('sha256').update(secondPacket.ciphertext).digest('hex') }),
+  { status: 'recorded', terminal: false });
+  assert.deepEqual(await stageF7PreacceptFanout({ ...args, logicalId: id(45) }),
+    { status: 'unavailable' });
+  const afterAck = await listStagedF7Fanout({ storage, scope, requireCurrent: () => true,
+    now: () => at + 301 });
+  assert.equal(afterAck.length, 1);
+  assert.equal(afterAck[0].terminal, false);
+  assert.deepEqual(afterAck[0].devices.map(item => item.submission),
+    ['relay-acknowledged', 'relay-acknowledged']);
   for (const item of firstRead.packets) item.ciphertext.fill(0);
   for (const item of repeated.packets) item.ciphertext.fill(0);
 });

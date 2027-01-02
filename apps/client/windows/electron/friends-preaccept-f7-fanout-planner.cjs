@@ -26,6 +26,13 @@ const packetFields = ['recipientId', 'recipientDeviceId', 'requestId', 'envelope
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const bearer = value => typeof value === 'string' && Buffer.from(value, 'base64url').length === 32 &&
   Buffer.from(value, 'base64url').toString('base64url') === value;
+function currentNow(check) {
+  const result = check();
+  // An async check cannot fence a synchronous commit boundary. Reject it
+  // immediately and observe a later rejection without granting authority.
+  if (result && typeof result.then === 'function') void Promise.resolve(result).catch(() => {});
+  return result === true;
+}
 const routeEquals = (left, right) => left && right &&
   ['relayId', 'generationId', 'origin', 'tlsFingerprint'].every(name => left[name] === right[name]);
 function keyFor(scope, logicalId) {
@@ -54,7 +61,7 @@ function validLease(lease, locator, scope, chain, nowMs) {
     lease.route.generationId === scope.generationId && lease.decisionEpoch === chain.epoch &&
     lease.decisionHead === chain.head && bearer(lease.opaqueBearer) &&
     tick(lease.expiresAtMs) && lease.expiresAtMs > nowMs &&
-    typeof lease.requireCurrent === 'function' && lease.requireCurrent();
+    typeof lease.requireCurrent === 'function' && currentNow(lease.requireCurrent);
 }
 function canonicalIndex(raw) {
   if (raw === null) return [];
@@ -128,13 +135,13 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
       typeof requireProtectedRequest !== 'function' ||
       typeof requireHostAudience !== 'function' ||
       typeof acquireHolderLease !== 'function' || typeof sealPacket !== 'function' ||
-      typeof requireCurrent !== 'function' || !requireCurrent()) return { status: 'unavailable' };
+      typeof requireCurrent !== 'function' || !currentNow(requireCurrent)) return { status: 'unavailable' };
   const at = now();
   if (!tick(at) || at >= request.expiresAtMs) return { status: 'unavailable' };
   const approved = await requireHostAudience({ scope, request, record, nowMs: at });
   if (!verifiedAudience(approved, chain)) return { status: 'unavailable' };
-  if (!await storage.transaction(tx => requireProtectedRequest({ tx, scope,
-    request, kind, proof, nowMs: at }))) return { status: 'unavailable' };
+  if (await storage.transaction(tx => requireProtectedRequest({ tx, scope,
+    request, kind, proof, nowMs: at })) !== true) return { status: 'unavailable' };
   const locators = await storage.transaction(tx => readCompleteF7HolderLocatorsFromTransaction(tx,
     { request, record, nowMs: at }));
   if (!locators || locators.length !== chain.historicalHolderDeviceIds.length ||
@@ -158,11 +165,11 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
       const currentAudience = await requireHostAudience({ scope, request, record, nowMs: time });
       const currentLocators = await readCompleteF7HolderLocatorsFromTransaction(tx,
         { request, record, nowMs: time });
-      if (!requireCurrent() || !tick(time) || time >= request.expiresAtMs ||
+      if (!currentNow(requireCurrent) || !tick(time) || time >= request.expiresAtMs ||
           !verifiedAudience(currentAudience, chain) ||
           !currentLocators || JSON.stringify(currentLocators) !== JSON.stringify(locators) ||
           leases.some((lease, index) => !validLease(lease, locators[index], scope, chain, time)) ||
-          !await requireProtectedRequest({ tx, scope, request, kind, proof, nowMs: time })) {
+          await requireProtectedRequest({ tx, scope, request, kind, proof, nowMs: time }) !== true) {
         return { status: 'unavailable' };
       }
       const saved = await load(tx, scope, logicalId);
@@ -208,14 +215,14 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
           Buffer.from(JSON.stringify([...index, logicalId])));
       } finally { bytes.fill(0); }
       const finalAt = now();
-      if (!requireCurrent() || !tick(finalAt) || finalAt >= request.expiresAtMs ||
+      if (!currentNow(requireCurrent) || !tick(finalAt) || finalAt >= request.expiresAtMs ||
           leases.some((lease, index) => !validLease(lease, locators[index], scope, chain, finalAt))) {
         throw new Error('F7 authority changed before commit');
       }
       return { status: 'staged', count: packets.length, terminal: false };
     }, () => {
       const finalAt = now();
-      if (!requireCurrent() || !tick(finalAt) || finalAt >= request.expiresAtMs ||
+      if (!currentNow(requireCurrent) || !tick(finalAt) || finalAt >= request.expiresAtMs ||
           leases.some((lease, index) => !validLease(lease, locators[index], scope, chain, finalAt))) {
         throw new Error('F7 authority changed before commit');
       }
@@ -229,10 +236,10 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
 // before any network handoff.
 async function readStagedF7Fanout({ storage, scope, logicalId, requireCurrent, now = Date.now }) {
   if (typeof storage?.transaction !== 'function' || typeof requireCurrent !== 'function' ||
-      !requireCurrent()) return null;
+      !currentNow(requireCurrent)) return null;
   return storage.transaction(async tx => {
     const value = await load(tx, scope, logicalId);
-    if (!value || !requireCurrent() || now() >= value.expiresAtMs) return null;
+    if (!value || !currentNow(requireCurrent) || now() >= value.expiresAtMs) return null;
     return { ...value, terminal: false, packets: value.packets.map(packet => ({ ...packet,
       ciphertext: Buffer.from(packet.ciphertext, 'base64url') })) };
   });
@@ -240,14 +247,14 @@ async function readStagedF7Fanout({ storage, scope, logicalId, requireCurrent, n
 
 async function listStagedF7Fanout({ storage, scope, requireCurrent, now = Date.now }) {
   if (typeof storage?.transaction !== 'function' || typeof requireCurrent !== 'function' ||
-      !requireCurrent()) return [];
+      !currentNow(requireCurrent)) return [];
   return storage.transaction(async tx => {
     const index = canonicalIndex(await tx.getState(indexNamespace, indexKey(scope)));
     const rows = [];
     for (const logicalId of index) {
       const value = await load(tx, scope, logicalId);
       if (!value) throw new Error('Incomplete protected F7 fanout index');
-      if (requireCurrent() && now() < value.expiresAtMs) rows.push(Object.freeze({ logicalId,
+      if (currentNow(requireCurrent) && now() < value.expiresAtMs) rows.push(Object.freeze({ logicalId,
         kind: value.kind, decisionEpoch: value.decisionEpoch, decisionHead: value.decisionHead,
         terminal: false, devices: Object.freeze(value.packets.map(packet => Object.freeze({
           deviceId: packet.recipientDeviceId, submission: packet.submission }))) }));
@@ -256,8 +263,10 @@ async function listStagedF7Fanout({ storage, scope, requireCurrent, now = Date.n
   });
 }
 
-// Relay ACK records transport progress only. It cannot mark the event closed,
-// shortened, accepted or delivered, even when every packet has an ACK.
+// Relay ACK records local transport progress only. It deliberately does not
+// check Host or lease here: this field is never read as send authorization or
+// application outcome. It cannot mark the event closed, shortened, accepted
+// or delivered, even when every packet has an ACK.
 async function markF7RelayAcknowledged({ storage, scope, logicalId, deviceId,
   envelopeId, ciphertextDigest }) {
   if (typeof storage?.transaction !== 'function' || !hex(deviceId) ||
