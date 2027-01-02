@@ -491,11 +491,13 @@ function readMailboxResponse(response, socket, maxBytes, resolve, reject, allowB
   const length = response.headers['content-length'];
   const contentType = response.headers['content-type'];
   const contentEncoding = response.headers['content-encoding'];
+  const lifecyclePause = allowUnavailable && response.statusCode === 503 &&
+    contentType === 'text/plain; charset=utf-8' && length === '18';
   if (response.socket !== socket || response.httpVersion !== '1.1'
     || (response.statusCode !== 200 && response.statusCode !== 403 &&
       !((allowBusy || allowUnavailable) && response.statusCode === 503))
     || typeof length !== 'string' || !/^[1-9][0-9]{0,8}$/.test(length) || Number(length) > maxBytes
-    || typeof contentType !== 'string' || !/^application\/json(?:\s*;|$)/i.test(contentType)
+    || typeof contentType !== 'string' || (!lifecyclePause && !/^application\/json(?:\s*;|$)/i.test(contentType))
     || (contentEncoding && contentEncoding !== 'identity') || response.headers['transfer-encoding']) {
     reject(mailboxError('PROTOCOL'));
     return;
@@ -514,6 +516,11 @@ function readMailboxResponse(response, socket, maxBytes, resolve, reject, allowB
       return;
     }
     try {
+      if (lifecyclePause) {
+        reject(Buffer.concat(chunks, total).equals(Buffer.from('relay unavailable\n'))
+          ? mailboxError('UNAVAILABLE') : mailboxError('PROTOCOL'));
+        return;
+      }
       const text = utf8.decode(Buffer.concat(chunks, total));
       const reply = JSON.parse(text);
       // The private Go endpoint sends compact JSON with ASCII-only values.
@@ -857,7 +864,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsDecisionV7Transfer = supportsDecisionHost &&
               response.headersDistinct['pawtalk-friend-decision-v7-transfer']?.length === 1 &&
               response.headersDistinct['pawtalk-friend-decision-v7-transfer'][0] === '1';
-            supportsDecisionV7HolderLease = supportsDecisionHost && supportsPreacceptEvents &&
+            supportsDecisionV7HolderLease = storageClass === 'persistent' &&
               response.headersDistinct['pawtalk-friend-decision-v7-holder-lease']?.length === 1 &&
               response.headersDistinct['pawtalk-friend-decision-v7-holder-lease'][0] === '1';
             const consent = response.headersDistinct['pawtalk-direct-consent'];

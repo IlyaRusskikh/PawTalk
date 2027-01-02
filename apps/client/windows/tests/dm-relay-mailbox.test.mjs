@@ -852,7 +852,12 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
           assert.deepEqual(input, { op: 'begin', profileId: expected.profileId, deviceId: expected.deviceId,
             rosterHead: expected.rosterHead, scopes: expected.scopes });
           if (beginUnavailable) {
-            reply(response, 503, { error: 'unavailable' });
+            if (beginUnavailable === 'text') {
+              const body = 'relay unavailable\n';
+              response.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8',
+                'Content-Length': Buffer.byteLength(body) });
+              response.end(body);
+            } else reply(response, 503, { error: 'unavailable' });
             break;
           }
           reply(response, 200, { challenge: mutateChallenge(challenge) });
@@ -2353,8 +2358,7 @@ test('F7 transfer uses its own explicit qualified header and exact two-proof bod
 });
 
 test('F7 exact holder lease remains untrusted and requires an independently negotiated route', async t => {
-  const capabilities = { scopes: 1, relayStorageHeader: 'persistent', preacceptEventsHeader: '1',
-    preacceptControlHeader: '1', decisionHeadHeader: '1', decisionHostHeader: '1',
+  const capabilities = { scopes: 1, relayStorageHeader: 'persistent',
     decisionV7HolderLeaseHeader: '1' };
   const bearer = Buffer.alloc(32, 7).toString('base64url');
   const scope = { localProfileId: hexId('a'), peerProfileId: hexId('3'),
@@ -2395,7 +2399,7 @@ test('F7 exact holder lease remains untrusted and requires an independently nego
   await assert.rejects(mailbox.issueFriendDecisionV7HolderCapability(input), protocol);
   for (const unavailable of [
     { ...capabilities, decisionV7HolderLeaseHeader: undefined },
-    { ...capabilities, decisionHostHeader: undefined },
+    { ...capabilities, relayStorageHeader: 'volatile' },
     { ...capabilities, decisionV7HolderLeaseHeader: '0' },
     { ...capabilities, scopes: 2 },
   ]) {
@@ -2406,10 +2410,12 @@ test('F7 exact holder lease remains untrusted and requires an independently nego
 });
 
 test('pinned Relay Host pause during begin is temporary unavailability', async t => {
-  const relay = await fixture(t, undefined, undefined, { beginUnavailable: true });
-  await assert.rejects(relay.open(), { code: 'DM_RELAY_MAILBOX_UNAVAILABLE' });
-  assert.deepEqual(relay.seen.map(entry => entry.op), ['begin']);
-  assert.equal(relay.counts().signingCalls, 0);
+  for (const beginUnavailable of [true, 'text']) {
+    const relay = await fixture(t, undefined, undefined, { beginUnavailable });
+    await assert.rejects(relay.open(), { code: 'DM_RELAY_MAILBOX_UNAVAILABLE' });
+    assert.deepEqual(relay.seen.map(entry => entry.op), ['begin']);
+    assert.equal(relay.counts().signingCalls, 0);
+  }
 });
 
 test('F7 ACK and confirmation require exact bound proofs and never use F6 operations', async t => {
