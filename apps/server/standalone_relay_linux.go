@@ -116,23 +116,18 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 		transport.exchangeCommunityDisclosureHost, handler, release, &disclosureServing, disclosureProbe)
 }
 
-// Capacity-managed OPEN prepares its qualified owner after process startup.
-// It must use the same guarded Host activation as a directly selected owner.
-func attachLinuxCommunityDisclosure(ctx context.Context, store *membershipStore, binding relayHostBinding,
-	secret [32]byte, exchange exchangeCommunityDisclosureHost, handler *relayMailboxHTTPHandler,
-	release func(), serving *atomic.Bool, probe *communityDisclosureGuardProbe,
-) (*relayMailboxHTTPHandler, func(), error) {
-	if store == nil || store.db == nil || handler == nil || release == nil || serving == nil || probe == nil || exchange == nil {
-		return handler, release, nil
-	}
-	handler.mailbox.communityDisclosureProbe = probe
-	releaseDisclosure := func() {
-		serving.Store(false)
-		release()
+// The Community writer guard may advance F during first activation. A managed
+// capacity owner must start it before its first OPEN intent, rather than from
+// the mailbox owner callback while OPEN confirmation is in flight.
+func startLinuxCommunityDisclosureGuard(ctx context.Context, store *membershipStore, binding relayHostBinding,
+	secret [32]byte, exchange exchangeCommunityDisclosureHost, probe *communityDisclosureGuardProbe,
+) (func(*relayMailboxHTTPHandler), func()) {
+	if store == nil || store.db == nil || probe == nil || exchange == nil {
+		return nil, nil
 	}
 	plan, present, err := configuredCommunityDisclosureLaunchPlan(binding)
 	if err != nil || !present || verifyCommunityDisclosureLaunchScope(ctx, store.db, plan.Scope) != nil {
-		return handler, releaseDisclosure, nil
+		return nil, nil
 	}
 	client := communityDisclosureHostRuntimeClient{scope: plan.Scope, runtimeID: binding.RuntimeID,
 		secret: secret, clock: time.Now, exchange: exchange}
@@ -147,19 +142,45 @@ func attachLinuxCommunityDisclosure(ctx context.Context, store *membershipStore,
 			*plan.OperationID, client, probe)
 	}
 	if err != nil || closeGuard == nil {
-		// A failed V38 Host operation is an independent quarantine. Ordinary
-		// Relay and Community stay available under their own Host rules.
-		return handler, releaseDisclosure, nil
+		// A failed B38 Host operation quarantines only disclosure.
+		return nil, nil
 	}
-	if err := attachCommonCommunityHostIssuer(handler, client, plan.IssuerPublicKey,
-		relayStockCommonCommunityNativeQualified, probe); err != nil {
-		// Invalid issuer data closes only the optional public disclosure lane.
-		log.Printf("Community disclosure Host issuer unavailable: %v", err)
+	attach := func(handler *relayMailboxHTTPHandler) {
+		if err := attachCommonCommunityHostIssuer(handler, client, plan.IssuerPublicKey,
+			relayStockCommonCommunityNativeQualified, probe); err != nil {
+			log.Printf("Community disclosure Host issuer unavailable: %v", err)
+		}
+	}
+	close := func() {
+		if err := closeGuard(context.Background()); err != nil {
+			log.Printf("Community disclosure Host runtime close failed: %v", err)
+		}
+	}
+	return attach, close
+}
+
+// Directly selected owners use the same guarded Host activation after their
+// own payload preparation; the managed path starts the guard before capacity.
+func attachLinuxCommunityDisclosure(ctx context.Context, store *membershipStore, binding relayHostBinding,
+	secret [32]byte, exchange exchangeCommunityDisclosureHost, handler *relayMailboxHTTPHandler,
+	release func(), serving *atomic.Bool, probe *communityDisclosureGuardProbe,
+) (*relayMailboxHTTPHandler, func(), error) {
+	if store == nil || store.db == nil || handler == nil || release == nil || serving == nil || probe == nil || exchange == nil {
+		return handler, release, nil
+	}
+	handler.mailbox.communityDisclosureProbe = probe
+	releaseDisclosure := func() {
+		serving.Store(false)
+		release()
+	}
+	attach, closeGuard := startLinuxCommunityDisclosureGuard(ctx, store, binding, secret, exchange, probe)
+	if attach != nil {
+		attach(handler)
 	}
 	return handler, func() {
 		releaseDisclosure()
-		if err := closeGuard(context.Background()); err != nil {
-			log.Printf("Community disclosure Host runtime close failed: %v", err)
+		if closeGuard != nil {
+			closeGuard()
 		}
 	}, nil
 }

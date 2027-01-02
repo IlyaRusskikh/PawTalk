@@ -364,9 +364,20 @@ func installedRelayCapacityStarterWithPlan(base standaloneRelayPolicy, launch *r
 			clear(neutral.key[:])
 			return nil, errRelayCapacityLifecycle
 		}
+		// B38 genesis can advance F. Complete its guarded Host activation
+		// before polling any capacity OPEN so it cannot invalidate a pending
+		// capacity proof. Its writer guard belongs to this Community runtime,
+		// not to one Relay owner that may drain and reopen on later F changes.
+		var disclosureServing atomic.Bool
+		disclosureServing.Store(true)
+		disclosureProbe := &communityDisclosureGuardProbe{live: func() bool {
+			return disclosureServing.Load() && ctx.Err() == nil
+		}}
+		attachDisclosure, closeDisclosure := startLinuxCommunityDisclosureGuard(ctx, runtime.store,
+			binding, secret, transport.exchangeCommunityDisclosureHost, disclosureProbe)
 		// The capacity owner opens after the neutral process has already started.
-		// Attach B38 to that exact qualified owner; a missing or unverified Host
-		// plan closes disclosure only, preserving ordinary Relay and Community.
+		// Attach only the already-qualified issuer to the exact mailbox. This
+		// callback must never commit F or alter the capacity OPEN in flight.
 		originalOwner := driver.ownerForSnapshot
 		driver.ownerForSnapshot = func(snapshot relayCapacitySnapshot) (standaloneRelayOwner, error) {
 			owner, err := originalOwner(snapshot)
@@ -378,13 +389,11 @@ func installedRelayCapacityStarterWithPlan(base standaloneRelayPolicy, launch *r
 				if openErr != nil || handler == nil {
 					return handler, release, openErr
 				}
-				var serving atomic.Bool
-				serving.Store(true)
-				probe := &communityDisclosureGuardProbe{live: func() bool {
-					return serving.Load() && openCtx.Err() == nil
-				}}
-				return attachLinuxCommunityDisclosure(openCtx, writer, binding, secret,
-					transport.exchangeCommunityDisclosureHost, handler, release, &serving, probe)
+				handler.mailbox.communityDisclosureProbe = disclosureProbe
+				if attachDisclosure != nil {
+					attachDisclosure(handler)
+				}
+				return handler, release, nil
 			}, nil
 		}
 		workerCtx, cancel := context.WithCancel(ctx)
@@ -395,6 +404,15 @@ func installedRelayCapacityStarterWithPlan(base standaloneRelayPolicy, launch *r
 				log.Print("DM Relay managed Host capacity lost; Relay is closed.")
 			}
 		}()
-		return func() { cancel(); <-done; clear(secret[:]); clear(neutral.key[:]) }, nil
+		return func() {
+			disclosureServing.Store(false)
+			cancel()
+			<-done
+			if closeDisclosure != nil {
+				closeDisclosure()
+			}
+			clear(secret[:])
+			clear(neutral.key[:])
+		}, nil
 	}
 }

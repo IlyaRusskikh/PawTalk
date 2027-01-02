@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 	"sync/atomic"
@@ -83,4 +84,86 @@ func TestLinuxCapacityDisclosureOwnerKeepsOrdinaryRelayWithoutExactPlan(t *testi
 			}
 		})
 	}
+}
+
+func TestLinuxCommunityDisclosureGuardPrecedesCapacityOwnerAttach(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	binding := relayHostBinding{Project: fixture.gate.project, RelayID: fixture.scope.RelayID,
+		Generation: fixture.scope.GenerationID, RuntimeID: strings.Repeat("3", 32)}
+	scope := relayCommunityAuthorityScope{Project: binding.Project, ServerID: fixture.runtime.serverID,
+		CutoverDigest: fixture.runtime.cutoverDigest, RelayID: binding.RelayID, GenerationID: binding.Generation}
+	operation := strings.Repeat("d", 64)
+	public := base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("k", 32)))
+	plan, err := json.Marshal(communityDisclosureLaunchPlan{Scope: scope, OperationID: &operation,
+		IssuerPublicKey: public})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(communityDisclosureLaunchPlanEnv, string(plan))
+	var secret [32]byte
+	secret[0] = 9
+	var actions []string
+	exchange := func(_ context.Context, wire []byte) ([]byte, error) {
+		var envelope struct {
+			Request relayCommunityHostRequest `json:"request"`
+		}
+		if err := json.Unmarshal(wire, &envelope); err != nil {
+			return nil, err
+		}
+		request := envelope.Request
+		mac, err := request.mac(secret, true)
+		if err != nil {
+			return nil, err
+		}
+		actions = append(actions, request.Action)
+		return json.Marshal(relayCommunityHostResponse{Schema: 2, Action: request.Action,
+			Nonce: request.Nonce, MAC: hex.EncodeToString(mac)})
+	}
+	var live atomic.Bool
+	live.Store(true)
+	probe := &communityDisclosureGuardProbe{live: live.Load}
+	attach, closeGuard := startLinuxCommunityDisclosureGuard(t.Context(), fixture.runtime.store,
+		binding, secret, exchange, probe)
+	if attach == nil || closeGuard == nil || len(actions) == 0 {
+		t.Fatalf("B38 genesis was not completed before capacity owner: actions=%v", actions)
+	}
+	read := func() relayCommunityAuthorityHead {
+		tx, err := fixture.runtime.store.db.BeginTx(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		head, err := readCommunityDisclosureHead(t.Context(), tx, scope, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return head
+	}
+	genesis := read()
+	if genesis.Sequence != 1 || genesis.OperationID != operation {
+		t.Fatalf("wrong pre-OPEN genesis: %+v", genesis)
+	}
+	before := len(actions)
+	handler := &relayMailboxHTTPHandler{mailbox: relayDeviceMailbox{gate: fixture.gate}}
+	attach(handler)
+	if read() != genesis || len(actions) != before || handler.mailbox.commonCommunityHostObserve == nil {
+		t.Fatal("mailbox issuer attach advanced Host authority or missed qualified issuer")
+	}
+	closeGuard()
+	if len(actions) != before+1 || actions[len(actions)-1] != "endRuntime" {
+		t.Fatalf("B38 runtime did not close after owner: %v", actions)
+	}
+	// An ordinary capacity owner restart reopens the existing B38 head. It
+	// must not replay genesis or advance F simply to attach another mailbox.
+	attachAgain, closeAgain := startLinuxCommunityDisclosureGuard(t.Context(), fixture.runtime.store,
+		binding, secret, exchange, probe)
+	if attachAgain == nil || closeAgain == nil || read() != genesis {
+		t.Fatal("B38 guard did not reopen its exact existing head")
+	}
+	before = len(actions)
+	attachAgain(&relayMailboxHTTPHandler{mailbox: relayDeviceMailbox{gate: fixture.gate}})
+	if read() != genesis || len(actions) != before {
+		t.Fatal("second mailbox issuer attach changed B38 authority")
+	}
+	closeAgain()
 }
