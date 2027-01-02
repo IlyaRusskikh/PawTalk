@@ -2,7 +2,8 @@
 
 const { createHash, randomBytes } = require('node:crypto');
 const { createDMSignalBinding, readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
-const { readOwnDeviceSyncAuthority, readOwnDeviceSyncContext, sameOwnDeviceSyncContext } = require('./friends-own-device-sync-authority.cjs');
+const { readOwnDeviceSyncAuthority, readOwnDeviceSyncContext, sameOwnDeviceSyncContext,
+  isPersistentOwnDeviceContentContext } = require('./friends-own-device-sync-authority.cjs');
 
 const namespace = 'own-device-signal-bootstrap';
 const maxCiphertext = 2048;
@@ -26,6 +27,10 @@ function contextHash(context, consentBinding) {
   if (temporaryRoom) return isId(consentBinding) ? digest(JSON.stringify(['pawtalk-own-device-temporary-bootstrap-v2',
     profileId, senderDeviceId, recipientDeviceId, rosterHead, temporaryRoom.relayId, temporaryRoom.generationId,
     routeRevision, expiresAtMs, consentBinding])) : null;
+  if (isPersistentOwnDeviceContentContext(context)) return digest(JSON.stringify([
+    'pawtalk-own-device-content-bootstrap-v1', profileId, senderDeviceId, recipientDeviceId,
+    rosterHead, route.relayId, route.generationId, route.origin, route.tlsFingerprint,
+    routeRevision, expiresAtMs]));
   return digest(JSON.stringify([profileId, senderDeviceId, recipientDeviceId, rosterHead, route.relayId, route.generationId,
     route.origin, route.tlsFingerprint, routeRevision, expiresAtMs]));
 }
@@ -37,19 +42,28 @@ function temporaryOwnDeviceStateBinding({ temporaryRoom, rosterHead, routeRevisi
     generationId, rosterHead, routeRevision, expiresAtMs, consentBinding])) : null;
 }
 
+function contentOwnDeviceStateBinding(context) {
+  if (!isPersistentOwnDeviceContentContext(context)) return null;
+  const { profileId, senderDeviceId, recipientDeviceId, rosterHead, route } = context;
+  return digest(JSON.stringify(['pawtalk-own-device-content-local-state-v1', profileId,
+    ...[senderDeviceId, recipientDeviceId].sort(), rosterHead, route.relayId,
+    route.generationId, route.origin, route.tlsFingerprint]));
+}
+
 function pairKey(context, consentBinding) {
   const { profileId, senderDeviceId, recipientDeviceId } = context;
-  const temporary = temporaryOwnDeviceStateBinding(context, consentBinding);
-  return [profileId, ...[senderDeviceId, recipientDeviceId].sort(), ...(temporary ? [temporary] : [])].join('.');
+  const scoped = temporaryOwnDeviceStateBinding(context, consentBinding) ?? contentOwnDeviceStateBinding(context);
+  return [profileId, ...[senderDeviceId, recipientDeviceId].sort(), ...(scoped ? [scoped] : [])].join('.');
 }
 
 // Separate only the Signal ratchet. The protected identity and the one-time
 // EC/PQ prekey consumption remain shared and transactional across routes.
 function ownDeviceSignalState(tx, context, consentBinding) {
-  const scope = temporaryOwnDeviceStateBinding(context, consentBinding);
+  const scope = temporaryOwnDeviceStateBinding(context, consentBinding) ?? contentOwnDeviceStateBinding(context);
   if (!scope) return tx;
   function access(method, namespace, key, ...args) {
-    return namespace === 'session' ? tx[method]('own-device-temp-signal-session', `${scope}.${key}`, ...args)
+    return namespace === 'session' ? tx[method](isPersistentOwnDeviceContentContext(context)
+      ? 'own-device-content-signal-session' : 'own-device-temp-signal-session', `${scope}.${key}`, ...args)
       : tx[method](namespace, key, ...args);
   }
   return Object.freeze({ getState: (...args) => access('getState', ...args), putState: (...args) => access('putState', ...args),
@@ -119,7 +133,7 @@ async function writeBootstrap(tx, key, row) {
 // the pair's session until its direction-bound confirmation is complete.
 async function permitsEstablishedOwnDeviceSync(tx, context, peerPublicKey, consentBinding) {
   const row = await readBootstrap(tx, pairKey(context, consentBinding));
-  if (context.temporaryRoom) {
+  if (context.temporaryRoom || isPersistentOwnDeviceContentContext(context)) {
     const binding = contextHash(context, consentBinding);
     return Boolean(row?.ready && (row.forward === binding || row.reverse === binding) && row.peerSignalKey === digest(peerPublicKey.serialize()));
   }
@@ -136,6 +150,7 @@ function sameBootstrapRoute(left, right) {
       left.rosterHead === right.rosterHead && left.routeRevision === right.routeRevision &&
       left.expiresAtMs === right.expiresAtMs;
   }
+  if (isPersistentOwnDeviceContentContext(left) !== isPersistentOwnDeviceContentContext(right)) return false;
   return ['relayId', 'generationId', 'origin', 'tlsFingerprint'].every(field => left.route[field] === right.route[field]);
 }
 
@@ -176,6 +191,9 @@ function createDMOwnDeviceBootstrap({ api, storage, forward, reverse, clock = Da
       left.recipientDeviceId !== right.senderDeviceId || !sameBootstrapRoute(left, right) || !a.publicKey.equals(b.publicKey)) throw invalid();
   const consentBinding = left.temporaryRoom ? a.consentBinding : null;
   if (left.temporaryRoom && (!isId(consentBinding) || b.consentBinding !== consentBinding)) throw invalid();
+  if (isPersistentOwnDeviceContentContext(left) !== isPersistentOwnDeviceContentContext(right) ||
+      isPersistentOwnDeviceContentContext(left) !== (a.contentTransport === true) ||
+      isPersistentOwnDeviceContentContext(right) !== (b.contentTransport === true)) throw invalid();
   const initiator = forward.role === 'sender';
   const key = pairKey(left, consentBinding);
   const f = contextHash(left, consentBinding);

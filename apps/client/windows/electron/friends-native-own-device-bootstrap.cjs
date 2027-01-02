@@ -22,6 +22,7 @@ const establishing = Object.freeze({ status: 'establishing' });
 const ready = Object.freeze({ status: 'ready' });
 const maxPendingPerPass = 8;
 const ownPreKeySlot = 16; // First-contact pools use slots 0–15.
+const contentPreKeySlot = 17;
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const deadlineAfter = (now, span) => now + Math.min(span, Number.MAX_SAFE_INTEGER - now);
@@ -35,10 +36,12 @@ function ownDeviceBootstrapRetryCap(packetTTL) {
 // device IDs. Nothing here derives a selection from a roster or an admission.
 async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, rosters, api, storage,
   selection, packetTTL, preKeyTTL, sharedPinPolicy, sharedUnpinPolicy, sharedUnpinProgress, presencePolicy, presenceProgress = {}, retainReadyChannels = false,
-  interactiveAuthor, signal: lifetime, clock = Date.now, openTLS } = {}) {
+  interactiveAuthor, contentTransport = false, signal: lifetime, clock = Date.now, openTLS } = {}) {
   const { profileId, deviceId, peerDeviceId, requireCurrent, withCurrent, temporary } = selection ?? {};
   const route = temporary ? null : readPrivateContactCardRoutes([selection?.route])?.[0];
   if ((!route && !temporary) || ![profileId, deviceId, peerDeviceId].every(isId) || deviceId === peerDeviceId ||
+      typeof contentTransport !== 'boolean' || (contentTransport && (temporary || sharedPinPolicy || sharedUnpinPolicy ||
+        sharedUnpinProgress || presencePolicy || interactiveAuthor)) ||
       (temporary ? selection.route !== undefined || ![temporary.relayId, temporary.generationId].every(isId) ||
         typeof temporary.acquireCapability !== 'function' || !!sharedPinPolicy || !!sharedUnpinPolicy || !!presencePolicy : !isId(route.generationId)) ||
       typeof requireCurrent !== 'function' || typeof withCurrent !== 'function' || !positive(packetTTL) || !positive(preKeyTTL) ||
@@ -70,8 +73,10 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
       return capability;
     };
     const readPermission = createAdmittedOwnDeviceSyncPermissionReader({ identity, devices, rosters, api, storage, admissions,
-      profileId, deviceId, role, senderDeviceId, recipientDeviceId, route, requireCurrent: live, withCurrentRoute, openTLS, clock });
-    const authority = createFriendsOwnDeviceSyncAuthority({ identity, devices, rosters, api, readPermission, clock });
+      profileId, deviceId, role, senderDeviceId, recipientDeviceId, route, requireCurrent: live, withCurrentRoute,
+      openTLS, clock, content: contentTransport });
+    const authority = createFriendsOwnDeviceSyncAuthority({ identity, devices, rosters, api, readPermission,
+      clock, content: contentTransport });
     return () => authority.acquire({ profileId, role, signal, requireCurrent: live });
   }
   const readForward = resolver(forwardRole, initiator, responder);
@@ -119,8 +124,10 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
     let outbound;
     let inbound;
     try {
-      outbound = await openOwnDeviceRelayMailbox({ capability: localInitiates ? forward : reverse, devices, openTLS, signal, clock });
-      inbound = await openOwnDeviceRelayMailbox({ capability: localInitiates ? reverse : forward, devices, openTLS, signal, clock });
+      outbound = await openOwnDeviceRelayMailbox({ capability: localInitiates ? forward : reverse, devices, openTLS, signal, clock,
+        content: contentTransport });
+      inbound = await openOwnDeviceRelayMailbox({ capability: localInitiates ? reverse : forward, devices, openTLS, signal, clock,
+        content: contentTransport });
       if (!live() || active !== session || !(localInitiates ? outbound : inbound).supportsPreKey) return false;
       session.outbound = outbound;
       session.inbound = inbound;
@@ -139,7 +146,7 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
         const field = capability.role === 'sender' ? 'outbound' : 'inbound';
         if (session[field]?.requireCurrent()) return session[field];
         session[field]?.close();
-        session[field] = await openOwnDeviceRelayMailbox({ capability, devices, openTLS, signal, clock });
+        session[field] = await openOwnDeviceRelayMailbox({ capability, devices, openTLS, signal, clock, content: contentTransport });
         return live() && session === active ? session[field] : null;
       }
       if (relationship) {
@@ -219,7 +226,7 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
       const nowMs = clock();
       return prepareFriendsSignalPreKey({ api, storage, profileId, deviceId, ...pool, rosterHead,
         expiresAtMs: Math.min(expiresAtMs, deadlineAfter(nowMs, preKeyTTL)), nowMs,
-        requireCurrent: requireLive, slot: ownPreKeySlot });
+        requireCurrent: requireLive, slot: contentTransport ? contentPreKeySlot : ownPreKeySlot });
     });
     if (!pending) return false;
     if (pending.published) return true;
@@ -232,7 +239,8 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
       if (live() && clock() < fields.expiresAtMs) start();
     }) });
     return await withGrant(current => markFriendsSignalPreKeyPublished({ storage, ...pool, fields,
-      slot: ownPreKeySlot, requireCurrent: () => remains(current) })) === true;
+      slot: contentTransport ? contentPreKeySlot : ownPreKeySlot,
+      requireCurrent: () => remains(current) })) === true;
   }
 
   async function publish({ forward, inbound }) {

@@ -12,7 +12,11 @@ import { FriendsRelayAdmissions } from '../electron/friends-relay-admissions.cjs
 import { signFriendsSignalIdentityProof } from '../electron/friends-signal-identity.cjs';
 import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
 import { createAdmittedOwnDeviceSyncPermissionReader, readAdmittedOwnDeviceSyncPermission } from '../electron/friends-native-own-device-permission.cjs';
-import { createFriendsOwnDeviceSyncAuthority } from '../electron/friends-own-device-sync-authority.cjs';
+import { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority, sameOwnDeviceSyncContext,
+  isPersistentOwnDeviceContentContext } from '../electron/friends-own-device-sync-authority.cjs';
+import { ownDeviceSignalState, permitsEstablishedOwnDeviceSync } from '../electron/dm-own-device-bootstrap.cjs';
+import { createDMOwnDeviceSync } from '../electron/dm-own-device-sync.cjs';
+import { openOwnDeviceRelayMailbox } from '../electron/dm-own-device-relay-mailbox.cjs';
 import { fixtureAdmissionStorage, fixtureProtector } from './dm-relay-roster-publication-client.cjs';
 import { registerFriendsOwnDeviceRelayIPC } from '../electron/friends-own-device-relay-ipc.cjs';
 import { registerPersistentOwnDeviceTransportVoteIPC, parsePersistentOwnDeviceTransportReview } from
@@ -284,6 +288,46 @@ test('the validated lookup grants only the exact current admitted direction and 
   assert.equal((await input.admissions.retire({ result: admission, expectedRevision: 1, requireCurrent: input.requireCurrent })).status, 'retired');
   assert.equal(await approval.withCurrent(() => assert.fail('retired grant authorized an operation')), null);
   assert.equal(await readAdmittedOwnDeviceSyncPermission({ ...input, query: () => assert.fail('dialed a retired route') }), null);
+});
+
+test('content transport has a separate protected ratchet and cannot authorize data before category consent', async t => {
+  const { input, response } = await fixture(t);
+  const request = { profileId: input.profileId, role: input.role,
+    requireCurrent: input.requireCurrent, signal: input.signal };
+  const contentResponse = { ...response, routeRevision: 2 ** 50 + 1 };
+  const contentPermission = await readAdmittedOwnDeviceSyncPermission({ ...input, content: true,
+    query: () => contentResponse });
+  assert.ok(contentPermission);
+  const content = await createFriendsOwnDeviceSyncAuthority({ ...input, content: true,
+    readPermission: () => contentPermission }).acquire(request);
+  assert.ok(content);
+  assert.equal(isPersistentOwnDeviceContentContext(content.context), true);
+  assert.equal(readOwnDeviceSyncAuthority(content).contentTransport, true);
+  const legacyPermission = await readAdmittedOwnDeviceSyncPermission({ ...input, query: () => response });
+  assert.equal(await createFriendsOwnDeviceSyncAuthority({ ...input, content: true,
+    readPermission: () => legacyPermission }).acquire(request), null);
+  const legacy = await createFriendsOwnDeviceSyncAuthority({ ...input,
+    readPermission: () => legacyPermission }).acquire(request);
+  assert.ok(legacy);
+  assert.equal(isPersistentOwnDeviceContentContext(legacy.context), false);
+  assert.equal(sameOwnDeviceSyncContext(content.context, legacy.context), false);
+  const writes = [];
+  const tx = { putState: (...args) => { writes.push(args); } };
+  ownDeviceSignalState(tx, legacy.context).putState('session', 'exact-pair', Buffer.from('old'));
+  ownDeviceSignalState(tx, content.context).putState('session', 'exact-pair', Buffer.from('new'));
+  assert.equal(writes[0][0], 'session');
+  assert.equal(writes[1][0], 'own-device-content-signal-session');
+  assert.notEqual(writes[0][1], writes[1][1]);
+  assert.equal(await permitsEstablishedOwnDeviceSync({ getState: () => null }, legacy.context,
+    readOwnDeviceSyncAuthority(legacy).publicKey), true);
+  assert.equal(await permitsEstablishedOwnDeviceSync({ getState: () => null }, content.context,
+    readOwnDeviceSyncAuthority(content).publicKey), false);
+  assert.throws(() => createDMOwnDeviceSync({ api: { CiphertextMessageType: { Whisper: 2 } },
+    storage: { transaction() {}, delivery() {} }, capability: content,
+    history: { peerId: '4'.repeat(64), transferId: '5'.repeat(32), requireCurrent: () => true } }),
+  /Invalid protected own-device sync record/);
+  await assert.rejects(() => openOwnDeviceRelayMailbox({ capability: content, content: false,
+    signal: input.signal }), { code: 'DM_RELAY_MAILBOX_DENIED' });
 });
 
 test('the lookup rejects another device proof, extended expiry, wrong route and late foreground result', async t => {

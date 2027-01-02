@@ -216,7 +216,8 @@ async function queryOwnDeviceRelayPermission({ route, profileId, deviceId, role,
 async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAutomaticRelayTLS, signal,
   clock = Date.now, content = false }) {
   const authority = readOwnDeviceSyncAuthority(capability);
-  if (!authority || typeof content !== 'boolean' || content && authority.contentConsent !== true) throw mailboxError('DENIED');
+  if (!authority || typeof content !== 'boolean' ||
+      (authority.contentTransport === true) !== content) throw mailboxError('DENIED');
   const { context, role, deviceId } = capability;
   const { profileId, rosterHead, senderDeviceId, recipientDeviceId, routeRevision, expiresAtMs } = context;
   const temporary = authority.temporaryTransport;

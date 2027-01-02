@@ -239,6 +239,10 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       [history, sharedPin, sharedUnpin, presenceChange, relationship, preview, offer, interactive, interactiveCompletion].filter(value => value !== undefined).length > 1) throw invalid();
   const { context, role, deviceId } = capability;
   const { profileId, senderDeviceId, recipientDeviceId } = context;
+  // The purpose-scoped content transport may bootstrap Signal and carry
+  // protected control votes. Ordinary profile, history and attachment paths
+  // stay closed until the category consent dispatcher is wired.
+  if (authority.contentTransport === true) throw invalid();
   const temporary = temporaryOwnDeviceStateBinding(context, authority.consentBinding);
   if (context.temporaryRoom && !temporary) throw invalid();
   if (temporary && (sharedPin !== undefined || sharedUnpin !== undefined || presenceChange !== undefined)) throw invalid();

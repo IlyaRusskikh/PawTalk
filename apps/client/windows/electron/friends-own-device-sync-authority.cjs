@@ -12,14 +12,16 @@ const { isOwnDeviceCategory } = require('./friends-own-device-categories.cjs');
 
 const authorities = new WeakMap();
 const temporaryContexts = new WeakSet();
+const contentContexts = new WeakSet();
 const identifier = /^[a-f0-9]{64}(?![\s\S])/;
 const isId = value => typeof value === 'string' && identifier.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
+const contentRevisionFloor = 2 ** 50;
 const contextFields = ['profileId', 'senderDeviceId', 'recipientDeviceId', 'rosterHead', 'route', 'routeRevision', 'expiresAtMs'];
 const routeFields = ['relayId', 'generationId', 'origin', 'tlsFingerprint'];
 
 function readOwnDeviceSyncContext(value) {
-  if (temporaryContexts.has(value)) return value;
+  if (temporaryContexts.has(value) || contentContexts.has(value)) return value;
   if (!value || typeof value !== 'object' || Reflect.ownKeys(value).length !== contextFields.length ||
       contextFields.some(key => !Object.hasOwn(value, key))) return null;
   const { profileId, senderDeviceId, recipientDeviceId, rosterHead, routeRevision, expiresAtMs } = value;
@@ -36,17 +38,22 @@ function sameOwnDeviceSyncContext(left, right) {
       left.temporaryRoom.relayId === right.temporaryRoom.relayId &&
       left.temporaryRoom.generationId === right.temporaryRoom.generationId;
   }
+  if (contentContexts.has(left) !== contentContexts.has(right)) return false;
   return !!right?.route && contextFields.every(field => field === 'route' || left[field] === right[field]) &&
     routeFields.every(field => left.route[field] === right.route[field]);
 }
 
+function isPersistentOwnDeviceContentContext(value) { return contentContexts.has(value); }
+
 // readPermission is a trusted provider for one explicitly approved direction.
 // This module verifies both distinct devices on the same local Friends root
 // and checkpoint. Neither a roster alone nor a matching public ID grants sync.
-function createFriendsOwnDeviceSyncAuthority({ identity, devices, rosters, api, readPermission, clock = Date.now }) {
+function createFriendsOwnDeviceSyncAuthority({ identity, devices, rosters, api, readPermission, clock = Date.now,
+  content = false }) {
   if (typeof identity?.get !== 'function' || typeof devices?.get !== 'function' ||
       typeof rosters?.readStoredProof !== 'function' || typeof rosters?.useCurrentDevice !== 'function' ||
-      typeof api?.PublicKey?.deserialize !== 'function' || typeof readPermission !== 'function' || typeof clock !== 'function') {
+      typeof api?.PublicKey?.deserialize !== 'function' || typeof readPermission !== 'function' ||
+      typeof clock !== 'function' || typeof content !== 'boolean') {
     throw new TypeError('Trusted own-device sync authority is required');
   }
 
@@ -61,7 +68,9 @@ function createFriendsOwnDeviceSyncAuthority({ identity, devices, rosters, api, 
     const approval = await readPermission({ profileId, deviceId: local.deviceId, role, signal, requireCurrent: live });
     const context = readOwnDeviceSyncContext(approval?.context);
     if (!context || context.profileId !== profileId || local.deviceId !== (role === 'sender' ? context.senderDeviceId : context.recipientDeviceId) ||
+        (content ? context.routeRevision <= contentRevisionFloor : context.routeRevision >= contentRevisionFloor) ||
         typeof approval.requireCurrent !== 'function' || typeof approval.withCurrent !== 'function') return null;
+    if (content) contentContexts.add(context);
     const peerDeviceId = role === 'sender' ? context.recipientDeviceId : context.senderDeviceId;
     let observedAt = 0;
     function current() {
@@ -85,6 +94,7 @@ function createFriendsOwnDeviceSyncAuthority({ identity, devices, rosters, api, 
 
     const capability = Object.freeze({ context, role, deviceId: local.deviceId });
     authorities.set(capability, Object.freeze({ peerDeviceId, publicKey: peer.publicKey, current,
+      contentTransport: content,
       verifyPreKey(proof) {
         if (role !== 'sender' || !current()) return null;
         const result = createFriendsSignalPreKeyBundle({ api, route: context.route,
@@ -179,4 +189,4 @@ function issueTemporaryOwnDeviceSyncCapability({ profileId, deviceId, peerDevice
 }
 
 module.exports = { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority, readOwnDeviceSyncContext,
-  sameOwnDeviceSyncContext, issueTemporaryOwnDeviceSyncCapability };
+  sameOwnDeviceSyncContext, isPersistentOwnDeviceContentContext, issueTemporaryOwnDeviceSyncCapability };
