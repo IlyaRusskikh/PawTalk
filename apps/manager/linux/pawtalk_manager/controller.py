@@ -2666,17 +2666,22 @@ class Controller:
                         # capacity commands can be authenticated or answered.
                         capacity_wire = None
                     if capacity_wire is not None:
+                        restart_driver = getattr(capacity_wire, 'restart_driver', None)
+                        live_refresh_driver = getattr(capacity_wire, 'live_refresh_driver', None)
                         capacity_worker = capacity_resources.enter_context(
-                            ThreadPoolExecutor(max_workers=2 if hasattr(capacity_wire, 'restart_driver')
-                                               else 1, thread_name_prefix='pawtalk-relay-capacity'))
+                            ThreadPoolExecutor(max_workers=1 + int(restart_driver is not None) +
+                                               int(live_refresh_driver is not None),
+                                               thread_name_prefix='pawtalk-relay-capacity'))
                         capacity_cancel = Event()
                         capacity_job = capacity_worker.submit(serve_neutral_capacity_process,
                             capacity_listener, capacity_wire, process, capacity_cancel)
                         capacity_resources.callback(capacity_job.result)
-                        restart_driver = getattr(capacity_wire, 'restart_driver', None)
                         if restart_driver is not None:
                             restart_job = capacity_worker.submit(restart_driver, capacity_cancel)
                             capacity_resources.callback(restart_job.result)
+                        if live_refresh_driver is not None:
+                            refresh_job = capacity_worker.submit(live_refresh_driver, capacity_cancel)
+                            capacity_resources.callback(refresh_job.result)
                         capacity_resources.callback(capacity_cancel.set)
                 from .relay_community_disclosure_verify import verify_live_projection
                 from .relay_community_disclosure_attestation import sign_attestation

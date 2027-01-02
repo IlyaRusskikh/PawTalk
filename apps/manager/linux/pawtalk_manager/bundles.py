@@ -35,7 +35,8 @@ LINUX_RELAY_BOOTSTRAP_LEGACY_MODULES = LINUX_RELAY_DENY_POLICY_MODULES | {'relay
 LINUX_RELAY_BOOTSTRAP_MODULES = LINUX_RELAY_BOOTSTRAP_LEGACY_MODULES | {
     'relay_authority_lineage', 'relay_capacity_anchor', 'relay_capacity_command_journal',
     'relay_capacity_coordinator', 'relay_capacity_identity', 'relay_capacity_installed_identity',
-    'relay_capacity_installed_observer', 'relay_capacity_live_f', 'relay_capacity_observation',
+    'relay_capacity_installed_observer', 'relay_capacity_live_f', 'relay_capacity_live_refresh',
+    'relay_capacity_observation',
     'relay_capacity_proof', 'relay_capacity_records', 'relay_capacity_schema_journal',
     'relay_capacity_store', 'relay_capacity_wire'
 }

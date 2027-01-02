@@ -7,7 +7,9 @@ through the closed restart lane. First identity creation is separately witnessed
 """
 
 import logging
+import os
 import secrets
+from pathlib import Path
 from time import monotonic
 
 from .relay_capacity_installed_identity import InstalledCapacityHostIdentity
@@ -17,9 +19,12 @@ from .relay_capacity_store import CapacityUnavailable
 from .relay_capacity_wire import NeutralCapacityWire, neutral_runtime_ids
 
 
-def installed_closed_observer_factory(control_root):
+def installed_closed_observer_factory(control_root, runtime_root=None):
     identity = InstalledCapacityHostIdentity(control_root)
     identity.current_scope()
+    runtime_root = None if runtime_root is None else Path(runtime_root)
+    if runtime_root is not None and not runtime_root.is_absolute():
+        raise CapacityUnavailable('Live capacity refresh needs an absolute supervisor runtime')
 
     def factory(process, binding, transport_key, runtime_id, session_nonce):
         scope = identity.current_scope()
@@ -343,6 +348,86 @@ def installed_closed_observer_factory(control_root):
             wire.proof_provider = wire.installed_coordinator.proof_provider
             wire.operator_plan_provider = wire.installed_coordinator.operator_plan_provider
             wire.restart_f_provider = restart_f_provider
+
+            if runtime_root is not None:
+                def live_refresh_driver(cancellation):
+                    """Requalify changed F on this exact process; never reuse old OPEN."""
+                    from .config import lock
+                    from .relay_capacity_anchor import verify_anchor
+                    from .relay_capacity_live_refresh import live_refresh_candidate
+                    from .relay_capacity_records import decimal, head_digest
+                    from .relay_checkpoint_operator import (
+                        observe_relay_checkpoint_operator, request_relay_capacity_observation)
+                    while not cancellation.wait(1):
+                        try:
+                            process.require_live()
+                            with lock(identity.control_root / 'operation.lock', timeout=5):
+                                records = commands._records_locked()
+                                if not records or records[-1]['phase'] != 'OPEN_CONFIRMED':
+                                    continue
+                                floor = recovery._read(identity.record['project'], binding['generation'],
+                                    require_artifact=True, relay_id=binding['relayId'])
+                                if floor['authority']['committed']['digest'] == records[-1]['command']['hostAuthorityHead']:
+                                    continue
+                            exact = observe_relay_checkpoint_operator(runtime_root, os.getpid())
+                            if request_relay_capacity_observation(runtime_root, os.getpid(), exact) != {
+                                    'status': 'observed'}:
+                                continue
+                        except (OSError, ValueError):
+                            # The checkpoint endpoint may not yet be published.
+                            # No observation means no new Host authority.
+                            continue
+                        try:
+                            with lock(identity.control_root / 'operation.lock', timeout=5):
+                                process.require_live()
+                                if (getattr(process, 'compose_epoch', None) != runtime_epoch or
+                                        not current_runtime(runtime_id, session_nonce, peer)):
+                                    raise CapacityUnavailable('Live capacity process epoch changed')
+                                records = commands._records_locked()
+                                if not records or records[-1]['phase'] != 'OPEN_CONFIRMED':
+                                    continue
+                                state = store._state_locked()
+                                floor = recovery._read(identity.record['project'], binding['generation'],
+                                    require_artifact=True, relay_id=binding['relayId'])
+                                authority = floor['authority']
+                                if authority['pending'] is not None:
+                                    continue
+                                if (authority.get('quarantined') or authority.get('genesisAvailable') is True or
+                                        not recovery._lineage_available()):
+                                    raise CapacityUnavailable('Live capacity Host F is unverified')
+                                current_f = authority['committed']
+                                observed = cache.snapshot(runtime_id, session_nonce, peer)
+                                candidate = live_refresh_candidate(records, state, observed, current_f,
+                                    relay_id=binding['relayId'], generation=binding['generation'],
+                                    runtime=runtime_id, session=session_nonce)
+                                if candidate is None:
+                                    continue
+                                anchors_now = anchors._read_locked()
+                                if (len(anchors_now) != state['revision'] or
+                                        state['witness']['capacityHeadDigest'] != head_digest(state['head']) or
+                                        not live_f(candidate['predecessor']['command'], current_f, peer)):
+                                    raise CapacityUnavailable('Live capacity F/S/C is unverified')
+                                verify_anchor(anchors_now[-1], store.key, state['policy'])
+                                recovery.lineage.prove_ancestor({
+                                    'revision': decimal(anchors_now[-1]['anchorFRevision'], positive=True),
+                                    'operation': anchors_now[-1]['anchorFOperation'],
+                                    'digest': anchors_now[-1]['anchorFHead']}, current_f,
+                                    project=identity.record['project'], relay_id=binding['relayId'],
+                                    generation=binding['generation'])
+                                process.require_live()
+                            wire.installed_coordinator.apply_after_drain(
+                                binding['relayId'], binding['generation'], candidate['limits'],
+                                candidate['expected_revision'], secrets.token_hex(32), secrets.token_hex(32),
+                                candidate['command_revision'], runtime_id, session_nonce, timeout=30,
+                                operator_plan=candidate['operator_plan'])
+                        except (OSError, ValueError) as error:
+                            # An interrupted Host transition leaves the Relay
+                            # closed. It must not be interpreted as permission
+                            # to reconstruct a different DRAIN or OPEN.
+                            logging.warning('DM Relay live F refresh remains closed: %s', type(error).__name__)
+                            return
+
+                wire.live_refresh_driver = live_refresh_driver
 
             def restart_driver(cancellation):
                 """Issue P2/C only after the exact successor F barrier is durable."""

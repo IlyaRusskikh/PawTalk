@@ -23,7 +23,7 @@ test('Linux B38 source layout stages the complete guarded Manager modules', asyn
       'relay_capacity_anchor', 'relay_capacity_command_journal',
       'relay_capacity_coordinator', 'relay_capacity_identity',
       'relay_capacity_installed_identity', 'relay_capacity_installed_observer',
-      'relay_capacity_live_f', 'relay_capacity_observation',
+      'relay_capacity_live_f', 'relay_capacity_live_refresh', 'relay_capacity_observation',
       'relay_capacity_proof', 'relay_capacity_records',
       'relay_capacity_schema_journal', 'relay_capacity_store',
       'relay_capacity_wire', 'relay_capacity_operator_plan',

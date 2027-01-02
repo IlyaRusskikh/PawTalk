@@ -45,7 +45,7 @@ type relayCapacityManagedDriver struct {
 	qualify                    func(context.Context, *relayCapacityCommand, *relayCapacityProofContent, relayHostAuthorityHead) error
 	ownerForSnapshot           func(relayCapacitySnapshot) (standaloneRelayOwner, error)
 	allowFirstBootstrap        bool // only the exact installed Host composition may select this path
-	allowSuccessorConfirmation bool // Windows later OPEN commands need separate durable Host confirmation
+	allowSuccessorConfirmation bool // later OPEN commands need separate durable Host confirmation
 	allowLiveAuthorityRefresh  bool // exact installed Host session stays closed through a later F advance
 }
 
@@ -89,6 +89,11 @@ func newQualifiedRelayCapacityManagedDriver(host relayCapacityManagedHost, lifec
 		return nil, err
 	}
 	driver.allowFirstBootstrap = true
+	// This qualified Host session can observe later F changes. Its prior OPEN
+	// must close and remain closed until a separately witnessed successor C
+	// confirms the new F, even when the process itself is unchanged.
+	driver.allowSuccessorConfirmation = true
+	driver.allowLiveAuthorityRefresh = true
 	return driver, nil
 }
 

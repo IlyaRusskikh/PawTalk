@@ -1,0 +1,74 @@
+"""A changed F never reuses the old installed OPEN command."""
+
+from copy import deepcopy
+import unittest
+
+from pawtalk_manager.relay_capacity_live_refresh import live_refresh_candidate
+
+
+class LiveRefreshCandidateTest(unittest.TestCase):
+    def setUp(self):
+        self.runtime, self.session = '7' * 64, '8' * 64
+        self.relay, self.generation = '4' * 64, '5' * 64
+        self.command = {'desiredState': 'OPEN', 'relayID': self.relay,
+                        'relayGeneration': self.generation,
+                        'runtimeInstanceID': self.runtime, 'sessionNonce': self.session,
+                        'hostAuthorityHead': '1' * 64, 'capacityRevision': '2',
+                        'policyDigest': '2' * 64, 'commandRevision': '4'}
+        self.records = [{'phase': 'OPEN_CONFIRMED', 'command': self.command,
+                         'commandDigest': '3' * 64, 'observedServerRevision': '4',
+                         'observedServerDigest': '3' * 64}]
+        self.state = {'status': 'ready', 'revision': 2,
+                      'witness': {'capacityHeadDigest': '6' * 64},
+                      'policy': {'schemaVersion': '2', 'capacityRevision': '2',
+                                 'policyDigest': '2' * 64, 'hostAuthorityID': '9' * 64,
+                                 'authorityEpoch': 'a' * 64, 'limits': {'maxProfiles': '50'},
+                                 'operatorPlan': {'admission': 'signed'}}}
+        self.new_f = {'revision': 8, 'operation': 'b' * 64, 'digest': 'c' * 64}
+        self.observed = {'scope': {'hostAuthorityID': '9' * 64,
+                                   'authorityEpoch': 'a' * 64, 'relayID': self.relay,
+                                   'relayGeneration': self.generation},
+                         'f': {'revision': '8', 'operation': 'b' * 64, 'digest': 'c' * 64},
+                         's': {'schemaVersion': '1', 'hostAuthorityID': '9' * 64,
+                               'authorityEpoch': 'a' * 64, 'relayID': self.relay,
+                               'relayGeneration': self.generation, 'capacityRevision': '2',
+                               'policyDigest': '2' * 64, 'capacityHeadDigest': '6' * 64},
+                         'c': {'commandRevision': '4', 'commandDigest': '3' * 64,
+                               'command': self.command}}
+
+    def select(self, records=None, state=None, observed=None, current_f=None):
+        return live_refresh_candidate(self.records if records is None else records,
+            self.state if state is None else state,
+            self.observed if observed is None else observed,
+            self.new_f if current_f is None else current_f,
+            relay_id=self.relay, generation=self.generation,
+            runtime=self.runtime, session=self.session)
+
+    def test_exact_new_f_requires_new_host_command(self):
+        selected = self.select()
+        self.assertEqual((selected['expected_revision'], selected['command_revision']), (2, 5))
+        self.assertIs(selected['predecessor'], self.records[0])
+        self.assertEqual(selected['new_f'], self.new_f)
+        self.assertEqual(self.select(current_f={'revision': 7, 'operation': '1' * 64,
+            'digest': self.command['hostAuthorityHead']}), None)
+
+    def test_old_or_foreign_observations_cannot_reopen(self):
+        for field, value in (('f', {'revision': '7', 'operation': '1' * 64,
+                                  'digest': self.command['hostAuthorityHead']}),
+                             ('s', None), ('c', None), ('scope', {'relayID': self.relay})):
+            with self.subTest(field=field):
+                changed = deepcopy(self.observed)
+                changed[field] = value
+                self.assertIsNone(self.select(observed=changed))
+        changed = deepcopy(self.records)
+        changed[-1]['observedServerDigest'] = 'f' * 64
+        with self.assertRaises(ValueError):
+            self.select(records=changed)
+        changed = deepcopy(self.records)
+        changed[-1]['command']['runtimeInstanceID'] = 'e' * 64
+        with self.assertRaises(ValueError):
+            self.select(records=changed)
+
+
+if __name__ == '__main__':
+    unittest.main()

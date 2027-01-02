@@ -3174,7 +3174,8 @@ def relay_authority_command(controller, args):
         from .relay_capacity_installed_observer import installed_closed_observer_factory
         from .relay_capacity_records import CapacityRecordError
         try:
-            capacity_factory = installed_closed_observer_factory(controller.directory)
+            capacity_factory = installed_closed_observer_factory(controller.directory,
+                runtime_root=_RELAY_SUPERVISOR_RUNTIME)
         except (OSError, ValueError, CapacityRecordError):
             capacity_factory = None
         controller.serve_relay_authority(_RELAY_SUPERVISOR_RUNTIME, relay_id, preserve_mount=True, on_ready=ready,

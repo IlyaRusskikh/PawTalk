@@ -727,4 +727,11 @@ func TestQualifiedCapacityDriverConstructorRequiresExactOwnerInputs(t *testing.T
 	if err := args(fixture.scope, relayDenyPolicyTestHost{}); err != nil {
 		t.Fatalf("exact opt-in constructor rejected: %v", err)
 	}
+	driver, err := newQualifiedRelayCapacityManagedDriver(&relayCapacityLifecycleTestHost{},
+		newManagedRelayLifecycleHTTP(http.NotFoundHandler()), fixture.runtime, fixture.scope, t.TempDir(), time.Now,
+		qualify, binding, "", [32]byte{1}, relayDenyPolicyTestHost{}, policy)
+	if err != nil || !driver.allowFirstBootstrap || !driver.allowSuccessorConfirmation ||
+		!driver.allowLiveAuthorityRefresh {
+		t.Fatalf("qualified owner cannot retain a closed live-F successor: %+v, %v", driver, err)
+	}
 }
