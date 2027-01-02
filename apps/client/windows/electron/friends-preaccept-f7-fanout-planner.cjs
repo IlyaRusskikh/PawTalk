@@ -20,7 +20,7 @@ const exact = (value, fields) => value && typeof value === 'object' && !Array.is
   Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 const scopeFields = ['localProfileId', 'localDeviceId', 'peerProfileId', 'requestId', 'relayId', 'generationId'];
 const recordFields = ['version', 'scope', 'logicalId', 'kind', 'requestDigest', 'eventDigest',
-  'decisionEpoch', 'decisionHead', 'expiresAtMs', 'packets'];
+  'decisionEpoch', 'decisionHead', 'expiresAtMs', 'hostStatus', 'packets'];
 const packetFields = ['recipientId', 'recipientDeviceId', 'requestId', 'envelopeId',
   'opaqueBearer', 'route', 'expiresAtMs', 'ciphertext', 'submission'];
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -86,6 +86,7 @@ function canonicalRecord(raw, scope, logicalId) {
         !Number.isSafeInteger(value.decisionEpoch) || value.decisionEpoch < 1 ||
         value.decisionEpoch > maxHolders || !hex(value.decisionHead) ||
         !tick(value.expiresAtMs) || !Array.isArray(value.packets) ||
+        !['unconfirmed', 'confirmed'].includes(value.hostStatus) ||
         value.packets.length < 1 || value.packets.length > maxHolders) throw new Error();
     let previous = '';
     const envelopeIds = new Set();
@@ -225,7 +226,8 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
       }
       const next = { version: 1, scope, logicalId, kind, requestDigest: request.requestDigest,
         eventDigest, decisionEpoch: chain.epoch, decisionHead: chain.head,
-        expiresAtMs: packetExpiry, packets };
+        expiresAtMs: packetExpiry,
+        hostStatus: typeof acquireHolderLeases === 'function' ? 'unconfirmed' : 'confirmed', packets };
       const bytes = Buffer.from(JSON.stringify(next));
       try {
         if (bytes.length > maxRecordBytes) throw new Error('F7 fanout capacity exceeded');
@@ -239,6 +241,7 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
       }
       const finalAt = now();
       if (!currentNow(requireCurrent) || !tick(finalAt) || finalAt >= packetExpiry ||
+          finalAt - at >= 5000 ||
           leases.some((lease, index) => !validLease(lease, locators[index], scope, chain, finalAt))) {
         throw new Error('F7 authority changed before commit');
       }
@@ -246,6 +249,7 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
     }, () => {
       const finalAt = now();
       if (!currentNow(requireCurrent) || !tick(finalAt) || finalAt >= packetExpiry ||
+          finalAt - at >= 5000 ||
           leases.some((lease, index) => !validLease(lease, locators[index], scope, chain, finalAt))) {
         throw new Error('F7 authority changed before commit');
       }
@@ -258,6 +262,21 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
       // The protected packet already committed. Preserve exact bytes for
       // reconciliation; never claim it was authorized for network handoff.
       return { status: 'staged-unconfirmed', count: existing.count, terminal: false };
+    }
+    if (['staged', 'already-staged'].includes(existing.status) &&
+        typeof acquireHolderLeases === 'function') {
+      const confirmed = await storage.transaction(async tx => {
+        const saved = await load(tx, scope, logicalId);
+        if (!saved || !currentNow(requireCurrent) ||
+            now() - at >= 5000 || now() >= packetExpiry) return false;
+        if (saved.hostStatus === 'confirmed') return true;
+        const bytes = Buffer.from(JSON.stringify({ ...saved, hostStatus: 'confirmed' }));
+        try { await tx.putState(namespace, keyFor(scope, logicalId), bytes); }
+        finally { bytes.fill(0); }
+        return true;
+      });
+      if (confirmed !== true) return { status: 'staged-unconfirmed', count: existing.count,
+        terminal: false };
     }
     return existing;
   } finally {
@@ -273,7 +292,8 @@ async function readStagedF7Fanout({ storage, scope, logicalId, requireCurrent, n
       !currentNow(requireCurrent)) return null;
   return storage.transaction(async tx => {
     const value = await load(tx, scope, logicalId);
-    if (!value || !currentNow(requireCurrent) || now() >= value.expiresAtMs) return null;
+    if (!value || value.hostStatus !== 'confirmed' || !currentNow(requireCurrent) ||
+        now() >= value.expiresAtMs) return null;
     return { ...value, terminal: false, packets: value.packets.map(packet => ({ ...packet,
       ciphertext: Buffer.from(packet.ciphertext, 'base64url') })) };
   });
@@ -290,7 +310,8 @@ async function listStagedF7Fanout({ storage, scope, requireCurrent, now = Date.n
       if (!value) throw new Error('Incomplete protected F7 fanout index');
       if (currentNow(requireCurrent) && now() < value.expiresAtMs) rows.push(Object.freeze({ logicalId,
         kind: value.kind, decisionEpoch: value.decisionEpoch, decisionHead: value.decisionHead,
-        terminal: false, devices: Object.freeze(value.packets.map(packet => Object.freeze({
+        hostStatus: value.hostStatus, terminal: false,
+        devices: Object.freeze(value.packets.map(packet => Object.freeze({
           deviceId: packet.recipientDeviceId, submission: packet.submission }))) }));
     }
     return Object.freeze(rows);

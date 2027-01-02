@@ -6,7 +6,7 @@ const { verifyF7HolderAudience } = require('./friends-preaccept-f7-holder-lease.
 const { readCompleteF7HolderLocatorsFromTransaction } =
   require('./friends-preaccept-holder-locators-v7.cjs');
 
-const namespace = 'friends-preaccept-f7-lease-intent-v1';
+const namespace = 'friends-f7-lease-intent-v1';
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const exact = (value, fields) => value && typeof value === 'object' && !Array.isArray(value) &&
   Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));

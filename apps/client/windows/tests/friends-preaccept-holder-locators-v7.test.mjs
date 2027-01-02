@@ -233,8 +233,9 @@ test('F7 fanout stages exact bytes atomically only with every current holder lea
     { status: 'staged-unconfirmed', count: 2, terminal: false });
   const committedDespiteLostHostReply = await readStagedF7Fanout({ storage, scope,
     logicalId: id(46), requireCurrent: () => true, now: () => at + 301 });
-  assert.equal(committedDespiteLostHostReply.packets.length, 2);
-  for (const item of committedDespiteLostHostReply.packets) item.ciphertext.fill(0);
+  assert.equal(committedDespiteLostHostReply, null);
+  assert.equal((await listStagedF7Fanout({ storage, scope, requireCurrent: () => true,
+    now: () => at + 301 })).find(row => row.logicalId === id(46)).hostStatus, 'unconfirmed');
   let slowNow = at + 300;
   assert.deepEqual(await stageF7PreacceptFanout({ ...protectedBatch, logicalId: id(47),
     now: () => slowNow, acquireHolderLeases: async () => {

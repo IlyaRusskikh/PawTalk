@@ -58,6 +58,21 @@ function memoryConnection() {
   };
 }
 
+test('F7 protected namespaces persist through the real transactional state adapter', async () => {
+  const db = memoryConnection();
+  const store = new DMTransactionalState(db, hex('4'));
+  const namespaces = ['friends-f7-fanout-v1', 'friends-f7-fanout-index-v1',
+    'friends-f7-lease-intent-v1'];
+  for (const [index, namespace] of namespaces.entries()) {
+    assert.ok(namespace.length <= 32);
+    await store.transaction(tx => tx.insertState(namespace, hex(String(index + 1)),
+      Buffer.from(`f7-${index}`)));
+    assert.equal((await store.transaction(tx => tx.getState(namespace, hex(String(index + 1)))))
+      .toString(), `f7-${index}`);
+  }
+  assert.equal(db.records.size, namespaces.length);
+});
+
 test('own-device preview import is atomic, idempotent and carries no original download authority', async () => {
   const owner = hex('4');
   const peerId = hex('2');
