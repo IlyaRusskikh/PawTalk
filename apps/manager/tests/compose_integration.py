@@ -338,6 +338,7 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
     relay_id, generation = (hashlib.sha256(os.urandom(32)).hexdigest() for _ in range(2))
     authority = None
     enrolled_parties = None
+    b38_issuer = None
     b38_guest_file = client_file.with_name('b38-guest-credentials.json')
     def b38_input(phase, participant=None, operation=None):
         certificate = ssl.get_server_certificate(('127.0.0.1', int(config['PAWTALK_PORT'])), timeout=10)
@@ -346,6 +347,8 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                 'certPem': certificate, 'serverId': client.server_id,
                 'cutoverDigest': cutover_digest, 'relayId': relay_id,
                 'generationId': generation,
+                'project': installed['project'],
+                **({'hostPublicKey': b38_issuer['publicKey']} if b38_issuer else {}),
                 'participant': participant, 'operation': operation}
     def b38_enrollment(phase, participant=None, operation=None):
         request = b38_input(phase, participant, operation)
@@ -673,11 +676,11 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                 if b38_qa:
                     from pawtalk_manager.relay_community_disclosure_attestation import provision_host_key
                     from pawtalk_manager.relay_community_disclosure_authority import CommunityDisclosureAuthority
-                    issuer = provision_host_key(c.directory)
+                    b38_issuer = provision_host_key(c.directory)
                     authority = CommunityDisclosureAuthority(c.directory, installed['project'],
                         client.server_id, cutover_digest, relay_id, generation)
                     authority.arm_initialization(hashlib.sha256(os.urandom(32)).hexdigest())
-                    assert issuer['publicKey']
+                    assert b38_issuer['publicKey']
                 assert store.read()['status'] == 'ready'
                 assert CapacityCommandJournal(c.directory, installed['project'], identity).read()[-1]['phase'] == 'OPEN_CONFIRMED'
                 print('PASS EAR-24 exact staged Host P v2 and ordinary installed Relay OPEN; Community healthy')
