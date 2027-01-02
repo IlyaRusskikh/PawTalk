@@ -22,6 +22,7 @@ import { openOwnDeviceRelayMailbox } from '../electron/dm-own-device-relay-mailb
 import contentConsent from '../electron/friends-persistent-own-device-content-consent.cjs';
 import contentVotes from '../electron/friends-persistent-own-device-content-votes.cjs';
 import contentTransport from '../electron/friends-persistent-own-device-content-transport.cjs';
+import { registerPersistentOwnDeviceContentVoteIPC } from '../electron/friends-persistent-own-device-content-ipc.cjs';
 import { dispatchPersistentOwnDeviceContentControl } from
   '../electron/friends-persistent-own-device-content-control.cjs';
 import { fixtureAdmissionStorage, fixtureProtector } from './dm-relay-roster-publication-client.cjs';
@@ -40,6 +41,7 @@ import { permanentOwnDevicePairDigest, preparePermanentOwnDeviceConfirmation, pr
 import { createOwnSharedUnpinTransfer, listOwnSharedUnpinReceiptsFromTransaction } from '../electron/dm-own-shared-unpin.cjs';
 import { enqueueOwnSharedUnpinJobFromTransaction, listOwnSharedUnpinJobsFromTransaction } from '../electron/friends-own-shared-unpin-jobs.cjs';
 import { FriendsPairStore } from '../electron/friends-pair-store.cjs';
+import { acceptedFriendsEpisode } from '../electron/friends-accepted-episode.cjs';
 import { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } from '../electron/friends-request-proof.cjs';
 import { saveFriendsRelationshipRequestFromTransaction, saveFriendsRelationshipAcceptanceFromTransaction } from '../electron/friends-relationship-proof.cjs';
 import { newSharedPinChange } from '../electron/dm-shared-pin.cjs';
@@ -251,6 +253,74 @@ test('pinned operator content receipt creates separate protected exact transport
       approvalDigest: reviewedDigest, approvalRevision: 2 ** 50 + 1,
       approvalOperation: 'b'.repeat(64), permissionRevisions: [2 ** 50 + 1, 2 ** 50 + 1] }) }), null,
   'an old response cannot erase pair A tombstone');
+});
+
+test('category vote IPC derives episode and transport from protected state before signing', async t => {
+  const { input, response, local, peer, root } = await fixture(t);
+  const { profileId, storage, route, clock } = input;
+  const transaction = storage.transaction.bind(storage);
+  storage.transaction = (work, fence) => transaction(tx => work({ ...tx,
+    async insertState(space, key, value) {
+      if (await tx.getState(space, key) !== null) return false;
+      await tx.putState(space, key, value);
+      return true;
+    },
+    async readInboxActivityHead() { return null; },
+  }), fence);
+  const scope = { storage, profileId, localDeviceId: local.deviceId, signal: input.signal,
+    requireCurrent: input.requireCurrent };
+  const roster = await readOwnDeviceRelayRoster({ identity: input.identity, devices: input.devices,
+    rosters: input.rosters, scope, clock });
+  assert.deepEqual(await changeOwnDeviceRelayChoice({ ...input, scope, roster,
+    peerDeviceId: peer.deviceId, route, expected: { revision: 0, route: null },
+    expectedAdmissionRevision: 1 }), { status: 'selected' });
+  const lookup = { ...response, routeRevision: 2 ** 50 + 1,
+    approvalDigest: 'a'.repeat(64), approvalRevision: 2 ** 50 + 1,
+    approvalOperation: 'b'.repeat(64), permissionRevisions: [2 ** 50 + 1, 2 ** 50 + 1] };
+  assert.ok(await readAdmittedOwnDeviceSyncPermission({ ...input, content: true, query: () => lookup }));
+  const person = keyPair();
+  const peerId = friendsProfileIdForRoot(person.deviceKey);
+  const prepared = preparePrivateFriendRequest({ requestId: 'c'.repeat(64), senderProfileId: peerId,
+    senderRoot: person.deviceKey, recipientProfileId: profileId, issuedAtMs: clock() - 3000,
+    expiresAtMs: response.expiresAtMs });
+  const verified = await verifyPrivateFriendRequest({ proof: { ...prepared.proof,
+    signature: sign(null, prepared.frame, person.privateKey).toString('base64url') },
+  expectedSenderProfileId: peerId, expectedRecipientProfileId: profileId,
+  pinnedSenderRoot: person.deviceKey, nowMs: clock() });
+  assert.equal(verified.status, 'verified');
+  const friendSinceMs = clock() - 2000;
+  const pair = { localProfileId: profileId, peerProfileId: peerId, blocked: false,
+    closedThroughMs: 0, revision: 1, changedAtMs: friendSinceMs, friendSinceMs,
+    requests: [{ ...verified.request, expiresAtMs: response.expiresAtMs, status: 'accepted' }] };
+  const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+  assert.equal(await storage.transaction(tx => pairs.compareAndSetPairFromTransaction(tx,
+    profileId, peerId, null, { peerRoot: person.deviceKey, peerTrust: 'tofu', pair })), true);
+  const handlers = new Map();
+  const signDevice = { ...input.devices, signPersistentOwnDeviceContentVote: async ({ terms, localDeviceId,
+    reviewedDigest, withCurrent }) => withCurrent(current => current() ? {
+    deviceId: localDeviceId, signature: sign(null,
+      contentConsent.persistentOwnDeviceContentVoteFrame(reviewedDigest, localDeviceId),
+      local.privateKey).toString('base64url') } : null) };
+  let confirmations = 0;
+  registerPersistentOwnDeviceContentVoteIPC({ ipcMain: { handle(name, handler) { handlers.set(name, handler); } },
+    authorized() {}, captureDocument: () => () => true, captureForeground: () => () => true,
+    withSelectionAccess: work => work(scope), identity: input.identity, devices: signDevice,
+    rosters: input.rosters, enabled: true, clock,
+    confirmVote() { confirmations++; return true; } });
+  const vote = handlers.get('friends-persistent-own-device-content-vote');
+  const created = await vote({}, profileId, peer.deviceId, response.rosterHead, peerId, 'thumbnail');
+  assert.equal(created.status, 'signed');
+  assert.equal(JSON.parse(created.code).episodeId, acceptedFriendsEpisode(pair, profileId, peerId));
+  assert.equal(JSON.parse(created.code).transportDigest, lookup.approvalDigest);
+  assert.equal(confirmations, 1);
+  assert.deepEqual(await vote({}, profileId, peer.deviceId, response.rosterHead,
+    'f'.repeat(64), 'thumbnail', created.code), { status: 'unavailable' });
+  assert.equal(confirmations, 1);
+  assert.deepEqual(await storage.transaction(tx => contentVotes.listPersistentOwnDeviceContentVotesFromTransaction(tx,
+    { profileId, localDeviceId: local.deviceId,
+      deviceKeys: [local, peer].map(device => ({ deviceId: device.deviceId, deviceKey: device.deviceKey }))
+        .sort((a, b) => a.deviceId.localeCompare(b.deviceId)), nowMs: clock(), requireCurrent: () => true })),
+  [JSON.parse(created.code)]);
 });
 
 test('the application receipt binds an applied unpin to the protected signed friendship and the original ciphertext', async t => {
@@ -1035,6 +1105,38 @@ test('gated category vote probes its own transport without blocking ordinary own
   controller.abort();
   await next.stop();
   assert.equal(ordinaryCloses, 1);
+});
+
+test('gated content transport can be discovered before either category vote exists', async t => {
+  const { input, peer } = await fixture(t);
+  const controller = new AbortController();
+  const scope = { storage: input.storage, profileId: input.profileId, localDeviceId: input.deviceId,
+    signal: controller.signal, requireCurrent: () => !controller.signal.aborted };
+  const roster = await readOwnDeviceRelayRoster({ identity: input.identity, devices: input.devices,
+    rosters: input.rosters, scope, clock: input.clock });
+  assert.deepEqual(await changeOwnDeviceRelayChoice({ ...input, scope, roster,
+    peerDeviceId: peer.deviceId, route: input.route,
+    expected: { revision: 0, route: null }, expectedAdmissionRevision: 1 }), { status: 'selected' });
+  const discovered = Promise.withResolvers();
+  const ready = Promise.withResolvers();
+  const runtime = createFriendsOwnDeviceRelayRuntime({ ...input, withAccess: work => work(scope),
+    mayRun: scope.requireCurrent, policy: { packetTTL: 1000, preKeyTTL: 2000, persistentContentTransport: true },
+    openWorker: async ({ contentTransport, contentControl }) => {
+      if (contentTransport) {
+        assert.equal(contentControl, undefined, 'no content vote or data consent exists yet');
+        discovered.resolve();
+        return null;
+      }
+      return { async poll() { setImmediate(() => ready.resolve()); return { status: 'ready' }; }, async close() {} };
+    } });
+  t.after(() => runtime.stop());
+  runtime.wake();
+  const watchdog = setTimeout(() => discovered.reject(new Error('pre-vote content lookup never started')), 2000);
+  try { await Promise.all([discovered.promise, ready.promise]); } finally { clearTimeout(watchdog); }
+  assert.equal(runtime.status({ ...scope, peerDeviceId: peer.deviceId, revision: 1 }), 'ready');
+  assert.equal(runtime.contentStatus({ ...scope, peerDeviceId: peer.deviceId, revision: 1 }), 'transport-pending');
+  controller.abort();
+  await runtime.stop();
 });
 
 test('a deny then allow retires cached readiness and rechecks the same own-device choice', { timeout: 15000 }, async t => {

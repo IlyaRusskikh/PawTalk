@@ -50,6 +50,9 @@ contextBridge.exposeInMainWorld('desktop', {
   applyFriendsOwnDeviceRelay: token => ipcRenderer.invoke('friends-own-device-relay-apply', token),
   signPersistentOwnDeviceTransportVote: (profileId, peerDeviceId, rosterHead, reviewText) =>
     ipcRenderer.invoke('friends-persistent-own-device-transport-vote', profileId, peerDeviceId, rosterHead, reviewText),
+  signPersistentOwnDeviceContentVote: (profileId, peerDeviceId, rosterHead, peerId, category, reviewText) =>
+    ipcRenderer.invoke('friends-persistent-own-device-content-vote', profileId, peerDeviceId, rosterHead,
+      peerId, category, reviewText),
   renameFriendsOwnDevice: (profileId, deviceId, rosterHead, name) => ipcRenderer.invoke('friends-device-roster-rename', profileId, deviceId, rosterHead, name),
   revokeFriendsOwnDevice: (profileId, deviceId, rosterHead) => ipcRenderer.invoke('friends-device-roster-revoke', profileId, deviceId, rosterHead),
   publishFriendsOwnRoster: (profileId, rosterHead) => ipcRenderer.invoke('friends-device-roster-publish', profileId, rosterHead),

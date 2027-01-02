@@ -2599,5 +2599,21 @@
   "Для переноса данных оба устройства должны подтвердить точную пару. Вставьте пакет оператора на каждом устройстве. После выдачи допуска отдельно выберите категорию и диалог.": "Both devices must approve the exact pair for data transfer. Paste the operator packet on each device. After access is issued, choose the category and conversation separately.",
   "Пакет подтверждения от оператора": "Approval packet from operator",
   "Проверить и подтвердить допуск": "Review and approve access",
-  "Подписанное подтверждение для оператора": "Signed approval for operator"
+  "Подписанное подтверждение для оператора": "Signed approval for operator",
+  "Разрешить перенос данных своему устройству": "Allow data transfer to your device",
+  "Оба устройства должны отдельно подтвердить эту категорию и диалог.": "Both devices must approve this category and conversation separately.",
+  "Категория подтверждена на этом устройстве. Для начала обмена подтвердите тот же код на втором устройстве.": "Category approved on this device. Approve the same code on the second device to start the exchange.",
+  "Сначала получите действующий допуск к этой паре от выбранного Relay и проверьте дружбу с контактом.": "First obtain current pair access on the selected Relay and verify the friendship with the contact.",
+  "Не удалось подтвердить перенос данных.": "Could not approve data transfer.",
+  "После выдачи допуска к паре выберите категорию и контакт. Оба устройства подтверждают один код; прежнее согласие на другую категорию не действует.": "After pair access is issued, choose a category and contact. Both devices approve one code; earlier consent for another category does not apply.",
+  "ID контакта для переноса": "Contact ID for transfer",
+  "Категория переноса": "Transfer category",
+  "Текстовая история": "Text history",
+  "Миниатюры": "Thumbnails",
+  "Опросы": "Polls",
+  "Чек-листы": "Checklists",
+  "Код с первого устройства (для второго устройства)": "Code from the first device (for the second device)",
+  "Подтвердить код переноса": "Approve transfer code",
+  "Создать код переноса": "Create transfer code",
+  "Код категории для второго устройства": "Category code for the second device"
 }

@@ -52,6 +52,8 @@ type FriendsOwnDeviceRelayPage = { status: 'ready'; choices: Array<FriendsRelayC
 type FriendsOwnDeviceRelayResult = { status: 'selected' | 'cleared' | 'cancelled' | 'locked' | 'unavailable' };
 type FriendsOwnDeviceTransportVoteResult = { status: 'signed'; code: string } |
   { status: 'cancelled' | 'locked' | 'unavailable' };
+type FriendsOwnDeviceContentVoteResult = { status: 'signed'; code: string; approvalDigest: string } |
+  { status: 'cancelled' | 'locked' | 'unavailable' };
 type FriendsOwnInviteRoutes = { status: 'ready'; routes: FriendsRelayChoice[]; nextCursor: string | null } |
   { status: 'unavailable' };
 type FriendsOwnInviteList = { status: 'ready'; invites: { token: string; createdAtMs: number; expiresAtMs: number | null }[];
@@ -344,6 +346,8 @@ interface Window {
     applyFriendsOwnDeviceRelay?(token: string): Promise<FriendsOwnDeviceRelayResult>;
     signPersistentOwnDeviceTransportVote?(profileId: string, peerDeviceId: string, rosterHead: string,
       reviewText: string): Promise<FriendsOwnDeviceTransportVoteResult>;
+    signPersistentOwnDeviceContentVote?(profileId: string, peerDeviceId: string, rosterHead: string,
+      peerId: string, category: string, reviewText: string | null): Promise<FriendsOwnDeviceContentVoteResult>;
     renameFriendsOwnDevice?(profileId: string, deviceId: string, rosterHead: string, name: string): Promise<FriendsDeviceRenameResult>;
     revokeFriendsOwnDevice?(profileId: string, deviceId: string, rosterHead: string): Promise<FriendsDeviceRevocationResult>;
     publishFriendsOwnRoster?(profileId: string, rosterHead: string): Promise<FriendsRosterPublicationResult>;

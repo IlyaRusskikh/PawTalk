@@ -6,6 +6,7 @@ type Props = {
   load(cursor: string | null): Promise<FriendsOwnDeviceRelayPage>;
   apply(token: string): Promise<FriendsOwnDeviceRelayResult>;
   reviewTransport?(reviewText: string): Promise<FriendsOwnDeviceTransportVoteResult>;
+  reviewContent?(peerId: string, category: string, reviewText: string | null): Promise<FriendsOwnDeviceContentVoteResult>;
   onClose(): void;
   onLocked(): void;
 };
@@ -18,13 +19,17 @@ const phaseText: Record<Extract<FriendsOwnDeviceRelayPage, { status: 'ready' }>[
   unavailable: 'Выбранный Relay сейчас недоступен для синхронизации.',
 };
 
-export function FriendsOwnDeviceRelay({ load, apply, reviewTransport, onClose, onLocked }: Props) {
+export function FriendsOwnDeviceRelay({ load, apply, reviewTransport, reviewContent, onClose, onLocked }: Props) {
   const [page, setPage] = useState<FriendsOwnDeviceRelayPage>();
   const [laterPage, setLaterPage] = useState(false);
   const [working, setWorking] = useState(false);
   const [notice, setNotice] = useState<string>();
   const [transportReview, setTransportReview] = useState('');
   const [transportVote, setTransportVote] = useState('');
+  const [contentPeerId, setContentPeerId] = useState('');
+  const [contentCategory, setContentCategory] = useState('text-history');
+  const [contentReview, setContentReview] = useState('');
+  const [contentCode, setContentCode] = useState('');
   const generation = useRef(0);
   const pending = useRef(false);
   const panel = useRef<HTMLElement>(null);
@@ -87,6 +92,29 @@ export function FriendsOwnDeviceRelay({ load, apply, reviewTransport, onClose, o
     }
   }
 
+  async function signContent() {
+    if (pending.current || !reviewContent || !/^[a-f0-9]{64}$/.test(contentPeerId) ||
+        contentReview.length > 2400) return;
+    pending.current = true;
+    const turn = ++generation.current;
+    const current = () => turn === generation.current && !document.hidden && document.hasFocus();
+    setWorking(true);
+    setNotice(undefined);
+    setContentCode('');
+    try {
+      const result = await reviewContent(contentPeerId, contentCategory, contentReview || null);
+      if (!current()) return;
+      if (result.status === 'locked') { onLocked(); return; }
+      if (result.status === 'signed') {
+        setContentCode(result.code);
+        setNotice('Категория подтверждена на этом устройстве. Для начала обмена подтвердите тот же код на втором устройстве.');
+      } else if (result.status === 'unavailable') {
+        setNotice('Сначала получите действующий допуск к этой паре от выбранного Relay и проверьте дружбу с контактом.');
+      }
+    } catch { if (current()) setNotice('Не удалось подтвердить перенос данных.'); }
+    finally { if (turn === generation.current) { pending.current = false; setWorking(false); } }
+  }
+
   useLayoutEffect(() => {
     void run(null);
     return () => { generation.current++; pending.current = false; };
@@ -128,6 +156,29 @@ export function FriendsOwnDeviceRelay({ load, apply, reviewTransport, onClose, o
         {transportVote && <>
           <label htmlFor="own-content-transport-vote">{t('Подписанное подтверждение для оператора')}</label>
           <textarea id="own-content-transport-vote" readOnly value={transportVote} onFocus={event => event.currentTarget.select()}/>
+        </>}
+      </div>}
+      {page.canReviewContentTransport && page.selected && reviewContent && <div className="form-fields">
+        <p>{t('После выдачи допуска к паре выберите категорию и контакт. Оба устройства подтверждают один код; прежнее согласие на другую категорию не действует.')}</p>
+        <label htmlFor="own-content-peer">{t('ID контакта для переноса')}</label>
+        <input id="own-content-peer" value={contentPeerId} maxLength={64} disabled={working}
+          onChange={event => { setContentPeerId(event.target.value.trim().toLowerCase()); setContentCode(''); }}/>
+        <label htmlFor="own-content-category">{t('Категория переноса')}</label>
+        <select id="own-content-category" value={contentCategory} disabled={working}
+          onChange={event => { setContentCategory(event.target.value); setContentCode(''); }}>
+          <option value="text-history">{t('Текстовая история')}</option>
+          <option value="thumbnail">{t('Миниатюры')}</option>
+          <option value="poll">{t('Опросы')}</option>
+          <option value="checklist">{t('Чек-листы')}</option>
+        </select>
+        <label htmlFor="own-content-review">{t('Код с первого устройства (для второго устройства)')}</label>
+        <textarea id="own-content-review" value={contentReview} maxLength={2400} disabled={working}
+          onChange={event => { setContentReview(event.target.value); setContentCode(''); }}/>
+        <Button type="button" variant="quiet" disabled={working || contentPeerId.length !== 64}
+          onClick={() => void signContent()}>{t(contentReview ? 'Подтвердить код переноса' : 'Создать код переноса')}</Button>
+        {contentCode && <>
+          <label htmlFor="own-content-code">{t('Код категории для второго устройства')}</label>
+          <textarea id="own-content-code" readOnly value={contentCode} onFocus={event => event.currentTarget.select()}/>
         </>}
       </div>}
     </> : <p role="status">{t(page ? 'Список Relay недоступен.' : 'Загружаем доступные Relay…')}</p>}

@@ -106,7 +106,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
           const deviceKeys = maySyncContent && roster.proof.record.devices
             .filter(device => device.deviceId === localDeviceId || device.deviceId === peerDeviceId)
             .sort((left, right) => left.deviceId.localeCompare(right.deviceId));
-          const contentPending = admission && deviceKeys?.length === 2 &&
+          const contentVotesPending = maySyncContent && admission && deviceKeys?.length === 2 &&
             (await storage.transaction(tx => listPersistentOwnDeviceContentVotesFromTransaction(tx,
               { profileId, localDeviceId, deviceKeys, nowMs: clock(), requireCurrent: terms =>
                 live() && terms.rosterHead === roster.rosterHead &&
@@ -115,7 +115,8 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
                 terms.origin === choice.route.origin && terms.tlsFingerprint === choice.route.tlsFingerprint &&
                 terms.expiresAtMs <= roster.expiresAtMs && terms.expiresAtMs <= admission.expiresAtMs })))?.length > 0;
           candidates.push({ key, peerDeviceId, choice, roster, admission, sharedUnpin,
-            contentPending: !!contentPending, deviceKeys });
+            contentPending: !!maySyncContent && !!admission && deviceKeys?.length === 2,
+            contentVotesPending: !!contentVotesPending, deviceKeys });
         } else if (temporaryOwnDevice) {
           const choiceInput = { ...scope, deviceId: localDeviceId, peerDeviceId };
           const selected = await readTemporaryOwnDeviceSelection(choiceInput);
@@ -136,6 +137,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
       return previous?.choice.revision === next.choice.revision && previous.roster.rosterHead === next.roster.rosterHead &&
         previous.sharedUnpin === next.sharedUnpin &&
         previous.contentPending === next.contentPending &&
+        previous.contentVotesPending === next.contentVotesPending &&
         sameRoom(previous.temporary?.temporaryRoom, next.temporary?.temporaryRoom) &&
         previous.admission?.revision === next.admission?.revision && !previous.admission?.lease.policySignal?.aborted;
     }
@@ -308,7 +310,8 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
         contentWorker = await openWorker({ identity, devices, rosters, api, storage, clock, openTLS,
           packetTTL: policy.packetTTL, preKeyTTL: policy.preKeyTTL, signal: workerSignal,
           contentTransport: true,
-          contentControl: { deviceKeys: candidate.deviceKeys, requireCurrent: exactContent, progress: content.state },
+          ...(candidate.contentVotesPending && { contentControl: { deviceKeys: candidate.deviceKeys,
+            requireCurrent: exactContent, progress: content.state } }),
           selection: { profileId, deviceId: localDeviceId, peerDeviceId, route: choice.route,
             requireCurrent: current, withCurrent } });
         // Category control may still be waiting for its distinct transport

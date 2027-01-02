@@ -17,6 +17,8 @@ export type FriendsDeviceRosterAccess = {
   applyRelay?(token: string): Promise<FriendsOwnDeviceRelayResult>;
   signTransportVote?(profileId: string, peerDeviceId: string, rosterHead: string,
     reviewText: string): Promise<FriendsOwnDeviceTransportVoteResult>;
+  signContentVote?(profileId: string, peerDeviceId: string, rosterHead: string,
+    peerId: string, category: string, reviewText: string | null): Promise<FriendsOwnDeviceContentVoteResult>;
   presenceReview?: FriendsOwnPresenceReviewAccess;
   presenceAssignment?: {
     available: NonNullable<NonNullable<Window['desktop']>['friendsPresenceAssignmentAvailable']>;
@@ -30,7 +32,7 @@ type PendingFocus =
   | { kind: 'device-action'; action: 'revoke' | 'rename' | 'transfer'; deviceId: string }
   | { kind: 'rename-input' | 'transfer-input' | 'transfer-code' };
 
-export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, refreshRoster, issueTransfer, acceptTransfer, listRelays, applyRelay, signTransportVote, presenceReview, presenceAssignment, onClear }:
+export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, refreshRoster, issueTransfer, acceptTransfer, listRelays, applyRelay, signTransportVote, signContentVote, presenceReview, presenceAssignment, onClear }:
   FriendsDeviceRosterAccess & { profileId: string }) {
   const [open, setOpen] = useState(false);
   const [roster, setRoster] = useState<FriendsDeviceRosterResult>();
@@ -266,6 +268,26 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
     setRelayApplying(true);
     try {
       const outcome = await signTransportVote(profileId, peerDeviceId, rosterHead, reviewText);
+      if (session.current !== scope) return { status: 'locked' };
+      if (outcome.status === 'locked' || document.hidden || !document.hasFocus()) {
+        dismissRoster();
+        return { status: 'locked' };
+      }
+      return outcome;
+    } finally {
+      if (confirmation.current === scope) confirmation.current = null;
+      setRelayApplying(false);
+    }
+  }
+
+  async function reviewDeviceContentVote(peerDeviceId: string, rosterHead: string,
+    peerId: string, category: string, reviewText: string | null): Promise<FriendsOwnDeviceContentVoteResult> {
+    const scope = session.current;
+    if (!scope || !signContentVote || confirmation.current) return { status: 'unavailable' };
+    confirmation.current = scope;
+    setRelayApplying(true);
+    try {
+      const outcome = await signContentVote(profileId, peerDeviceId, rosterHead, peerId, category, reviewText);
       if (session.current !== scope) return { status: 'locked' };
       if (outcome.status === 'locked' || document.hidden || !document.hasFocus()) {
         dismissRoster();
@@ -537,6 +559,8 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
               load={cursor => listRelays(profileId, deviceId, roster.rosterHead, cursor)}
               apply={chooseDeviceRelay}
               reviewTransport={signTransportVote ? text => reviewDeviceTransportVote(deviceId, roster.rosterHead, text) : undefined}
+              reviewContent={signContentVote ? (peerId, category, text) =>
+                reviewDeviceContentVote(deviceId, roster.rosterHead, peerId, category, text) : undefined}
               onLocked={dismissRoster} onClose={() => {
                 restoreRelayFocus.current = true;
                 setRelayDevice(undefined);

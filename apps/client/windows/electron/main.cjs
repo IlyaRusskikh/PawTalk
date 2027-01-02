@@ -33,6 +33,7 @@ const { registerFriendsFirstDeviceSetupIPC } = require('./friends-first-device-s
 const { registerFriendsDeviceRosterIPC } = require('./friends-device-roster-ipc.cjs');
 const { registerFriendsOwnDeviceRelayIPC } = require('./friends-own-device-relay-ipc.cjs');
 const { registerPersistentOwnDeviceTransportVoteIPC } = require('./friends-persistent-own-device-transport-ipc.cjs');
+const { registerPersistentOwnDeviceContentVoteIPC } = require('./friends-persistent-own-device-content-ipc.cjs');
 const { registerTemporaryFriendsOwnDeviceSyncIPC } = require('./friends-temporary-own-device-ipc.cjs');
 const { registerTemporaryFriendsRelationshipIPC } = require('./friends-temporary-relationship-ipc.cjs');
 const { registerTemporarySiblingRenewalIPC } = require('./friends-temporary-sibling-renewal-ipc.cjs');
@@ -931,6 +932,24 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
           t('Адрес Relay') + ' ' + route.origin, t('ID Relay') + ' ' + terms.relayId,
           t('Поколение Relay') + ' ' + terms.generationId, t('Отпечаток TLS') + ' ' + route.tlsFingerprint,
           t('Контрольный код') + ' ' + digest, t('Срок подтверждения') + ' ' + expiry].join('\n'),
+        buttons: [t('Отмена'), t('Подтвердить')], cancelId: 0, defaultId: 0, noLink: true });
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
+  });
+  registerPersistentOwnDeviceContentVoteIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
+    captureForeground, withSelectionAccess: withRelaySelection, identity, devices: relayDevice,
+    rosters: rosterReader, enabled: nativeSignal?.ownDeviceSync?.persistentContentTransport === true,
+    onChanged(peerDeviceId) { ownDeviceRelay?.wake(peerDeviceId); },
+    async confirmVote({ terms, approvalDigest, peerDeviceId }) {
+      const title = t('Разрешить перенос данных своему устройству');
+      const result = await dialog.showMessageBox(win, { type: 'question', title, message: title,
+        detail: [t('Оба устройства должны отдельно подтвердить эту категорию и диалог.'),
+          t('Категория') + ' ' + terms.category, t('ID контакта') + ' ' + terms.peerId,
+          t('Эпизод дружбы') + ' ' + terms.episodeId,
+          t('Другое устройство') + ' ' + peerDeviceId,
+          t('ID Relay') + ' ' + terms.relayId,
+          t('Контрольный код') + ' ' + approvalDigest].join('\n'),
         buttons: [t('Отмена'), t('Подтвердить')], cancelId: 0, defaultId: 0, noLink: true });
       await new Promise(resolve => setImmediate(resolve));
       return result.response === 1;
