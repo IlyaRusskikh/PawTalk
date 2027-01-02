@@ -1866,6 +1866,7 @@ module.exports = Object.freeze({
             ...(attachments.supportsRecoveryPeer && { supportsRecoveryPeer: attachments.supportsRecoveryPeer.bind(attachments) }) }),
           ordinaryPreKeys: ordinaryPreKeys && Object.freeze({ lifetimeMs: ordinaryPreKeys.lifetimeMs, pairsPerRelay: ordinaryPreKeys.pairsPerRelay }),
           ownDeviceSync: ownDeviceSync && Object.freeze({ packetTTL: ownDeviceSync.packetTTL, preKeyTTL: ownDeviceSync.preKeyTTL,
+            ...(ownDeviceSync.persistentContentTransport === true && { persistentContentTransport: true }),
             ...(knownOwnPresence && { presence: Object.freeze({ requestTTL: ownPresence.requestTTL,
               ...(knownPrivateActivity && { activityReports: Object.freeze({ ...privateActivity }) }),
               ...(ownPresence.assignmentTTL === undefined ? { readPublisherProof: ownPresence.readPublisherProof.bind(ownPresence) }
