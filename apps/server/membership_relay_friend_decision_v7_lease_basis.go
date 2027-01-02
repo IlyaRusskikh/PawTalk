@@ -70,13 +70,24 @@ func readCurrentFriendDecisionV7LeaseBasis(ctx context.Context, tx *sql.Tx,
 	if until <= now.UnixMilli() {
 		return denied, 0, errRelaySessionDenied
 	}
-	commitmentFrame, err := signatureFrame("pawtalk-friend-decision-holder-grant-commitment-v1",
-		grantID, holderID, clientNonce)
+	grantCommitment, err := friendDecisionV7GrantCommitment(grantID, holderID, clientNonce)
 	if err != nil {
 		return denied, 0, errRelaySessionDenied
 	}
-	grantDigest := sha256.Sum256(commitmentFrame)
 	return relayFriendDecisionV7LeaseHolder{DeviceID: holders[index].DeviceID,
 		DeviceKey: holders[index].DeviceKey, RosterHead: identity.RosterHead,
-		SignalPublicKey: identity.SignalPublicKey, GrantCommitment: hex.EncodeToString(grantDigest[:])}, until, nil
+		SignalPublicKey: identity.SignalPublicKey, GrantCommitment: grantCommitment}, until, nil
+}
+
+func friendDecisionV7GrantCommitment(grantID, holderID, clientNonce string) (string, error) {
+	if !validHexID(grantID, 64) || !validHexID(holderID, 64) || !validHexID(clientNonce, 64) {
+		return "", errRelaySessionDenied
+	}
+	frame, err := signatureFrame("pawtalk-friend-decision-holder-grant-commitment-v1",
+		grantID, holderID, clientNonce)
+	if err != nil {
+		return "", errRelaySessionDenied
+	}
+	digest := sha256.Sum256(frame)
+	return hex.EncodeToString(digest[:]), nil
 }

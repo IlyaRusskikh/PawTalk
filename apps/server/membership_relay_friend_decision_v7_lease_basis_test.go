@@ -41,3 +41,27 @@ func TestFriendDecisionV7LeaseBasisRejectsUnsignedAndExpiredOrigin(t *testing.T)
 		t.Fatal("closed decision opened a historical holder lease")
 	}
 }
+
+func TestFriendDecisionV7GrantCommitmentChangesWithHolderAndNonce(t *testing.T) {
+	grant, holder, nonce := strings.Repeat("1", 64), strings.Repeat("2", 64), strings.Repeat("3", 64)
+	first, err := friendDecisionV7GrantCommitment(grant, holder, nonce)
+	if err != nil || len(first) != 64 {
+		t.Fatalf("commitment: %q %v", first, err)
+	}
+	second, err := friendDecisionV7GrantCommitment(grant, holder, nonce)
+	if err != nil || second != first {
+		t.Fatal("same exact grant commitment changed")
+	}
+	for _, candidate := range [][3]string{
+		{strings.Repeat("4", 64), holder, nonce}, {grant, strings.Repeat("4", 64), nonce},
+		{grant, holder, strings.Repeat("4", 64)},
+	} {
+		changed, err := friendDecisionV7GrantCommitment(candidate[0], candidate[1], candidate[2])
+		if err != nil || changed == first {
+			t.Fatal("grant commitment leaked stable binding")
+		}
+	}
+	if _, err := friendDecisionV7GrantCommitment(grant, holder, "bad"); err == nil {
+		t.Fatal("invalid nonce admitted to grant commitment")
+	}
+}

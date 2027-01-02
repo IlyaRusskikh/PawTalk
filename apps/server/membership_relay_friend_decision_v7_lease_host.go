@@ -1,0 +1,98 @@
+package main
+
+import (
+	"crypto/ed25519"
+	"crypto/hmac"
+	"encoding/base64"
+	"encoding/hex"
+	"strconv"
+)
+
+const friendDecisionV7LeaseRequestDomain = "pawtalk-relay-friend-decision-holder-lease-request-v1"
+const friendDecisionV7LeaseResponseDomain = "pawtalk-relay-friend-decision-holder-lease-response-v1"
+
+type relayFriendDecisionV7LeaseHostRequest struct {
+	Version             int                          `json:"version"`
+	Binding             relayHostBinding             `json:"binding"`
+	Scope               relayCommunityAuthorityScope `json:"scope"`
+	Head                relayHostAuthorityHead       `json:"head"`
+	RequesterID         string                       `json:"requesterId"`
+	RequestID           string                       `json:"requestId"`
+	FriendRequestDigest string                       `json:"friendRequestDigest"`
+	GenesisBytes        string                       `json:"genesisBytes"`
+	HolderDeviceID      string                       `json:"holderDeviceId"`
+	CapabilityDigest    string                       `json:"capabilityDigest"`
+	ClientNonce         string                       `json:"clientNonce"`
+	Nonce               string                       `json:"nonce"`
+	IssuedAtMS          int64                        `json:"issuedAtMs"`
+	ExpiresAtMS         int64                        `json:"expiresAtMs"`
+	MAC                 string                       `json:"mac"`
+}
+
+type relayFriendDecisionV7LeaseHostResponse struct {
+	Version int                              `json:"version"`
+	Nonce   string                           `json:"nonce"`
+	Lease   relayFriendDecisionV7HolderLease `json:"lease"`
+	MAC     string                           `json:"mac"`
+}
+
+func (request relayFriendDecisionV7LeaseHostRequest) valid() bool {
+	genesis, err := base64.RawURLEncoding.Strict().DecodeString(request.GenesisBytes)
+	return request.Version == 1 && request.Binding.valid() && request.Scope.valid() &&
+		request.Head.valid() && request.Binding.Project == request.Scope.Project &&
+		request.Binding.RelayID == request.Scope.RelayID &&
+		request.Binding.Generation == request.Scope.GenerationID &&
+		validHexID(request.RequesterID, 64) && validHexID(request.RequestID, 64) &&
+		validHexID(request.FriendRequestDigest, 64) && validHexID(request.HolderDeviceID, 64) &&
+		validHexID(request.CapabilityDigest, 64) && validHexID(request.ClientNonce, 64) &&
+		validHexID(request.Nonce, 64) && err == nil && len(genesis) >= 2 && len(genesis) <= 2048 &&
+		base64.RawURLEncoding.EncodeToString(genesis) == request.GenesisBytes &&
+		request.IssuedAtMS > 0 && request.ExpiresAtMS > request.IssuedAtMS &&
+		request.ExpiresAtMS-request.IssuedAtMS <= relayHostObservationMaxMillis &&
+		request.ExpiresAtMS <= relayHostSafeInteger
+}
+
+func (request relayFriendDecisionV7LeaseHostRequest) fields() []string {
+	return []string{request.Binding.Project, request.Binding.RelayID,
+		request.Binding.Generation, request.Binding.RuntimeID, request.Scope.ServerID,
+		request.Scope.CutoverDigest, strconv.FormatInt(request.Head.Revision, 10),
+		request.Head.Operation, request.Head.Digest, request.RequesterID, request.RequestID,
+		request.FriendRequestDigest, request.GenesisBytes, request.HolderDeviceID,
+		request.CapabilityDigest, request.ClientNonce, request.Nonce,
+		strconv.FormatInt(request.IssuedAtMS, 10), strconv.FormatInt(request.ExpiresAtMS, 10)}
+}
+
+func (request relayFriendDecisionV7LeaseHostRequest) mac(secret [32]byte, signature string) ([]byte, error) {
+	if secret == [32]byte{} || !request.valid() {
+		return nil, errFriendDecisionHostClient
+	}
+	fields := request.fields()
+	if signature == "" {
+		return relayHostMAC(secret, append([]string{friendDecisionV7LeaseRequestDomain}, fields...)...)
+	}
+	return relayHostMAC(secret, append([]string{friendDecisionV7LeaseResponseDomain},
+		append(fields, signature)...)...)
+}
+
+func (request relayFriendDecisionV7LeaseHostRequest) verifyResponse(secret [32]byte,
+	public ed25519.PublicKey, response relayFriendDecisionV7LeaseHostResponse, nowMS int64) bool {
+	lease := response.Lease
+	if !request.valid() || response.Version != 1 || response.Nonce != request.Nonce ||
+		lease.Scope != request.Scope || lease.Head != request.Head ||
+		lease.Decision.RequesterID != request.RequesterID ||
+		lease.Decision.RequestID != request.RequestID ||
+		lease.Decision.FriendRequestDigest != request.FriendRequestDigest ||
+		lease.Holder.DeviceID != request.HolderDeviceID ||
+		lease.CapabilityDigest != request.CapabilityDigest ||
+		lease.ClientNonce != request.ClientNonce ||
+		nowMS < request.IssuedAtMS || nowMS >= request.ExpiresAtMS ||
+		!validHexID(response.MAC, 64) || !lease.verifySignature(public, nowMS) {
+		return false
+	}
+	want, err := request.mac(secret, lease.Signature)
+	if err != nil {
+		return false
+	}
+	got, err := hex.DecodeString(response.MAC)
+	return err == nil && hmac.Equal(want, got)
+}
