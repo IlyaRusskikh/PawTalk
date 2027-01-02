@@ -12,12 +12,23 @@ import (
 // An addressed recipient may inspect a fresh decision head for its original
 // request. This is observation only: the Host proof never authorizes an
 // acceptance without the signed Client chain and all-holder checks.
+func (mailbox relayDeviceMailbox) friendDecisionHostObservationEnabled() bool {
+	if mailbox.gate == nil || mailbox.friendRequests == nil || mailbox.friendDecisionHostObserve == nil ||
+		len(mailbox.friendDecisionHostKey) != 32 {
+		return false
+	}
+	protocol := mailbox.gate.authority.protocol
+	scope := mailbox.friendDecisionHostScope
+	return (protocol == 5 || protocol == 6 || protocol == 7) && scope.valid() &&
+		scope.Project == mailbox.gate.project &&
+		scope.RelayID == mailbox.gate.authority.scope.RelayID &&
+		scope.GenerationID == mailbox.gate.authority.scope.GenerationID
+}
+
 func (mailbox relayDeviceMailbox) observeFriendDecisionHost(ctx context.Context, binding [32]byte,
 	credential, requesterID, requestID, requestDigest, clientNonce string,
 	send func(context.Context, relayFriendDecisionHostAttestation) error) error {
-	if mailbox.gate == nil || (mailbox.gate.authority.protocol != 5 && mailbox.gate.authority.protocol != 6) || mailbox.friendRequests == nil ||
-		mailbox.friendDecisionHostObserve == nil || len(mailbox.friendDecisionHostKey) != 32 ||
-		binding == [32]byte{} || send == nil || !validHexID(requesterID, 64) ||
+	if !mailbox.friendDecisionHostObservationEnabled() || binding == [32]byte{} || send == nil || !validHexID(requesterID, 64) ||
 		!validHexID(requestID, 64) || !validHexID(requestDigest, 64) || !validHexID(clientNonce, 64) {
 		return errRelaySessionDenied
 	}
@@ -42,10 +53,10 @@ func (mailbox relayDeviceMailbox) observeFriendDecisionHost(ctx context.Context,
 			return err
 		}
 		session, err := gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayRequestReceive)
-		if err != nil && gate.authority.protocol == 6 {
+		if err != nil && gate.authority.protocol >= 6 {
 			session, err = gate.runtime.resolveAuthorized(ctx, tx, credential, binding, relayRequestSubmit)
 		}
-		if err != nil || (session.Claim.ProfileID == requesterID && gate.authority.protocol != 6) {
+		if err != nil || (session.Claim.ProfileID == requesterID && gate.authority.protocol < 6) {
 			return errRelaySessionDenied
 		}
 		now := gate.clock()
@@ -106,7 +117,7 @@ func (mailbox relayDeviceMailbox) observeFriendDecisionHost(ctx context.Context,
 				return errRelaySessionDenied
 			}
 			if session.Claim.DeviceID != commitment.RecipientDeviceID {
-				if gate.authority.protocol != 6 || !relayFriendDecisionSuccessorObserver(ctx, tx,
+				if gate.authority.protocol < 6 || !relayFriendDecisionSuccessorObserver(ctx, tx,
 					gate.authority.scope, current, session.Claim.DeviceID, session.GrantID,
 					requesterRoster.head, recipientRoster.head, now.UnixMilli()) {
 					return errRelaySessionDenied

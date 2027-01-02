@@ -678,9 +678,7 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if request.op == "finish" && handler.mailbox.consentSignalIdentityHTTPEnabled() {
 			w.Header().Set("PawTalk-Consent-Signal-Identity", "1")
 		}
-		if request.op == "finish" && handler.mailbox.friendDecisionHostObserve != nil &&
-			len(handler.mailbox.friendDecisionHostKey) == 32 && handler.mailbox.gate != nil &&
-			(handler.mailbox.gate.authority.protocol == 5 || handler.mailbox.gate.authority.protocol == 6) {
+		if request.op == "finish" && handler.mailbox.friendDecisionHostObservationEnabled() {
 			w.Header().Set("PawTalk-Friend-Decision-Host-Observe", "1")
 		}
 		if request.op == "finish" && handler.mailbox.readReceiptCapabilityHTTPEnabled() {
