@@ -82,6 +82,7 @@ class BundleTests(unittest.TestCase):
         bootstrap_extension = bundles.LINUX_RELAY_BOOTSTRAP_FILES - bundles.LINUX_RELAY_DENY_POLICY_FILES
         operator_extension = bundles.LINUX_RELAY_OPERATOR_FILES - bundles.LINUX_RELAY_BOOTSTRAP_FILES
         disclosure_extension = bundles.LINUX_RELAY_B38_FILES - bundles.LINUX_RELAY_OPERATOR_FILES
+        f7_extension = bundles.LINUX_RELAY_F7_FILES - bundles.LINUX_RELAY_B38_FILES
         self.assertTrue(extension)
         self.assertEqual(len(deny_extension), 3)
         self.assertEqual(bootstrap_extension, {
@@ -108,6 +109,9 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(disclosure_extension, {
             'manager/pawtalk_manager/'+name+'.py' for name in bundles.LINUX_RELAY_B38_MODULES
         })
+        self.assertEqual(f7_extension, {
+            'manager/pawtalk_manager/'+name+'.py' for name in bundles.LINUX_RELAY_F7_MODULES
+        })
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for label, members in (
@@ -118,26 +122,28 @@ class BundleTests(unittest.TestCase):
                 ('deny-bootstrap', bundles.LINUX_RELAY_BOOTSTRAP_FILES),
                 ('operator-plan', bundles.LINUX_RELAY_OPERATOR_FILES),
                 ('community-disclosure', bundles.LINUX_RELAY_B38_FILES),
+                ('f7', bundles.LINUX_RELAY_F7_FILES),
                 ('partial-operator', bundles.LINUX_RELAY_BOOTSTRAP_FILES | {min(operator_extension)}),
                 ('partial-disclosure', bundles.LINUX_RELAY_OPERATOR_FILES | {min(disclosure_extension)}),
+                ('partial-f7', bundles.LINUX_RELAY_B38_FILES | {min(f7_extension)}),
                 ('journal-only', bundles.FILES | (bundles.LINUX_RELAY_FILES - bundles.LINUX_RELAY_LEGACY_FILES)),
                 ('partial', bundles.FILES | {min(extension)}),
                 ('partial-deny-policy', bundles.LINUX_RELAY_FILES | {min(deny_extension)}),
                 ('partial-deny-bootstrap', bundles.LINUX_RELAY_FILES | bootstrap_extension),
                 ('deny-policy-without-journal', bundles.LINUX_RELAY_LEGACY_FILES | deny_extension),
-                ('foreign', bundles.LINUX_RELAY_B38_FILES | {'manager/pawtalk_manager/extra.py'}),
+                ('foreign', bundles.LINUX_RELAY_F7_FILES | {'manager/pawtalk_manager/extra.py'}),
             ):
                 with self.subTest(label=label):
                     archive = root/f'{label}.tar.gz'
                     destination = root/label
                     with tarfile.open(archive, 'w:gz') as output:
                         for name in sorted(members):
-                            data = bundle_source(name).read_bytes() if name in bundles.LINUX_RELAY_B38_FILES else b''
+                            data = bundle_source(name).read_bytes() if name in bundles.LINUX_RELAY_F7_FILES else b''
                             item = tarfile.TarInfo(name)
                             item.size = len(data)
                             output.addfile(item, io.BytesIO(data))
                     if label in ('partial', 'foreign', 'journal-only', 'partial-deny-policy', 'partial-deny-bootstrap', 'partial-operator',
-                                 'partial-disclosure',
+                                 'partial-disclosure', 'partial-f7',
                                  'deny-policy-without-journal'):
                         with self.assertRaises(ValueError):
                             bundles.unpack(archive, destination)
@@ -147,7 +153,7 @@ class BundleTests(unittest.TestCase):
                         package = destination/'manager/pawtalk_manager'
                         self.assertEqual(bundles.has_linux_relay_modules(package),
                                      label in ('expanded', 'legacy-relay', 'deny-policy', 'deny-bootstrap', 'operator-plan',
-                                               'community-disclosure'))
+                                               'community-disclosure', 'f7'))
                         if label == 'legacy-relay':
                             subprocess.run([sys.executable, '-B', '-I', '-c',
                                             'import sys; sys.path.insert(0, sys.argv[1]); '
@@ -245,6 +251,9 @@ assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', Fa
             disclosure_installed = bundles.stage(root/'disclosure-host', disclosure_manifest, keys,
                                                  file=disclosure_archive)
             self.assertTrue((disclosure_installed/'manager/pawtalk_manager/relay_community_disclosure_guard_live.py').is_file())
+            f7_archive, f7_manifest = signed_archive('f7', bundles.LINUX_RELAY_F7_FILES)
+            f7_installed = bundles.stage(root/'f7-host', f7_manifest, keys, file=f7_archive)
+            self.assertTrue((f7_installed/'manager/pawtalk_manager/relay_v2_budget_broker_checkpoint.py').is_file())
             malformed_bootstrap, signed_malformed_bootstrap = signed_archive(
                 'malformed-bootstrap', bundles.LINUX_RELAY_BOOTSTRAP_FILES,
                 {'manager/pawtalk_manager/relay_deny_policy_bootstrap.py': b'def malformed(:\n'})
@@ -316,6 +325,13 @@ assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', Fa
             self.assertTrue(bundles.has_required_linux_relay_modules(
                 older_controller, disclosure_installed/'manager/pawtalk_manager'))
             disclosure_marker.unlink()
+            f7_marker = older_controller.directory/'relay-v2-broker-checkpoint-v1.json'
+            f7_marker.write_bytes(b'protected broker checkpoint marker')
+            self.assertFalse(bundles.has_required_linux_relay_modules(
+                older_controller, disclosure_installed/'manager/pawtalk_manager'))
+            self.assertTrue(bundles.has_required_linux_relay_modules(
+                older_controller, f7_installed/'manager/pawtalk_manager'))
+            f7_marker.unlink()
             self.assertIsInstance(older_controller.state(), dict)
             lineage_marker.unlink()
             witness_root = older_controller.directory.parent/'pawtalk-relay-authority-witness'

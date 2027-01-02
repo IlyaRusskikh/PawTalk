@@ -1378,6 +1378,9 @@ class RelayRecoveryAuthority:
             if verifier is not None:
                 # The verifier independently reads the selected SQLite volume
                 # through the exact pinned Server image and process epoch.
+                per_request = getattr(verifier, 'for_request', None)
+                if per_request is not None:
+                    verifier = per_request()
                 pinned_verifier = verifier
                 verifier = lambda head, action: pinned_verifier(
                     request.get('scope') if type(request) is dict else None, head, action)
@@ -2600,11 +2603,40 @@ class Controller:
                         capacity_resources.callback(capacity_cancel.set)
                 from .relay_community_disclosure_verify import verify_live_projection
                 from .relay_community_disclosure_attestation import sign_attestation
+                from .relay_community_disclosure_guard_live import LiveCommunityDisclosureVerifier
+                from .relay_checkpoint_wire import relay_compose_runtime_status_listener
                 if (getattr(self.relay_recovery, '_community_disclosure_verifier', None) is not None
                         or getattr(self.relay_recovery, '_community_disclosure_signer', None) is not None):
                     raise ValueError('Another Community disclosure Host verifier is active')
-                self.relay_recovery._community_disclosure_verifier = lambda scope, head, action: verify_live_projection(
-                    self.runtime, state, config, process, binding, scope, head, action)
+                disclosure_state = _read_relay_file(self.state_file, 4 * 1024 * 1024,
+                                                    'installed Server state')
+                if disclosure_state is None or loads(disclosure_state.decode('utf-8')) != state:
+                    raise ValueError('Community disclosure installed Server state changed')
+                disclosure_state_binding = hashlib.sha256(disclosure_state).hexdigest()
+
+                def exact_disclosure_head(deadline):
+                    with lock(self.relay_recovery.lock_file,
+                              timeout=_remaining_relay_host_window(deadline, 'Community disclosure guard')):
+                        process.require_live()
+                        current_state, authority = self._qualified_relay_authority_locked(
+                            relay_id=binding['relayId'])
+                        installed = _read_relay_file(self.state_file, 4 * 1024 * 1024,
+                                                     'installed Server state')
+                        if (current_state != state or authority.get('relayId') != binding['relayId'] or
+                                authority.get('generation') != binding['generation'] or
+                                authority.get('pending') is not None or authority.get('genesisAvailable') is True or
+                                authority.get('quarantined') is True or authority.get('reset') is not None or
+                                authority.get('wipe') is not None or installed is None or
+                                hashlib.sha256(installed).hexdigest() != disclosure_state_binding):
+                            raise ValueError('Community disclosure Host runtime changed')
+                        process.require_live()
+                        return _relay_authority_head(authority['committed'])
+
+                self.relay_recovery._community_disclosure_verifier = LiveCommunityDisclosureVerifier(
+                    lambda: relay_compose_runtime_status_listener(run_directory), process, dict(binding),
+                    secret, exact_disclosure_head,
+                    lambda scope, head, action: verify_live_projection(
+                        self.runtime, state, config, process, binding, scope, head, action))
                 self.relay_recovery._community_disclosure_signer = lambda scope, head, digest, nonce, expires: sign_attestation(
                     self.directory, scope, head, digest, nonce, expires)
                 def clear_disclosure():

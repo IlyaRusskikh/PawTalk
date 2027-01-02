@@ -70,13 +70,22 @@ const linuxRelayB38Files = {
   ...Object.fromEntries(linuxRelayB38Modules.map(name =>
     ['manager/pawtalk_manager/' + name + '.py', 'apps/manager/linux/pawtalk_manager/' + name + '.py'])),
 };
+const linuxRelayF7Files = {
+  ...linuxRelayB38Files,
+  ...Object.fromEntries([
+    'relay_v2_budget_approval', 'relay_v2_budget_policy', 'relay_v2_budget_wire',
+    'relay_v2_budget_migration', 'relay_v2_budget_broker_checkpoint',
+  ].map(name => ['manager/pawtalk_manager/' + name + '.py',
+    'apps/manager/linux/pawtalk_manager/' + name + '.py'])),
+};
 
 export async function stageManagerSource(root, destination, { windowsBootstrap = false, linuxRelayBundle = false,
-  linuxRelayBootstrap = false, linuxRelayB38 = false } = {}) {
-  if ([windowsBootstrap, linuxRelayBundle, linuxRelayBootstrap, linuxRelayB38].filter(Boolean).length > 1) {
+  linuxRelayBootstrap = false, linuxRelayB38 = false, linuxRelayF7 = false } = {}) {
+  if ([windowsBootstrap, linuxRelayBundle, linuxRelayBootstrap, linuxRelayB38, linuxRelayF7].filter(Boolean).length > 1) {
     throw new Error('Choose one Manager source layout');
   }
-  const files = windowsBootstrap ? windowsBootstrapFiles : linuxRelayB38 ? linuxRelayB38Files :
+  const files = windowsBootstrap ? windowsBootstrapFiles : linuxRelayF7 ? linuxRelayF7Files :
+    linuxRelayB38 ? linuxRelayB38Files :
     linuxRelayBootstrap ? linuxRelayBootstrapFiles :
     linuxRelayBundle ? linuxRelayBundleFiles : managerSourceFiles;
   for (const [installed, source] of Object.entries(files)) {

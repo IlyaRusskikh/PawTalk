@@ -50,3 +50,20 @@ test('Manager source layout selects only one installed format', async () => {
     /Choose one Manager source layout/,
   );
 });
+
+test('Linux F7 source layout includes the retained broker checkpoint verifier', async () => {
+  const stage = await mkdtemp(path.join(os.tmpdir(), 'pawtalk-f7-manager-layout-'));
+  try {
+    await stageManagerSource(root, stage, { linuxRelayF7: true });
+    for (const name of ['relay_v2_budget_approval', 'relay_v2_budget_policy',
+      'relay_v2_budget_wire', 'relay_v2_budget_migration',
+      'relay_v2_budget_broker_checkpoint']) {
+      assert.deepEqual(
+        await readFile(path.join(stage, 'manager/pawtalk_manager', `${name}.py`)),
+        await readFile(path.join(root, 'apps/manager/linux/pawtalk_manager', `${name}.py`)),
+      );
+    }
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
+});

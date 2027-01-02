@@ -12,7 +12,8 @@ from pathlib import Path
 from .config import atomic, save
 from .controller import checksum
 from .release import (REPO, RELAY_DENY_POLICY_PROTOCOL, fetch, has_relay_deny_policy_evidence,
-                      has_relay_recovery_evidence, read_relay_recovery_floor, semver)
+                      has_relay_recovery_evidence, has_relay_v2_budget_evidence,
+                      read_relay_recovery_floor, semver)
 from .platforms import WINDOWS, host, sync_directory, admin, protect, secure
 
 FILES = {'manager/VERSION','manager/trust.json','manager/compose.server.yaml','manager/launcher','manager/pawtalkctl',
@@ -55,6 +56,13 @@ LINUX_RELAY_B38_MODULES = {
 LINUX_RELAY_B38_FILES = LINUX_RELAY_OPERATOR_FILES | {
     'manager/pawtalk_manager/'+name+'.py' for name in LINUX_RELAY_B38_MODULES
 }
+LINUX_RELAY_F7_MODULES = {
+    'relay_v2_budget_approval', 'relay_v2_budget_policy', 'relay_v2_budget_wire',
+    'relay_v2_budget_migration', 'relay_v2_budget_broker_checkpoint',
+}
+LINUX_RELAY_F7_FILES = LINUX_RELAY_B38_FILES | {
+    'manager/pawtalk_manager/'+name+'.py' for name in LINUX_RELAY_F7_MODULES
+}
 
 
 def has_linux_relay_modules(package=None):
@@ -77,6 +85,9 @@ def has_required_linux_relay_modules(controller, package=None):
                         'relay-community-disclosure-activated.json',
                         'relay-community-disclosure-migration.json')):
         if not all((package/f'{module}.py').is_file() for module in LINUX_RELAY_B38_MODULES):
+            return False
+    if has_relay_v2_budget_evidence(controller.directory):
+        if not all((package/f'{module}.py').is_file() for module in LINUX_RELAY_F7_MODULES):
             return False
     floor = read_relay_recovery_floor(controller.directory)
     # Legacy signed layouts remain usable before EAR-23 activation. Once a
@@ -122,7 +133,7 @@ def linux_relay_state_present(controller):
 
 def unpack(file,destination):
     seen,total = set(),0
-    allowed = FILES if WINDOWS else LINUX_RELAY_B38_FILES
+    allowed = FILES if WINDOWS else LINUX_RELAY_F7_FILES
     with tarfile.open(file,'r:gz') as contents:
         for item in contents:
             if item.name not in allowed or item.name in seen or not item.isfile() or not 0 <= item.size <= 4*1024*1024:
@@ -139,7 +150,7 @@ def unpack(file,destination):
     layouts = (FILES,) if WINDOWS else (
         FILES, LINUX_RELAY_LEGACY_FILES, LINUX_RELAY_FILES,
         LINUX_RELAY_DENY_POLICY_FILES, LINUX_RELAY_BOOTSTRAP_FILES,
-        LINUX_RELAY_OPERATOR_FILES, LINUX_RELAY_B38_FILES)
+        LINUX_RELAY_OPERATOR_FILES, LINUX_RELAY_B38_FILES, LINUX_RELAY_F7_FILES)
     if seen not in layouts:
         raise ValueError('Incomplete Manager bundle')
 

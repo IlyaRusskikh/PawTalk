@@ -205,6 +205,38 @@ class CommunityDisclosureRuntimeTests(unittest.TestCase):
             RelayRecoveryAuthority(self.root).handle_runtime_request(
                 frame, self.binding, self.secret, time.monotonic() + 2)
 
+    def test_runtime_dispatch_uses_fresh_guard_scope_for_each_request(self):
+        request = self.request('observe', head=self.prior,
+                               requestDigest='c' * 64, proofNonce='d' * 64)
+        frame = json.dumps({'operation': 'community-disclosure', 'request': request},
+                           separators=(',', ':')).encode('utf-8')
+        observed = []
+
+        class GuardFactory:
+            def for_request(self):
+                serial = len(observed)
+                observed.append([])
+
+                def verify(scope, head, action):
+                    observed[serial].append((scope, head, action))
+                    return True
+                return verify
+
+        def fake_handler(_directory, _binding, _request, _secret, _now, verify, *_):
+            self.assertTrue(verify(self.prior, 'observe'))
+            self.assertTrue(verify(self.prior, 'observe'))
+            return {'accepted': True}
+
+        authority = RelayRecoveryAuthority(self.root)
+        authority._community_disclosure_verifier = GuardFactory()
+        with patch('pawtalk_manager.relay_community_disclosure_runtime.handle_disclosure_runtime',
+                   side_effect=fake_handler):
+            for _ in range(2):
+                authority.handle_runtime_request(frame, self.binding, self.secret,
+                                                 time.monotonic() + 2)
+        self.assertEqual(len(observed), 2)
+        self.assertEqual(observed, [[(self.scope, self.prior, 'observe')] * 2] * 2)
+
     def test_expired_begin_and_prepare_never_return_host_success(self):
         begin = self.request('beginRuntime', head=self.prior)
         with patch('pawtalk_manager.relay_community_disclosure_runtime.time.time_ns',
