@@ -35,6 +35,10 @@ on:
         description: Run two installed Friends clients through the native managed Windows Relay
         type: boolean
         default: false
+      friends_managed_dm03:
+        description: Add a linked third profile and protected history transfer to managed Friends QA
+        type: boolean
+        default: false
       ear23_compose_qa:
         description: Run isolated EAR-23 Community-only recovery on Linux Compose
         type: boolean
@@ -329,6 +333,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PAWTALK_FRIENDS_STOCK_QA: qualified-native-candidate
+          PAWTALK_DM03_INSTALLED_QA: ${{ inputs.friends_managed_dm03 && 'persistent-content' || '' }}
           ELECTRON_BUILDER_CACHE: ${{ runner.temp }}\electron-builder-cache
           ELECTRON_BUILDER_BINARIES_MIRROR: https://npmmirror.com/mirrors/electron-builder-binaries/
         run: |
@@ -363,7 +368,11 @@ jobs:
         if: inputs.component == 'manager' && inputs.friends_managed_e2e && inputs.ear23_native_cutover_scm_qa && matrix.runner == 'windows-2025'
         env:
           PAWTALK_FRIENDS_STOCK_QA: qualified-native-candidate
-        run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-native-cutover-scm --ear23-native-restart-scm --friends-managed-e2e
+        run: |
+          $arguments = @('--scm', '--ear23-native-cutover-scm', '--ear23-native-restart-scm', '--friends-managed-e2e')
+          if ('${{ inputs.friends_managed_dm03 }}' -eq 'true') { $arguments += '--friends-managed-dm03' }
+          node apps/manager/windows/scripts/windows-manager-smoke.mjs @arguments
+          exit $LASTEXITCODE
         timeout-minutes: 55
       - name: Verify standalone Manager TUI bootstrap
         if: steps.scope.outputs.manager == 'true' && !(inputs.component == 'manager' && inputs.ear23_native_cutover_scm_qa)
