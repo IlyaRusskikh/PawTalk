@@ -95,6 +95,7 @@ class BundleTests(unittest.TestCase):
             'manager/pawtalk_manager/relay_capacity_installed_identity.py',
             'manager/pawtalk_manager/relay_capacity_installed_observer.py',
             'manager/pawtalk_manager/relay_capacity_live_f.py',
+            'manager/pawtalk_manager/relay_capacity_live_refresh.py',
             'manager/pawtalk_manager/relay_capacity_observation.py',
             'manager/pawtalk_manager/relay_capacity_proof.py',
             'manager/pawtalk_manager/relay_capacity_records.py',
