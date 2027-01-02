@@ -16,7 +16,7 @@ from .relay_capacity_installed_identity import InstalledCapacityHostIdentity
 from .relay_capacity_observation import CapacityObservationCache
 from .relay_capacity_schema_journal import CapacitySchemaJournal, SCHEMA_DDL_DIGEST
 from .relay_capacity_store import CapacityUnavailable
-from .relay_capacity_wire import NeutralCapacityWire, neutral_runtime_ids
+from .relay_capacity_wire import CapacityWireError, NeutralCapacityWire, neutral_runtime_ids
 
 
 def installed_closed_observer_factory(control_root, runtime_root=None):
@@ -434,7 +434,8 @@ def installed_closed_observer_factory(control_root, runtime_root=None):
                             # An interrupted Host transition leaves the Relay
                             # closed. It must not be interpreted as permission
                             # to reconstruct a different DRAIN or OPEN.
-                            logging.warning('DM Relay live F refresh remains closed: %s', type(error).__name__)
+                            reason = str(error) if isinstance(error, CapacityWireError) else type(error).__name__
+                            logging.warning('DM Relay live F refresh remains closed: %s', reason)
                             return
                         except Exception as error:
                             logging.warning('DM Relay live F refresh remains closed: %s', type(error).__name__)
