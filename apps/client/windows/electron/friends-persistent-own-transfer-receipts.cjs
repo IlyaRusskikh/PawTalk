@@ -2,21 +2,21 @@
 
 const { createHash } = require('node:crypto');
 
-const rowSpace = 'own-device-persistent-transfer-receipt';
-const proofSpace = 'own-device-persistent-transfer-proof';
-const indexSpace = 'own-device-persistent-transfer-receipt-index';
-const scopesSpace = 'own-device-persistent-transfer-receipt-scopes';
-const artifactsSpace = 'own-device-persistent-transfer-artifacts';
+const rowSpace = 'odm3-receipt-v1';
+const proofSpace = 'odm3-proof-v1';
+const indexSpace = 'odm3-receipt-index-v1';
+const scopesSpace = 'odm3-scopes-v1';
+const artifactsSpace = 'odm3-artifacts-v1';
 const maxRows = 128;
 const maxScopes = 128;
 const shards = '0123456789abcdef';
 const artifactNamespaces = new Set([
-  'own-device-persistent-text-inbox', 'own-device-persistent-text-inbox-index',
-  'own-device-persistent-preview-inbox', 'own-device-persistent-preview-inbox-index',
-  'own-device-persistent-interactive-inbox', 'own-device-persistent-interactive-inbox-index',
-  'own-device-persistent-text-send-progress', 'own-device-persistent-preview-send-snapshot',
-  'own-device-persistent-preview-send-progress', 'own-device-persistent-interactive-send-progress',
-  'own-device-persistent-interactive-author-cursor',
+  'odm3-text-inbox-v1', 'odm3-text-index-v1',
+  'odm3-preview-inbox-v1', 'odm3-preview-index-v1',
+  'odm3-int-inbox-v1', 'odm3-int-index-v1',
+  'odm3-text-send-v1', 'odm3-preview-snapshot-v1',
+  'odm3-preview-send-v1', 'odm3-int-send-v1',
+  'odm3-int-author-cursor-v1',
 ]);
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const transferId = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);

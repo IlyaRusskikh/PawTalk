@@ -12,8 +12,8 @@ const { recordPersistentOwnTransferApplied: recordApplied,
   registerPersistentOwnTransferArtifact: registerArtifact } =
   require('./friends-persistent-own-transfer-receipts.cjs');
 
-const space = 'own-device-persistent-text-inbox';
-const indexSpace = 'own-device-persistent-text-inbox-index';
+const space = 'odm3-text-inbox-v1';
+const indexSpace = 'odm3-text-index-v1';
 const maxTransfers = 24;
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const transferId = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);

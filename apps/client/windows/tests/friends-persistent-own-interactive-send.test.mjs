@@ -94,7 +94,7 @@ function fixture() {
   return { dispatch: () => module.exports.dispatchPersistentOwnInteractiveSend(args),
     sent, setAccept(value) { accept = value; }, setFresh(value) { fresh = value; },
     setAllowed(value) { allowed = value; }, progress() {
-      return [...states].filter(([key]) => key.startsWith('own-device-persistent-interactive-send-progress.'))
+      return [...states].filter(([key]) => key.startsWith('odm3-int-send-v1.'))
         .map(([, bytes]) => JSON.parse(bytes.toString('utf8')));
     } };
 }

@@ -46,8 +46,9 @@ function createPersistentOwnInteractiveReceipt({ storage, localDeviceId, terms, 
     const previous = await readReceipt(tx, receiptScope, payload.t);
     if (previous) {
       const proof = await readProof(tx, receiptScope, payload.t);
-      return previous.s === payload.s && JSON.stringify(proof) === JSON.stringify(proofValue)
-        ? 'duplicate' : null;
+      if (previous.s !== payload.s || JSON.stringify(proof) !== JSON.stringify(proofValue)) return null;
+      await recordApplied(tx, receiptScope, payload.t, payload.s);
+      return current() ? 'duplicate' : null;
     }
     const jobs = await listAuthors(tx, { profileId: terms.profileId,
       deviceId: localDeviceId, nowMs: clock() });

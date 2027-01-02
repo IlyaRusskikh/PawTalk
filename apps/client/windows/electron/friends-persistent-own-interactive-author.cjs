@@ -10,7 +10,7 @@ const { enqueueOwnInteractiveAuthorJobFromTransaction: enqueue,
 const { registerPersistentOwnTransferArtifact: registerArtifact } =
   require('./friends-persistent-own-transfer-receipts.cjs');
 
-const space = 'own-device-persistent-interactive-author-cursor';
+const space = 'odm3-int-author-cursor-v1';
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const invalid = () => new Error('Invalid protected persistent interactive author cursor');
 const keyFor = (terms, localDeviceId) => createHash('sha256').update(JSON.stringify([

@@ -99,11 +99,11 @@ test('one live consent admits a 25th sequential completed text transfer', async 
       t, s: pack.manifest.h, phase: 'ack' }), 'applied');
   }
   assert.equal(item.imported.length, 25);
-  assert.equal([...item.states.keys()].filter(key => key.startsWith('own-device-persistent-text-inbox.')).length, 50);
+  assert.equal([...item.states.keys()].filter(key => key.startsWith('odm3-text-inbox-v1.')).length, 50);
   item.setNow(1101);
   const next = splitPersistentOwnTextSegments([{ direction: 'incoming',
     messageId: id('after-expiry-message'), text: 'After expiry', timeMs: 1101 }],
   approvalDigest, id('after-expiry-text').slice(0, 32));
   assert.equal(await item.apply('text-manifest', next.manifest), 'applied');
-  assert.equal([...item.states.keys()].filter(key => key.startsWith('own-device-persistent-text-inbox.')).length, 1);
+  assert.equal([...item.states.keys()].filter(key => key.startsWith('odm3-text-inbox-v1.')).length, 1);
 });

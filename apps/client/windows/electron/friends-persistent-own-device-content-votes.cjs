@@ -8,8 +8,8 @@ const { persistentOwnDeviceContentConsentDigest: digest,
   persistentOwnDeviceContentStatusInTransaction: status } =
   require('./friends-persistent-own-device-content-consent.cjs');
 
-const space = 'own-device-persistent-content-pending-vote';
-const indexSpace = 'own-device-persistent-content-pending-index';
+const space = 'odm3-pending-vote-v1';
+const indexSpace = 'odm3-pending-index-v1';
 const maxPending = 8;
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const exact = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&

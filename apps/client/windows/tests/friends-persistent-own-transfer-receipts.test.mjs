@@ -70,12 +70,12 @@ test('completed tombstones remain indexed for replay and are physically pruned a
   await storage.transaction(tx => receipts.recordPersistentOwnTransferReceiptSent(tx, sender, t, s, 1200));
   await storage.transaction(tx => receipts.recordPersistentOwnTransferReceiptSent(tx,
     { ...sender, nowMs: 1200 }, t, s, 1500));
-  assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-transfer-receipt.')).length, 2);
+  assert.equal([...states.keys()].filter(key => key.startsWith('odm3-receipt-v1.')).length, 2);
   await storage.transaction(tx => receipts.listDuePersistentOwnTransferReceipts(tx,
     { ...sender, nowMs: 2000 }));
   await storage.transaction(tx => receipts.listDuePersistentOwnTransferReceipts(tx,
     { ...recipient, nowMs: 2000 }));
-  assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-transfer-receipt.')).length, 0);
+  assert.equal([...states.keys()].filter(key => key.startsWith('odm3-receipt-v1.')).length, 0);
 });
 
 test('new consent prunes tombstones from many expired scopes without ending live replay', async () => {
@@ -90,15 +90,15 @@ test('new consent prunes tombstones from many expired scopes without ending live
     await storage.transaction(tx => receipts.recordPersistentOwnTransferApplied(tx, scope, transfer, s));
     await storage.transaction(tx => receipts.recordPersistentOwnTransferAck(tx, scope, transfer, s));
   }
-  assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-transfer-receipt.')).length, 40);
+  assert.equal([...states.keys()].filter(key => key.startsWith('odm3-receipt-v1.')).length, 40);
   assert.equal((await storage.transaction(tx => receipts.readPersistentOwnTransferReceipt(tx,
     first, firstTransfer))).confirmed, true);
   const next = { ...recipient, approvalDigest: id('new-consent'), nowMs: 2000,
     terms: { ...recipient.terms, expiresAtMs: 4000 } };
   await storage.transaction(tx => receipts.recordPersistentOwnTransferApplied(tx, next,
     id('new-transfer').slice(0, 32), s));
-  assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-transfer-receipt.')).length, 1);
-  assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-transfer-receipt-index.')).length, 1);
+  assert.equal([...states.keys()].filter(key => key.startsWith('odm3-receipt-v1.')).length, 1);
+  assert.equal([...states.keys()].filter(key => key.startsWith('odm3-receipt-index-v1.')).length, 1);
 });
 
 test('one live consent accepts more than 128 sequential exact thumbnail receipts', async () => {
@@ -117,12 +117,12 @@ test('one live consent accepts more than 128 sequential exact thumbnail receipts
 
 test('new exact pair and generation removes only expired protected inbox and sender artifacts', async () => {
   const { storage, sender, recipient, states } = fixture();
-  const namespaces = ['own-device-persistent-text-inbox',
-    'own-device-persistent-preview-inbox', 'own-device-persistent-interactive-inbox',
-    'own-device-persistent-text-send-progress',
-    'own-device-persistent-preview-send-snapshot',
-    'own-device-persistent-preview-send-progress',
-    'own-device-persistent-interactive-send-progress'];
+  const namespaces = ['odm3-text-inbox-v1',
+    'odm3-preview-inbox-v1', 'odm3-int-inbox-v1',
+    'odm3-text-send-v1',
+    'odm3-preview-snapshot-v1',
+    'odm3-preview-send-v1',
+    'odm3-int-send-v1'];
   for (const [index, namespace] of namespaces.entries()) {
     const scope = namespace.includes('inbox') ? recipient : sender;
     const key = id(`artifact-${index}`);
@@ -137,16 +137,16 @@ test('new exact pair and generation removes only expired protected inbox and sen
     terms: { ...sender.terms, relayId: id('new-relay'), generationId: id('new-generation'),
       peerId: id('new-peer'), episodeId: id('new-episode'), expiresAtMs: 4000 } };
   await storage.transaction(tx => receipts.registerPersistentOwnTransferArtifact(tx,
-    { ...moved, nowMs: 1500 }, 'own-device-persistent-text-send-progress', id('early-new-artifact')));
+    { ...moved, nowMs: 1500 }, 'odm3-text-send-v1', id('early-new-artifact')));
   assert.equal(namespaces.filter((namespace, index) =>
     states.has(`${namespace}.${id(`artifact-${index}`)}`)).length, namespaces.length);
   await storage.transaction(tx => receipts.registerPersistentOwnTransferArtifact(tx,
-    moved, 'own-device-persistent-text-send-progress', id('new-artifact')));
+    moved, 'odm3-text-send-v1', id('new-artifact')));
   assert.equal(namespaces.filter((namespace, index) =>
     states.has(`${namespace}.${id(`artifact-${index}`)}`)).length, 3);
   const movedRecipient = { ...moved, role: 'recipient', localDeviceId: recipient.localDeviceId };
   await storage.transaction(tx => receipts.registerPersistentOwnTransferArtifact(tx,
-    movedRecipient, 'own-device-persistent-text-inbox', id('new-recipient-artifact')));
+    movedRecipient, 'odm3-text-inbox-v1', id('new-recipient-artifact')));
   assert.equal(namespaces.filter((namespace, index) =>
     states.has(`${namespace}.${id(`artifact-${index}`)}`)).length, 0);
 });

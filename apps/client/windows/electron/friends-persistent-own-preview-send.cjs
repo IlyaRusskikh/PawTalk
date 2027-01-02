@@ -17,8 +17,8 @@ const { registerPersistentOwnTransferArtifact: registerArtifact } =
 const hash = value => createHash('sha256').update(value).digest('hex');
 const operation = value => hash(value).slice(0, 32);
 const maxPageAttemptsPerPass = 4;
-const snapshotSpace = 'own-device-persistent-preview-send-snapshot';
-const progressSpace = 'own-device-persistent-preview-send-progress';
+const snapshotSpace = 'odm3-preview-snapshot-v1';
+const progressSpace = 'odm3-preview-send-v1';
 const snapshotKey = (terms, localDeviceId, transferId) => hash(JSON.stringify([
   'pawtalk-persistent-preview-send-snapshot-v1', terms.profileId, localDeviceId,
   terms.deviceIds, terms.relayId, terms.generationId, terms.peerId, terms.episodeId,

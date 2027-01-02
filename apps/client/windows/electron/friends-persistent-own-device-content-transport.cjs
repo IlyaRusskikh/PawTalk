@@ -10,7 +10,7 @@ const { friendsRelayDeniedFromTransaction } = require('./friends-relay-policy.cj
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
 
-const namespace = 'friends-own-content-transport-approval';
+const namespace = 'odm3-transport-approval-v1';
 const floor = 2 ** 50;
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const time = value => Number.isSafeInteger(value) && value > 0;

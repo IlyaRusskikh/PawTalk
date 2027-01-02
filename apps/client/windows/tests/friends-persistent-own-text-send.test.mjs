@@ -34,7 +34,7 @@ function fixture(persisted = { states: new Map(), outboxes: new Map(), sent: [] 
     const result = await work({ outboxes: stagedOutboxes,
       async getState(space, key) { const data = stagedStates.get(`${space}.${key}`); return data ? Buffer.from(data) : null; },
       async putState(space, key, bytes) {
-        if (space === 'own-device-persistent-text-send-progress' && failProgressOnce &&
+        if (space === 'odm3-text-send-v1' && failProgressOnce &&
             JSON.parse(bytes.toString('utf8')).next > 0) {
           failProgressOnce = false;
           throw new Error('injected progress commit failure');
@@ -101,7 +101,7 @@ function fixture(persisted = { states: new Map(), outboxes: new Map(), sent: [] 
     advance(value) { nowMs = value; }, storage, terms, job, localDeviceId: sender.deviceId,
     approvalDigest: args.approvalDigest,
     failProgressOnce() { failProgressOnce = true; },
-    progress() { return [...states].filter(([key]) => key.startsWith('own-device-persistent-text-send-progress.'))
+    progress() { return [...states].filter(([key]) => key.startsWith('odm3-text-send-v1.'))
       .map(([, bytes]) => JSON.parse(bytes.toString('utf8'))); } };
 }
 

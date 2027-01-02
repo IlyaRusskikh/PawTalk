@@ -7,7 +7,7 @@ const { isOwnDeviceCategory } = require('./friends-own-device-categories.cjs');
 // This is content consent, not Relay admission or the shared-unpin pair grant.
 // The Relay sees only its existing exact-pair transport permission. The terms
 // and votes remain in each device's protected Friends store.
-const space = 'own-device-persistent-content-consent';
+const space = 'odm3-content-consent-v1';
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const time = value => Number.isSafeInteger(value) && value > 0;
 const fields = ['profileId', 'deviceIds', 'relayId', 'generationId', 'origin', 'tlsFingerprint',

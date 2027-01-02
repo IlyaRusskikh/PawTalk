@@ -28,6 +28,7 @@ test('only an exact protected device receipt retires the original-author job', a
   const expected = pages.splitPersistentOwnInteractivePages(job, approvalDigest, t);
   let active = true;
   let completed = 0;
+  let now = 1000;
   const mocks = {
     './friends-persistent-own-device-transfer-gate.cjs': {
       listCurrentPersistentOwnTransferJobsFromTransaction: () => active ? [
@@ -44,7 +45,7 @@ test('only an exact protected device receipt retires the original-author job', a
   runInNewContext(source, { module,
     require: name => mocks[name] ?? (name === 'node:crypto' ? { createHash } : assert.fail(name)) });
   const item = module.exports.createPersistentOwnInteractiveReceipt({ storage: {}, localDeviceId,
-    terms, approvalDigest, requireCurrent: () => active, clock: () => 1000 });
+    terms, approvalDigest, requireCurrent: () => active, clock: () => now });
   const states = new Map();
   const tx = {
     async getState(space, key) { const data = states.get(`${space}.${key}`); return data ? Buffer.from(data) : null; },
@@ -59,9 +60,24 @@ test('only an exact protected device receipt retires the original-author job', a
   assert.equal(await item.apply(tx, packet(good)), 'applied');
   assert.equal(completed, 1);
   const restarted = module.exports.createPersistentOwnInteractiveReceipt({ storage: {}, localDeviceId,
-    terms, approvalDigest, requireCurrent: () => active, clock: () => 1000 });
+    terms, approvalDigest, requireCurrent: () => active, clock: () => now });
   assert.equal(await restarted.apply(tx, packet(good)), 'duplicate');
   assert.equal(await restarted.apply(tx, packet({ ...good, o: 'deleted' })), null);
+  assert.equal(completed, 1);
+  const receiptScope = { terms, localDeviceId, approvalDigest, role: 'sender', nowMs: 1000 };
+  await receipts.recordPersistentOwnTransferReceiptSent(tx, receiptScope, t, good.s, 1200);
+  now = 1200;
+  await receipts.recordPersistentOwnTransferReceiptSent(tx,
+    { ...receiptScope, nowMs: now }, t, good.s, 1400);
+  assert.equal((await receipts.listDuePersistentOwnTransferReceipts(tx,
+    { ...receiptScope, nowMs: now })).length, 0);
+  assert.equal(await restarted.apply(tx, packet(good)), 'duplicate');
+  assert.equal((await receipts.listDuePersistentOwnTransferReceipts(tx,
+    { ...receiptScope, nowMs: now })).length, 0);
+  now = 1400;
+  assert.equal(await restarted.apply(tx, packet(good)), 'duplicate');
+  assert.equal((await receipts.listDuePersistentOwnTransferReceipts(tx,
+    { ...receiptScope, nowMs: now })).length, 1);
   assert.equal(completed, 1);
   active = false;
   assert.equal(await item.apply(tx, packet(good)), null);

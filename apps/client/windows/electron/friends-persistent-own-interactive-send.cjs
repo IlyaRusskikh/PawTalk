@@ -14,7 +14,7 @@ const { splitPersistentOwnInteractivePages: split } =
 const { registerPersistentOwnTransferArtifact: registerArtifact } =
   require('./friends-persistent-own-transfer-receipts.cjs');
 
-const space = 'own-device-persistent-interactive-send-progress';
+const space = 'odm3-int-send-v1';
 const hash = value => createHash('sha256').update(value).digest('hex');
 const operation = value => hash(value).slice(0, 32);
 const invalid = () => new Error('Invalid protected original-author send progress');

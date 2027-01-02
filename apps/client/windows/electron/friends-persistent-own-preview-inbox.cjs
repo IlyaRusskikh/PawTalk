@@ -10,8 +10,8 @@ const { recordPersistentOwnTransferApplied: recordApplied,
   registerPersistentOwnTransferArtifact: registerArtifact } =
   require('./friends-persistent-own-transfer-receipts.cjs');
 
-const namespace = 'own-device-persistent-preview-inbox';
-const indexSpace = 'own-device-persistent-preview-inbox-index';
+const namespace = 'odm3-preview-inbox-v1';
+const indexSpace = 'odm3-preview-index-v1';
 const shards = '0123456789abcdef';
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const operation = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);

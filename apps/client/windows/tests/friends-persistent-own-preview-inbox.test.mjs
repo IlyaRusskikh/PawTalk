@@ -69,12 +69,12 @@ test('imported JPEG preview records application receipt and stops after authenti
       s: selected.s, phase: 'ack' }), 'applied');
   }
   assert.equal(imported, 130);
-  assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-preview-inbox.')).length, 130);
+  assert.equal([...states.keys()].filter(key => key.startsWith('odm3-preview-inbox-v1.')).length, 130);
   now = 1101;
   assert.equal(await apply('transfer-offer', { ...offer, t: id('after-expiry').slice(0, 32),
     s: id('after-expiry-snapshot') }), 'applied');
-  assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-preview-inbox.')).length, 1);
+  assert.equal([...states.keys()].filter(key => key.startsWith('odm3-preview-inbox-v1.')).length, 1);
   await storage.transaction(tx => receipts.listDuePersistentOwnTransferReceipts(tx,
     { ...scope, nowMs: 1101 }));
-  assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-transfer-receipt.')).length, 0);
+  assert.equal([...states.keys()].filter(key => key.startsWith('odm3-receipt-v1.')).length, 0);
 });
