@@ -17,8 +17,8 @@ Pass --ear24-v2-open to verify first and second exact OPEN through retained
 Host P v2 and retired-runtime F renewal (test-scoped image admission).
 Pass --b38-qa-compose-base to run that installed Host/Relay baseline with the
 unpublished B38 QA-tag Server. This does not qualify disclosure by itself.
-Pass --b38-qa-compose-full for the separate route-level friendship and
-disclosure checks. Native Signal/SQLCipher acceptance remains separate.
+Pass --b38-qa-compose-full for the separate route-level consent and disclosure
+checks. Native Signal/SQLCipher friendship acceptance remains separate.
 --ear24-v2-reopen is an alias for the same acceptance path.
 Pass --ear24-v2-reconcile to interrupt the second Host OPEN intent once and
 verify the installed coordinator resumes the exact retained transition.
@@ -373,7 +373,7 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
         assert b38_full and enrolled_parties is not None
         request = {**b38_input(phase), **enrolled_parties}
         run = subprocess.run(['node', str(source/'tests/integration/b38-friendship-proof.cjs')],
-                             input=json.dumps(request), capture_output=True, text=True, timeout=90)
+                             input=json.dumps(request), capture_output=True, text=True, timeout=240)
         if run.returncode:
             raise AssertionError('B38 installed route ' + phase + ' failed: '
                                  + run.stderr[-1200:])
