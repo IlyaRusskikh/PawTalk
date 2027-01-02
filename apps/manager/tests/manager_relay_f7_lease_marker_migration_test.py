@@ -139,6 +139,31 @@ class F7LeaseMarkerMigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'migration is incomplete'):
             release.read_relay_recovery_floor(self.directory)
 
+    def test_live_marker_requires_exact_ancestor_in_independent_journal(self):
+        from pawtalk_manager.relay_capacity_store import CapacityQuarantined
+        self.broker_ready = True
+        self.manager.establish_relay_f7_lease_marker_migration(self.successor['operation'])
+        floor = release.read_relay_recovery_floor(self.directory)
+        next_head = {'revision': self.successor['revision'] + 1,
+                     'operation': 'a' * 64, 'digest': 'b' * 64}
+        current = {**floor, 'authority': {**floor['authority'], 'committed': next_head}}
+        with config.lock(self.directory / 'operation.lock', timeout=5):
+            with self.assertRaisesRegex(ValueError, 'lineage unavailable'):
+                migration.qualified_host_marker(self.directory, self.installed, current, live=True)
+            lineage = self.manager.relay_recovery.lineage
+            lineage.initialize_new(floor)
+            lineage.append_transition(floor, current, 'ADVANCE')
+            marker, *_ = migration.qualified_host_marker(self.directory, self.installed, current, live=True)
+            self.assertEqual(marker['successor'], self.successor)
+            with self.assertRaisesRegex(ValueError, 'marker changed'):
+                migration.qualified_host_marker(self.directory, self.installed, current)
+            fork = {**current, 'authority': {**current['authority'],
+                    'committed': {**next_head, 'digest': 'c' * 64}}}
+            with self.assertRaises(CapacityQuarantined):
+                migration.qualified_host_marker(self.directory, self.installed, fork, live=True)
+        with self.assertRaisesRegex(ValueError, 'marker changed'):
+            migration.qualified_host_marker(self.directory, self.installed, current, live=True)
+
     def test_retained_physical_digest_change_blocks_reentry(self):
         self.broker_ready = True
         self.manager.establish_relay_f7_lease_marker_migration(self.successor['operation'])

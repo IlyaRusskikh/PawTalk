@@ -52,9 +52,8 @@ def read_live_budget(authority, binding, request, secret, now_ms, deadline, requ
         if state is None or state['project'] != binding['project']:
             raise ValueError('F8 live budget installation changed')
         marker, approved, _, max_envelope, checkpoint = qualified_host_marker(
-            authority.directory, state, floor)
-        if (marker['successor'] != head or marker['brokerPhysicalDigest'] !=
-                checkpoint['physicalDigest']):
+            authority.directory, state, floor, live=True)
+        if marker['brokerPhysicalDigest'] != checkpoint['physicalDigest']:
             raise ValueError('F8 live budget retained policy changed')
         # The original operator approval and stopped broker checkpoint are
         # authenticated independently by qualified_host_marker.

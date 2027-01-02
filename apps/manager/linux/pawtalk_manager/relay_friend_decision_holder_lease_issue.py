@@ -47,10 +47,9 @@ def issue_holder_lease(authority, binding, request, secret, now_ms, deadline,
                 floor != current):
             raise ValueError('F8 holder lease installation changed')
         marker, _, _, _, checkpoint = qualified_host_marker(authority.directory,
-                                                              state, floor)
+                                                              state, floor, live=True)
         prior = v2_marker(authority.directory, state, floor)
         if (prior is None or prior['successor'] != marker['predecessor'] or
-                marker['successor'] != head or
                 marker['brokerPhysicalDigest'] != checkpoint['physicalDigest']):
             raise ValueError('F8 holder lease lineage changed')
         lineage = {'predecessorHead': prior['predecessor'],
@@ -82,7 +81,7 @@ def issue_holder_lease(authority, binding, request, secret, now_ms, deadline,
         if (fresh != current or policy._read() != protected or
                 read_relay_installation(authority.directory) != state):
             raise ValueError('F8 holder lease authority changed during verification')
-        if qualified_host_marker(authority.directory, state, fresh)[0] != marker:
+        if qualified_host_marker(authority.directory, state, fresh, live=True)[0] != marker:
             raise ValueError('F8 holder lease marker changed during verification')
         approved = marker['f7Budget']
         if audience > approved['maxAudienceCount']:
@@ -110,7 +109,7 @@ def issue_holder_lease(authority, binding, request, secret, now_ms, deadline,
         if (authority._read(scope['project'], scope['generationId'],
                             require_artifact=True, relay_id=scope['relayId']) != current or
                 policy._read() != protected or
-                qualified_host_marker(authority.directory, state, current)[0] != marker):
+                qualified_host_marker(authority.directory, state, current, live=True)[0] != marker):
             raise ValueError('F8 holder lease authority changed before response')
         return response(request, fields, secret, artifact)
 

@@ -50,16 +50,27 @@ def _source(directory, state, floor):
     return old, approved, capacity.key, max_envelope, checkpoint
 
 
-def qualified_host_marker(directory, state, floor):
+def qualified_host_marker(directory, state, floor, *, live=False):
     if floor['minimumProtocol'] != RELAY_F7_LEASE_PROTOCOL or \
             floor['authority']['pending'] is not None:
         raise ValueError('F8 Host marker requires clean protocol-8 floor')
     old, approved, key, max_envelope, checkpoint = _source(directory, state, floor)
     marker = read_marker(directory, state, floor, key)
     if (marker is None or marker['predecessor'] != old['successor'] or
-            marker['successor'] != floor['authority']['committed'] or
             marker['brokerPhysicalDigest'] != checkpoint['physicalDigest']):
         raise ValueError('F8 Host migration marker changed')
+    authority = floor['authority']
+    if marker['successor'] != authority['committed']:
+        if not live or not lock_held_by_current_thread(directory / 'operation.lock'):
+            raise ValueError('F8 Host migration marker changed')
+        # A stopped migration still requires its exact successor. A live read
+        # can advance only along the independent, authenticated Host journal.
+        from .relay_authority_lineage import AuthorityLineage
+        lineage = AuthorityLineage(directory)
+        if not lineage.required() or not lineage.prove_ancestor(
+                marker['successor'], authority['committed'], project=state['project'],
+                relay_id=authority['relayId'], generation=authority['generation']):
+            raise ValueError('F8 Host migration lineage unavailable')
     return marker, approved, key, max_envelope, checkpoint
 
 

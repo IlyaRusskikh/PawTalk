@@ -61,7 +61,8 @@ class LiveBudgetReadTests(unittest.TestCase):
                 def _read(self, *args, **kwargs):
                     return floor
 
-            def qualified(*args):
+            def qualified(*args, live=False):
+                self.assertTrue(live)
                 return marker, approved, None, '4096', checkpoint
 
             with patch('pawtalk_manager.relay_v2_budget_live_read.read_relay_installation',

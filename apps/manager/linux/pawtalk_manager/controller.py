@@ -1092,7 +1092,7 @@ class RelayRecoveryAuthority:
                 state = read_relay_installation(self.directory)
                 if state is None or state['project'] != scope['project']:
                     raise ValueError('Friend decision F8 installation changed')
-                marker, _, _, _, _ = qualified_host_marker(self.directory, state, current)
+                marker, _, _, _, _ = qualified_host_marker(self.directory, state, current, live=True)
                 original = v2_marker(self.directory, state, current)
                 if original is None or original['successor'] != marker['predecessor']:
                     raise ValueError('Friend decision F8 source lineage changed')
@@ -1674,7 +1674,7 @@ class RelayRecoveryAuthority:
         self._lineage_check(record, allow_edge_ahead=allow_edge_ahead)
         return record
 
-    def require_deny_policy_startup(self, state, binding, floor):
+    def require_deny_policy_startup(self, state, binding, floor, *, live=False):
         """Verify activated policy against the current Host head before launch.
 
         The supervisor holds lock_file across this check and the Compose launch.
@@ -1743,7 +1743,7 @@ class RelayRecoveryAuthority:
             else:
                 from .relay_f7_lease_marker_migration import qualified_host_marker
                 from .relay_v2_budget_migration import _marker as v2_marker
-                marker, _, _, _, _ = qualified_host_marker(self.directory, state, current)
+                marker, _, _, _, _ = qualified_host_marker(self.directory, state, current, live=live)
                 original = v2_marker(self.directory, state, current)
                 if (original is None or previous['successor'] != original['predecessor'] or
                         original['successor'] != marker['predecessor'] or
@@ -2852,10 +2852,10 @@ class Controller:
                                     _relay_authority_head(authority['committed']) != head):
                                 raise ValueError('F8 live broker Host authority changed')
                             self.relay_recovery.require_deny_policy_startup(
-                                current_state, binding, current_floor)
+                                current_state, binding, current_floor, live=True)
                             marker, _, _, _, checkpoint = qualified_host_marker(
-                                self.directory, current_state, current_floor)
-                            if marker['successor'] != head or marker['brokerPhysicalDigest'] != checkpoint['physicalDigest']:
+                                self.directory, current_state, current_floor, live=True)
+                            if marker['brokerPhysicalDigest'] != checkpoint['physicalDigest']:
                                 raise ValueError('F8 live broker Host physical digest changed')
                             process.require_live()
                             return marker['brokerPhysicalDigest']
