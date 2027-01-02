@@ -26,6 +26,12 @@ if (input.dm03SiblingProfile !== undefined) {
   assert.ok(!input.profiles.includes(input.dm03SiblingProfile), 'DM-03 sibling must use a separate installed profile');
 }
 const managed = input.managed === true;
+// The ordinary source-built installer is verified against the production
+// profile, which deliberately omits the unpublished B38 qualification lane.
+const ordinaryStage = process.env.PAWTALK_FRIENDS_ORDINARY_ACTIVE_QA === 'source-stage-e2e';
+assert.ok(process.env.PAWTALK_FRIENDS_ORDINARY_ACTIVE_QA === undefined || ordinaryStage);
+assert.ok(!managed || !ordinaryStage, 'Managed B38 QA requires the qualified profile');
+const communityAvailability = ordinaryStage ? 'unavailable' : 'ready';
 const publicationProbe = managed ? null : new URL(input.publicationProbe);
 if (managed) {
   assert.equal(input.invitations?.length, 2);
@@ -390,18 +396,19 @@ try {
   await clients[0].start();
   await clients[1].start();
   assert.notEqual(clients[0].identity.profileId, clients[1].identity.profileId);
-  // The unpublished v5 QA profile must expose the exact B38 lane in both
-  // installed Main processes. Without a trusted Host bundle, neither process
-  // may create consent or display a Community card. Positive disclosure needs
-  // two real Community memberships and a retained independent Host head.
+  // The qualified v5 profile exposes B38; the ordinary production profile
+  // reports unavailable. Neither may display a Community card without a
+  // trusted Host bundle and two current Community memberships.
   for (const [index, client] of clients.entries()) {
     const peerId = clients[1 - index].identity.profileId;
-    assert.deepEqual(await client.call('readFriendsCommonCommunityAvailability'), { status: 'ready' },
-      'Installed B38 QA capability was not registered from the build profile');
-    assert.deepEqual(await client.call('activateFriendsCommonCommunity', peerId, '{}'),
-      { status: 'unavailable' }, 'Malformed Host bundle opened installed Community disclosure');
-    assert.deepEqual(await client.call('readFriendsCommonCommunityCard', peerId, '{}'),
-      { status: 'unavailable' }, 'Installed Community card appeared without a Host proof');
+    assert.deepEqual(await client.call('readFriendsCommonCommunityAvailability'),
+      { status: communityAvailability }, 'Installed B38 capability differs from the verified build profile');
+    if (communityAvailability === 'ready') {
+      assert.deepEqual(await client.call('activateFriendsCommonCommunity', peerId, '{}'),
+        { status: 'unavailable' }, 'Malformed Host bundle opened installed Community disclosure');
+      assert.deepEqual(await client.call('readFriendsCommonCommunityCard', peerId, '{}'),
+        { status: 'unavailable' }, 'Installed Community card appeared without a Host proof');
+    }
   }
   if (managed) {
     for (const [index, client] of clients.entries()) {
@@ -994,8 +1001,8 @@ try {
   await Promise.all(clients.map(client => client.close()));
   for (const client of clients) await client.start();
   for (const client of clients) assert.deepEqual(
-    await client.call('readFriendsCommonCommunityAvailability'), { status: 'ready' },
-    'Installed B38 QA capability changed after protected profile reopen');
+    await client.call('readFriendsCommonCommunityAvailability'), { status: communityAvailability },
+    'Installed B38 capability changed after protected profile reopen');
   const reopened = await eventually(
     () => sender.call('openFriendsConversation', receiver.identity.profileId),
     page => page?.status === 'ready', 'outgoing SQLCipher history after installed restart', 30_000);
@@ -1106,7 +1113,8 @@ try {
     pendingOriginalFetchZeroQualified: !managed,
     renderedConversationUIQualified: true, postReopenDeliveryQualified: true,
     sharedCommunityInstalledConsentCardRevokeQualified: managed,
-    sharedCommunityQACapabilityQualified: true, sharedCommunityDisclosureQualified: false,
+    sharedCommunityQACapabilityQualified: communityAvailability === 'ready',
+    sharedCommunityDisclosureQualified: false,
     managedRelayRestartQualified: managed, managedRelayQualified: managed,
     linkedSibling }));
 } finally {
