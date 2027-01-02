@@ -3,6 +3,7 @@
 // Disabled DM-10 application contract. Only a protected receiver may call
 // applyDeadlineEvent after decrypting an opaque event and verifying authority.
 const { signatureFrame } = require('../../../../shared/framing.mjs');
+const { createHash } = require('node:crypto');
 const { friendsProfileIdForRoot, verifyFriendsRootSignature } = require('./friends-root-public.cjs');
 
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -17,6 +18,26 @@ function frame(event) {
     String(event.version), event.kind, event.requestId, event.requestDigest,
     event.senderProfileId, event.senderRoot, event.recipientProfileId,
     String(event.issuedAtMs), String(event.revision), String(event.expiresAtMs));
+}
+
+// The root signer may issue a v2 deadline only after the original request
+// device signs this separate authorization frame. The device signature is a
+// local issuance gate; the existing recipient-visible event format is unchanged.
+function prepareDeadlineDeviceFrame({ request, issuedAtMs, revision, expiresAtMs }) {
+  if (request?.version !== 2 || request.decisionFloor !== 'decision-epoch-v2' ||
+      !hex(request.senderDeviceId) || !hex(request.senderRosterHead) ||
+      typeof request.senderDeviceKey !== 'string') return null;
+  const keyBytes = Buffer.from(request.senderDeviceKey, 'base64url');
+  if (keyBytes.length !== 32 || keyBytes.toString('base64url') !== request.senderDeviceKey ||
+      createHash('sha256').update(keyBytes).digest('hex') !== request.senderDeviceId) return null;
+  const prepared = prepareDeadlineRevision({ request, senderRoot: request.senderRoot,
+    issuedAtMs, revision, expiresAtMs });
+  if (!prepared) return null;
+  return signatureFrame('pawtalk-friends-preaccept-deadline-device-v1',
+    request.senderDeviceId, request.senderRosterHead, request.senderDeviceKey,
+    prepared.event.requestId, prepared.event.requestDigest,
+    prepared.event.senderProfileId, prepared.event.recipientProfileId,
+    String(issuedAtMs), String(revision), String(expiresAtMs));
 }
 
 function prepareDeadlineRevision({ request, senderRoot, issuedAtMs, revision, expiresAtMs }) {
@@ -72,4 +93,5 @@ function applyDeadlineEvent({ request, state, verified, nowMs }) {
     expired: nowMs >= verified.expiresAtMs });
 }
 
-module.exports = { prepareDeadlineRevision, verifyDeadlineRevision, applyDeadlineEvent };
+module.exports = { prepareDeadlineRevision, prepareDeadlineDeviceFrame,
+  verifyDeadlineRevision, applyDeadlineEvent };

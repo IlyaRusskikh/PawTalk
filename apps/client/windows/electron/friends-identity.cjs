@@ -10,7 +10,8 @@ const { preparePrivateFriendRequest, preparePrivateFriendResolution } = require(
 const { preparePrivateFriendRequestDeviceV2, preparePrivateFriendRequestV2 } = require('./friends-request-v2.cjs');
 const { preparePreacceptWithdrawalDeviceV2, preparePreacceptWithdrawalV2 } =
   require('./friends-preaccept-withdraw-v2.cjs');
-const { prepareDeadlineRevision } = require('./friends-preaccept-deadline-prototype.cjs');
+const { prepareDeadlineRevision, prepareDeadlineDeviceFrame } =
+  require('./friends-preaccept-deadline-prototype.cjs');
 const { preparePreacceptDecisionAck, matchesAuthority } = require('./friends-preaccept-decision-ack.cjs');
 const { prepareFriendRequestCommitment } = require('./friends-request-commitment.cjs');
 
@@ -503,8 +504,9 @@ class FriendsIdentity {
   }
 
   async issuePreacceptDeadlineRevision({ expectedProfileId, expectedDeviceId, request,
-    issuedAtMs, revision, expiresAtMs, requireCurrent }) {
-    if (typeof requireCurrent !== 'function' || requireCurrent() !== true ||
+    issuedAtMs, revision, expiresAtMs, signDeviceFrame, requireCurrent }) {
+    if (typeof signDeviceFrame !== 'function' || typeof requireCurrent !== 'function' ||
+        requireCurrent() !== true ||
         request?.version !== 2 || request.decisionFloor !== 'decision-epoch-v2' ||
         request.senderDeviceId !== expectedDeviceId) return { status: 'device-authority-required' };
     const root = await this.#loadBoundRoot(expectedProfileId);
@@ -515,8 +517,20 @@ class FriendsIdentity {
     }
     const prepared = prepareDeadlineRevision({ request, senderRoot: root.profileKey,
       issuedAtMs, revision, expiresAtMs });
-    if (!prepared) return { status: 'invalid-deadline' };
+    const deviceFrame = prepareDeadlineDeviceFrame({ request, issuedAtMs, revision, expiresAtMs });
+    if (!prepared || !deviceFrame) return { status: 'invalid-deadline' };
+    const deviceSignature = await signDeviceFrame(deviceFrame);
     if (requireCurrent() !== true) return { status: 'device-authority-required' };
+    let deviceVerified = false;
+    try {
+      const signatureBytes = Buffer.from(deviceSignature, 'base64url');
+      const key = createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519',
+        x: request.senderDeviceKey } });
+      deviceVerified = signatureBytes.length === 64 &&
+        signatureBytes.toString('base64url') === deviceSignature &&
+        verify(null, deviceFrame, key, signatureBytes);
+    } catch { /* No original-device proof means no root issuance. */ }
+    if (!deviceVerified) return { status: 'device-authority-required' };
     const signature = sign(null, prepared.frame, root.privateKey).toString('base64url');
     if (requireCurrent() !== true) return { status: 'device-authority-required' };
     return { status: 'issued-deadline', proof: Object.freeze({ ...prepared.event, signature }) };

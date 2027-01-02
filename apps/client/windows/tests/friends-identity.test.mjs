@@ -388,11 +388,25 @@ test('request signing uses the existing root and resolution signing requires the
       rosterHead: v2Request.senderRosterHead }) })).status, 'verified');
   const deadlineInput = { expectedProfileId: profileId, expectedDeviceId: senderDeviceId,
     request: v2Request, issuedAtMs: time + 1, revision: 1,
-    expiresAtMs: time + 50, requireCurrent: () => true };
+    expiresAtMs: time + 50, requireCurrent: () => true,
+    signDeviceFrame: frame => sign(null, frame, senderDevice.privateKey).toString('base64url') };
   assert.deepEqual(await signer.issuePreacceptDeadlineRevision({ ...deadlineInput,
     expectedDeviceId: recipientDeviceId }), { status: 'device-authority-required' });
   assert.deepEqual(await signer.issuePreacceptDeadlineRevision({ ...deadlineInput,
     requireCurrent: () => false }), { status: 'device-authority-required' });
+  assert.deepEqual(await signer.issuePreacceptDeadlineRevision({ ...deadlineInput,
+    signDeviceFrame: () => 'invalid' }), { status: 'device-authority-required' });
+  const foreignDevice = generateKeyPairSync('ed25519');
+  assert.deepEqual(await signer.issuePreacceptDeadlineRevision({ ...deadlineInput,
+    signDeviceFrame: frame => sign(null, frame, foreignDevice.privateKey).toString('base64url') }),
+  { status: 'device-authority-required' });
+  let liveDeadline = true;
+  assert.deepEqual(await signer.issuePreacceptDeadlineRevision({ ...deadlineInput,
+    requireCurrent: () => liveDeadline,
+    signDeviceFrame: frame => {
+      liveDeadline = false;
+      return sign(null, frame, senderDevice.privateKey).toString('base64url');
+    } }), { status: 'device-authority-required' });
   const issuedDeadline = await signer.issuePreacceptDeadlineRevision(deadlineInput);
   assert.equal(issuedDeadline.status, 'issued-deadline');
   const { verifyDeadlineRevision } = createRequire(import.meta.url)(
