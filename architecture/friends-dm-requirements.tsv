@@ -36,7 +36,7 @@ requirement	dag_area	status	verification_reference	revision
 В35	A4	partial	E-195	466b713
 В36	A4	partial	E-45	-
 В37	A3, A4	partial	acceptance: scoped addresses and metadata-only queue records	b059482a
-В38	A4	partial	Owner requires first-release acceptance after full verification. Guarded Server public v3 and one-use Host migration, Client exact consent/proof/revoke/reconcile, and Host-attested owner read are integrated; packaged stock disclosure remains OFF. One-use strict Host commit permit and real two-member HTTPS test passed. Two SQLCipher profiles in one Electron process passed pinned HTTPS Host proof, revoke and reopen with QA-imported peer candidate/currentness. A targeted native QA on 248fb8eb passed two independent Electron/SQLCipher processes, real Signal and pinned HTTPS/JetStream with Host proof; the route acquisition deadlock is fixed. Full Client suite passed 2428/74 skip, Linux Manager 801/31 skip, full Server on 4cd6855c passed in 485s, and targeted Windows native QA on c8117f96 passed. Installed stock clients/Manager, Windows SCM, power-loss, broad regression on the combined SHA and production activation remain open.	6fcc32cf, 815ca516, 9d8a67b1, 9b157f28, 7a6ca1a9, 5d05e77d, 187c9e86, 43b80f6f, f18f5f36, e7a9ece7, c671048c, 4907412c, b22abb76, 28b0f236, f40ac650, 8a6e93c4, 2e48bd0a, 5976d86f, f8f1d96d, bae55485, 2e6833dd, ad6afaf3, 0236c1a9, c6a31538, 3dd51a86, c2752a71, f5361468, 248fb8eb
+В38	A4	partial	Owner requires first-release acceptance after full verification. Guarded Server public v3 and one-use Host migration, Client exact consent/proof/revoke/reconcile, and Host-attested owner read are integrated; packaged stock disclosure remains OFF. One-use strict Host commit permit and real two-member HTTPS test passed. Two SQLCipher profiles in one Electron process passed pinned HTTPS Host proof, revoke and reopen with QA-imported peer candidate/currentness. A targeted native QA on 248fb8eb passed two independent Electron/SQLCipher processes, real Signal and pinned HTTPS/JetStream with Host proof; the route acquisition deadlock is fixed. Full Client suite passed 2428/74 skip, Linux Manager 801/31 skip, full Server on 4cd6855c passed in 485s, and targeted Windows native QA on c8117f96 passed. Installed stock clients/Manager, Windows SCM, power-loss, broad regression on the combined SHA and production activation remain open. Installed Linux Compose verified two enrollments and successor OPEN in isolated QA. Full route stopped at pinned begin HTTP 503 after prekey refresh. Integrated route and rollback harness in 3943ca3a. Bilateral consent, installed disclosure and rollback still require acceptance.	6fcc32cf, 815ca516, 9d8a67b1, 9b157f28, 7a6ca1a9, 5d05e77d, 187c9e86, 43b80f6f, f18f5f36, e7a9ece7, c671048c, 4907412c, b22abb76, 28b0f236, f40ac650, 8a6e93c4, 2e48bd0a, 5976d86f, f8f1d96d, bae55485, 2e6833dd, ad6afaf3, 0236c1a9, c6a31538, 3dd51a86, c2752a71, f5361468, 248fb8eb
 В39	A3	partial	E-28, E-38, E-46	-
 В40	A3, A7	partial	E-28, E-38, E-46	-
 В41	A3	partial	E-28, E-38, E-46	-
@@ -92,7 +92,7 @@ requirement	dag_area	status	verification_reference	revision
 В91	A5	partial	E-460	d578fdf
 В92	A5	partial	E-415, E-426, E-430, E-432, E-434, E-438	50d167ac
 В93	A5	partial	E-415	-
-В94	A5	partial	E-350, E-351, E-356, E-357, E-358, E-359, acceptance: native byte-exact attachment download and renewal after expiry	167677dd, ef44bb97, 8503ea93, 861d7e47, 32920f00, a3d2c44f
+В94	A5	partial	E-350, E-351, E-356, E-357, E-358, E-359, acceptance: native byte-exact attachment download and renewal after expiry Protected JPEG transfer between own devices has separate consent and bounded pages. Installed two-profile import without original, replay and revocation remain open.	167677dd, ef44bb97, 8503ea93, 861d7e47, 32920f00, a3d2c44f
 В95	A6	implemented-local	E-436	34844aa5, f951265e
 В96	A6	implemented-local	E-181	4bd9314
 В97	A6	partial	E-183, E-185, E-347, acceptance: unread conversations across protected directory pages	728ac72c, 509044e1
@@ -109,7 +109,7 @@ requirement	dag_area	status	verification_reference	revision
 В108	A6	partial	E-193, E-450, acceptance: refresh and protected notification overlap	f7882e9, fc56721
 В109	A6	partial	E-193, E-194, E-450	f7882e9, fd1e343, fc56721
 В110	A6	partial	E-450, acceptance: notification navigation in the active Windows client	fc56721, 42e2c40f, 0d4fab1a
-В111	A5, A6	partial	E-349, E-351	167677dd
+В111	A5, A6	partial	E-349, E-351 Installed Windows 2022 QA 53276964648 stopped before Relay delivery on missing B38 availability IPC. Local fixes d0513509 and 98bb3cea require installed rerun including JPEG before original download.	167677dd
 В112	A5, A6	partial	E-209, E-590, E-591, acceptance: explicit link selection and older native recipient	623ba25c
 В113	A5, A6	implemented-local	E-186, acceptance: native attachment draft after process termination on the development diff, acceptance: native Paw retry and draft recovery	b509159, d2e73204 + draft diff, b059482a
 В114	A6	partial	E-399, E-402, E-407, acceptance: device roster keyboard focus across refresh and action changes, acceptance: Friends profile notification and Relay settings focus with two themes and text sizes, acceptance: Chromium viewport and reduced motion matrix	f7d9038e, 5f685649, 6f8798bd
