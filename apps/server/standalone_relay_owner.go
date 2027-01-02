@@ -474,7 +474,7 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 		mailbox.broker = broker
 		if policy.f8V2LiveExchange != nil {
 			mailbox.opaqueFriendLimits, err = qualifiedF8QAOpaqueLimits(policy.preaccept)
-			if err != nil || !broker.V2Ready() || !mailbox.qualifiedOpaqueFriendCapacityBase() {
+			if err != nil || mailbox.qualifyF8OpaqueBroker(ctx, broker) != nil {
 				broker.Close()
 				payload.close()
 				return nil, nil, errRelayHostObservationDenied

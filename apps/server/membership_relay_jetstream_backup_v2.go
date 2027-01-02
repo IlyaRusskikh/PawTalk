@@ -281,7 +281,7 @@ func (lease *embeddedRelaySnapshotLease) verifySnapshotV2(ctx context.Context, l
 	}
 	v2Count, err := relaypolicy.VerifyDeviceMailboxBrokerCheckpointV2(ctx, ledger, lease.scope,
 		lease.broker.backupBudgetV2, lease.broker.backupDeviceMaxBytes, lookup)
-	if err != nil || v2Count != v2Info.State.Msgs {
+	if err != nil {
 		return errors.Join(errRelayAggregateCheckpointInvalid, err)
 	}
 	legacyCount := deviceCount
@@ -292,7 +292,15 @@ func (lease *embeddedRelaySnapshotLease) verifySnapshotV2(ctx context.Context, l
 		}
 		legacyCount += count
 	}
-	if opaque, err := qualifiedOpaqueSnapshotPolicy(ctx, ledger, lease.broker.backupOpaqueFriend); err != nil {
+	if route := lease.broker.f8Opaque; route != nil {
+		if v2Count != 0 || route.broker != lease.broker || lease.broker.backupOpaqueFriend != nil {
+			return errRelayAggregateCheckpointInvalid
+		}
+		v2Count, err = route.verifyCheckpoint(ctx, ledger, lease.scope, lookup)
+		if err != nil {
+			return errors.Join(errRelayAggregateCheckpointInvalid, err)
+		}
+	} else if opaque, err := qualifiedOpaqueSnapshotPolicy(ctx, ledger, lease.broker.backupOpaqueFriend); err != nil {
 		return err
 	} else if opaque {
 		count, err := relaypolicy.VerifyOpaqueFriendBrokerCheckpoint(ctx, ledger, lease.scope,
@@ -302,7 +310,7 @@ func (lease *embeddedRelaySnapshotLease) verifySnapshotV2(ctx context.Context, l
 		}
 		legacyCount += count
 	}
-	if legacyCount != legacyInfo.State.Msgs {
+	if legacyCount != legacyInfo.State.Msgs || v2Count != v2Info.State.Msgs {
 		return errRelayAggregateCheckpointInvalid
 	}
 	return lease.requireCurrent(ctx)

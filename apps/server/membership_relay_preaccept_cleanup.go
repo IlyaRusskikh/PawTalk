@@ -12,9 +12,16 @@ import (
 // sweep before a reservation can be freed.
 func (mailbox relayDeviceMailbox) reconcileOpaqueFriendEvents(ctx context.Context,
 	sweep *relaypolicy.OpaqueFriendCleanupSweep, batch int) (int, error) {
-	cleaner, ok := mailbox.broker.(relaypolicy.DeviceMailboxCleanupBroker)
-	if !ok || mailbox.gate == nil || !relayPreacceptAuthorityProtocol(mailbox.gate.authority.protocol) ||
-		!mailbox.qualifiedOpaqueFriendCapacity() || sweep == nil {
+	if mailbox.gate == nil || sweep == nil {
+		return 0, relaypolicy.ErrOpaqueFriendDenied
+	}
+	var cleaner relaypolicy.DeviceMailboxCleanupBroker
+	if route := mailbox.f8OpaqueCleanupBroker(); route != nil {
+		cleaner = route
+	} else if mailbox.qualifiedOpaqueFriendCapacity() {
+		cleaner, _ = mailbox.broker.(relaypolicy.DeviceMailboxCleanupBroker)
+	}
+	if cleaner == nil {
 		return 0, relaypolicy.ErrOpaqueFriendDenied
 	}
 	gate := mailbox.gate

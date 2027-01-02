@@ -160,7 +160,7 @@ func (mailbox relayDeviceMailbox) submitOpaqueFriendReceipt(ctx context.Context,
 	}
 	publish, cancel := context.WithTimeout(held, publishUntil.Sub(gate.clock()))
 	defer cancel()
-	return relaypolicy.PublishOpaqueFriendReceipt(publish, gate.authority.db, mailbox.broker,
+	return relaypolicy.PublishOpaqueFriendReceipt(publish, gate.authority.db, mailbox.opaqueBroker(),
 		gate.authority.scope, gate.clock, envelope.EventID, envelope.SenderGrantID, envelope.Ciphertext)
 }
 
@@ -285,7 +285,11 @@ func (mailbox relayDeviceMailbox) fetchOpaqueFriendReceipt(ctx context.Context, 
 	if err != nil {
 		return err
 	}
-	stored, err := mailbox.broker.Get(held, key, row.Sequence, row.CiphertextBytes)
+	broker := mailbox.opaqueBroker()
+	if broker == nil {
+		return relaypolicy.ErrOpaqueFriendDenied
+	}
+	stored, err := broker.Get(held, key, row.Sequence, row.CiphertextBytes)
 	if err != nil || stored == nil || stored.Sequence != row.Sequence ||
 		int64(len(stored.Ciphertext)) != row.CiphertextBytes ||
 		!stored.ExpiresAt.Equal(row.ExpiresAt) || sha256.Sum256(stored.Ciphertext) != row.Digest {

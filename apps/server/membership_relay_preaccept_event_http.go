@@ -158,6 +158,10 @@ func (mailbox relayDeviceMailbox) submitOpaqueFriendEventWithMode(ctx context.Co
 		len(input.Ciphertext) == 0 || !input.ExpiresAt.Equal(time.UnixMilli(input.ExpiresAt.UnixMilli())) {
 		return 0, relaypolicy.ErrOpaqueFriendDenied
 	}
+	broker := mailbox.opaqueBroker()
+	if broker == nil {
+		return 0, relaypolicy.ErrOpaqueFriendDenied
+	}
 	if markedF7 {
 		if mailbox.gate.authority.protocol != 8 || !mailbox.friendDecisionV7Qualified ||
 			len(mailbox.friendDecisionHostKey) != 32 || !mailbox.qualifiedOpaqueFriendCapacityBase() {
@@ -246,7 +250,7 @@ func (mailbox relayDeviceMailbox) submitOpaqueFriendEventWithMode(ctx context.Co
 	}
 	publish, cancel := context.WithTimeout(held, publishUntil.Sub(gate.clock()))
 	defer cancel()
-	return relaypolicy.PublishOpaqueFriendPrototypeEvent(publish, gate.authority.db, mailbox.broker,
+	return relaypolicy.PublishOpaqueFriendPrototypeEvent(publish, gate.authority.db, broker,
 		gate.authority.scope, gate.clock, envelope.EventID, envelope.Ciphertext)
 }
 
@@ -359,7 +363,7 @@ func (mailbox relayDeviceMailbox) fetchOpaqueFriendEvent(ctx context.Context, bi
 	if err != nil {
 		return err
 	}
-	return relaypolicy.DispatchOpaqueFriendPrototypeEvent(ctx, gate.authority.db, mailbox.broker,
+	return relaypolicy.DispatchOpaqueFriendPrototypeEvent(ctx, gate.authority.db, mailbox.opaqueBroker(),
 		delivery, gate.authority.scope, gate.clock, delivery.target, send)
 }
 

@@ -57,6 +57,7 @@ type embeddedRelayBroker struct {
 	backupMaxStoreBytes  int64
 	backupFirstContact   *relaypolicy.FirstContactBrokerBudget
 	backupOpaqueFriend   *relaypolicy.OpaqueFriendLimits // nil until v4 capacity and event recovery qualify
+	f8Opaque             *f8OpaqueBroker // set once before an exact QA owner becomes visible
 }
 
 func (broker *embeddedRelayBroker) V2Ready() bool {
