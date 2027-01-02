@@ -2371,7 +2371,8 @@ test('F7 exact holder lease remains untrusted and requires an independently nego
     decisionGenesis, holderCapabilities: [{ recipientDeviceId: decisionGenesis.holderDeviceId,
       opaqueBearer: bearer, clientNonce: hexId('f') }], expiresAtMs: 1_800_000_090_000 };
   const lease = { schema: 1, scope: { relayId: hexId('1'), generationId: hexId('2') },
-    head: {}, lineage: {}, decision: { requesterId: input.requesterId, requestId: input.requestId,
+    head: { revision: 4, operation: hexId('5'), digest: hexId('6') }, lineage: {},
+    decision: { requesterId: input.requesterId, requestId: input.requestId,
       friendRequestDigest: input.digest, recipientId: scope.localProfileId },
     holder: { deviceId: input.holderCapabilities[0].recipientDeviceId }, budget: { audienceCount: 1 },
     capabilityDigest: createHash('sha256').update(Buffer.from(bearer, 'base64url')).digest('hex'),
@@ -2379,15 +2380,16 @@ test('F7 exact holder lease remains untrusted and requires an independently nego
     expiresAtMs: 1_800_000_020_000, issuerKeyId: hexId('9'),
     signature: Buffer.alloc(64, 4).toString('base64url') };
   let responseLease = lease;
+  let responseHead = { revision: 5, operation: hexId('7'), digest: hexId('8') };
   const relay = await fixture(t, (sent, response, reply) => {
     if (sent.op !== 'issueFriendDecisionV7HolderCapabilities') return false;
-    reply(response, 200, { leases: [responseLease] });
+    reply(response, 200, { leases: [responseLease], committedHead: responseHead });
     return true;
   }, undefined, capabilities);
   const mailbox = await relay.open();
   assert.equal(mailbox.supportsDecisionV7HolderLease, true);
   assert.deepEqual(await mailbox.issueFriendDecisionV7HolderCapabilities(input),
-    { status: 'unverified', leases: [lease] });
+    { status: 'unverified', leases: [lease], committedHead: responseHead });
   assert.deepEqual(relay.seen.at(-1), { op: 'issueFriendDecisionV7HolderCapabilities', ...input });
   for (const bad of [
     { ...input, holderCapabilities: [{ ...input.holderCapabilities[0], clientNonce: 'bad' }] },
@@ -2397,6 +2399,12 @@ test('F7 exact holder lease remains untrusted and requires an independently nego
   ]) await assert.rejects(mailbox.issueFriendDecisionV7HolderCapabilities(bad), invalid);
   responseLease = { ...lease, holder: { deviceId: hexId('f') } };
   await assert.rejects(mailbox.issueFriendDecisionV7HolderCapabilities(input), protocol);
+  const stale = await fixture(t, (sent, response, reply) => {
+    if (sent.op !== 'issueFriendDecisionV7HolderCapabilities') return false;
+    reply(response, 200, { leases: [lease], committedHead: { ...responseHead, revision: 4 } });
+    return true;
+  }, undefined, capabilities);
+  await assert.rejects((await stale.open()).issueFriendDecisionV7HolderCapabilities(input), protocol);
   for (const unavailable of [
     { ...capabilities, decisionV7HolderLeaseHeader: undefined },
     { ...capabilities, relayStorageHeader: 'volatile' },

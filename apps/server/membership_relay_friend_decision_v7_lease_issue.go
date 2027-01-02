@@ -21,6 +21,11 @@ type relayFriendDecisionV7HolderRequest struct {
 	ClientNonce       string `json:"clientNonce"`
 }
 
+type relayFriendDecisionV7BatchIssue struct {
+	Leases        []relayFriendDecisionV7HolderLease `json:"leases"`
+	CommittedHead relayHostAuthorityHead             `json:"committedHead"`
+}
+
 func collectFriendDecisionV7HolderLeases(holders []relayFriendDecisionV7HolderRequest,
 	confirm func() error,
 	query func(relayFriendDecisionV7HolderRequest) (relayFriendDecisionV7HolderLease, error),
@@ -72,8 +77,8 @@ func validFriendDecisionV7LeaseBatch(leases []relayFriendDecisionV7HolderLease,
 func (mailbox relayDeviceMailbox) issueFriendDecisionV7HolderCapabilities(ctx context.Context,
 	binding [32]byte, credential, requesterID, requestID, requestDigest string,
 	genesis json.RawMessage, holders []relayFriendDecisionV7HolderRequest,
-	requestedExpiry time.Time) ([]relayFriendDecisionV7HolderLease, error) {
-	var denied []relayFriendDecisionV7HolderLease
+	requestedExpiry time.Time) (relayFriendDecisionV7BatchIssue, error) {
+	var denied relayFriendDecisionV7BatchIssue
 	if ctx == nil || ctx.Err() != nil || mailbox.gate == nil ||
 		mailbox.gate.authority.protocol != 8 || !mailbox.friendDecisionV7Qualified ||
 		!mailbox.qualifiedOpaqueFriendCapacityBase() || mailbox.friendRequests == nil ||
@@ -164,7 +169,7 @@ func (mailbox relayDeviceMailbox) issueFriendDecisionV7HolderCapabilities(ctx co
 	if err != nil {
 		return denied, err
 	}
-	_, err = gate.changeObserved(held, observation, operation, func(ctx context.Context, tx *sql.Tx) error {
+	committedHead, err := gate.changeObserved(held, observation, operation, func(ctx context.Context, tx *sql.Tx) error {
 		// Recheck session inside the writer transaction. The Host lease alone
 		// cannot confer a sender grant or override a changed roster.
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
@@ -192,5 +197,5 @@ func (mailbox relayDeviceMailbox) issueFriendDecisionV7HolderCapabilities(ctx co
 	if err != nil || !requestedExpiry.After(gate.clock()) {
 		return denied, errRelaySessionDenied
 	}
-	return leases, nil
+	return relayFriendDecisionV7BatchIssue{Leases: leases, CommittedHead: committedHead}, nil
 }

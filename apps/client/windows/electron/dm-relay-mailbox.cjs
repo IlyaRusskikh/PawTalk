@@ -1895,7 +1895,11 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       }
       return serial(() => ({ op: 'issueFriendDecisionV7HolderCapabilities', ...input }), reply => {
         const leases = reply?.leases;
-        if (!isShape(reply, ['leases']) || !Array.isArray(leases) ||
+        const committedHead = reply?.committedHead;
+        if (!isShape(reply, ['leases', 'committedHead']) || !Array.isArray(leases) ||
+            !isShape(committedHead, ['revision', 'operation', 'digest']) ||
+            !Number.isSafeInteger(committedHead.revision) || committedHead.revision < 1 ||
+            !hex(committedHead.operation) || !hex(committedHead.digest) ||
             leases.length !== input.holderCapabilities.length) throw mailboxError('PROTOCOL');
         let first;
         for (let index = 0; index < leases.length; index++) {
@@ -1926,7 +1930,12 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
               lease.issuerKeyId !== first.issuerKeyId)) throw mailboxError('PROTOCOL');
           first ??= lease;
         }
-        return Object.freeze({ status: 'unverified', leases: Object.freeze(leases) });
+        if (!Number.isSafeInteger(first?.head?.revision) ||
+            committedHead.revision !== first.head.revision + 1 ||
+            committedHead.operation === first.head.operation ||
+            committedHead.digest === first.head.digest) throw mailboxError('PROTOCOL');
+        return Object.freeze({ status: 'unverified', leases: Object.freeze(leases),
+          committedHead: Object.freeze(committedHead) });
       }, maxWireBytes, ...sendGuard(guard));
     },
     async confirmFriendDecisionTransfer(input, { signal: operationSignal, beforeSend, withSend } = {}) {

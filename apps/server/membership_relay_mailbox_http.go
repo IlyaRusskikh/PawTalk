@@ -1263,15 +1263,13 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		}{ExpiresAtMS: expiry.UnixMilli()})
 	}
 	if request.op == "issueFriendDecisionV7HolderCapabilities" {
-		leases, err := mailbox.issueFriendDecisionV7HolderCapabilities(ctx, binding, credential,
+		issued, err := mailbox.issueFriendDecisionV7HolderCapabilities(ctx, binding, credential,
 			request.requesterID, request.requestID, request.digest,
 			request.decisionGenesisRaw, request.holderCapabilities, time.UnixMilli(request.expiresAtMS))
 		if err != nil {
 			return err
 		}
-		return reply(struct {
-			Leases []relayFriendDecisionV7HolderLease `json:"leases"`
-		}{Leases: leases})
+		return reply(issued)
 	}
 	if request.op == "confirmFriendDecisionTransfer" {
 		if err := mailbox.confirmFriendDecisionTransfer(ctx, binding, credential,

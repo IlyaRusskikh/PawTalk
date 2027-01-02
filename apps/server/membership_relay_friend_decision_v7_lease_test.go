@@ -50,6 +50,28 @@ func TestFriendDecisionV7HolderBatchConsumesOneFreshBrokerProofPerHolder(t *test
 	}
 }
 
+func TestFriendDecisionV7SeventeenHolderDeadlineRejectsPartialSet(t *testing.T) {
+	holders := make([]relayFriendDecisionV7HolderRequest, 17)
+	for index := range holders {
+		holders[index].RecipientDeviceID = strings.Repeat(string(rune('a'+index)), 64)
+	}
+	elapsed := 0
+	leases, err := collectFriendDecisionV7HolderLeases(holders,
+		func() error {
+			elapsed += 300 // one bounded Host exchange per holder
+			if elapsed >= 5000 {
+				return errors.New("five-second request deadline")
+			}
+			return nil
+		}, func(holder relayFriendDecisionV7HolderRequest) (relayFriendDecisionV7HolderLease, error) {
+			return relayFriendDecisionV7HolderLease{Holder: relayFriendDecisionV7LeaseHolder{
+				DeviceID: holder.RecipientDeviceID}}, nil
+		})
+	if err == nil || leases != nil || elapsed < 5000 {
+		t.Fatal("expired 17-holder request returned a partial set")
+	}
+}
+
 func TestFriendDecisionV7HolderLeaseIsSignedAndTypeNeutral(t *testing.T) {
 	issuer := ed25519.NewKeyFromSeed(bytesRepeated(0x71, 32))
 	holderKey := ed25519.NewKeyFromSeed(bytesRepeated(0x72, 32)).Public().(ed25519.PublicKey)

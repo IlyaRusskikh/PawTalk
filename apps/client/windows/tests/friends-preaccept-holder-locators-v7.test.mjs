@@ -11,6 +11,8 @@ const { saveVerifiedF7HolderLocatorFromTransaction, readCompleteF7HolderLocators
   require('../electron/friends-preaccept-holder-locators-v7.cjs');
 const { stageF7PreacceptFanout, readStagedF7Fanout, listStagedF7Fanout,
   markF7RelayAcknowledged } = require('../electron/friends-preaccept-f7-fanout-planner.cjs');
+const { stageQualifiedF7PreacceptFanout } =
+  require('../electron/friends-preaccept-f7-qualified-stage.cjs');
 const id = value => String(value).padStart(64, '0');
 const at = 1_800_000_000_000;
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -222,9 +224,34 @@ test('F7 fanout stages exact bytes atomically only with every current holder lea
   { status: 'recorded', terminal: false });
   assert.deepEqual(await stageF7PreacceptFanout({ ...args, logicalId: id(45) }),
     { status: 'unavailable' });
+  const protectedBatch = { ...args, logicalId: id(46), acquireHolderLease: undefined,
+    acquireHolderLeases: async () => locators.map(lease),
+    requirePostCommitHost: async () => false };
+  assert.deepEqual(await stageF7PreacceptFanout(protectedBatch),
+    { status: 'staged-unconfirmed', count: 2, terminal: false });
+  assert.deepEqual(await stageF7PreacceptFanout(protectedBatch),
+    { status: 'staged-unconfirmed', count: 2, terminal: false });
+  const committedDespiteLostHostReply = await readStagedF7Fanout({ storage, scope,
+    logicalId: id(46), requireCurrent: () => true, now: () => at + 301 });
+  assert.equal(committedDespiteLostHostReply.packets.length, 2);
+  for (const item of committedDespiteLostHostReply.packets) item.ciphertext.fill(0);
+  let slowNow = at + 300;
+  assert.deepEqual(await stageF7PreacceptFanout({ ...protectedBatch, logicalId: id(47),
+    now: () => slowNow, acquireHolderLeases: async () => {
+      slowNow += 5001;
+      return locators.map(lease);
+    } }), { status: 'unavailable' });
+  assert.equal(await readStagedF7Fanout({ storage, scope, logicalId: id(47),
+    requireCurrent: () => true, now: () => at + 301 }), null);
+  let delayedNow = at + 300;
+  assert.deepEqual(await stageF7PreacceptFanout({ ...protectedBatch, logicalId: id(48),
+    now: () => delayedNow, requirePostCommitHost: async () => {
+      delayedNow += 5001;
+      return true;
+    } }), { status: 'staged-unconfirmed', count: 2, terminal: false });
   const afterAck = await listStagedF7Fanout({ storage, scope, requireCurrent: () => true,
     now: () => at + 301 });
-  assert.equal(afterAck.length, 1);
+  assert.equal(afterAck.length, 3);
   assert.equal(afterAck[0].terminal, false);
   assert.deepEqual(afterAck[0].devices.map(item => item.submission),
     ['relay-acknowledged', 'relay-acknowledged']);
@@ -263,4 +290,42 @@ test('F7 fanout rolls back all ciphertext when one holder encryption fails', asy
   await assert.rejects(result, /second holder failed/);
   assert.equal((await listStagedF7Fanout({ storage, scope, requireCurrent: () => true,
     now: () => at + 301 })).length, 0);
+});
+
+test('F7 qualified caller retains exact protected lease intent after lost issue response', async () => {
+  const { request, record, transferred, route, first, second, device } = fixture();
+  const storage = tx();
+  for (const [who, head, chain, byte] of [
+    [first, record.genesis.proof.rosterHead, record, 1],
+    [second, transferred.transfers[0].intent.rosterHead, transferred, 2],
+  ]) assert.equal((await saveVerifiedF7HolderLocatorFromTransaction(storage, { request,
+    record: chain, route, device: device(who, head),
+    preKeyProof: preKey(who, request.recipientProfileId, head, route, byte),
+    nowMs: at + 200 })).status, 'recorded');
+  const scope = { localProfileId: request.senderProfileId, localDeviceId: id(20),
+    peerProfileId: request.recipientProfileId, requestId: request.requestId,
+    relayId: route.relayId, generationId: route.generationId };
+  const attempts = [];
+  const mailbox = { supportsDecisionV7HolderLease: true,
+    async issueFriendDecisionV7HolderCapabilities(input) {
+      attempts.push(input);
+      throw new Error('lost Host response');
+    } };
+  let retryNow = at + 300;
+  const args = { storage, mailbox, scope, request, record: transferred,
+    logicalId: id(73), kind: 'shorten', proof: {}, pinnedPublicKey: Buffer.alloc(32, 1),
+    readVerifiedHostBasis: async () => ({ status: 'verified',
+      decision: { requesterId: scope.localProfileId, requestId: scope.requestId,
+        friendRequestDigest: request.requestDigest, recipientId: scope.peerProfileId } }),
+    verifyPostCommit: async () => false, requireProtectedRequest: async () => true,
+    commitLocalEvent: async () => true, sealPacket: async () => Buffer.from([3, 1]),
+    requireCurrent: () => true, now: () => retryNow };
+  await assert.rejects(stageQualifiedF7PreacceptFanout(args), /lost Host response/);
+  retryNow += 200;
+  await assert.rejects(stageQualifiedF7PreacceptFanout(args), /lost Host response/);
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts[0], attempts[1]);
+  assert.equal(attempts[0].holderCapabilities.length, 2);
+  assert.equal(await readStagedF7Fanout({ storage, scope, logicalId: args.logicalId,
+    requireCurrent: () => true, now: () => at + 301 }), null);
 });

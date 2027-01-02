@@ -127,7 +127,8 @@ async function load(tx, scope, logicalId) {
 // the commit boundary. This module cannot manufacture any of those proofs.
 async function stageF7PreacceptFanout({ storage, scope, request, record, logicalId,
   kind, proof, requireProtectedRequest, commitLocalEvent, requireHostAudience, acquireHolderLease,
-  sealPacket, requireCurrent, now = Date.now,
+  acquireHolderLeases, sealPacket, requireCurrent, requirePostCommitHost, transportExpiresAtMs,
+  now = Date.now,
   newId = () => randomBytes(32).toString('hex') }) {
   keyFor(scope, logicalId);
   const chain = inspectF7DecisionChainForRequest({ request, record });
@@ -137,12 +138,14 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
       typeof requireProtectedRequest !== 'function' ||
       typeof commitLocalEvent !== 'function' ||
       typeof requireHostAudience !== 'function' ||
-      typeof acquireHolderLease !== 'function' || typeof sealPacket !== 'function' ||
+      (typeof acquireHolderLease !== 'function' && typeof acquireHolderLeases !== 'function') ||
+      (typeof acquireHolderLeases === 'function' && typeof requirePostCommitHost !== 'function') ||
+      typeof sealPacket !== 'function' ||
       typeof requireCurrent !== 'function' || !currentNow(requireCurrent)) return { status: 'unavailable' };
   const at = now();
-  if (!tick(at) || at >= request.expiresAtMs) return { status: 'unavailable' };
-  const approved = await requireHostAudience({ scope, request, record, nowMs: at });
-  if (!verifiedAudience(approved, chain)) return { status: 'unavailable' };
+  const packetExpiry = transportExpiresAtMs ?? request.expiresAtMs;
+  if (!tick(at) || !tick(packetExpiry) || packetExpiry > request.expiresAtMs ||
+      at >= packetExpiry) return { status: 'unavailable' };
   if (await storage.transaction(tx => requireProtectedRequest({ tx, scope,
     request, kind, proof, nowMs: at })) !== true) return { status: 'unavailable' };
   const locators = await storage.transaction(tx => readCompleteF7HolderLocatorsFromTransaction(tx,
@@ -152,9 +155,16 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
     return { status: 'unavailable' };
   }
   const leases = [];
+  let batch;
   try {
-    for (const locator of locators) {
-      const lease = await acquireHolderLease({ scope, request, record, locator, nowMs: at });
+    batch = typeof acquireHolderLeases === 'function' ?
+      await acquireHolderLeases({ scope, request, record, locators, nowMs: at }) : null;
+    if (typeof acquireHolderLeases === 'function' &&
+        (!Array.isArray(batch) || batch.length !== locators.length)) return { status: 'unavailable' };
+    for (let index = 0; index < locators.length; index++) {
+      if (now() - at >= 5000) return { status: 'unavailable' };
+      const locator = locators[index];
+      const lease = batch ? batch[index] : await acquireHolderLease({ scope, request, record, locator, nowMs: at });
       if (!validLease(lease, locator, scope, chain, at) ||
           leases.some(prior => prior.opaqueBearer === lease.opaqueBearer)) {
         lease?.release?.();
@@ -162,13 +172,18 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
       }
       leases.push(lease);
     }
+    const approved = await requireHostAudience({ scope, request, record,
+      leases, locators, nowMs: now() });
+    if (!verifiedAudience(approved, chain) || now() - at >= 5000) return { status: 'unavailable' };
     const eventDigest = digest({ kind, proof });
     const existing = await storage.transaction(async tx => {
       const time = now();
-      const currentAudience = await requireHostAudience({ scope, request, record, nowMs: time });
+      const currentAudience = await requireHostAudience({ scope, request, record,
+        leases, locators, nowMs: time });
       const currentLocators = await readCompleteF7HolderLocatorsFromTransaction(tx,
         { request, record, nowMs: time });
-      if (!currentNow(requireCurrent) || !tick(time) || time >= request.expiresAtMs ||
+      if (!currentNow(requireCurrent) || !tick(time) || time >= packetExpiry ||
+          time - at >= 5000 ||
           !verifiedAudience(currentAudience, chain) ||
           !currentLocators || JSON.stringify(currentLocators) !== JSON.stringify(locators) ||
           leases.some((lease, index) => !validLease(lease, locators[index], scope, chain, time)) ||
@@ -178,6 +193,7 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
       const saved = await load(tx, scope, logicalId);
       if (saved) return saved.kind === kind && saved.eventDigest === eventDigest &&
         saved.requestDigest === request.requestDigest && saved.decisionHead === chain.head &&
+        saved.expiresAtMs === packetExpiry &&
         saved.decisionEpoch === chain.epoch &&
         saved.packets.length === leases.length && saved.packets.every((packet, index) =>
           packet.recipientDeviceId === leases[index].deviceId &&
@@ -204,12 +220,12 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
         }
         packets.push({ recipientId: scope.peerProfileId, recipientDeviceId: lease.deviceId,
           requestId: scope.requestId, envelopeId, opaqueBearer: lease.opaqueBearer,
-          route: lease.route, expiresAtMs: request.expiresAtMs,
+          route: lease.route, expiresAtMs: packetExpiry,
           ciphertext: ciphertext.toString('base64url'), submission: 'pending' });
       }
       const next = { version: 1, scope, logicalId, kind, requestDigest: request.requestDigest,
         eventDigest, decisionEpoch: chain.epoch, decisionHead: chain.head,
-        expiresAtMs: request.expiresAtMs, packets };
+        expiresAtMs: packetExpiry, packets };
       const bytes = Buffer.from(JSON.stringify(next));
       try {
         if (bytes.length > maxRecordBytes) throw new Error('F7 fanout capacity exceeded');
@@ -222,20 +238,31 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
         throw new Error('F7 local event transition failed');
       }
       const finalAt = now();
-      if (!currentNow(requireCurrent) || !tick(finalAt) || finalAt >= request.expiresAtMs ||
+      if (!currentNow(requireCurrent) || !tick(finalAt) || finalAt >= packetExpiry ||
           leases.some((lease, index) => !validLease(lease, locators[index], scope, chain, finalAt))) {
         throw new Error('F7 authority changed before commit');
       }
       return { status: 'staged', count: packets.length, terminal: false };
     }, () => {
       const finalAt = now();
-      if (!currentNow(requireCurrent) || !tick(finalAt) || finalAt >= request.expiresAtMs ||
+      if (!currentNow(requireCurrent) || !tick(finalAt) || finalAt >= packetExpiry ||
           leases.some((lease, index) => !validLease(lease, locators[index], scope, chain, finalAt))) {
         throw new Error('F7 authority changed before commit');
       }
     });
+    if (['staged', 'already-staged'].includes(existing.status) &&
+        typeof requirePostCommitHost === 'function' &&
+        (await requirePostCommitHost({ scope, request, record, leases, locators,
+          nowMs: now() }) !== true || now() - at >= 5000 || now() >= packetExpiry ||
+          !currentNow(requireCurrent))) {
+      // The protected packet already committed. Preserve exact bytes for
+      // reconciliation; never claim it was authorized for network handoff.
+      return { status: 'staged-unconfirmed', count: existing.count, terminal: false };
+    }
     return existing;
-  } finally { for (const lease of leases) lease.release?.(); }
+  } finally {
+    for (const lease of new Set([...(Array.isArray(batch) ? batch : []), ...leases])) lease?.release?.();
+  }
 }
 
 // Recovery returns the same committed bytes and never synthesizes a fresh
