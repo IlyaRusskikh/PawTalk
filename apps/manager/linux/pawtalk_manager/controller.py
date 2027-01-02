@@ -24,7 +24,7 @@ from threading import Event
 from time import monotonic
 from .config import atomic, lock, read_config, remove, save, validate, write_config
 from .release import (DIGEST, FLOOR_FILE, IMAGE, RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL,
-                      RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL,
+                      RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL, RELAY_V2_BUDGET_PROTOCOL,
                       RELAY_PROVISIONED_FILE,
                       _read_relay_file, _read_relay_record, has_relay_capacity_evidence, has_relay_native_host_evidence,
                       has_relay_recovery_evidence, loads, read_relay_installation,
@@ -1589,15 +1589,22 @@ class RelayRecoveryAuthority:
         from .relay_deny_policy import RelayDenyPolicy, _MAX_ROWS
         from .relay_deny_policy_bootstrap import read_key
         from .release import (RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL,
-                              has_relay_preaccept_evidence, has_relay_decision_evidence)
+                              has_relay_preaccept_evidence, has_relay_decision_evidence,
+                              has_relay_successor_prekey_evidence, has_relay_v2_budget_evidence)
 
         self._require_admin()
+        protocol = floor['minimumProtocol']
         if (floor['minimumProtocol'] not in
-                (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL)
+                (RELAY_DENY_POLICY_PROTOCOL, RELAY_PREACCEPT_PROTOCOL, RELAY_DECISION_PROTOCOL,
+                 RELAY_SUCCESSOR_PREKEY_PROTOCOL, RELAY_V2_BUDGET_PROTOCOL)
                 or floor['minimumProtocol'] >= RELAY_PREACCEPT_PROTOCOL
                 and not has_relay_preaccept_evidence(self.directory)
-                or floor['minimumProtocol'] == RELAY_DECISION_PROTOCOL
-                and not has_relay_decision_evidence(self.directory)):
+                or floor['minimumProtocol'] >= RELAY_DECISION_PROTOCOL
+                and not has_relay_decision_evidence(self.directory)
+                or protocol >= RELAY_SUCCESSOR_PREKEY_PROTOCOL
+                and not has_relay_successor_prekey_evidence(self.directory)
+                or protocol == RELAY_V2_BUDGET_PROTOCOL
+                and not has_relay_v2_budget_evidence(self.directory)):
             raise ValueError('Unsupported Relay deny policy startup protocol')
         project, relay_id, generation = (binding[field] for field in ('project', 'relayId', 'generation'))
         if state.get('project') != project:
@@ -1619,6 +1626,20 @@ class RelayRecoveryAuthority:
         if (protected['generation'] != generation or protected['head'] != head
                 or protected['pending'] is not None):
             raise ValueError('Relay deny policy startup requires exact reconciled evidence')
+        if protocol >= RELAY_SUCCESSOR_PREKEY_PROTOCOL:
+            from .relay_successor_prekey_migration import _intent as successor_intent
+            previous = successor_intent(self.directory, state, current)
+            if previous is None or previous['policyDigest'] != protected['policyDigest']:
+                raise ValueError('Relay successor-prekey startup lineage changed')
+            if protocol == RELAY_SUCCESSOR_PREKEY_PROTOCOL:
+                if previous['successor'] != head:
+                    raise ValueError('Relay successor-prekey startup head changed')
+            else:
+                from .relay_v2_budget_migration import qualified_host_checkpoint
+                marker, _, _, _, _ = qualified_host_checkpoint(self.directory, state, current)
+                if (previous['successor'] != marker['predecessor'] or
+                        marker['denyPolicyDigest'] != protected['policyDigest']):
+                    raise ValueError('Relay v2 broker startup lineage changed')
         return head
 
     @staticmethod
@@ -2482,6 +2503,12 @@ class Controller:
                             stopped = self.runtime.retire_relay_open_epoch(state, config, epoch)
                             retirement_journal.append_restart_f_retired_locked(
                                 lambda candidate: candidate == stopped)
+                if floor['minimumProtocol'] == RELAY_V2_BUDGET_PROTOCOL:
+                    from .relay_v2_budget_migration import (qualified_host_checkpoint,
+                        verify_stopped_broker_checkpoint)
+                    marker, approved, key, max_envelope, _ = qualified_host_checkpoint(
+                        self.directory, state, floor)
+                    verify_stopped_broker_checkpoint(self, state, marker, approved, key, max_envelope)
                 _invalidate_checkpoint_for_writer_launch_locked(self, monotonic() + 5)
                 launch_options = dict(capacity_options)
                 from .relay_community_disclosure_authority import read_community_disclosure_launch_plan

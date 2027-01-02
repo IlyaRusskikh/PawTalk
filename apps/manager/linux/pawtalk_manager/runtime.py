@@ -1239,27 +1239,54 @@ class Runtime:
         return self._run_relay_migration_worker(state, request, image, commit=False,
                                                 lane='v2-budget', verify_head=True)
 
+    def run_relay_v2_budget_broker_verify_worker(self, state, request):
+        from .relay_v2_budget_migration import qualified_host_checkpoint
+
+        image, floor = self._relay_reset_image(state)
+        authority = floor['authority']
+        binding, head = request.get('binding'), request.get('head')
+        if (floor['minimumProtocol'] != 7 or type(binding) is not dict or type(head) is not dict or
+                binding.get('project') != state['project'] or
+                binding.get('relayId') != authority.get('relayId') or
+                binding.get('generation') != authority.get('generation') or
+                authority.get('committed') != head or authority.get('pending') is not None or
+                authority.get('quarantined') is True or 'reset' in authority or
+                'genesisAvailable' in authority):
+            raise ValueError('F7 stopped broker verify requires exact finalized Host authority')
+        _, approved, _, _, checkpoint = qualified_host_checkpoint(self.control, state, floor)
+        if (checkpoint['successor'] != head or request.get('policy') != approved['policy'] or
+                request.get('policyDigest') != checkpoint['splitDigest'] or
+                request.get('expectedPhysicalDigest') != checkpoint['physicalDigest'] or
+                request.get('maxEnvelopeBytes') != checkpoint['maxEnvelopeBytes']):
+            raise ValueError('F7 stopped broker verify Host checkpoint changed')
+        return self._run_relay_migration_worker(state, request, image, commit=False,
+                                                lane='v2-budget', verify_broker=True)
+
     def _run_relay_migration_worker(self, state, request, image, *, commit, lane,
-                                    verify_head=False, broker=False):
+                                     verify_head=False, broker=False, verify_broker=False):
         from .relay_preaccept_plan import FRAME_LIMIT
         from .relay_v2_budget_wire import FRAME_LIMIT as V2_FRAME_LIMIT
 
         if (lane not in ('preaccept', 'decision', 'successor-prekey', 'v2-budget') or
-                verify_head and (lane != 'v2-budget' or commit or broker) or
-                broker and (lane != 'v2-budget' or not commit)):
+                verify_head and (lane != 'v2-budget' or commit or broker or verify_broker) or
+                broker and (lane != 'v2-budget' or not commit or verify_broker) or
+                verify_broker and (lane != 'v2-budget' or commit or verify_head)):
             raise ValueError('Invalid Relay migration worker lane')
 
         with self.relay_reset_daemon():
             self.assert_no_reset_worker(state)
             self._require_relay_reset_volume_offline(state, None)
-            mode = 'broker' if broker else 'verify-head' if verify_head else 'commit' if commit else 'plan'
+            mode = ('broker-verify' if verify_broker else 'broker' if broker else
+                    'verify-head' if verify_head else 'commit' if commit else 'plan')
             name = state['project'] + '-relay-' + lane + '-' + mode
             mount = 'type=volume,source=' + state['volume'] + ',target=/data,volume-nocopy'
             if not commit:
                 mount += ',readonly'
+            worker_command = ('relay-v2-budget-broker-verify' if verify_broker else
+                              'relay-' + lane + '-' + mode + '-worker')
             args = ['create', '--name', name, '-i', *self._relay_reset_container_options(),
                     '--label', 'io.pawtalk.project=' + state['project'], '--mount', mount,
-                    image, 'serve', 'relay-' + lane + '-' + mode + '-worker']
+                     image, 'serve', worker_command]
             try:
                 container_id = _docker_run(*args, timeout=_RELAY_RESET_DOCKER_TIMEOUT).decode('ascii').strip()
             except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError):

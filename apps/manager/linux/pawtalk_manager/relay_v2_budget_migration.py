@@ -4,16 +4,20 @@ import json
 import secrets
 import sys
 
-from .config import atomic, lock, save
+from .config import atomic, lock, lock_held_by_current_thread, save
 from .controller import _relay_authority_head, _require_relay_successor
 from .relay_capacity_records import canonical_bytes
 from .relay_capacity_store import CapacityStore
 from .relay_v2_budget_approval import make_approval, verify_approval
+from .relay_v2_budget_broker_checkpoint import (make_checkpoint, retain_checkpoint,
+                                                require_checkpoint)
 from .relay_v2_budget_wire import (make_request, verify_response, make_verify_head_request,
                                    verify_head_response, make_broker_request,
-                                   verify_broker_response)
+                                   verify_broker_response, make_broker_verify_request,
+                                   verify_broker_verify_response)
 from .release import (RELAY_SUCCESSOR_PREKEY_PROTOCOL, RELAY_V2_BUDGET_PROTOCOL,
                       RELAY_V2_BUDGET_MARKER, RELAY_V2_BUDGET_APPROVAL, _read_relay_record,
+                      _read_relay_file,
                       has_relay_successor_prekey_evidence, read_relay_installation,
                       read_relay_recovery_floor, require_relay_recovery_artifact)
 
@@ -57,6 +61,53 @@ def _retained_envelope(active, policy):
     if envelope <= 0:
         raise ValueError('Relay v2 budget has no retained message envelope')
     return str(envelope)
+
+
+def verify_stopped_broker_checkpoint(manager, state, marker, approved, key, max_envelope):
+    """Reopen SQL and both broker streams under the exact stopped Host scope."""
+    checkpoint = require_checkpoint(manager.directory, key, marker, max_envelope)
+    binding = {'project': state['project'], 'relayId': marker['relayId'],
+               'generation': marker['generation'], 'runtimeId': secrets.token_hex(16)}
+    secret = secrets.token_bytes(32)
+    request = make_broker_verify_request(binding, marker['successor'], approved['policy'],
+                                         max_envelope, checkpoint['physicalDigest'], secret)
+    if request['policyDigest'] != checkpoint['splitDigest']:
+        raise ValueError('Relay v2 broker checkpoint policy changed')
+    worker = getattr(manager.runtime, 'run_relay_v2_budget_broker_verify_worker', None)
+    if not callable(worker):
+        raise ValueError('Relay v2 stopped broker verification is unavailable')
+    response = worker(state, request)
+    return verify_broker_verify_response(request, response, secret)
+
+
+def qualified_host_checkpoint(directory, state, floor):
+    """Check retained F7 Host records without trusting the Server backup."""
+    if floor['minimumProtocol'] != RELAY_V2_BUDGET_PROTOCOL or floor['authority']['pending'] is not None:
+        raise ValueError('Relay v2 broker checkpoint requires a clean F7 floor')
+    marker = _marker(directory, state, floor)
+    if marker is None or marker['successor'] != floor['authority']['committed']:
+        raise ValueError('Relay v2 broker checkpoint lineage changed')
+    capacity = CapacityStore.open(directory, directory.parent / 'pawtalk-relay-capacity-witness')
+    # Startup already holds operation.lock through the Compose launch. Reopening
+    # that lock from CapacityStore.read would deadlock on a second descriptor.
+    active = (capacity._state_locked() if lock_held_by_current_thread(directory / 'operation.lock')
+              else capacity.read())
+    if (active['status'] != 'ready' or active['policy']['relayID'] != marker['relayId'] or
+            active['policy']['relayGeneration'] != marker['generation']):
+        raise ValueError('Relay v2 broker checkpoint capacity authority changed')
+    approval_path = directory / RELAY_V2_BUDGET_APPROVAL
+    approval_raw = _read_relay_file(approval_path, 8192, 'Relay v2 budget approval')
+    if approval_raw is None:
+        raise ValueError('Relay v2 broker checkpoint approval is missing')
+    approved = verify_approval(approval_raw, marker['relayId'], marker['generation'],
+                               marker['predecessor'], capacity.key)
+    if (approved['splitDigest'] != marker['splitDigest'] or
+            approved['approvalDigest'] != marker['approvalDigest'] or
+            approved['operationID'] != marker['successor']['operation']):
+        raise ValueError('Relay v2 broker checkpoint approval changed')
+    max_envelope = _retained_envelope(active, approved['policy'])
+    checkpoint = require_checkpoint(directory, capacity.key, marker, max_envelope)
+    return marker, approved, capacity.key, max_envelope, checkpoint
 
 
 def establish(manager, policy=None, operation=None):
@@ -162,6 +213,7 @@ def establish(manager, policy=None, operation=None):
                     marker['successor']['operation'] != approved['operationID']):
                 raise ValueError('Relay v2 budget retained approval changed')
         if floor['minimumProtocol'] == RELAY_V2_BUDGET_PROTOCOL:
+            verify_stopped_broker_checkpoint(manager, state, marker, approved, key, max_envelope)
             deny.reconcile_committed(authority['generation'], successor)
             return {'status': 'migrated-closed', 'generation': authority['generation'], 'head': successor}
         deny.prepare(authority['generation'], prior, successor, marker['denyPolicyDigest'])
@@ -192,7 +244,10 @@ def establish(manager, policy=None, operation=None):
         broker_request = make_broker_request(broker_binding, prior, approved['operationID'],
                                              approved['policy'], successor, max_envelope,
                                              broker_secret)
-        verify_broker_response(broker_request, broker(state, broker_request), broker_secret)
+        broker_receipt = broker(state, broker_request)
+        verify_broker_response(broker_request, broker_receipt, broker_secret)
+        retain_checkpoint(manager.directory, key,
+                          make_checkpoint(marker, max_envelope, broker_receipt, key))
         with lock(recovery.lock_file, timeout=5):
             current = recovery._read(state['project'], authority['generation'],
                                      require_artifact=True, relay_id=authority['relayId'], allow_edge_ahead=True)
@@ -206,6 +261,7 @@ def establish(manager, policy=None, operation=None):
                     current['authority']['pending'] != successor or staged['pending'] != expected or
                     staged['head'] != prior):
                 raise ValueError('Relay v2 budget FINALIZE evidence changed')
+            require_checkpoint(manager.directory, key, marker, max_envelope)
             before = json.loads(json.dumps(current))
             current['minimumProtocol'] = RELAY_V2_BUDGET_PROTOCOL
             current['authority'].update(committed=successor, pending=None)
@@ -216,4 +272,5 @@ def establish(manager, policy=None, operation=None):
         check_secret = secrets.token_bytes(32)
         check = make_verify_head_request(check_binding, successor, check_secret)
         verify_head_response(check, manager.runtime.run_relay_v2_budget_verify_head_worker(state, check), check_secret)
+        verify_stopped_broker_checkpoint(manager, state, marker, approved, key, max_envelope)
         return {'status': 'migrated-closed', 'generation': authority['generation'], 'head': successor}

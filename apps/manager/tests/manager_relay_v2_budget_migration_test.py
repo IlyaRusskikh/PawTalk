@@ -15,6 +15,7 @@ from pawtalk_manager import (config, controller, relay_deny_policy,
                              release)
 from pawtalk_manager.relay_capacity_store import CapacityStore
 from pawtalk_manager import relay_v2_budget_migration
+from pawtalk_manager import relay_v2_budget_broker_checkpoint
 from pawtalk_manager import relay_capacity_records, relay_capacity_operator_plan
 
 
@@ -113,9 +114,28 @@ class V2BudgetStoppedHostTests(unittest.TestCase):
                          'pawtalk-relay-v2-budget-verify-head-response-v1', fields)
         return receipt
 
+    def run_relay_v2_budget_broker_verify_worker(self, state, request):
+        self.assertEqual(state, self.installed)
+        self.assertEqual(request['head'], self.successor)
+        self.assertEqual(request['maxEnvelopeBytes'], '900')
+        self.assertEqual(request['expectedPhysicalDigest'],
+                         relay_v2_budget_broker_checkpoint.physical_digest(
+                             request['policyDigest'], request['maxEnvelopeBytes']))
+        floor = release.read_relay_recovery_floor(self.directory)
+        self.assertEqual(floor['minimumProtocol'], 7)
+        receipt = {name: request[name] for name in
+                   ('version', 'binding', 'head', 'nonce', 'policyDigest', 'maxEnvelopeBytes')}
+        receipt.update(physicalDigest=request['expectedPhysicalDigest'], manifestDigest='8' * 64,
+                       brokerReady=True)
+        fields = (*relay_v2_budget_wire._broker_verify_fields(request), '8' * 64, '1')
+        receipt['mac'] = controller._relay_host_mac(bytes.fromhex(request['key']),
+                         'pawtalk-relay-v2-broker-verify-response-v1', fields)
+        return receipt
+
     def test_missing_broker_checkpoint_preserves_exact_prepared_intent(self):
         key = b'K' * 32
-        policy_state = {'generation': self.generation, 'head': self.head, 'pending': None}
+        policy_state = {'generation': self.generation, 'head': self.head,
+                        'policyDigest': '9' * 64, 'pending': None}
         def current(generation, head):
             self.assertEqual((generation, head), (self.generation, self.head))
             return {'policyDigest': '9' * 64}
@@ -123,11 +143,13 @@ class V2BudgetStoppedHostTests(unittest.TestCase):
             policy_state['pending'] = {'generation': generation, 'head': successor,
                                        'policyDigest': digest, 'change': None}
         deny = SimpleNamespace(current=current, prepare=prepare, _read=lambda: policy_state,
+                               _require_confirmed_anchor=lambda generation, head: None,
                                reconcile_committed=lambda generation, head:
                                policy_state.update(head=head, pending=None))
-        capacity = SimpleNamespace(key=key, read=lambda: {'status': 'ready',
-                                   'policy': {'relayID': self.relay_id,
-                                              'relayGeneration': self.generation}})
+        capacity_state = {'status': 'ready', 'policy': {'relayID': self.relay_id,
+                         'relayGeneration': self.generation}}
+        capacity = SimpleNamespace(key=key, read=lambda: capacity_state,
+                                   _state_locked=lambda: capacity_state)
         with (patch.object(relay_deny_policy_bootstrap, 'read_key', return_value=key),
               patch.object(relay_deny_policy, 'RelayDenyPolicy', return_value=deny),
               patch.object(CapacityStore, 'open', return_value=capacity),
@@ -153,6 +175,29 @@ class V2BudgetStoppedHostTests(unittest.TestCase):
             self.assertEqual(floor['minimumProtocol'], 7)
             self.assertEqual(floor['authority']['committed'], self.successor)
             self.assertIsNone(floor['authority']['pending'])
+            checkpoint = relay_v2_budget_broker_checkpoint.read_checkpoint(self.directory, key)
+            self.assertEqual(checkpoint['predecessor'], self.head)
+            self.assertEqual(checkpoint['successor'], self.successor)
+            self.assertEqual(checkpoint['maxEnvelopeBytes'], '900')
+            self.assertEqual(self.manager.establish_relay_v2_budget_migration(self.policy, self.operation)['status'],
+                             'migrated-closed')
+            config.save(self.directory / release.RELAY_SUCCESSOR_PREKEY_MARKER,
+                        {'schema': 1, 'project': self.project, 'relayId': self.relay_id,
+                         'generation': self.generation, 'image': self.installed['image'],
+                         'predecessor': {'revision': 5, 'operation': '4' * 64, 'digest': '5' * 64},
+                         'successor': self.head, 'policyDigest': '9' * 64})
+            with config.lock(self.manager.relay_recovery.lock_file, timeout=5):
+                self.assertEqual(self.manager.relay_recovery.require_deny_policy_startup(
+                    self.installed, {'project': self.project, 'relayId': self.relay_id,
+                                     'generation': self.generation}, floor), self.successor)
+            (self.directory / relay_v2_budget_broker_checkpoint.FILE).unlink()
+            with self.assertRaisesRegex(ValueError, 'broker checkpoint'):
+                self.manager.establish_relay_v2_budget_migration(self.policy, self.operation)
+            with config.lock(self.manager.relay_recovery.lock_file, timeout=5):
+                with self.assertRaisesRegex(ValueError, 'broker checkpoint'):
+                    self.manager.relay_recovery.require_deny_policy_startup(
+                        self.installed, {'project': self.project, 'relayId': self.relay_id,
+                                         'generation': self.generation}, floor)
 
     def test_f7_floor_rejects_missing_marker_and_older_server(self):
         floor = release.read_relay_recovery_floor(self.directory)

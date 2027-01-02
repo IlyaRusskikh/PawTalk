@@ -12,7 +12,9 @@ from pawtalk_manager.relay_v2_budget_approval import make_approval, verify_appro
 from pawtalk_manager.relay_capacity_records import canonical_bytes
 from pawtalk_manager.relay_v2_budget_wire import (make_request, verify_response, _fields,
                                                   make_verify_head_request, verify_head_response,
-                                                  make_broker_request, verify_broker_response)
+                                                  make_broker_request, verify_broker_response,
+                                                  make_broker_verify_request, verify_broker_verify_response,
+                                                  _broker_verify_fields)
 from pawtalk_manager.controller import _relay_host_mac
 
 
@@ -73,6 +75,28 @@ class V2BudgetPolicyTests(unittest.TestCase):
                 split_digest(self.scope, {**self.policy, 'authorityEvidenceBytes': invalid})
         enabled = {**self.policy, 'authorityEvidenceBytes': '1024'}
         self.assertNotEqual(split_digest(self.scope, enabled), split_digest(self.scope, self.policy))
+
+    def test_stopped_broker_verify_matches_server_mac_and_refuses_changed_receipt(self):
+        binding = {'project': 'pawtalk-000000000001', 'relayId': self.scope['relayId'],
+                   'generation': self.scope['generation'], 'runtimeId': 'c' * 32}
+        head = {'revision': 7, 'operation': 'f' * 64, 'digest': '2' * 64}
+        key = bytes([9]) + bytes(31)
+        request = make_broker_verify_request(binding, head, self.policy, '1024',
+            'f02886b834219712638e457bbaad3abf82460a0592336939e962097fd4dedb52',
+            key, nonce='1' * 64)
+        self.assertEqual(request['mac'], 'd78fe2d5c2a9882c4de394d86974ce160a364316f1424bc4ff23f6b2dfb92423')
+        response = {name: request[name] for name in
+                    ('version', 'binding', 'head', 'nonce', 'policyDigest', 'maxEnvelopeBytes')}
+        response.update(physicalDigest=request['expectedPhysicalDigest'], manifestDigest='3' * 64,
+                        brokerReady=True)
+        response['mac'] = _relay_host_mac(key, 'pawtalk-relay-v2-broker-verify-response-v1',
+                                          (*_broker_verify_fields(request), '3' * 64, '1'))
+        self.assertEqual(response['mac'], '572586ce3510577e8ed802eaf2257ae4e34a63c8345542a9f83addf70bb9272b')
+        self.assertEqual(verify_broker_verify_response(request, response, key), '3' * 64)
+        for changed in (dict(response, brokerReady=False), dict(response, physicalDigest='4' * 64),
+                        dict(response, manifestDigest='4' * 64)):
+            with self.assertRaises(ValueError):
+                verify_broker_verify_response(request, changed, key)
 
     def test_host_approval_rejects_rollback_and_tampering(self):
         head = {'revision': 6, 'operation': 'c' * 64, 'digest': 'd' * 64}
