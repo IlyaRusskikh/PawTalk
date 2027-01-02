@@ -137,12 +137,34 @@ func (delivery *relayOpaqueFriendDelivery) CheckRecipient(ctx context.Context, t
 // state, held under the room effect fence through broker publication.
 func (mailbox relayDeviceMailbox) submitOpaqueFriendEvent(ctx context.Context, binding [32]byte,
 	credential string, input relayOpaqueFriendSubmission) (uint64, error) {
-	if mailbox.gate == nil || !relayPreacceptAuthorityProtocol(mailbox.gate.authority.protocol) || !mailbox.qualifiedOpaqueFriendCapacity() ||
+	return mailbox.submitOpaqueFriendEventWithMode(ctx, binding, credential, input, false)
+}
+
+// Private until the protocol-8 Host floor, receive path, full audience and
+// native privacy checks qualify. Its wire response will be identical to the
+// generic opaque event response; no semantic kind is passed to Relay.
+func (mailbox relayDeviceMailbox) submitFriendDecisionV7MarkedEvent(ctx context.Context,
+	binding [32]byte, credential string, input relayOpaqueFriendSubmission) (uint64, error) {
+	return mailbox.submitOpaqueFriendEventWithMode(ctx, binding, credential, input, true)
+}
+
+func (mailbox relayDeviceMailbox) submitOpaqueFriendEventWithMode(ctx context.Context,
+	binding [32]byte, credential string, input relayOpaqueFriendSubmission, markedF7 bool) (uint64, error) {
+	if ctx == nil || ctx.Err() != nil || mailbox.gate == nil ||
 		mailbox.broker == nil || mailbox.friendRequests == nil || mailbox.signalPreKeys == nil ||
 		binding == [32]byte{} || !validHexID(input.RecipientID, 64) ||
 		!validHexID(input.RecipientDeviceID, 64) || !validHexID(input.RequestID, 64) ||
 		!validHexID(input.EventID, 64) ||
 		len(input.Ciphertext) == 0 || !input.ExpiresAt.Equal(time.UnixMilli(input.ExpiresAt.UnixMilli())) {
+		return 0, relaypolicy.ErrOpaqueFriendDenied
+	}
+	if markedF7 {
+		if mailbox.gate.authority.protocol != 8 || !mailbox.friendDecisionV7Qualified ||
+			len(mailbox.friendDecisionHostKey) != 32 || !mailbox.qualifiedOpaqueFriendCapacityBase() {
+			return 0, relaypolicy.ErrOpaqueFriendDenied
+		}
+	} else if !relayPreacceptAuthorityProtocol(mailbox.gate.authority.protocol) ||
+		!mailbox.qualifiedOpaqueFriendCapacity() {
 		return 0, relaypolicy.ErrOpaqueFriendDenied
 	}
 	gate := mailbox.gate
@@ -183,19 +205,33 @@ func (mailbox relayDeviceMailbox) submitOpaqueFriendEvent(ctx context.Context, b
 			RecipientID: input.RecipientID, RecipientDeviceID: input.RecipientDeviceID,
 			RequestID: input.RequestID, EventID: input.EventID, Capability: input.Capability,
 			ExpiresAt: input.ExpiresAt, Ciphertext: input.Ciphertext}
-		// A protocol-8 F7 bearer must be submitted only through the separate
-		// current decision/holder path. This generic lane cannot verify its
-		// signed lineage and must not become a bypass if enabled later.
-		if err := genericOpaqueFriendBearerAllowed(ctx, tx, gate.authority.scope,
-			gate.authority.protocol, input.Capability); err != nil {
-			return err
+		limits := *mailbox.opaqueFriendLimits
+		if markedF7 {
+			limits, err = currentFriendDecisionV7MarkedSendLimits(ctx, tx, gate.authority,
+				mailbox.friendDecisionHostScope, mailbox.friendDecisionHostKey, session, input,
+				now, limits)
+			if err != nil {
+				return relaypolicy.ErrOpaqueFriendDenied
+			}
+		} else {
+			// Generic send cannot bypass an F7 decision/holder recheck.
+			if err := genericOpaqueFriendBearerAllowed(ctx, tx, gate.authority.scope,
+				gate.authority.protocol, input.Capability); err != nil {
+				return err
+			}
 		}
 		if _, duplicate, err := relaypolicy.ReserveOpaqueFriendPrototypeEvent(ctx, tx, gate.authority.scope,
-			now, *mailbox.opaqueFriendLimits, envelope); err != nil {
+			now, limits, envelope); err != nil {
 			return err
 		} else if !duplicate {
-			if err := mailbox.checkOpaqueFriendQueuedReservation(ctx, tx, gate.authority.scope); err != nil {
-				return err
+			var capacityErr error
+			if markedF7 {
+				capacityErr = mailbox.checkOpaqueFriendQueuedReservationBase(ctx, tx, gate.authority.scope)
+			} else {
+				capacityErr = mailbox.checkOpaqueFriendQueuedReservation(ctx, tx, gate.authority.scope)
+			}
+			if capacityErr != nil {
+				return capacityErr
 			}
 		}
 		publishUntil = earlierRelayDeadline(time.UnixMilli(session.ExpiresMS), rosterUntil)

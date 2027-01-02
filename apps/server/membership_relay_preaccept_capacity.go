@@ -43,6 +43,14 @@ func (mailbox relayDeviceMailbox) checkOpaqueFriendQueuedReservation(ctx context
 	if !mailbox.qualifiedOpaqueFriendCapacity() {
 		return relaypolicy.ErrOpaqueFriendDenied
 	}
+	return mailbox.checkOpaqueFriendQueuedReservationBase(ctx, tx, scope)
+}
+
+func (mailbox relayDeviceMailbox) checkOpaqueFriendQueuedReservationBase(ctx context.Context,
+	tx *sql.Tx, scope relaypolicy.FriendCodeScope) error {
+	if !mailbox.qualifiedOpaqueFriendCapacityBase() {
+		return relaypolicy.ErrOpaqueFriendDenied
+	}
 	used, err := relaypolicy.ChargedRelayQueuedBytes(ctx, tx, scope)
 	if err != nil {
 		return err

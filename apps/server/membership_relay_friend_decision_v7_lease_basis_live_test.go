@@ -517,6 +517,32 @@ func TestFriendDecisionV7LeaseBasisUsesSignedOriginAndCurrentHolder(t *testing.T
 	if _, err = authority.current(ctx, recordTx); err != nil {
 		t.Fatal("new F7 capability/marker projection not covered by Host head", err)
 	}
+	markedSession := relayResolvedSession{Claim: relaySessionClaim{ProfileID: current.RequesterID,
+		DeviceID: requesterID, RosterHead: requesterRoster.head}, GrantID: requesterGrant}
+	markedEvent := relayOpaqueFriendSubmission{RecipientID: current.RecipientID,
+		RecipientDeviceID: holderID, RequestID: current.RequestID,
+		Capability: bearer, EventID: strings.Repeat("9", 64),
+		ExpiresAt: fixture.now.Add(20 * time.Second), Ciphertext: []byte("opaque")}
+	bounded, err := currentFriendDecisionV7MarkedSendLimits(ctx, recordTx, authority,
+		workerRequest.Scope, issuer.Public().(ed25519.PublicKey), markedSession,
+		markedEvent, fixture.now, opaqueLimits)
+	if err != nil || bounded.MaxCapabilitiesPerRequest != 7 {
+		t.Fatalf("current marked F7 send denied: %+v, %v", bounded, err)
+	}
+	wrongEvent := markedEvent
+	wrongEvent.RecipientDeviceID = strings.Repeat("f", 64)
+	if _, err = currentFriendDecisionV7MarkedSendLimits(ctx, recordTx, authority,
+		workerRequest.Scope, issuer.Public().(ed25519.PublicKey), markedSession,
+		wrongEvent, fixture.now, opaqueLimits); err == nil {
+		t.Fatal("marked F7 bearer allowed for another holder")
+	}
+	wrongSession := markedSession
+	wrongSession.GrantID = strings.Repeat("f", 64)
+	if _, err = currentFriendDecisionV7MarkedSendLimits(ctx, recordTx, authority,
+		workerRequest.Scope, issuer.Public().(ed25519.PublicKey), wrongSession,
+		markedEvent, fixture.now, opaqueLimits); err == nil {
+		t.Fatal("marked F7 bearer allowed for another requester grant")
+	}
 	if _, err = recordTx.ExecContext(ctx, `UPDATE relay_friend_decision_v7_lease_markers
 		SET lease_json='{}' WHERE relay_id=? AND generation_id=? AND secret_digest=?`,
 		fixture.scope.RelayID, fixture.scope.GenerationID, bearerDigest[:]); err != nil {

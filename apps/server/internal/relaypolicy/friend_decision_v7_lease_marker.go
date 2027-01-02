@@ -88,3 +88,19 @@ func FriendDecisionV7LeaseMarkerPresent(ctx context.Context, tx *sql.Tx,
 	}
 	return err == nil && present == 1, err
 }
+
+func ReadFriendDecisionV7LeaseMarker(ctx context.Context, tx *sql.Tx,
+	scope FriendCodeScope, digest [32]byte) (string, string, error) {
+	if ctx == nil || ctx.Err() != nil || tx == nil || !scope.valid() || digest == [32]byte{} {
+		return "", "", ErrOpaqueFriendDenied
+	}
+	var lease, genesis string
+	err := tx.QueryRowContext(ctx, `SELECT lease_json,genesis_json
+		FROM main.relay_friend_decision_v7_lease_markers
+		WHERE relay_id=? AND generation_id=? AND secret_digest=?`,
+		scope.RelayID, scope.GenerationID, digest[:]).Scan(&lease, &genesis)
+	if err != nil || len(lease) == 0 || len(lease) > 4096 || len(genesis) == 0 || len(genesis) > 2048 {
+		return "", "", ErrOpaqueFriendDenied
+	}
+	return lease, genesis, nil
+}
