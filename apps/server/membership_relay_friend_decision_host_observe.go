@@ -19,7 +19,8 @@ func (mailbox relayDeviceMailbox) friendDecisionHostObservationEnabled() bool {
 	}
 	protocol := mailbox.gate.authority.protocol
 	scope := mailbox.friendDecisionHostScope
-	return (protocol == 5 || protocol == 6 || protocol == 7) && scope.valid() &&
+	return (protocol == 5 || protocol == 6 || protocol == 7 ||
+		protocol == 8 && mailbox.friendDecisionV7Qualified) && scope.valid() &&
 		scope.Project == mailbox.gate.project &&
 		scope.RelayID == mailbox.gate.authority.scope.RelayID &&
 		scope.GenerationID == mailbox.gate.authority.scope.GenerationID

@@ -14,16 +14,16 @@ import (
 	"time"
 )
 
-func TestWindowsFriendDecisionObserveDispatchIncludesV7(t *testing.T) {
+func TestWindowsFriendDecisionObserveDispatchIncludesV8(t *testing.T) {
 	for _, operation := range []string{"friend-decision-observe", "friend-decision-observe-v6",
-		"friend-decision-observe-v7"} {
+		"friend-decision-observe-v7", "friend-decision-observe-v8"} {
 		raw := []byte(`{"operation":"` + operation + `","request":{}}`)
 		if !windowsFriendDecisionObserveOperation(raw) {
 			t.Fatalf("Host operation %q was not dispatched", operation)
 		}
 	}
 	for _, raw := range [][]byte{
-		[]byte(`{"operation":"friend-decision-observe-v8","request":{}}`),
+		[]byte(`{"operation":"friend-decision-observe-v8-extra","request":{}}`),
 		[]byte(`{"operation":"friend-decision-observe-v7-extra","request":{}}`),
 		[]byte(`{"request":{},"operation":"friend-decision-observe-v7"}`),
 	} {
@@ -210,6 +210,81 @@ func TestWindowsFriendDecisionV7SignsHostDerivedLineage(t *testing.T) {
 	}
 }
 
+func TestWindowsFriendDecisionV8RequiresDistinctSignedLineage(t *testing.T) {
+	_, request, secret := testWindowsFriendDecisionObserve(t)
+	request.Version = 4
+	domain, _, _, known := windowsFriendDecisionHostDomains(4)
+	if !known {
+		t.Fatal("protocol8 Host observation domain missing")
+	}
+	proof, err := windowsRelayHostFrameMAC(secret, domain, request.fields())
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.MAC = hex.EncodeToString(proof)
+	raw, _ := json.Marshal(windowsFriendDecisionObserveEnvelope{Operation: "friend-decision-observe-v8", Request: request})
+	if _, err := decodeWindowsFriendDecisionObserve(raw, request.Binding, secret, time.Now()); err != nil {
+		t.Fatalf("protocol8 exact Host request rejected: %v", err)
+	}
+	wrongOperation, _ := json.Marshal(windowsFriendDecisionObserveEnvelope{Operation: "friend-decision-observe-v7", Request: request})
+	if _, err := decodeWindowsFriendDecisionObserve(wrongOperation, request.Binding, secret, time.Now()); err == nil {
+		t.Fatal("protocol7 operation accepted a protocol8 request")
+	}
+	lineage := &windowsFriendDecisionLineage{
+		PredecessorHead: windowsRelayAuthorityHead{Revision: 5, Operation: strings.Repeat("1", 64), Digest: strings.Repeat("2", 64)},
+		TransitionHead:  windowsRelayAuthorityHead{Revision: 6, Operation: strings.Repeat("3", 64), Digest: strings.Repeat("4", 64)},
+		ApprovalDigest:  strings.Repeat("5", 64)}
+	signedRequest := request
+	signedRequest.Lineage = lineage
+	decision := windowsFriendDecisionHead{RequesterID: request.RequesterID, RequestID: request.RequestID,
+		FriendRequestDigest: request.FriendRequestDigest, RecipientID: strings.Repeat("d", 64),
+		CurrentDeviceID: strings.Repeat("e", 64), Epoch: 1, HeadDigest: strings.Repeat("f", 64), Phase: "ACTIVE"}
+	artifact, err := signWindowsFriendDecisionAttestation(signedRequest, decision, bytes.Repeat([]byte{7}, 32), time.Now())
+	if err != nil || artifact.Schema != 4 {
+		t.Fatal("protocol8 signed proof rejected", err)
+	}
+	if _, err := windowsFriendDecisionObserveResponse(request, artifact, secret); err != nil {
+		t.Fatal("protocol8 Host-derived signed lineage rejected", err)
+	}
+	artifact.Schema = 3
+	if _, err := windowsFriendDecisionObserveResponse(request, artifact, secret); err == nil {
+		t.Fatal("protocol7 proof reused for protocol8")
+	}
+	artifact.Schema = 4
+	artifact.Lineage = nil
+	if _, err := windowsFriendDecisionObserveResponse(request, artifact, secret); err == nil {
+		t.Fatal("lineage-free protocol8 proof accepted")
+	}
+}
+
+func TestWindowsFriendDecisionV8ServerFrameVector(t *testing.T) {
+	h := func(c string) string { return strings.Repeat(c, 64) }
+	lineage := &windowsFriendDecisionLineage{PredecessorHead: windowsRelayAuthorityHead{
+		Revision: 8, Operation: h("2"), Digest: h("3")}, TransitionHead: windowsRelayAuthorityHead{
+		Revision: 9, Operation: h("4"), Digest: h("5")}, ApprovalDigest: h("6")}
+	artifact := windowsFriendDecisionAttestation{Schema: 4,
+		Scope: windowsCommunityDisclosureScope{Project: "pawtalk-012345abcdef", ServerID: strings.Repeat("d", 32),
+			CutoverDigest: h("e"), RelayID: h("a"), GenerationID: h("b")},
+		Head:    windowsRelayAuthorityHead{Revision: 10, Operation: h("f"), Digest: h("1")},
+		Lineage: lineage, Decision: windowsFriendDecisionHead{RequesterID: h("7"), RequestID: h("8"),
+			FriendRequestDigest: h("9"), RecipientID: h("a"), CurrentDeviceID: h("b"),
+			Epoch: 2, HeadDigest: h("c"), Phase: "ACTIVE"},
+		ClientNonce: h("0"), ExpiresAtMS: 1800000005000, IssuerKeyID: h("d")}
+	frame, err := windowsFriendDecisionAttestationFrame(artifact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(frame)
+	if hex.EncodeToString(digest[:]) != "2cc78baa269fbdf2e875fc51380c255cc53c78546c49ff981b007cc46e3da676" {
+		t.Fatal("protocol8 Windows frame diverged from Server", hex.EncodeToString(digest[:]))
+	}
+	artifact.Schema = 3
+	old, err := windowsFriendDecisionAttestationFrame(artifact)
+	if err != nil || bytes.Equal(old, frame) {
+		t.Fatal("protocol7 frame was reusable as protocol8")
+	}
+}
+
 func TestWindowsFriendDecisionAttestationMatchesClientFrame(t *testing.T) {
 	_, request, secret := testWindowsFriendDecisionObserve(t)
 	decision := windowsFriendDecisionHead{RequesterID: request.RequesterID,
@@ -313,13 +388,14 @@ func TestWindowsFriendDecisionWorkerArgumentRejectsUnknownProtocol(t *testing.T)
 		{1, "relay-friend-decision-verify"},
 		{2, "relay-friend-decision-verify-v6"},
 		{3, "relay-friend-decision-verify-v7"},
+		{4, "relay-friend-decision-verify-v8"},
 	} {
 		got, err := windowsFriendDecisionVerifyWorkerArgument(candidate.version)
 		if err != nil || got != candidate.want {
 			t.Fatalf("version %d selected %q: %v", candidate.version, got, err)
 		}
 	}
-	for _, version := range []int{-1, 0, 4, 7} {
+	for _, version := range []int{-1, 0, 5, 7} {
 		if got, err := windowsFriendDecisionVerifyWorkerArgument(version); err == nil || got != "" {
 			t.Fatalf("unsupported version %d selected %q: %v", version, got, err)
 		}

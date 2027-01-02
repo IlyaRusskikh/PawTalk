@@ -35,6 +35,12 @@ func TestFriendDecisionHostObservationV7AdvertisesOnlyQualifiedIssuer(t *testing
 			t.Fatalf("unsupported protocol %d advertised observation", protocol)
 		}
 	}
+	gate.authority.protocol = 8
+	mailbox.friendDecisionV7Qualified = true
+	if !mailbox.friendDecisionHostObservationEnabled() {
+		t.Fatal("qualified protocol 8 did not advertise exact Host observation")
+	}
+	mailbox.friendDecisionV7Qualified = false
 	gate.authority.protocol = 7
 	mailbox.friendDecisionHostScope.GenerationID = strings.Repeat("e", 64)
 	if mailbox.friendDecisionHostObservationEnabled() {

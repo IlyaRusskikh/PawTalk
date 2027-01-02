@@ -33,13 +33,17 @@ func friendDecisionHostVersion(protocol int) (int, string, string, string, strin
 		return 3, "pawtalk-relay-friend-decision-host-observe-request-v3",
 			"pawtalk-relay-friend-decision-host-observe-response-v3",
 			"pawtalk-friend-decision-host-attestation-v3", "friend-decision-observe-v7", nil
+	case 8:
+		return 4, "pawtalk-relay-friend-decision-host-observe-request-v4",
+			"pawtalk-relay-friend-decision-host-observe-response-v4",
+			"pawtalk-friend-decision-host-attestation-v4", "friend-decision-observe-v8", nil
 	default:
 		return 0, "", "", "", "", errFriendDecisionHostClient
 	}
 }
 
 // The retained Host lineage, not a Client-supplied label, binds a historical
-// F6 decision head to the stopped F7 transition and the current CLEAN7 head.
+// F6 decision head to the stopped F7 transition and the current CLEAN head.
 type relayFriendDecisionHostLineage struct {
 	PredecessorHead relayHostAuthorityHead `json:"predecessorHead"`
 	TransitionHead  relayHostAuthorityHead `json:"transitionHead"`
@@ -90,7 +94,8 @@ type relayFriendDecisionHostResponse struct {
 
 func (request relayFriendDecisionHostRequest) valid() bool {
 	lineageValid := request.Lineage == nil && (request.Version == 1 || request.Version == 2) ||
-		request.Version == 3 && (request.Lineage == nil || request.Lineage.valid(request.Head))
+		(request.Version == 3 || request.Version == 4) &&
+			(request.Lineage == nil || request.Lineage.valid(request.Head))
 	return lineageValid && request.Binding.valid() && request.Scope.valid() && request.Head.valid() &&
 		request.Binding.Project == request.Scope.Project && request.Binding.RelayID == request.Scope.RelayID &&
 		request.Binding.Generation == request.Scope.GenerationID &&
@@ -106,7 +111,7 @@ func (request relayFriendDecisionHostRequest) fields() []string {
 	fields := []string{request.Binding.Project, request.Binding.RelayID, request.Binding.Generation,
 		request.Binding.RuntimeID, request.Scope.ServerID, request.Scope.CutoverDigest,
 		strconv.FormatInt(request.Head.Revision, 10), request.Head.Operation, request.Head.Digest}
-	if request.Version == 3 && request.Lineage != nil {
+	if (request.Version == 3 || request.Version == 4) && request.Lineage != nil {
 		fields = append(fields, request.Lineage.fields()...)
 	}
 	return append(fields, request.RequesterID, request.RequestID, request.FriendRequestDigest, request.ClientNonce,
@@ -138,7 +143,7 @@ func (request relayFriendDecisionHostRequest) mac(secret [32]byte, signature str
 func (artifact relayFriendDecisionHostAttestation) frame() ([]byte, error) {
 	decision := artifact.Decision
 	lineageValid := artifact.Lineage == nil && (artifact.Schema == 1 || artifact.Schema == 2) ||
-		artifact.Schema == 3 && artifact.Lineage.valid(artifact.Head)
+		(artifact.Schema == 3 || artifact.Schema == 4) && artifact.Lineage.valid(artifact.Head)
 	if !lineageValid || !artifact.Scope.valid() || !artifact.Head.valid() ||
 		!validHexID(artifact.ClientNonce, 64) || !validHexID(artifact.IssuerKeyID, 64) ||
 		artifact.ExpiresAtMS < 1 || artifact.ExpiresAtMS > relayHostSafeInteger ||
@@ -161,7 +166,7 @@ func (artifact relayFriendDecisionHostAttestation) frame() ([]byte, error) {
 		artifact.Scope.Project, artifact.Scope.ServerID, artifact.Scope.CutoverDigest,
 		artifact.Scope.RelayID, artifact.Scope.GenerationID, strconv.FormatInt(artifact.Head.Revision, 10),
 		artifact.Head.Operation, artifact.Head.Digest}
-	if artifact.Schema == 3 {
+	if artifact.Schema == 3 || artifact.Schema == 4 {
 		fields = append(fields, artifact.Lineage.fields()...)
 	}
 	fields = append(fields, decision.RequesterID, decision.RequestID,
@@ -213,12 +218,12 @@ func (request relayFriendDecisionHostRequest) verifyResponse(secret [32]byte,
 	return err == nil && hmac.Equal(want, got)
 }
 
-// For v3 the Host may derive lineage from its independently protected F7
-// migration marker. The signed response must still carry a valid lineage and
-// match any exact lineage explicitly requested by an older caller.
+// For v3/v4 the Host derives lineage from its independently protected F7
+// migration marker. The signed response must carry that valid lineage and
+// match an exact lineage explicitly supplied by the caller.
 func friendDecisionResponseLineageValid(request relayFriendDecisionHostRequest,
 	artifact relayFriendDecisionHostAttestation) bool {
-	if request.Version == 3 && request.Lineage == nil {
+	if (request.Version == 3 || request.Version == 4) && request.Lineage == nil {
 		return artifact.Lineage.valid(request.Head)
 	}
 	return friendDecisionLineageEqual(artifact.Lineage, request.Lineage)
@@ -247,7 +252,7 @@ func decodeFriendDecisionHostResponse(raw []byte) (relayFriendDecisionHostRespon
 		return denied, errFriendDecisionHostClient
 	}
 	fields := []string{"schema", "scope", "head", "decision", "clientNonce", "expiresAtMs", "issuerKeyId", "signature"}
-	if version.Schema == 3 {
+	if version.Schema == 3 || version.Schema == 4 {
 		fields = append(fields, "lineage")
 	} else if version.Schema != 1 && version.Schema != 2 {
 		return denied, errFriendDecisionHostClient
@@ -262,7 +267,7 @@ func decodeFriendDecisionHostResponse(raw []byte) (relayFriendDecisionHostRespon
 	if _, err = decodeRelayDenyPolicyObject(inner["head"], "revision", "operation", "digest"); err != nil {
 		return denied, errFriendDecisionHostClient
 	}
-	if version.Schema == 3 {
+	if version.Schema == 3 || version.Schema == 4 {
 		lineage, err := decodeRelayDenyPolicyObject(inner["lineage"], "predecessorHead", "transitionHead", "approvalDigest")
 		if err != nil {
 			return denied, errFriendDecisionHostClient
@@ -298,7 +303,7 @@ func queryFriendDecisionHostObserveProtocol(ctx context.Context, binding relayHo
 	exchange exchangeCommunityDisclosureHost, protocol int) (relayFriendDecisionHostAttestation, error) {
 	var denied relayFriendDecisionHostAttestation
 	version, _, _, _, operation, versionErr := friendDecisionHostVersion(protocol)
-	if versionErr != nil || ctx.Err() != nil || clock == nil || exchange == nil || len(public) != ed25519.PublicKeySize {
+	if versionErr != nil || ctx == nil || ctx.Err() != nil || clock == nil || exchange == nil || len(public) != ed25519.PublicKeySize {
 		return denied, errFriendDecisionHostClient
 	}
 	issued := clock().UnixMilli()

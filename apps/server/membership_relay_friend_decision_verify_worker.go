@@ -75,7 +75,7 @@ func verifyFriendDecisionSnapshot(ctx context.Context, path string, raw []byte) 
 
 func verifyFriendDecisionSnapshotProtocol(ctx context.Context, path string, raw []byte, protocol int) (friendDecisionVerifyReceipt, error) {
 	var denied friendDecisionVerifyReceipt
-	if (protocol != 5 && protocol != 6 && protocol != 7) || ctx.Err() != nil || len(raw) == 0 || len(raw) > 2048 || path == "" {
+	if (protocol != 5 && protocol != 6 && protocol != 7 && protocol != 8) || ctx.Err() != nil || len(raw) == 0 || len(raw) > 2048 || path == "" {
 		return denied, errFriendDecisionVerifyWorker
 	}
 	object, err := decodeRelayDenyPolicyObject(raw, "scope", "head", "requesterId", "requestId", "friendRequestDigest", "clientNonce", "nonce")

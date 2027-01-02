@@ -313,6 +313,9 @@ func standaloneWithRelayOwner(args []string, relayOwner standaloneRelayOwner) er
 	if len(args) == 1 && args[0] == "relay-friend-decision-verify-v7" {
 		return runFriendDecisionVerifyWorkerProtocol(7)
 	}
+	if len(args) == 1 && args[0] == "relay-friend-decision-verify-v8" {
+		return runFriendDecisionVerifyWorkerProtocol(8)
+	}
 	if len(args) == 1 && args[0] == "relay-friend-decision-holder-verify-v7" {
 		return runFriendDecisionV7LeaseVerifyWorker()
 	}

@@ -120,7 +120,7 @@ func TestFriendDecisionVerifyWorkerRequiresPinnedV5ProjectionAndExactRequest(t *
 	verify(false)
 }
 
-func TestFriendDecisionVerifyWorkerV6AndV7RefuseOlderProjections(t *testing.T) {
+func TestFriendDecisionVerifyWorkerV6V7V8RefuseOlderProjections(t *testing.T) {
 	ctx := t.Context()
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	authority := fixture.gate.authority
@@ -276,5 +276,29 @@ func TestFriendDecisionVerifyWorkerV6AndV7RefuseOlderProjections(t *testing.T) {
 	raw, _ = json.Marshal(request)
 	if _, err := verifyFriendDecisionSnapshotProtocol(ctx, path, raw, 7); err == nil {
 		t.Fatal("stale Host F7 head accepted")
+	}
+	authority.protocol = 7
+	read, err = authority.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f8Head, err := authority.planFriendDecisionV7LeaseMarkerMigration(ctx, read,
+		f7Head, strings.Repeat("c", 64))
+	_ = read.Rollback()
+	if err != nil {
+		t.Fatal("protocol8 stopped migration planning failed", err)
+	}
+	if err = authority.commitPreparedFriendDecisionV7LeaseMarkerMigration(ctx,
+		f7Head, f8Head); err != nil {
+		t.Fatal("protocol8 stopped migration failed", err)
+	}
+	request.Head = f8Head
+	raw, _ = json.Marshal(request)
+	if receipt, err := verifyFriendDecisionSnapshotProtocol(ctx, path, raw, 8); err != nil ||
+		receipt.Schema != 4 || receipt.Head != f8Head || receipt.Decision.RequestID != requestID {
+		t.Fatalf("F8 read denied: %+v %v", receipt, err)
+	}
+	if _, err := verifyFriendDecisionSnapshotProtocol(ctx, path, raw, 7); err == nil {
+		t.Fatal("F7 worker accepted F8 projection")
 	}
 }

@@ -65,7 +65,7 @@ func attachFriendDecisionHostIssuer(handler *relayMailboxHTTPHandler, binding re
 	clock func() time.Time, exchange exchangeCommunityDisclosureHost) error {
 	if handler == nil || handler.mailbox.gate == nil ||
 		(handler.mailbox.gate.authority.protocol != 5 && handler.mailbox.gate.authority.protocol != 6 &&
-			handler.mailbox.gate.authority.protocol != 7) ||
+			handler.mailbox.gate.authority.protocol != 7 && handler.mailbox.gate.authority.protocol != 8) ||
 		!binding.valid() || !scope.valid() || scope.Project != binding.Project ||
 		scope.RelayID != binding.RelayID || scope.GenerationID != binding.Generation ||
 		handler.mailbox.gate.project != binding.Project || secret == [32]byte{} ||
@@ -79,7 +79,7 @@ func attachFriendDecisionHostIssuer(handler *relayMailboxHTTPHandler, binding re
 		return queryFriendDecisionHostObserveProtocol(ctx, binding, scope, head, requesterID, requestID,
 			digest, nonce, secret, public, clock, exchange, handler.mailbox.gate.authority.protocol)
 	}
-	if handler.mailbox.gate.authority.protocol == 7 {
+	if handler.mailbox.gate.authority.protocol == 7 || handler.mailbox.gate.authority.protocol == 8 {
 		handler.mailbox.friendDecisionV7LeaseQuery = func(ctx context.Context, head relayHostAuthorityHead,
 			requesterID, requestID, digest string, genesis json.RawMessage,
 			holderID, bearer, nonce string) (relayFriendDecisionV7HolderLease, error) {

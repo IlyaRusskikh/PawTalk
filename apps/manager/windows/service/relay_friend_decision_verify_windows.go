@@ -119,6 +119,8 @@ func windowsFriendDecisionVerifyWorkerArgument(version int) (string, error) {
 		return "relay-friend-decision-verify-v6", nil
 	case 3:
 		return "relay-friend-decision-verify-v7", nil
+	case 4:
+		return "relay-friend-decision-verify-v8", nil
 	default:
 		return "", errWindowsFriendDecisionVerify
 	}
