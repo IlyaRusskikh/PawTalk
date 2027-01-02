@@ -171,7 +171,8 @@ test('F7 fanout stages exact bytes atomically only with every current holder lea
     expiresAtMs: at + 5000, requireCurrent: () => true });
   const args = { storage, scope, request, record: transferred, logicalId, kind: 'shorten',
     proof: { version: 2, kind: 'shorten', revision: 1 },
-    requireProtectedRequest: async () => true, requireHostAudience: callback,
+    requireProtectedRequest: async () => true, commitLocalEvent: async () => true,
+    requireHostAudience: callback,
     acquireHolderLease: leaseFor, sealPacket: async ({ target, plaintext }) => {
       assert.equal(plaintext.length, 1200);
       return Buffer.from([3, target.deviceId === first.deviceId ? 1 : 2, 9]);
@@ -185,6 +186,10 @@ test('F7 fanout stages exact bytes atomically only with every current holder lea
   leases.set(locators[0].deviceId, lease(locators[0]));
   assert.deepEqual(await stageF7PreacceptFanout(args), { status: 'unavailable' });
   leases.set(locators[1].deviceId, lease(locators[1]));
+  await assert.rejects(stageF7PreacceptFanout({ ...args,
+    commitLocalEvent: async () => false }), /local event transition failed/);
+  assert.equal((await listStagedF7Fanout({ storage, scope, requireCurrent: () => true,
+    now: () => at + 300 })).length, 0);
   assert.deepEqual(await stageF7PreacceptFanout({ ...args, requireCurrent: () => Promise.resolve(false) }),
     { status: 'unavailable' });
   leases.set(locators[1].deviceId, { ...lease(locators[1]),
@@ -244,6 +249,7 @@ test('F7 fanout rolls back all ciphertext when one holder encryption fails', asy
   const result = stageF7PreacceptFanout({ storage, scope, request, record: transferred,
     logicalId: id(44), kind: 'withdraw', proof: { version: 2, kind: 'withdraw' },
     requireProtectedRequest: async () => true,
+    commitLocalEvent: async () => true,
     requireHostAudience: () => ({ status: 'verified', epoch: 2, head,
       historicalHolderDeviceIds: [first.deviceId, second.deviceId].sort() }),
     async acquireHolderLease({ locator }) { return { status: 'verified', deviceId: locator.deviceId,

@@ -118,13 +118,15 @@ async function load(tx, scope, logicalId) {
 }
 
 // The three callbacks are deliberately mandatory: requireProtectedRequest
-// reads the current signed request/pair inside the writer; requireHostAudience
+// reads the current signed request/pair inside the writer; commitLocalEvent
+// updates that pair in the same writer after ratchet/outbox staging;
+// requireHostAudience
 // verifies Host schema-3 and independent pin; acquireHolderLease verifies the
 // current Host-signed lease, grant, roster and route for each exact holder.
 // requireCurrent must include continuity of that Host/lease authority through
 // the commit boundary. This module cannot manufacture any of those proofs.
 async function stageF7PreacceptFanout({ storage, scope, request, record, logicalId,
-  kind, proof, requireProtectedRequest, requireHostAudience, acquireHolderLease,
+  kind, proof, requireProtectedRequest, commitLocalEvent, requireHostAudience, acquireHolderLease,
   sealPacket, requireCurrent, now = Date.now,
   newId = () => randomBytes(32).toString('hex') }) {
   keyFor(scope, logicalId);
@@ -133,6 +135,7 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
       !proof || typeof proof !== 'object' ||
       typeof storage?.transaction !== 'function' ||
       typeof requireProtectedRequest !== 'function' ||
+      typeof commitLocalEvent !== 'function' ||
       typeof requireHostAudience !== 'function' ||
       typeof acquireHolderLease !== 'function' || typeof sealPacket !== 'function' ||
       typeof requireCurrent !== 'function' || !currentNow(requireCurrent)) return { status: 'unavailable' };
@@ -214,6 +217,10 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
         await tx.putState(indexNamespace, indexKey(scope),
           Buffer.from(JSON.stringify([...index, logicalId])));
       } finally { bytes.fill(0); }
+      if (await commitLocalEvent({ tx, scope, request, kind, proof,
+        logicalId, nowMs: now() }) !== true) {
+        throw new Error('F7 local event transition failed');
+      }
       const finalAt = now();
       if (!currentNow(requireCurrent) || !tick(finalAt) || finalAt >= request.expiresAtMs ||
           leases.some((lease, index) => !validLease(lease, locators[index], scope, chain, finalAt))) {
