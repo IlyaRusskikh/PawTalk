@@ -190,6 +190,17 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 			return errWindowsRelayCommunityCommandsUnavailable
 		}
 		return discovery.serve(ctx, func(call context.Context, request []byte, live func() bool) ([]byte, error) {
+			if bytes.HasPrefix(request, []byte(`{"operation":"relay-v2-budget-live-read-v8",`)) {
+				return owner.handleWindowsRelayV2BudgetLiveRead(call, active, request, live)
+			}
+			if windowsRelayF7LeaseMarkerStartupQualified &&
+				bytes.HasPrefix(request, []byte(`{"operation":"relay-v2-broker-status-begin-v1",`)) {
+				return owner.handleWindowsRelayV2BrokerStatusBegin(call, active, request, live)
+			}
+			if windowsRelayF7LeaseMarkerStartupQualified &&
+				bytes.HasPrefix(request, []byte(`{"operation":"relay-v2-broker-status-finish-v1",`)) {
+				return owner.handleWindowsRelayV2BrokerStatusFinish(call, active, request, live)
+			}
 			if bytes.HasPrefix(request, []byte(`{"operation":"friend-decision-holder-lease-v7",`)) {
 				return owner.handleFriendDecisionHolderLeaseHost(call, active, request, live)
 			}

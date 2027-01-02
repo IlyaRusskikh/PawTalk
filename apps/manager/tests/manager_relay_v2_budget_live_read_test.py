@@ -16,6 +16,13 @@ from pawtalk_manager.relay_v2_budget_policy import split_digest
 
 
 class LiveBudgetReadTests(unittest.TestCase):
+    def test_windows_host_request_frame_vector(self):
+        fields = ('pawtalk-000000000001', 'a' * 64, 'b' * 64, 'c' * 32,
+                  '8', 'd' * 64, 'e' * 64, 'f' * 64,
+                  '1800000000000', '1800000005000')
+        self.assertEqual(_relay_host_mac(bytes([1]) + bytes(31), REQUEST_DOMAIN, fields),
+                         '8152c264e70a461ac4964e89de3005772f6049f28bf56bcb26ab45aa4efde619')
+
     def test_exact_approval_and_changed_digest(self):
         fixture = policy_fixture.V2BudgetPolicyTests()
         fixture.setUp()
