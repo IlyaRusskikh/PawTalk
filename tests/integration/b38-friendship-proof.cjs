@@ -26,13 +26,18 @@ const statePath = input => input.ownerFile + '.b38-route-state.json';
 async function inspectIssuedCodeResponse(work) {
   const original = https.request;
   let observed = 'no issue-code response';
+  const trace = [];
   https.request = function (...args) {
     let operation = '';
     const callbackIndex = args.findLastIndex(value => typeof value === 'function');
     if (callbackIndex >= 0) {
       const callback = args[callbackIndex];
       args[callbackIndex] = function (response) {
+        const label = ['begin', 'finish', 'issueFriendCode'].includes(operation) ? operation : 'other';
+        if (trace.length < 12) trace.push(`${label}:${response.statusCode}`);
         if (operation === 'issueFriendCode') {
+          observed = JSON.stringify({ status: response.statusCode,
+            contentType: response.headers['content-type'] ?? null, body: 'not read' });
           const chunks = [];
           let size = 0;
           response.on('data', chunk => {
@@ -57,6 +62,10 @@ async function inspectIssuedCodeResponse(work) {
       };
     }
     const request = original.apply(this, args);
+    request.once('error', error => {
+      const label = ['begin', 'finish', 'issueFriendCode'].includes(operation) ? operation : 'other';
+      if (trace.length < 12) trace.push(`${label}:error:${typeof error.code === 'string' ? error.code : 'unknown'}`);
+    });
     const end = request.end;
     request.end = function (body, ...rest) {
       if (body && typeof body !== 'function') {
@@ -67,7 +76,7 @@ async function inspectIssuedCodeResponse(work) {
     return request;
   };
   try { return await work(); }
-  catch (error) { throw new Error(`${error.message}; safe response metadata: ${observed}`, { cause: error }); }
+  catch (error) { throw new Error(`${error.message}; safe response metadata: ${observed}; operation trace: ${trace.join(',')}`, { cause: error }); }
   finally { https.request = original; }
 }
 

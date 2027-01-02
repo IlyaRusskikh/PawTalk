@@ -4,9 +4,22 @@ import socket
 import unittest
 from unittest.mock import patch
 import compose_integration as fixture
+from manager_relay_capacity_operator_plan_test import LIMITS, BUDGETS
 
 
 class ComposePortTests(unittest.TestCase):
+    def test_test_only_initial_capacity_budget_preserves_b38_default(self):
+        limits, budgets = fixture.qa_initial_capacity_choice(LIMITS, BUDGETS)
+        self.assertEqual(limits['maxQueuedBytes'], '128000000')
+        self.assertEqual(budgets['device']['maxBytes'], '123846400')
+        smaller, reserved = fixture.qa_initial_capacity_choice(LIMITS, BUDGETS, 119650000)
+        self.assertEqual(smaller['maxQueuedBytes'], '123800000')
+        self.assertEqual(reserved['device']['maxBytes'], '119650000')
+        self.assertEqual(LIMITS['maxQueuedBytes'], '128000000')
+        self.assertEqual(BUDGETS['device']['maxBytes'], '123846400')
+        with self.assertRaises(ValueError):
+            fixture.qa_initial_capacity_choice(LIMITS, BUDGETS, 119650001)
+
     def test_entire_group_avoids_ephemeral_source_ports(self):
         with patch.object(fixture.preflight,'check_ports') as check:
             port=fixture.choose_room_port(ephemeral_range=(32768,60999),candidates=[32767,32768,40000,60999,61000])

@@ -317,11 +317,27 @@ def ear24_test_only_host_genesis(c, installed, runtime_root, relay_id, generatio
     assert release.read_relay_recovery_floor(c.directory)['authority'].get('genesisAvailable') is None
 
 
+def qa_initial_capacity_choice(sample_limits, sample_budgets, device_max_bytes=None):
+    limits = json.loads(json.dumps(sample_limits))
+    budgets = json.loads(json.dumps(sample_budgets))
+    if device_max_bytes is None:
+        budgets['device']['maxBytes'] = '123846400'
+    else:
+        # A separate F8 installed fixture leaves 4 MB inside the same
+        # 128 MB physical checkpoint for its later V2 reservation. The
+        # ordinary B38 path retains its exact existing choice.
+        if device_max_bytes != 119650000:
+            raise ValueError('Unsupported test-only initial device budget')
+        budgets['device']['maxBytes'] = str(device_max_bytes)
+        limits['maxQueuedBytes'] = '123800000'
+    return limits, budgets
+
+
 def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                     reconcile_v2=False, kill_f_v2=False, kill_after_f_v2=False,
                     kill_after_closed_v2=False, kill_twice_v2=False,
                     changed_epoch_v2=False, foreign_f_v2=False, b38_qa=False,
-                    b38_full=False):
+                    b38_full=False, initial_device_max_bytes=None):
     """Use the ordinary Supervisor path and a real sibling Compose Server.
 
     This is a Linux test: Docker must see the same runtime mount source as
@@ -563,15 +579,14 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                 from pawtalk_manager.relay_operator_launch_plan import stage_plan
                 from pawtalk_manager.relay_checkpoint_operator import (
                     observe_relay_checkpoint_operator, request_relay_capacity_first_policy)
-                budgets = json.loads(json.dumps(SAMPLE_BUDGETS))
+                if initial_device_max_bytes is not None and not b38_qa:
+                    raise ValueError('Test-only initial budget requires B38 QA fixture')
+                limits, budgets = qa_initial_capacity_choice(SAMPLE_LIMITS, SAMPLE_BUDGETS,
+                    initial_device_max_bytes)
                 budgets['device']['streamID'] = 'PAWTALK_MAILBOX_' + hashlib.sha256(
                     ('pawtalk-mailbox-stream\x00' + relay_id + '\x00' + generation).encode('ascii')).hexdigest()
-                # The physical budget must cover the logical 128 MB queue
-                # while staying inside the same 128 MB Host checkpoint. The
-                # pinned first-contact reserve is 4,153,600 bytes.
-                budgets['device']['maxBytes'] = '123846400'
                 selection = {'schemaVersion': '2', 'relayID': relay_id,
-                    'relayGeneration': generation, 'limits': SAMPLE_LIMITS,
+                    'relayGeneration': generation, 'limits': limits,
                     'operatorPlan': sample_plan(budgets), 'brokerBudgets': budgets}
                 stage_plan(c.directory, canonical_bytes(selection))
 
