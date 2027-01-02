@@ -315,6 +315,9 @@ func installedRelayCapacityStarterWithPlan(base standaloneRelayPolicy, launch *r
 			return nil, errRelayCapacityLifecycle
 		}
 		policy := copyRelayCapacityOwnerPolicy(base)
+		if relayF8IssuerQAQualified && relayStockCommonCommunityNativeQualified && policy.preaccept != nil {
+			policy.f8V2LiveExchange = transport.exchangeCommunityDisclosureHost
+		}
 		policy.openEmbeddedPayload = func(scope relaypolicy.FriendCodeScope) (standaloneRelayEmbeddedPayload, error) {
 			return openLinuxStandaloneRelayPayload(roomDir, scope)
 		}

@@ -29,6 +29,7 @@ type standaloneRelayPolicy struct {
 	maxInFlight         int
 	friendRequest       *relayFriendRequestPolicy
 	preaccept           *relaypolicy.OpaqueFriendLimits // signed operator selection; stock route remains closed
+	f8V2LiveExchange    exchangeRelayV2BrokerStatus     // closed QA; exact Host P and retained F8 split
 	signalPreKeys       *relaySignalPreKeyPolicy
 	attachments         *standaloneRelayAttachmentPolicy
 	checkpoint          *relayCheckpointWirePolicy
@@ -258,6 +259,10 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 	} else if policy.managedInactivityRecovery != nil {
 		return nil, nil, errRelayCapacityApplication
 	}
+	if policy.f8V2LiveExchange != nil && (!relayF8IssuerQAQualified || !relayStockCommonCommunityNativeQualified ||
+		policy.preaccept == nil || policy.qualifiedCapacity == nil || !policy.embeddedBroker || policy.volatileBroker) {
+		return nil, nil, errRelayHostObservationDenied
+	}
 	if transport == nil || !policy.validRetention() || policy.maxInFlight <= 0 ||
 		policy.queue.MaxEnvelopeBytes <= 0 || policy.queue.MaxReservedBytes <= 0 || policy.queue.MaxReservations <= 0 {
 		return nil, nil, errRelayHostObservationDenied
@@ -467,6 +472,15 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 			return nil, nil, fmt.Errorf("open embedded Relay broker: %w", err)
 		}
 		mailbox.broker = broker
+		if policy.f8V2LiveExchange != nil {
+			limits := *policy.preaccept
+			mailbox.opaqueFriendLimits = &limits
+			if !broker.V2Ready() || !mailbox.qualifiedOpaqueFriendCapacityBase() {
+				broker.Close()
+				payload.close()
+				return nil, nil, errRelayHostObservationDenied
+			}
+		}
 		embeddedFiles = payload.files
 		brokerPath = payload.brokerDir
 		closePayload = func() {
@@ -667,12 +681,44 @@ func prepareStandaloneEmbeddedBroker(ctx context.Context, gate *relayAuthorityGa
 		return nil, empty, err
 	}
 	var broker *embeddedRelayBroker
+	var f8Head relayHostAuthorityHead
+	var f8Approved relaypolicy.DeviceMailboxBudgetSplitApproval
+	var f8Envelope int64
+	var f8First relaypolicy.FirstContactBrokerBudget
+	if policy.f8V2LiveExchange != nil {
+		if !pinned || gate.authority.protocol != 8 || gate.runtime == nil || gate.runtime.store == nil ||
+			gate.runtime.store.db != gate.authority.db || gate.runtime.authorityUncertain {
+			payload.close()
+			return nil, empty, errRelayV2BrokerStatus
+		}
+		err = gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			f8Head, err = gate.authority.current(ctx, tx)
+			return err
+		})
+		if err == nil {
+			f8Approved, f8Envelope, err = queryRelayV2BudgetLivePolicyV8(ctx,
+				gate.runtime.hostBinding(gate.project), f8Head, scope, gate.secret,
+				policy.f8V2LiveExchange, gate.clock)
+		}
+		if err == nil {
+			f8First, err = verifyStoppedRelayBrokerVerifySQL(ctx, gate.authority.db,
+				scope, f8Head, f8Approved, 8)
+		}
+		if err != nil || f8Approved.PreviousV1 != budget || f8Envelope != policy.queue.MaxEnvelopeBytes ||
+			firstContact == nil || f8First != *firstContact {
+			payload.close()
+			return nil, empty, errRelayV2BrokerStatus
+		}
+	}
 	if policy.volatileBroker {
 		if pinned {
 			payload.close()
 			return nil, empty, errRelayHostObservationDenied
 		}
 		broker, err = openTemporaryEmbeddedRelayBroker(ctx, payload.brokerDir, scope, budget, policy.queue.MaxEnvelopeBytes, firstContact)
+	} else if policy.f8V2LiveExchange != nil {
+		broker, err = openEmbeddedRelayBrokerForOwnerV2(ctx, payload.brokerDir, scope,
+			f8Approved.PreviousV1, f8Approved.V2, f8Envelope, &f8First, false, false)
 	} else {
 		broker, err = openEmbeddedRelayBrokerForOwner(ctx, payload.brokerDir, scope, budget, policy.queue.MaxEnvelopeBytes, firstContact, !pinned)
 	}
@@ -684,6 +730,9 @@ func prepareStandaloneEmbeddedBroker(ctx context.Context, gate *relayAuthorityGa
 		err = gate.withCurrent(ctx, inspect)
 		if err == nil && !pinned {
 			err = errRelayHostObservationDenied
+		}
+		if err == nil && policy.f8V2LiveExchange != nil {
+			err = gate.confirmRelayV2LiveBrokerStatusV8(ctx, f8Head, broker, policy.f8V2LiveExchange)
 		}
 	} else {
 		var operation string
