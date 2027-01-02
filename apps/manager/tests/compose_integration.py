@@ -328,13 +328,11 @@ def qa_initial_capacity_choice(sample_limits, sample_budgets, device_max_bytes=N
     if device_max_bytes is None:
         budgets['device']['maxBytes'] = '123846400'
     else:
-        # A separate F8 installed fixture leaves 4 MB inside the same
-        # 128 MB physical checkpoint for its later V2 reservation. The
-        # ordinary B38 path retains its exact existing choice.
-        if device_max_bytes != 119650000:
+        # Both F8 fixtures reserve V2 headroom before the first V1 launch.
+        if device_max_bytes not in (119650000, 117650000):
             raise ValueError('Unsupported test-only initial device budget')
         budgets['device']['maxBytes'] = str(device_max_bytes)
-        limits['maxQueuedBytes'] = '123803600'
+        limits['maxQueuedBytes'] = str(device_max_bytes + 4153600)
     return limits, budgets
 
 
@@ -1340,7 +1338,8 @@ def main():
                                         changed_epoch_v2=changed_epoch_v2,
                                         foreign_f_v2=foreign_f_v2, b38_qa=b38_qa_base,
                                         b38_full=b38_qa_full, b38_stock_roster=b38_stock_roster,
-                                        initial_device_max_bytes=119650000 if f8_qa else None,
+                                        initial_device_max_bytes=(117650000 if f8_live else
+                                                                  119650000 if f8_qa else None),
                                         after_verified_b38=after_verified_b38 if f8_qa else None)
                 else:
                     with lock(c.directory/'operation.lock'):

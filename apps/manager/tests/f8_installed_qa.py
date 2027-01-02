@@ -63,22 +63,31 @@ def policy_for_installed_split(selection, relay_id, generation):
                    first_records * _decimal(v1['markerBytes']))
     v1_bytes = _decimal(v1['maxBytes'])
     v1_records = _decimal(v1['maxRecords'])
-    if (v1_bytes + first_bytes + _V2_BYTES > _CHECKPOINT_BYTES or
+    v2_bytes, v2_records = _V2_BYTES, _V2_RECORDS
+    preaccept = selection.get('operatorPlan', {}).get('preaccept')
+    if preaccept is not None:
+        v2_bytes, v2_records = 6000000, 600
+        retained = _decimal(preaccept['maxRetainedEvents'])
+        charge = _decimal(preaccept['maxReservedBytes']) + retained * (
+            _decimal(v1['payloadOverheadBytes']) + _decimal(v1['markerBytes']))
+        if retained > v2_records or charge > v2_bytes:
+            raise ValueError('F8 QA signed events exceed V2 physical headroom')
+    if (v1_bytes + first_bytes + v2_bytes > _CHECKPOINT_BYTES or
             _decimal(selection['limits']['maxQueuedBytes']) > v1_bytes + first_bytes):
         raise ValueError('F8 QA has no independently approved physical V2 headroom')
     v2_stream = 'PAWTALK_MAILBOX_V2_' + hashlib.sha256(
         ('pawtalk-mailbox-v2-stream\x00' + relay_id + '\x00' + generation).encode('ascii')).hexdigest()
     policy = {
         'previousV1': v1, 'nextV1': dict(v1),
-        'v2': {'streamID': v2_stream, 'maxRecords': str(_V2_RECORDS),
-               'maxBytes': str(_V2_BYTES), 'payloadOverheadBytes': v1['payloadOverheadBytes'],
+        'v2': {'streamID': v2_stream, 'maxRecords': str(v2_records),
+               'maxBytes': str(v2_bytes), 'payloadOverheadBytes': v1['payloadOverheadBytes'],
                'markerBytes': v1['markerBytes']},
-        'mailboxBytes': str(v1_bytes + _V2_BYTES),
-        'queueMaxReservations': str(_V2_RECORDS),
-        'queueMaxRetainedReservations': str(v1_records + _V2_RECORDS),
-        'queueMaxReservedBytes': str(_V2_BYTES),
+        'mailboxBytes': str(v1_bytes + v2_bytes),
+        'queueMaxReservations': str(v2_records),
+        'queueMaxRetainedReservations': str(v1_records + v2_records),
+        'queueMaxReservedBytes': str(v2_bytes),
         'firstContactBytes': str(first_bytes),
-        'totalStoreBytes': str(v1_bytes + _V2_BYTES + first_bytes),
+        'totalStoreBytes': str(v1_bytes + v2_bytes + first_bytes),
         'authorityEvidenceBytes': '65536',
     }
     split_digest({'relayId': relay_id, 'generation': generation}, policy)

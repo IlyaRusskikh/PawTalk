@@ -55,6 +55,22 @@ class F8InstalledSelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'headroom'):
             self.policy(choice)
 
+    def test_live_v2_reserves_the_signed_payload_and_broker_overhead_before_v1_launch(self):
+        from manager_relay_capacity_operator_plan_test import LIMITS, plan
+        choice = copy.deepcopy(self.selection)
+        choice['operatorPlan'] = select_live_preaccept_budget(plan(), LIMITS)
+        with self.assertRaisesRegex(ValueError, 'headroom'):
+            self.policy(choice)
+        choice['brokerBudgets']['device']['maxBytes'] = '117650000'
+        choice['limits']['maxQueuedBytes'] = '121803600'
+        policy = self.policy(choice)
+        self.assertEqual(policy['v2']['maxBytes'], '6000000')
+        self.assertEqual(policy['v2']['maxRecords'], '600')
+        self.assertEqual(policy['totalStoreBytes'], '127803600')
+        choice['operatorPlan']['preaccept']['maxReservedBytes'] = '6000000'
+        with self.assertRaisesRegex(ValueError, 'headroom'):
+            self.policy(choice)
+
     def test_wrong_relay_or_logical_overcommit_is_rejected(self):
         choice = copy.deepcopy(self.selection)
         choice['relayGeneration'] = 'c' * 64
