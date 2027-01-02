@@ -158,6 +158,7 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
     return { status: 'unavailable' };
   }
   const leases = [];
+  const acquired = new Set();
   let batch;
   try {
     batch = typeof acquireHolderLeases === 'function' ?
@@ -168,6 +169,7 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
       if (now() - at >= 5000) return { status: 'unavailable' };
       const locator = locators[index];
       const lease = batch ? batch[index] : await acquireHolderLease({ scope, request, record, locator, nowMs: at });
+      if (lease) acquired.add(lease);
       if (!validLease(lease, locator, scope, chain, at) ||
           leases.some(prior => prior.opaqueBearer === lease.opaqueBearer)) {
         return { status: 'unavailable' };
@@ -287,7 +289,7 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
     }
     return existing;
   } finally {
-    for (const lease of new Set([...(Array.isArray(batch) ? batch : []), ...leases])) lease?.release?.();
+    for (const lease of new Set([...(Array.isArray(batch) ? batch : []), ...acquired])) lease?.release?.();
   }
 }
 

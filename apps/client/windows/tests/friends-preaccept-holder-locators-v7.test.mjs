@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { createRequire } from 'node:module';
 import test from 'node:test';
+import { signatureFrame } from '../../../../shared/framing.mjs';
 
 const require = createRequire(import.meta.url);
 const { prepareF7DecisionFrame } = require('../electron/friends-preaccept-decision-frame-v7.cjs');
@@ -202,6 +203,17 @@ test('F7 fanout stages exact bytes atomically only with every current holder lea
     now: () => at + 300 })).length, 0);
   const locators = await storage.transaction(txn => readCompleteF7HolderLocatorsFromTransaction(txn,
     { request, record: transferred, nowMs: at + 300 }));
+  let legacyReleases = 0, batchReleases = 0;
+  const invalidLegacy = { release() { legacyReleases++; } };
+  assert.deepEqual(await stageF7PreacceptFanout({ ...args, logicalId: id(90),
+    acquireHolderLease: async () => invalidLegacy }), { status: 'unavailable' });
+  assert.equal(legacyReleases, 1);
+  const invalidBatch = { release() { batchReleases++; } };
+  assert.deepEqual(await stageF7PreacceptFanout({ ...args, logicalId: id(91),
+    acquireHolderLease: undefined, acquireHolderLeases: async () =>
+      locators.map(() => invalidBatch), requirePostCommitHost: async () => false }),
+  { status: 'unavailable' });
+  assert.equal(batchReleases, 1);
   leases.set(locators[0].deviceId, lease(locators[0]));
   assert.deepEqual(await stageF7PreacceptFanout(args), { status: 'unavailable' });
   leases.set(locators[1].deviceId, lease(locators[1]));
@@ -349,4 +361,118 @@ test('F7 qualified caller retains exact protected lease intent after lost issue 
   assert.equal(attempts[0].holderCapabilities.length, 2);
   assert.equal(await readStagedF7Fanout({ storage, scope, logicalId: args.logicalId,
     requireCurrent: () => true, now: () => at + 301 }), null);
+});
+
+test('F7 signed two-holder replay confirms saved ciphertext without resealing', async () => {
+  const { request, record, transferred, route, first, second, device } = fixture();
+  const storage = tx();
+  for (const [who, head, chain, byte] of [
+    [first, record.genesis.proof.rosterHead, record, 1],
+    [second, transferred.transfers[0].intent.rosterHead, transferred, 2],
+  ]) await saveVerifiedF7HolderLocatorFromTransaction(storage, { request, record: chain,
+    route, device: device(who, head),
+    preKeyProof: preKey(who, request.recipientProfileId, head, route, byte), nowMs: at + 200 });
+  const scope = { localProfileId: request.senderProfileId, localDeviceId: id(20),
+    peerProfileId: request.recipientProfileId, requestId: request.requestId,
+    relayId: route.relayId, generationId: route.generationId };
+  const issuer = generateKeyPairSync('ed25519');
+  const pinnedPublicKey = issuer.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32);
+  const hostScope = { project: 'pawtalk-012345abcdef', serverId: id(60).slice(0, 32),
+    cutoverDigest: id(61), relayId: route.relayId, generationId: route.generationId };
+  const originalHead = { revision: 7, operation: id(62), digest: id(63) };
+  const successor = { revision: 8, operation: id(64), digest: id(65) };
+  const lineage = { predecessorHead: { revision: 6, operation: id(66), digest: id(67) },
+    transitionHead: originalHead, approvalDigest: id(68) };
+  const decision = { requesterId: scope.localProfileId, requestId: scope.requestId,
+    friendRequestDigest: request.requestDigest, recipientId: scope.peerProfileId,
+    currentDeviceId: second.deviceId, epoch: 2,
+    headDigest: digest(transferred.transfers[0].confirmation), phase: 'ACTIVE',
+    pendingDigest: '', ackDigest: '', closedAtMs: 0 };
+  const names = ['project', 'serverId', 'cutoverDigest', 'relayId', 'generationId'];
+  const headNames = ['revision', 'operation', 'digest'];
+  const decisionNames = ['requesterId', 'requestId', 'friendRequestDigest', 'recipientId',
+    'currentDeviceId', 'epoch', 'headDigest', 'phase', 'pendingDigest', 'ackDigest', 'closedAtMs'];
+  const holderNames = ['deviceId', 'deviceKey', 'rosterHead', 'signalPublicKey', 'grantCommitment'];
+  const budget = { audienceCount: 2, maxCapabilitiesPerRequest: 7,
+    maxEventsPerCapability: 16, maxEnvelopeBytes: 3072,
+    maxReservedBytes: 1_048_576, maxCapabilityLifetimeMs: 900_000 };
+  const budgetNames = Object.keys(budget);
+  let observed = originalHead, attempts = 0, seals = 0, localCommits = 0, postOk = false,
+    postCalls = 0, responseHead = successor, mutateHolder = false, nowMs = at + 301,
+    savedLeases, savedInput, signatures = 0;
+  const mailbox = { supportsDecisionV7HolderLease: true,
+    async issueFriendDecisionV7HolderCapabilities(input) {
+      attempts++;
+      if (savedInput) assert.deepEqual(input, savedInput);
+      else savedInput = input;
+      const locators = await storage.transaction(txn => readCompleteF7HolderLocatorsFromTransaction(txn,
+        { request, record: transferred, nowMs: at + 300 }));
+      const leases = savedLeases ?? input.holderCapabilities.map((capability, index) => {
+        const locator = locators[index];
+        const holder = { deviceId: locator.deviceId, deviceKey: locator.deviceKey,
+          rosterHead: locator.rosterHead, signalPublicKey: locator.signalPublicKey,
+          grantCommitment: id(index + 70) };
+        const lease = { schema: 1, scope: hostScope, head: originalHead, lineage,
+          decision, holder, budget, capabilityDigest: createHash('sha256')
+            .update(Buffer.from(capability.opaqueBearer, 'base64url')).digest('hex'),
+          clientNonce: capability.clientNonce, issuedAtMs: at + 300,
+          expiresAtMs: at + 10000,
+          issuerKeyId: createHash('sha256').update(pinnedPublicKey).digest('hex'), signature: '' };
+        const frame = ['pawtalk-friend-decision-holder-lease-v1',
+          ...names.map(name => lease.scope[name]), ...headNames.map(name => String(lease.head[name])),
+          ...[lineage.predecessorHead, lineage.transitionHead].flatMap(head =>
+            headNames.map(name => String(head[name]))), lineage.approvalDigest,
+          ...decisionNames.map(name => String(decision[name])),
+          ...holderNames.map(name => holder[name]), ...budgetNames.map(name => String(budget[name])),
+          lease.capabilityDigest, lease.clientNonce, String(lease.issuedAtMs),
+          String(lease.expiresAtMs), lease.issuerKeyId];
+        lease.signature = sign(null, signatureFrame(...frame), issuer.privateKey).toString('base64url');
+        signatures++;
+        return lease;
+      });
+      savedLeases ??= leases;
+      observed = successor;
+      if (attempts === 1) throw new Error('lost first response');
+      return { status: 'unverified', leases: mutateHolder ? [
+        { ...leases[0], holder: { ...leases[0].holder, rosterHead: id(99) } },
+        ...leases.slice(1)] : leases, committedHead: responseHead };
+    } };
+  const args = { storage, mailbox, scope, request, record: transferred, logicalId: id(85),
+    kind: 'shorten', proof: { version: 2, kind: 'shorten' }, pinnedPublicKey,
+    readVerifiedHostBasis: async () => ({ status: 'verified', scope: hostScope,
+      head: observed, lineage, decision }),
+    verifyPostCommit: async input => (++postCalls === 1 || postOk) &&
+      JSON.stringify(input.committedHead) === JSON.stringify(successor) &&
+      JSON.stringify(observed) === JSON.stringify(successor),
+    requireProtectedRequest: async () => localCommits === 0,
+    commitLocalEvent: async () => { localCommits++; return true; },
+    sealPacket: async () => { seals++; return Buffer.from([3, 1]); },
+    requireCurrent: () => true, now: () => nowMs };
+  await assert.rejects(stageQualifiedF7PreacceptFanout(args), /lost first response/);
+  assert.deepEqual(await stageQualifiedF7PreacceptFanout(args),
+    { status: 'staged-unconfirmed', count: 2, terminal: false });
+  assert.equal(seals, 2);
+  assert.equal(localCommits, 1);
+  assert.equal(signatures, 2);
+  postOk = true;
+  assert.deepEqual(await stageQualifiedF7PreacceptFanout(args),
+    { status: 'already-staged', count: 2, terminal: false });
+  assert.equal(seals, 2);
+  assert.equal(localCommits, 1);
+  assert.equal((await readStagedF7Fanout({ storage, scope, logicalId: args.logicalId,
+    requireCurrent: () => true, now: () => at + 302 })).packets.length, 2);
+  observed = { ...successor, digest: id(98) };
+  assert.deepEqual(await stageQualifiedF7PreacceptFanout(args), { status: 'unavailable' });
+  observed = { ...successor, operation: id(97) };
+  assert.deepEqual(await stageQualifiedF7PreacceptFanout(args), { status: 'unavailable' });
+  observed = successor;
+  responseHead = { ...successor, digest: id(96) };
+  assert.deepEqual(await stageQualifiedF7PreacceptFanout(args), { status: 'unavailable' });
+  responseHead = successor;
+  mutateHolder = true;
+  assert.deepEqual(await stageQualifiedF7PreacceptFanout(args), { status: 'unavailable' });
+  mutateHolder = false;
+  nowMs = at + 10001;
+  assert.deepEqual(await stageQualifiedF7PreacceptFanout(args), { status: 'unavailable' });
+  assert.equal(seals, 2);
 });
