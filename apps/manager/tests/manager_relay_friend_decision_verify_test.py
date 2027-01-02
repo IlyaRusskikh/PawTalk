@@ -111,6 +111,20 @@ class FriendDecisionVerifyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.verify(version=3)
 
+    def test_v8_uses_distinct_worker_and_requires_schema4_receipt(self):
+        def worker(*args, **options):
+            self.calls.append(args)
+            if args[0] == 'image':
+                return (self.runtime.image + '\n').encode('ascii')
+            request = json.loads(options['input'])
+            return json.dumps({'schema': 4, 'nonce': request['nonce'],
+                               'clientNonce': request['clientNonce'], 'head': request['head'],
+                               'decision': self.decision}).encode('ascii')
+        self.assertEqual(self.verify(docker=worker, version=4), self.decision)
+        self.assertEqual(self.calls[1][-1], 'relay-friend-decision-verify-v8')
+        with self.assertRaises(ValueError):
+            self.verify(version=4)
+
     def test_wrong_scope_mount_or_worker_row_fails_closed(self):
         with self.assertRaises(ValueError):
             self.verify(scope={**self.scope, 'generationId': '0' * 64})

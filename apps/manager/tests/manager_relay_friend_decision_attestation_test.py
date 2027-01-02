@@ -1,6 +1,7 @@
 """Actual protected Host issuer signs bytes accepted by the Windows Client."""
 
 import json
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -44,6 +45,28 @@ class FriendDecisionAttestationFrameTests(unittest.TestCase):
             attestation_frame({**artifact, 'schema': 3})
         with self.assertRaises(ValueError):
             attestation_frame({**artifact, 'schema': 2, 'lineage': lineage})
+
+    def test_v8_frame_matches_server_and_windows_host(self):
+        h = lambda value: value * 64
+        artifact = {'schema': 4,
+                    'scope': {'project': 'pawtalk-012345abcdef', 'serverId': 'd' * 32,
+                              'cutoverDigest': h('e'), 'relayId': h('a'), 'generationId': h('b')},
+                    'head': {'revision': 10, 'operation': h('f'), 'digest': h('1')},
+                    'lineage': {'predecessorHead': {'revision': 8, 'operation': h('2'), 'digest': h('3')},
+                                'transitionHead': {'revision': 9, 'operation': h('4'), 'digest': h('5')},
+                                'approvalDigest': h('6')},
+                    'decision': {'requesterId': h('7'), 'requestId': h('8'),
+                                 'friendRequestDigest': h('9'), 'recipientId': h('a'),
+                                 'currentDeviceId': h('b'), 'epoch': 2,
+                                 'headDigest': h('c'), 'phase': 'ACTIVE',
+                                 'pendingDigest': '', 'ackDigest': '', 'closedAtMs': 0},
+                    'clientNonce': h('0'), 'expiresAtMs': 1800000005000, 'issuerKeyId': h('d')}
+        frame = attestation_frame(artifact)
+        self.assertEqual(hashlib.sha256(frame).hexdigest(),
+                         '2cc78baa269fbdf2e875fc51380c255cc53c78546c49ff981b007cc46e3da676')
+        self.assertNotEqual(frame, attestation_frame({**artifact, 'schema': 3}))
+        with self.assertRaises(ValueError):
+            attestation_frame({key: value for key, value in artifact.items() if key != 'lineage'})
 
 
 @unittest.skipUnless(sys.platform == 'linux' and shutil.which('node'), 'requires Linux Host signer and Node')

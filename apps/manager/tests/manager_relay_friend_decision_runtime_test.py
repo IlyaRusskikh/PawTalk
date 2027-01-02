@@ -11,7 +11,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager.controller import RelayRecoveryAuthority, _relay_host_mac, _decode_relay_host_request
 from pawtalk_manager.relay_friend_decision_runtime import (REQUEST_DOMAIN, RESPONSE_DOMAIN,
-    REQUEST_DOMAIN_V2, RESPONSE_DOMAIN_V2, REQUEST_DOMAIN_V3, RESPONSE_DOMAIN_V3)
+    REQUEST_DOMAIN_V2, RESPONSE_DOMAIN_V2, REQUEST_DOMAIN_V3, RESPONSE_DOMAIN_V3,
+    REQUEST_DOMAIN_V4, RESPONSE_DOMAIN_V4, request_fields, response)
 
 
 class FriendDecisionRuntimeTests(unittest.TestCase):
@@ -89,6 +90,36 @@ class FriendDecisionRuntimeTests(unittest.TestCase):
             RESPONSE_DOMAIN, (*fields, result['attestation']['signature']))))
         self.assertLess(self.calls.index('verify'), self.calls.index('sign'))
         self.assertGreaterEqual(self.calls.count('live'), 3)
+
+    def test_v8_codec_requires_distinct_domain_and_signed_lineage(self):
+        request, fields = self.request()
+        lineage = {'predecessorHead': {'revision': 1, 'operation': '1' * 64, 'digest': '2' * 64},
+                   'transitionHead': {'revision': 2, 'operation': '3' * 64, 'digest': '4' * 64},
+                   'approvalDigest': '5' * 64}
+        request['version'] = 4
+        request['lineage'] = lineage
+        fields = (*fields[:9], '1', '1' * 64, '2' * 64, '2', '3' * 64, '4' * 64,
+                  '5' * 64, *fields[9:])
+        request['mac'] = _relay_host_mac(self.secret, REQUEST_DOMAIN_V4, fields)
+        scope, head, checked = request_fields(self.binding, request, self.secret, self.now)
+        self.assertEqual((scope, head, checked), (self.scope, self.head, fields))
+        attestation = {'schema': 4, 'scope': scope, 'head': head, 'lineage': lineage,
+                       'decision': self.decision, 'clientNonce': request['clientNonce'],
+                       'expiresAtMs': request['expiresAtMs'], 'issuerKeyId': '0' * 64,
+                       'signature': 'A' * 86}
+        result = response(request, fields, self.secret, attestation)
+        self.assertEqual(result['mac'], _relay_host_mac(self.secret, RESPONSE_DOMAIN_V4,
+                                                       (*fields, attestation['signature'])))
+        with self.assertRaises(ValueError):
+            request_fields(self.binding, {**request, 'version': 3}, self.secret, self.now)
+        with self.assertRaises(ValueError):
+            request_fields(self.binding, {key: value for key, value in request.items()
+                                          if key != 'lineage'}, self.secret, self.now)
+        with self.assertRaises(ValueError):
+            response(request, fields, self.secret, {**attestation, 'schema': 3})
+        with self.assertRaises(ValueError):
+            response(request, fields, self.secret,
+                     {key: value for key, value in attestation.items() if key != 'lineage'})
 
     def test_clean_v6_requires_v2_mac_worker_and_signature(self):
         request, fields = self.request()

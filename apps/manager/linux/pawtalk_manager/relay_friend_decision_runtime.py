@@ -14,6 +14,8 @@ REQUEST_DOMAIN_V2 = 'pawtalk-relay-friend-decision-host-observe-request-v2'
 RESPONSE_DOMAIN_V2 = 'pawtalk-relay-friend-decision-host-observe-response-v2'
 REQUEST_DOMAIN_V3 = 'pawtalk-relay-friend-decision-host-observe-request-v3'
 RESPONSE_DOMAIN_V3 = 'pawtalk-relay-friend-decision-host-observe-response-v3'
+REQUEST_DOMAIN_V4 = 'pawtalk-relay-friend-decision-host-observe-request-v4'
+RESPONSE_DOMAIN_V4 = 'pawtalk-relay-friend-decision-host-observe-response-v4'
 _HEX64 = re.compile(r'[a-f0-9]{64}\Z')
 _REQUEST_FIELDS = {'version', 'binding', 'scope', 'head', 'requesterId', 'requestId',
                    'friendRequestDigest', 'clientNonce', 'nonce', 'issuedAtMs',
@@ -40,9 +42,10 @@ def request_fields(binding, request, secret, now_ms):
     _require_relay_host_secret(secret, 'friend decision observe')
     expected = _relay_host_binding_scope(binding, 'friend decision observe')
     if (type(request) is not dict or
-            type(request.get('version')) is not int or request['version'] not in (1, 2, 3) or
+            type(request.get('version')) is not int or request['version'] not in (1, 2, 3, 4) or
             set(request) != (_REQUEST_FIELDS | ({'lineage'} if 'lineage' in request else set())) or
-            (request['version'] != 3 and 'lineage' in request) or
+            (request['version'] < 3 and 'lineage' in request) or
+            (request['version'] == 4 and 'lineage' not in request) or
             type(request['binding']) is not dict or request['binding'] != binding):
         raise ValueError('Invalid friend decision Host request')
     scope = _scope(request['scope'])
@@ -58,13 +61,14 @@ def request_fields(binding, request, secret, now_ms):
         raise ValueError('Invalid friend decision Host request scope')
     fields = (*expected, scope['serverId'], scope['cutoverDigest'], str(head['revision']),
               head['operation'], head['digest'])
-    if request['version'] == 3 and 'lineage' in request:
+    if request['version'] in (3, 4) and 'lineage' in request:
         fields += lineage_fields(request['lineage'], head)
     fields += (request['requesterId'], request['requestId'],
               request['friendRequestDigest'], request['clientNonce'], request['nonce'],
               str(request['issuedAtMs']), str(request['expiresAtMs']))
     domain = (REQUEST_DOMAIN if request['version'] == 1 else
-              REQUEST_DOMAIN_V2 if request['version'] == 2 else REQUEST_DOMAIN_V3)
+              REQUEST_DOMAIN_V2 if request['version'] == 2 else
+              REQUEST_DOMAIN_V3 if request['version'] == 3 else REQUEST_DOMAIN_V4)
     wanted = _relay_host_mac(secret, domain, fields)
     if not hmac.compare_digest(wanted, request['mac']):
         raise ValueError('Invalid friend decision Host request MAC')
@@ -74,7 +78,7 @@ def request_fields(binding, request, secret, now_ms):
 def response(request, fields, secret, attestation):
     expected = {'schema', 'scope', 'head', 'decision', 'clientNonce', 'expiresAtMs',
                 'issuerKeyId', 'signature'}
-    if request['version'] == 3:
+    if request['version'] in (3, 4):
         expected.add('lineage')
     if (type(attestation) is not dict or set(attestation) != expected or
             attestation['scope'] != request['scope'] or
@@ -86,13 +90,14 @@ def response(request, fields, secret, attestation):
     version = request['version']
     if attestation['schema'] != version:
         raise ValueError('Friend decision Host signature version changed')
-    if version == 3:
+    if version in (3, 4):
         lineage_fields(attestation['lineage'], _relay_authority_head(request['head']))
         if 'lineage' in request and attestation['lineage'] != request['lineage']:
             raise ValueError('Friend decision Host lineage changed')
     return {'version': version, 'nonce': request['nonce'], 'attestation': attestation,
             'mac': _relay_host_mac(secret, RESPONSE_DOMAIN if version == 1 else
-                                   RESPONSE_DOMAIN_V2 if version == 2 else RESPONSE_DOMAIN_V3,
+                                   RESPONSE_DOMAIN_V2 if version == 2 else
+                                   RESPONSE_DOMAIN_V3 if version == 3 else RESPONSE_DOMAIN_V4,
                                    (*fields, attestation['signature']))}
 
 
