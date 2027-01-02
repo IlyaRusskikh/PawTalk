@@ -330,7 +330,7 @@ def qa_initial_capacity_choice(sample_limits, sample_budgets, device_max_bytes=N
         if device_max_bytes != 119650000:
             raise ValueError('Unsupported test-only initial device budget')
         budgets['device']['maxBytes'] = str(device_max_bytes)
-        limits['maxQueuedBytes'] = '123800000'
+        limits['maxQueuedBytes'] = '123803600'
     return limits, budgets
 
 
@@ -597,9 +597,11 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                     initial_device_max_bytes)
                 budgets['device']['streamID'] = 'PAWTALK_MAILBOX_' + hashlib.sha256(
                     ('pawtalk-mailbox-stream\x00' + relay_id + '\x00' + generation).encode('ascii')).hexdigest()
+                operator_plan = sample_plan(budgets)
+                operator_plan['checkpoint']['maxBrokerBytes'] = limits['maxQueuedBytes']
                 selection = {'schemaVersion': '2', 'relayID': relay_id,
                     'relayGeneration': generation, 'limits': limits,
-                    'operatorPlan': sample_plan(budgets), 'brokerBudgets': budgets}
+                    'operatorPlan': operator_plan, 'brokerBudgets': budgets}
                 stage_plan(c.directory, canonical_bytes(selection))
 
                 observed_owner = {}

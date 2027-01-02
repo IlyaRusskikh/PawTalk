@@ -24,7 +24,7 @@ class ComposePortTests(unittest.TestCase):
         self.assertEqual(limits['maxQueuedBytes'], '128000000')
         self.assertEqual(budgets['device']['maxBytes'], '123846400')
         smaller, reserved = fixture.qa_initial_capacity_choice(LIMITS, BUDGETS, 119650000)
-        self.assertEqual(smaller['maxQueuedBytes'], '123800000')
+        self.assertEqual(smaller['maxQueuedBytes'], '123803600')
         self.assertEqual(reserved['device']['maxBytes'], '119650000')
         self.assertEqual(LIMITS['maxQueuedBytes'], '128000000')
         self.assertEqual(BUDGETS['device']['maxBytes'], '123846400')

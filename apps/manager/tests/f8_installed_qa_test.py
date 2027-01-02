@@ -14,7 +14,7 @@ class F8InstalledSelectionTests(unittest.TestCase):
             ('pawtalk-mailbox-stream\x00' + self.relay_id + '\x00' + self.generation).encode()).hexdigest()
         self.selection = {'schemaVersion': '2', 'relayID': self.relay_id,
                           'relayGeneration': self.generation,
-                          'limits': {'maxQueuedBytes': '123800000'},
+                          'limits': {'maxQueuedBytes': '123803600'},
                           'brokerBudgets': {
                               'device': {'streamID': v1, 'maxRecords': '1000',
                                          'maxBytes': '119650000', 'payloadOverheadBytes': '512',
