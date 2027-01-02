@@ -112,8 +112,22 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 	if disclosureProbe == nil {
 		return handler, release, nil
 	}
+	return attachLinuxCommunityDisclosure(ctx, store, binding, secret,
+		transport.exchangeCommunityDisclosureHost, handler, release, &disclosureServing, disclosureProbe)
+}
+
+// Capacity-managed OPEN prepares its qualified owner after process startup.
+// It must use the same guarded Host activation as a directly selected owner.
+func attachLinuxCommunityDisclosure(ctx context.Context, store *membershipStore, binding relayHostBinding,
+	secret [32]byte, exchange exchangeCommunityDisclosureHost, handler *relayMailboxHTTPHandler,
+	release func(), serving *atomic.Bool, probe *communityDisclosureGuardProbe,
+) (*relayMailboxHTTPHandler, func(), error) {
+	if store == nil || store.db == nil || handler == nil || release == nil || serving == nil || probe == nil || exchange == nil {
+		return handler, release, nil
+	}
+	handler.mailbox.communityDisclosureProbe = probe
 	releaseDisclosure := func() {
-		disclosureServing.Store(false)
+		serving.Store(false)
 		release()
 	}
 	plan, present, err := configuredCommunityDisclosureLaunchPlan(binding)
@@ -121,16 +135,16 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 		return handler, releaseDisclosure, nil
 	}
 	client := communityDisclosureHostRuntimeClient{scope: plan.Scope, runtimeID: binding.RuntimeID,
-		secret: secret, clock: time.Now, exchange: transport.exchangeCommunityDisclosureHost}
+		secret: secret, clock: time.Now, exchange: exchange}
 	var closeGuard func(context.Context) error
 	if plan.MigrationOperationID != nil {
 		closeGuard, err = migrateCommunityDisclosureConsentUnderHost(ctx, store.db, plan.Scope,
-			*plan.MigrationOperationID, client, disclosureProbe)
+			*plan.MigrationOperationID, client, probe)
 	} else if plan.OperationID == nil {
-		closeGuard, err = openCommunityDisclosureGuard(ctx, store.db, plan.Scope, client, disclosureProbe)
+		closeGuard, err = openCommunityDisclosureGuard(ctx, store.db, plan.Scope, client, probe)
 	} else {
 		closeGuard, err = openOrInstallCommunityDisclosureGuard(ctx, store.db, plan.Scope,
-			*plan.OperationID, client, disclosureProbe)
+			*plan.OperationID, client, probe)
 	}
 	if err != nil || closeGuard == nil {
 		// A failed V38 Host operation is an independent quarantine. Ordinary
@@ -138,7 +152,7 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 		return handler, releaseDisclosure, nil
 	}
 	if err := attachCommonCommunityHostIssuer(handler, client, plan.IssuerPublicKey,
-		relayStockCommonCommunityNativeQualified, disclosureProbe); err != nil {
+		relayStockCommonCommunityNativeQualified, probe); err != nil {
 		// Invalid issuer data closes only the optional public disclosure lane.
 		log.Printf("Community disclosure Host issuer unavailable: %v", err)
 	}

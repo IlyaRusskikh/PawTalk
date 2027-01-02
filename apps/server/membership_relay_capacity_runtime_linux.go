@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -362,6 +363,29 @@ func installedRelayCapacityStarterWithPlan(base standaloneRelayPolicy, launch *r
 			clear(secret[:])
 			clear(neutral.key[:])
 			return nil, errRelayCapacityLifecycle
+		}
+		// The capacity owner opens after the neutral process has already started.
+		// Attach B38 to that exact qualified owner; a missing or unverified Host
+		// plan closes disclosure only, preserving ordinary Relay and Community.
+		originalOwner := driver.ownerForSnapshot
+		driver.ownerForSnapshot = func(snapshot relayCapacitySnapshot) (standaloneRelayOwner, error) {
+			owner, err := originalOwner(snapshot)
+			if err != nil || owner == nil {
+				return owner, err
+			}
+			return func(openCtx context.Context, writer *membershipStore, dir string) (*relayMailboxHTTPHandler, func(), error) {
+				handler, release, openErr := owner(openCtx, writer, dir)
+				if openErr != nil || handler == nil {
+					return handler, release, openErr
+				}
+				var serving atomic.Bool
+				serving.Store(true)
+				probe := &communityDisclosureGuardProbe{live: func() bool {
+					return serving.Load() && openCtx.Err() == nil
+				}}
+				return attachLinuxCommunityDisclosure(openCtx, writer, binding, secret,
+					transport.exchangeCommunityDisclosureHost, handler, release, &serving, probe)
+			}, nil
 		}
 		workerCtx, cancel := context.WithCancel(ctx)
 		done := make(chan struct{})

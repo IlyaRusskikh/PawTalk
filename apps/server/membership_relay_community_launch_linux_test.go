@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -40,6 +42,44 @@ func TestCommunityDisclosureLaunchPlanRequiresExactHostBinding(t *testing.T) {
 			parsed, present, err := configuredCommunityDisclosureLaunchPlan(binding)
 			if !present || (err == nil) != candidate.want || candidate.want && parsed.Scope != plan.Scope {
 				t.Fatalf("plan parsed=%+v present=%v err=%v", parsed, present, err)
+			}
+		})
+	}
+}
+
+func TestLinuxCapacityDisclosureOwnerKeepsOrdinaryRelayWithoutExactPlan(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	binding := relayHostBinding{Project: "pawtalk-123456789abc", RelayID: fixture.scope.RelayID,
+		Generation: fixture.scope.GenerationID, RuntimeID: strings.Repeat("3", 32)}
+	for _, candidate := range []struct {
+		name string
+		wire string
+	}{
+		{name: "missing"},
+		{name: "wrong generation", wire: `{"scope":{"project":"pawtalk-123456789abc","serverId":"` +
+			fixture.runtime.serverID + `","cutoverDigest":"` + fixture.runtime.cutoverDigest +
+			`","relayId":"` + fixture.scope.RelayID + `","generationId":"` + strings.Repeat("7", 64) + `"}}`},
+	} {
+		t.Run(candidate.name, func(t *testing.T) {
+			t.Setenv(communityDisclosureLaunchPlanEnv, candidate.wire)
+			var serving atomic.Bool
+			serving.Store(true)
+			probe := &communityDisclosureGuardProbe{live: serving.Load}
+			handler := &relayMailboxHTTPHandler{}
+			released := false
+			calledHost := false
+			got, release, err := attachLinuxCommunityDisclosure(t.Context(), fixture.runtime.store,
+				binding, [32]byte{}, func(context.Context, []byte) ([]byte, error) {
+					calledHost = true
+					return nil, nil
+				}, handler, func() { released = true }, &serving, probe)
+			if err != nil || got != handler || release == nil || calledHost ||
+				got.mailbox.communityDisclosureProbe != probe {
+				t.Fatalf("optional disclosure changed ordinary owner: handler=%p err=%v host=%v", got, err, calledHost)
+			}
+			release()
+			if !released || serving.Load() {
+				t.Fatal("ordinary owner release did not close the disclosure probe")
 			}
 		})
 	}
