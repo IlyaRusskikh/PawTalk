@@ -9,6 +9,8 @@ const { friendsProfileIdForRoot } = require('../electron/friends-root-public.cjs
 const { signFriendsSignalPreKeyProof } = require('../electron/friends-signal-prekey.cjs');
 const { saveVerifiedF7HolderLocatorFromTransaction, readCompleteF7HolderLocatorsFromTransaction } =
   require('../electron/friends-preaccept-holder-locators-v7.cjs');
+const { stageF7PreacceptFanout, readStagedF7Fanout, listStagedF7Fanout,
+  markF7RelayAcknowledged } = require('../electron/friends-preaccept-f7-fanout-planner.cjs');
 const id = value => String(value).padStart(64, '0');
 const at = 1_800_000_000_000;
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -74,12 +76,22 @@ function fixture() {
 }
 function tx() {
   const rows = new Map();
-  return { rows,
-    async getState(namespace, key) { const data = rows.get(namespace + ':' + key); return data ? Buffer.from(data) : null; },
+  const methods = source => ({
+    async getState(namespace, key) { const data = source.get(namespace + ':' + key); return data ? Buffer.from(data) : null; },
+    async putState(namespace, key, data) { source.set(namespace + ':' + key, Buffer.from(data)); },
     async insertState(namespace, key, data) {
       const location = namespace + ':' + key;
-      if (rows.has(location)) throw new Error('duplicate');
-      rows.set(location, Buffer.from(data));
+      if (source.has(location)) throw new Error('duplicate');
+      source.set(location, Buffer.from(data));
+    } });
+  return { rows, ...methods(rows),
+    async transaction(work, beforeCommit) {
+      const staged = new Map(rows);
+      const result = await work(methods(staged));
+      beforeCommit?.();
+      rows.clear();
+      for (const [key, value] of staged) rows.set(key, value);
+      return result;
     } };
 }
 
@@ -129,4 +141,100 @@ test('F7 locator rejects wrong signed device, route and expiry', async () => {
   assert.deepEqual(await saveVerifiedF7HolderLocatorFromTransaction(storage, { request,
     record, route, device: firstDevice, preKeyProof: proof,
     nowMs: request.expiresAtMs }), { status: 'unavailable' });
+});
+
+test('F7 fanout stages exact bytes atomically only with every current holder lease', async () => {
+  const { request, record, transferred, route, first, second, device } = fixture();
+  const storage = tx();
+  for (const [who, head, chain, byte] of [
+    [first, record.genesis.proof.rosterHead, record, 1],
+    [second, transferred.transfers[0].intent.rosterHead, transferred, 2],
+  ]) {
+    assert.equal((await saveVerifiedF7HolderLocatorFromTransaction(storage, { request,
+      record: chain, route, device: device(who, head),
+      preKeyProof: preKey(who, request.recipientProfileId, head, route, byte),
+      nowMs: at + 200 })).status, 'recorded');
+  }
+  const scope = { localProfileId: request.senderProfileId, localDeviceId: id(20),
+    peerProfileId: request.recipientProfileId, requestId: request.requestId,
+    relayId: route.relayId, generationId: route.generationId };
+  const logicalId = id(21);
+  const expectedHead = digest(transferred.transfers[0].confirmation);
+  const callback = () => ({ status: 'verified', epoch: 2, head: expectedHead,
+    historicalHolderDeviceIds: [first.deviceId, second.deviceId].sort() });
+  const leases = new Map();
+  const leaseFor = async ({ locator }) => leases.get(locator.deviceId) ?? null;
+  const lease = locator => ({ status: 'verified', deviceId: locator.deviceId,
+    deviceKey: locator.deviceKey, signalPublicKey: locator.signalPublicKey,
+    route: locator.route, decisionEpoch: 2, decisionHead: expectedHead,
+    opaqueBearer: Buffer.alloc(32, locator.deviceId === first.deviceId ? 1 : 2).toString('base64url'),
+    expiresAtMs: at + 5000, requireCurrent: () => true });
+  const args = { storage, scope, request, record: transferred, logicalId, kind: 'shorten',
+    proof: { version: 2, kind: 'shorten', revision: 1 },
+    requireProtectedRequest: async () => true, requireHostAudience: callback,
+    acquireHolderLease: leaseFor, sealPacket: async ({ target, plaintext }) => {
+      assert.equal(plaintext.length, 1200);
+      return Buffer.from([3, target.deviceId === first.deviceId ? 1 : 2, 9]);
+    }, requireCurrent: () => true, now: () => at + 300,
+    newId: (() => { let n = 30; return () => id(n++); })() };
+  assert.deepEqual(await stageF7PreacceptFanout(args), { status: 'unavailable' });
+  assert.equal((await listStagedF7Fanout({ storage, scope, requireCurrent: () => true,
+    now: () => at + 300 })).length, 0);
+  const locators = await storage.transaction(txn => readCompleteF7HolderLocatorsFromTransaction(txn,
+    { request, record: transferred, nowMs: at + 300 }));
+  leases.set(locators[0].deviceId, lease(locators[0]));
+  assert.deepEqual(await stageF7PreacceptFanout(args), { status: 'unavailable' });
+  leases.set(locators[1].deviceId, lease(locators[1]));
+  assert.deepEqual(await stageF7PreacceptFanout(args), { status: 'staged', count: 2, terminal: false });
+  const firstRead = await readStagedF7Fanout({ storage, scope, logicalId,
+    requireCurrent: () => true, now: () => at + 301 });
+  assert.deepEqual(firstRead.packets.map(packet => packet.submission), ['pending', 'pending']);
+  assert.deepEqual(await stageF7PreacceptFanout({ ...args, newId: () => id(99) }),
+    { status: 'already-staged', count: 2, terminal: false });
+  const repeated = await readStagedF7Fanout({ storage, scope, logicalId,
+    requireCurrent: () => true, now: () => at + 301 });
+  assert.deepEqual(repeated.packets.map(packet => packet.ciphertext.toString('hex')),
+    firstRead.packets.map(packet => packet.ciphertext.toString('hex')));
+  const packet = firstRead.packets[0];
+  assert.deepEqual(await markF7RelayAcknowledged({ storage, scope, logicalId,
+    deviceId: packet.recipientDeviceId, envelopeId: packet.envelopeId,
+    ciphertextDigest: createHash('sha256').update(packet.ciphertext).digest('hex') }),
+  { status: 'recorded', terminal: false });
+  assert.deepEqual((await listStagedF7Fanout({ storage, scope, requireCurrent: () => true,
+    now: () => at + 301 }))[0].devices.map(item => item.submission),
+  ['relay-acknowledged', 'pending']);
+  for (const item of firstRead.packets) item.ciphertext.fill(0);
+  for (const item of repeated.packets) item.ciphertext.fill(0);
+});
+
+test('F7 fanout rolls back all ciphertext when one holder encryption fails', async () => {
+  const { request, record, transferred, route, first, second, device } = fixture();
+  const storage = tx();
+  for (const [who, head, chain, byte] of [
+    [first, record.genesis.proof.rosterHead, record, 1],
+    [second, transferred.transfers[0].intent.rosterHead, transferred, 2],
+  ]) await saveVerifiedF7HolderLocatorFromTransaction(storage, { request, record: chain,
+    route, device: device(who, head),
+    preKeyProof: preKey(who, request.recipientProfileId, head, route, byte), nowMs: at + 200 });
+  const scope = { localProfileId: request.senderProfileId, localDeviceId: id(20),
+    peerProfileId: request.recipientProfileId, requestId: request.requestId,
+    relayId: route.relayId, generationId: route.generationId };
+  const head = digest(transferred.transfers[0].confirmation);
+  let sealed = 0;
+  const result = stageF7PreacceptFanout({ storage, scope, request, record: transferred,
+    logicalId: id(44), kind: 'withdraw', proof: { version: 2, kind: 'withdraw' },
+    requireProtectedRequest: async () => true,
+    requireHostAudience: () => ({ status: 'verified', epoch: 2, head,
+      historicalHolderDeviceIds: [first.deviceId, second.deviceId].sort() }),
+    async acquireHolderLease({ locator }) { return { status: 'verified', deviceId: locator.deviceId,
+      deviceKey: locator.deviceKey, signalPublicKey: locator.signalPublicKey, route: locator.route,
+      decisionEpoch: 2, decisionHead: head, opaqueBearer: Buffer.alloc(32,
+        locator.deviceId === first.deviceId ? 1 : 2).toString('base64url'),
+      expiresAtMs: at + 5000, requireCurrent: () => true }; },
+    async sealPacket() { if (++sealed === 2) throw new Error('second holder failed');
+      return Buffer.from([3, 1]); }, requireCurrent: () => true,
+    now: () => at + 300, newId: (() => { let n = 50; return () => id(n++); })() });
+  await assert.rejects(result, /second holder failed/);
+  assert.equal((await listStagedF7Fanout({ storage, scope, requireCurrent: () => true,
+    now: () => at + 301 })).length, 0);
 });
