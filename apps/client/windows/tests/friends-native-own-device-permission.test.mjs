@@ -167,7 +167,7 @@ test('only an exact reviewed pinned permanent pair can activate the protected sh
 });
 
 test('pinned operator content receipt creates separate protected exact transport and tombstone', async t => {
-  const { input, response, local, peer, admission } = await fixture(t);
+  const { input, response, local, peer, admission, secondPeerId, secondPeerProof } = await fixture(t);
   const { profileId, route, clock, storage } = input;
   const scope = { storage, profileId, localDeviceId: local.deviceId, signal: input.signal,
     requireCurrent: input.requireCurrent };
@@ -212,7 +212,8 @@ test('pinned operator content receipt creates separate protected exact transport
   assert.equal(await apply(receipt), true);
   const read = () => storage.transaction(tx =>
     contentTransport.readCurrentPersistentOwnDeviceContentTransportFromTransaction(tx,
-      { profileId, deviceId: local.deviceId, rosterHead: response.rosterHead, nowMs: clock() }));
+      { profileId, deviceId: local.deviceId, peerDeviceId: peer.deviceId, route,
+        rosterHead: response.rosterHead, nowMs: clock() }));
   assert.deepEqual((await read()).permissionRevisions, issued.revisions);
   assert.equal((await read()).approvalDigest, reviewedDigest);
   const revoke = preparePermanentOwnDevicePairOperatorAction({ ...access, head: issued.head },
@@ -227,6 +228,29 @@ test('pinned operator content receipt creates separate protected exact transport
   assert.equal(await apply(retired), true);
   assert.equal(await read(), null);
   assert.equal(await apply(receipt), false, 'old issue cannot revive revoked content transport');
+  const routeB = { ...route, relayId: 'a'.repeat(64), generationId: 'b'.repeat(64) };
+  const grantB = { ...admission, relayId: routeB.relayId, generationId: routeB.generationId };
+  assert.equal((await input.admissions.save({ result: grantB, expectedRevision: 0,
+    requireCurrent: input.requireCurrent })).status, 'saved');
+  assert.deepEqual(await changeOwnDeviceRelayChoice({ ...input, scope, roster,
+    peerDeviceId: secondPeerId, route: routeB, expected: { revision: 0, route: null },
+    expectedAdmissionRevision: 1 }), { status: 'selected' });
+  const freshB = { ...response, peerSignalProof: secondPeerProof, routeRevision: 2 ** 50 + 1,
+    approvalDigest: 'f'.repeat(64), approvalRevision: 2 ** 50 + 1,
+    approvalOperation: '1'.repeat(64), permissionRevisions: [2 ** 50 + 1, 2 ** 50 + 1] };
+  assert.ok(await readAdmittedOwnDeviceSyncPermission({ ...input, route: routeB, recipientDeviceId: secondPeerId,
+    content: true, query: () => freshB }), 'a fresh explicit pair B is not blocked by pair A tombstone');
+  const b = await storage.transaction(tx =>
+    contentTransport.readCurrentPersistentOwnDeviceContentTransportFromTransaction(tx,
+      { profileId, deviceId: local.deviceId, peerDeviceId: secondPeerId, route: routeB,
+        rosterHead: response.rosterHead, nowMs: clock() }));
+  assert.equal(b.approvalDigest, freshB.approvalDigest);
+  assert.equal(await read(), null, 'retired pair A remains denied after pair B opens');
+  assert.equal(await readAdmittedOwnDeviceSyncPermission({ ...input, content: true,
+    query: () => ({ ...response, routeRevision: 2 ** 50 + 1,
+      approvalDigest: reviewedDigest, approvalRevision: 2 ** 50 + 1,
+      approvalOperation: 'b'.repeat(64), permissionRevisions: [2 ** 50 + 1, 2 ** 50 + 1] }) }), null,
+  'an old response cannot erase pair A tombstone');
 });
 
 test('the application receipt binds an applied unpin to the protected signed friendship and the original ciphertext', async t => {
@@ -384,6 +408,7 @@ test('content transport has a separate protected ratchet and cannot authorize da
   assert.deepEqual((await input.storage.transaction(tx =>
     contentTransport.readCurrentPersistentOwnDeviceContentTransportFromTransaction(tx,
       { profileId: input.profileId, deviceId: input.deviceId,
+        peerDeviceId: input.recipientDeviceId, route: input.route,
         rosterHead: response.rosterHead, nowMs: input.clock() }))).permissionRevisions,
   contentResponse.permissionRevisions);
   const content = await createFriendsOwnDeviceSyncAuthority({ ...input, content: true,

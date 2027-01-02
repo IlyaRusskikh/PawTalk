@@ -1,5 +1,6 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const { readPinnedPermanentOwnDevicePairReceipt } = require('./friends-permanent-own-device-pair.cjs');
 const { readOwnDeviceRelayChoice, readOwnDeviceRelayChoiceFromTransaction, readOwnDeviceRelayRoster,
   retainOwnDeviceRelayChoice, withOwnDeviceRelayRoster, acquireOwnDeviceRelayAdmission,
@@ -14,7 +15,13 @@ const floor = 2 ** 50;
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const time = value => Number.isSafeInteger(value) && value > 0;
 const invalid = () => new Error('Invalid protected own-device content transport');
-const keyFor = (profileId, deviceId) => `${profileId}.${deviceId}`;
+const keyFor = (profileId, deviceId, peerDeviceId, route) => {
+  if (![profileId, deviceId, peerDeviceId].every(id) ||
+      !route || ![route.relayId, route.generationId].every(id)) throw invalid();
+  return createHash('sha256').update(JSON.stringify(['pawtalk-own-content-transport-scope-v1',
+    profileId, deviceId, peerDeviceId, route.relayId, route.generationId, route.origin,
+    route.tlsFingerprint])).digest('hex');
+};
 
 function canonical(input, profileId, deviceId) {
   const { peerDeviceId, rosterHead, approvalDigest, approvalRevision, approvalOperation, permissionRevisions,
@@ -32,13 +39,14 @@ function canonical(input, profileId, deviceId) {
     admissionRevision, choiceRevision, revoked };
 }
 
-async function load(tx, profileId, deviceId) {
-  const raw = await tx.getState(namespace, keyFor(profileId, deviceId));
+async function load(tx, profileId, deviceId, peerDeviceId, route) {
+  const raw = await tx.getState(namespace, keyFor(profileId, deviceId, peerDeviceId, route));
   if (raw === null) return null;
   let encoded;
   try {
     if (!Buffer.isBuffer(raw) || !raw.length || raw.length > 2048) throw invalid();
     const row = canonical(JSON.parse(raw.toString('utf8')), profileId, deviceId);
+    if (row.peerDeviceId !== peerDeviceId || !sameOwnDeviceRelayRoute(row.route, route)) throw invalid();
     encoded = Buffer.from(JSON.stringify(row));
     if (!raw.equals(encoded)) throw invalid();
     return row;
@@ -47,12 +55,12 @@ async function load(tx, profileId, deviceId) {
 
 async function save(tx, row) {
   const bytes = Buffer.from(JSON.stringify(row));
-  try { await tx.putState(namespace, keyFor(row.profileId, row.deviceId), bytes); }
+  try { await tx.putState(namespace, keyFor(row.profileId, row.deviceId, row.peerDeviceId, row.route), bytes); }
   finally { bytes.fill(0); }
 }
 
-async function readCurrent(tx, { profileId, deviceId, rosterHead, nowMs }) {
-  const row = await load(tx, profileId, deviceId);
+async function readCurrent(tx, { profileId, deviceId, peerDeviceId, route, rosterHead, nowMs }) {
+  const row = await load(tx, profileId, deviceId, peerDeviceId, route);
   if (!row || row.revoked || row.rosterHead !== rosterHead || !time(nowMs) || nowMs >= row.expiresAtMs) return null;
   const choice = await readOwnDeviceRelayChoiceFromTransaction(tx,
     { profileId, localDeviceId: deviceId }, row.peerDeviceId);
@@ -89,7 +97,7 @@ async function observePinnedLookup({ storage, profileId, deviceId, peerDeviceId,
       { profileId, deviceId, route, nowMs });
     if (!admission || admission.result.grantId !== grantId ||
         admission.result.expiresAtMs < response.expiresAtMs) return false;
-    const previous = await load(tx, profileId, deviceId);
+    const previous = await load(tx, profileId, deviceId, peerDeviceId, route);
     const next = canonical({ peerDeviceId, route, rosterHead,
       approvalDigest: response.approvalDigest, approvalRevision: response.approvalRevision,
       approvalOperation: response.approvalOperation,
@@ -138,7 +146,7 @@ async function applyReviewed({ scope, peerDeviceId, reviewedDigest, receipt, ide
       const held = () => live() && grantCurrent() && rosterCurrent();
       return storage.transaction(async tx => {
         if (!held()) return false;
-        const previous = await load(tx, profileId, deviceId);
+        const previous = await load(tx, profileId, deviceId, peerDeviceId, choice.route);
         const sameRoute = previous && sameOwnDeviceRelayRoute(previous.route, choice.route);
         if (receipt.revoked) {
           if (!sameRoute || previous.peerDeviceId !== peerDeviceId || previous.approvalDigest !== reviewedDigest ||
