@@ -4,6 +4,8 @@ const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { queryOwnDeviceRelayPermission } = require('./dm-own-device-relay-mailbox.cjs');
 const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
+const { observePinnedPersistentOwnDeviceContentLookup } =
+  require('./friends-persistent-own-device-content-transport.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const contentRevisionFloor = 2 ** 50;
@@ -77,6 +79,9 @@ async function readAdmittedOwnDeviceSyncPermission({ identity, devices, rosters,
       !Number.isSafeInteger(response.expiresAtMs) || response.expiresAtMs > expiresAtMs ||
       !verifyFriendsSignalIdentityProof({ api, proof: response.peerSignalProof, peerProfileId: profileId,
         device: { ...peer, peerProfileId: profileId }, nowMs: observedAt })) return null;
+  if (content && await authority.withCurrent(() => observePinnedPersistentOwnDeviceContentLookup({
+    storage, profileId, deviceId, peerDeviceId: peerId, route, rosterHead, grantId: result.grantId,
+    response, nowMs: observedAt, requireCurrent: current })) !== true) return null;
   expiresAtMs = response.expiresAtMs;
   if (await authority.withCurrent(() => true) !== true) return null;
   return Object.freeze({

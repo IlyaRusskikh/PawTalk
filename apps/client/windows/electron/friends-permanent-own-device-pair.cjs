@@ -146,7 +146,8 @@ function readPermanentOwnDevicePairOperatorReceipt(input, prepared, pinnedSessio
     try { url = new URL(pinnedSession.base); } catch { return receipt; }
     if (url.protocol !== 'https:' || url.username || url.password || !hex(pinnedSession.fingerprint)) return receipt;
     const { relayId, generationId, profileId, firstDeviceId, secondDeviceId, rosterHead, grantId, confirmUntilMs } = prepared.body;
-    verifiedReceipts.set(receipt, Object.freeze({ origin: url.origin, tlsFingerprint: pinnedSession.fingerprint,
+    verifiedReceipts.set(receipt, Object.freeze({ purpose: prepared.path.startsWith('own-device-content-pairs/')
+      ? contentCategory : category, origin: url.origin, tlsFingerprint: pinnedSession.fingerprint,
       relayId, generationId, profileId, deviceIds: Object.freeze([firstDeviceId, secondDeviceId]), rosterHead, grantId, confirmUntilMs }));
   }
   return receipt;

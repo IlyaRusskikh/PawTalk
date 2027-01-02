@@ -989,6 +989,37 @@ test('read-only own-device lookup closes its request and accepts the complete au
     'publishOwnDeviceSyncIdentity', 'lookupOwnDeviceSync']);
 });
 
+test('pinned content lookup requires complete purpose pair revisions and issue identity', async t => {
+  let currentReply;
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.equal(input.op, 'lookupOwnDeviceContent');
+    reply(response, 200, currentReply);
+    return true;
+  }, value => value, { scopes: 64, ownDeviceHeader: '1' });
+  const { fingerprint, relayId, generationId, profileId, deviceId, rosterHead } = relay.expected;
+  const peerDeviceId = hexId('a');
+  currentReply = { rosterHead, routeRevision: 2 ** 50 + 1, expiresAtMs: 1_800_000_004_000,
+    peerSignalProof: { fixture: true }, approvalDigest: hexId('b'),
+    approvalRevision: 2 ** 50 + 1, approvalOperation: hexId('c'),
+    permissionRevisions: [2 ** 50 + 1, 2 ** 50 + 2] };
+  const input = { route: { origin: relay.origin, relayId, generationId, tlsFingerprint: fingerprint },
+    profileId, deviceId, role: 'sender', senderDeviceId: deviceId, recipientDeviceId: peerDeviceId,
+    rosterHead, authority: { current: () => true, withCurrent: async work => work() },
+    devices: { signRelayOwnDeviceContentChallenge: relay.options().signChallenge },
+    openTLS: relay.options().openTLS, signal: new AbortController().signal,
+    publishIdentity: false, content: true };
+  assert.deepEqual(await queryOwnDeviceRelayPermission(input), currentReply);
+  for (const changed of [
+    { approvalOperation: undefined }, { approvalRevision: 2 ** 50 + 2 },
+    { routeRevision: 2 ** 50 + 2 }, { permissionRevisions: [4, 2 ** 50 + 2] },
+  ]) {
+    const saved = currentReply;
+    currentReply = { ...saved, ...changed };
+    await assert.rejects(queryOwnDeviceRelayPermission(input), { code: 'DM_RELAY_MAILBOX_PROTOCOL' });
+    currentReply = saved;
+  }
+});
+
 test('shared Community v3 operations stay on the exact pinned credential and require a send fence', async t => {
   const relay = await fixture(t, (input, response, reply) => {
     if (input.op === 'recordSharedCommunityConsent') {

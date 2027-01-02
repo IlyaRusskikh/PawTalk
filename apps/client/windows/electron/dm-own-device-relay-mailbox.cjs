@@ -204,8 +204,16 @@ async function queryOwnDeviceRelayPermission({ route, profileId, deviceId, role,
     }
     return await run({ op: content ? 'lookupOwnDeviceContent' : 'lookupOwnDeviceSync', scopes,
       senderDeviceId, recipientDeviceId }, reply => {
-      if (!isShape(reply, ['rosterHead', 'routeRevision', 'expiresAtMs', 'peerSignalProof']) ||
+      if (!isShape(reply, ['rosterHead', 'routeRevision', 'expiresAtMs', 'peerSignalProof',
+        ...(content ? ['approvalDigest', 'approvalRevision', 'approvalOperation', 'permissionRevisions'] : [])]) ||
           reply.rosterHead !== rosterHead || !timestamp(reply.routeRevision) || !timestamp(reply.expiresAtMs)) throw mailboxError('PROTOCOL');
+      if (content && (!hex(reply.approvalDigest) || !hex(reply.approvalOperation) ||
+          !Array.isArray(reply.permissionRevisions) || reply.permissionRevisions.length !== 2 ||
+          reply.permissionRevisions.some(value => !Number.isSafeInteger(value) || value <= 2 ** 50) ||
+          reply.approvalRevision !== reply.permissionRevisions[0] ||
+          reply.routeRevision !== reply.permissionRevisions[senderDeviceId < recipientDeviceId ? 0 : 1])) {
+        throw mailboxError('PROTOCOL');
+      }
       return Object.freeze(reply);
     }, handshakeSend);
   } finally {

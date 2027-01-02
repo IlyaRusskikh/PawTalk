@@ -21,6 +21,7 @@ import { createDMOwnDeviceSync, encodeOwnDeviceContentPacket, decodeOwnDeviceCon
 import { openOwnDeviceRelayMailbox } from '../electron/dm-own-device-relay-mailbox.cjs';
 import contentConsent from '../electron/friends-persistent-own-device-content-consent.cjs';
 import contentVotes from '../electron/friends-persistent-own-device-content-votes.cjs';
+import contentTransport from '../electron/friends-persistent-own-device-content-transport.cjs';
 import { dispatchPersistentOwnDeviceContentControl } from
   '../electron/friends-persistent-own-device-content-control.cjs';
 import { fixtureAdmissionStorage, fixtureProtector } from './dm-relay-roster-publication-client.cjs';
@@ -165,6 +166,69 @@ test('only an exact reviewed pinned permanent pair can activate the protected sh
   assert.equal(await read(), null);
 });
 
+test('pinned operator content receipt creates separate protected exact transport and tombstone', async t => {
+  const { input, response, local, peer, admission } = await fixture(t);
+  const { profileId, route, clock, storage } = input;
+  const scope = { storage, profileId, localDeviceId: local.deviceId, signal: input.signal,
+    requireCurrent: input.requireCurrent };
+  const roster = await readOwnDeviceRelayRoster({ identity: input.identity, devices: input.devices,
+    rosters: input.rosters, scope, clock });
+  assert.deepEqual(await changeOwnDeviceRelayChoice({ ...input, scope, roster,
+    peerDeviceId: peer.deviceId, route, expected: { revision: 0, route: null },
+    expectedAdmissionRevision: 1 }), { status: 'selected' });
+  const deviceIds = [local.deviceId, peer.deviceId].sort();
+  const terms = { relayId: route.relayId, generationId: route.generationId,
+    profileId, deviceIds, category: 'content-transfer', rosterHead: response.rosterHead,
+    grantId: admission.grantId, nonce: 'a'.repeat(64),
+    permissionRevisions: [2 ** 50, 2 ** 50], expiresAtMs: response.expiresAtMs,
+    confirmUntilMs: clock() + 5000 };
+  const reviewedDigest = permanentOwnDevicePairDigest(terms);
+  const confirmations = deviceIds.map(deviceId => {
+    const confirmation = preparePermanentOwnDeviceConfirmation(terms, { expected: { ...terms,
+      deviceId, peerDeviceId: deviceIds.find(candidate => candidate !== deviceId) },
+    reviewedDigest, nowMs: clock() });
+    return { deviceId, digest: reviewedDigest, signature: sign(null, confirmation.frame,
+      deviceId === local.deviceId ? local.privateKey : peer.privateKey).toString('base64url') };
+  });
+  const access = { serverId: '4'.repeat(32), cutoverDigest: '5'.repeat(64),
+    relayId: route.relayId, generationId: route.generationId,
+    originalProfileId: '6'.repeat(64), effectiveProfileId: '6'.repeat(64),
+    deviceId: '7'.repeat(64), scopes: 7,
+    head: { revision: 7, operation: '8'.repeat(64), digest: '9'.repeat(64) }, observedAtMs: clock() };
+  const review = { kind: 'issue', openedAtMs: clock(), validUntilMs: clock() + 1000,
+    terms, reviewedDigest, confirmations };
+  const prepared = preparePermanentOwnDevicePairOperatorAction(access, review, 'b'.repeat(64), clock());
+  assert.equal(prepared.path, 'own-device-content-pairs/issue');
+  const issued = { head: { revision: 8, operation: 'b'.repeat(64), digest: 'c'.repeat(64) },
+    approvalDigest: reviewedDigest, revisions: [2 ** 50 + 1, 2 ** 50 + 1],
+    expiresAtMs: terms.expiresAtMs, revoked: false };
+  const receipt = readPermanentOwnDevicePairOperatorReceipt(issued, prepared,
+    { base: route.origin, fingerprint: route.tlsFingerprint });
+  const apply = candidate => contentTransport.applyReviewedPersistentOwnDeviceContentTransport({ scope,
+    peerDeviceId: peer.deviceId, reviewedDigest, receipt: candidate, identity: input.identity,
+    devices: input.devices, rosters: input.rosters, clock });
+  assert.equal(await apply(issued), false, 'unverified wire response has no pinned provenance');
+  assert.equal(await apply(receipt), true);
+  assert.equal(await apply(receipt), true);
+  const read = () => storage.transaction(tx =>
+    contentTransport.readCurrentPersistentOwnDeviceContentTransportFromTransaction(tx,
+      { profileId, deviceId: local.deviceId, rosterHead: response.rosterHead, nowMs: clock() }));
+  assert.deepEqual((await read()).permissionRevisions, issued.revisions);
+  assert.equal((await read()).approvalDigest, reviewedDigest);
+  const revoke = preparePermanentOwnDevicePairOperatorAction({ ...access, head: issued.head },
+    { kind: 'revoke', openedAtMs: clock(), validUntilMs: clock() + 1000,
+      profileId, deviceIds, permissionRevisions: issued.revisions,
+      approvalDigest: reviewedDigest, expiresAtMs: terms.expiresAtMs, purpose: 'content-transfer' },
+  'd'.repeat(64), clock());
+  const retired = readPermanentOwnDevicePairOperatorReceipt({ ...issued,
+    head: { revision: 9, operation: 'd'.repeat(64), digest: 'e'.repeat(64) },
+    revisions: [2 ** 50 + 2, 2 ** 50 + 2], revoked: true }, revoke,
+  { base: route.origin, fingerprint: route.tlsFingerprint });
+  assert.equal(await apply(retired), true);
+  assert.equal(await read(), null);
+  assert.equal(await apply(receipt), false, 'old issue cannot revive revoked content transport');
+});
+
 test('the application receipt binds an applied unpin to the protected signed friendship and the original ciphertext', async t => {
   const state = new Map();
   let hasMessageReference = true;
@@ -298,12 +362,30 @@ test('the validated lookup grants only the exact current admitted direction and 
 
 test('content transport has a separate protected ratchet and cannot authorize data before category consent', async t => {
   const { input, response } = await fixture(t);
+  const selection = { storage: input.storage, profileId: input.profileId, localDeviceId: input.deviceId,
+    signal: input.signal, requireCurrent: input.requireCurrent };
+  const roster = await readOwnDeviceRelayRoster({ identity: input.identity, devices: input.devices,
+    rosters: input.rosters, scope: selection, clock: input.clock });
+  assert.deepEqual(await changeOwnDeviceRelayChoice({ ...input, scope: selection, roster,
+    peerDeviceId: input.recipientDeviceId, route: input.route,
+    expected: { revision: 0, route: null }, expectedAdmissionRevision: 1 }), { status: 'selected' });
   const request = { profileId: input.profileId, role: input.role,
     requireCurrent: input.requireCurrent, signal: input.signal };
-  const contentResponse = { ...response, routeRevision: 2 ** 50 + 1 };
+  const contentResponse = { ...response, routeRevision: 2 ** 50 + 1,
+    approvalDigest: 'a'.repeat(64), approvalRevision: 2 ** 50 + 1,
+    approvalOperation: 'b'.repeat(64), permissionRevisions: [2 ** 50 + 1, 2 ** 50 + 1] };
   const contentPermission = await readAdmittedOwnDeviceSyncPermission({ ...input, content: true,
     query: () => contentResponse });
   assert.ok(contentPermission);
+  assert.equal(await readAdmittedOwnDeviceSyncPermission({ ...input, content: true,
+    query: () => ({ ...contentResponse, approvalOperation: 'wrong' }) }), null);
+  assert.equal(await readAdmittedOwnDeviceSyncPermission({ ...input, content: true,
+    query: () => ({ ...contentResponse, permissionRevisions: [2 ** 50 + 2, 2 ** 50 + 1] }) }), null);
+  assert.deepEqual((await input.storage.transaction(tx =>
+    contentTransport.readCurrentPersistentOwnDeviceContentTransportFromTransaction(tx,
+      { profileId: input.profileId, deviceId: input.deviceId,
+        rosterHead: response.rosterHead, nowMs: input.clock() }))).permissionRevisions,
+  contentResponse.permissionRevisions);
   const content = await createFriendsOwnDeviceSyncAuthority({ ...input, content: true,
     readPermission: () => contentPermission }).acquire(request);
   assert.ok(content);
@@ -353,7 +435,16 @@ test('content transport has a separate protected ratchet and cannot authorize da
 
 test('one protected content decrypt routes two consent digests and interleaved data without outer hints', async t => {
   const { input, response, local, peer } = await fixture(t);
-  const currentResponse = { ...response, routeRevision: 2 ** 50 + 1 };
+  const selection = { storage: input.storage, profileId: input.profileId, localDeviceId: local.deviceId,
+    signal: input.signal, requireCurrent: input.requireCurrent };
+  const roster = await readOwnDeviceRelayRoster({ identity: input.identity, devices: input.devices,
+    rosters: input.rosters, scope: selection, clock: input.clock });
+  assert.deepEqual(await changeOwnDeviceRelayChoice({ ...input, scope: selection, roster,
+    peerDeviceId: peer.deviceId, route: input.route,
+    expected: { revision: 0, route: null }, expectedAdmissionRevision: 1 }), { status: 'selected' });
+  const currentResponse = { ...response, routeRevision: 2 ** 50 + 1,
+    approvalDigest: 'a'.repeat(64), approvalRevision: 2 ** 50 + 1,
+    approvalOperation: 'b'.repeat(64), permissionRevisions: [2 ** 50 + 1, 2 ** 50 + 1] };
   const recipientInput = { ...input, role: 'recipient', senderDeviceId: peer.deviceId,
     recipientDeviceId: local.deviceId };
   const permission = await readAdmittedOwnDeviceSyncPermission({ ...recipientInput, content: true,
