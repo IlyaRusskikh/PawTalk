@@ -46,6 +46,7 @@ _MANAGER_TIMER_NAMES = ('pawtalk-health.timer', 'pawtalk-update.timer')
 # Keep the v7 issuer closed until that runtime qualification is implemented.
 _F7_FRIEND_DECISION_HOST_QUALIFIED = False
 _F8_FRIEND_DECISION_HOST_QUALIFIED = False
+_F8_LIVE_BROKER_STATUS_QUALIFIED = False
 
 
 def _manager_timer_snapshot():
@@ -395,7 +396,9 @@ def _decode_relay_host_request(data):
             or (envelope['operation'] not in ('observe', 'transition', 'genesis', 'reset',
                                               'community-disclosure', 'friend-decision-observe',
                                               'friend-decision-observe-v6', 'friend-decision-observe-v7',
-                                              'friend-decision-observe-v8')
+                                              'friend-decision-observe-v8',
+                                              'relay-v2-broker-status-begin-v1',
+                                              'relay-v2-broker-status-finish-v1')
                 and envelope['operation'] not in _DENY_POLICY_REQUEST_FIELDS)
             or type(envelope['request']) is not dict):
         raise ValueError('Invalid Relay host socket envelope')
@@ -1448,6 +1451,16 @@ class RelayRecoveryAuthority:
                 raise ValueError('Friend decision Host operation version changed')
             response = self.observe_friend_decision_runtime(binding, request, secret,
                 time.time_ns() // 1_000_000, _connection_deadline=deadline, _require_live=require_live)
+        elif operation in ('relay-v2-broker-status-begin-v1',
+                           'relay-v2-broker-status-finish-v1'):
+            if not _F8_LIVE_BROKER_STATUS_QUALIFIED or require_live is None:
+                raise ValueError('F8 live broker status is unavailable')
+            status = getattr(self, '_broker_status_state', None)
+            if status is None:
+                raise ValueError('F8 live broker status is unavailable')
+            now_ms = time.time_ns() // 1_000_000
+            response = (status.begin(request, now_ms) if operation.endswith('begin-v1')
+                        else status.finish(request, now_ms))
         elif operation in _DENY_POLICY_REQUEST_FIELDS:
             response = self.deny_policy_runtime(operation, binding, request, secret, deadline, require_live)
         else:
@@ -2793,6 +2806,47 @@ class Controller:
                     self.relay_recovery._friend_decision_verifier = None
                     self.relay_recovery._friend_decision_signer = None
                 capacity_resources.callback(clear_friend_decision)
+                if _F8_LIVE_BROKER_STATUS_QUALIFIED:
+                    from .relay_v2_broker_status_runtime import LiveBrokerStatus
+                    from .relay_f7_lease_marker_migration import qualified_host_marker
+                    if getattr(self.relay_recovery, '_broker_status_state', None) is not None:
+                        raise ValueError('Another live broker Host challenge is active')
+
+                    def exact_live_broker(head):
+                        with lock(self.relay_recovery.lock_file, timeout=5):
+                            process.require_live()
+                            current_state, authority = self._qualified_relay_authority_locked(
+                                relay_id=binding['relayId'])
+                            current_floor = read_relay_recovery_floor(self.directory)
+                            installed = _read_relay_file(self.state_file, 4 * 1024 * 1024,
+                                                         'installed Server state')
+                            if (current_state != state or current_floor is None or
+                                    current_floor['minimumProtocol'] != RELAY_F7_LEASE_PROTOCOL or
+                                    authority.get('generation') != binding['generation'] or
+                                    authority.get('quarantined') is True or
+                                    authority.get('reset') is not None or
+                                    authority.get('wipe') is not None or installed is None or
+                                    hashlib.sha256(installed).hexdigest() != disclosure_state_binding or
+                                    _relay_authority_head(authority['committed']) != head):
+                                raise ValueError('F8 live broker Host authority changed')
+                            self.relay_recovery.require_deny_policy_startup(
+                                current_state, binding, current_floor)
+                            marker, _, _, _, checkpoint = qualified_host_marker(
+                                self.directory, current_state, current_floor)
+                            if marker['successor'] != head or marker['brokerPhysicalDigest'] != checkpoint['physicalDigest']:
+                                raise ValueError('F8 live broker Host physical digest changed')
+                            process.require_live()
+                            return marker['brokerPhysicalDigest']
+
+                    broker_status = LiveBrokerStatus(binding, secret, exact_live_broker)
+                    self.relay_recovery._broker_status_state = broker_status
+
+                    def clear_broker_status():
+                        broker_status.close()
+                        if getattr(self.relay_recovery, '_broker_status_state', None) is broker_status:
+                            self.relay_recovery._broker_status_state = None
+
+                    capacity_resources.callback(clear_broker_status)
                 def serve_authority():
                     if on_ready is not None:
                         process.require_live()
