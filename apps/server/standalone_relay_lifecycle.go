@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"sync"
 )
@@ -264,16 +265,16 @@ func (l *relayLifecycleHTTP) openManagedQualified(ctx context.Context, runtime *
 	}()
 	relay, release, err := prepareStandaloneRelayForOwner(ctx, runtime.store, roomDir, owner)
 	if err != nil {
-		return err
+		return fmt.Errorf("CAPACITY_OWNER_PREPARE: %w", err)
 	}
 	if err := persistProjection(ctx); err != nil {
 		release()
-		return err
+		return fmt.Errorf("CAPACITY_OWNER_PERSIST: %w", err)
 	}
 	if ctx.Err() != nil || !l.publishPreparedAtEpoch(epoch,
 		protectedStandaloneHTTPHandlerWithCommunity(runtime, l.community, relay), release) {
 		release()
-		return errRelayHostObservationDenied
+		return fmt.Errorf("CAPACITY_OWNER_PUBLISH: %w", errRelayHostObservationDenied)
 	}
 	return nil
 }

@@ -258,3 +258,35 @@ func TestManagedRelayLifecycleDirectCloseRequiresNewHostCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestManagedRelaySuccessorReportsBoundedPreparationAndPersistStages(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	for _, stage := range []string{"PREPARE", "PERSIST"} {
+		t.Run(stage, func(t *testing.T) {
+			lifecycle := newManagedRelayLifecycleHTTP(http.NotFoundHandler())
+			lifecycle.managedRevision = 5
+			lifecycle.managedAction = "DRAIN"
+			var owner standaloneRelayOwner
+			persist := func(context.Context) error { return nil }
+			if stage == "PREPARE" {
+				owner = func(context.Context, *membershipStore, string) (*relayMailboxHTTPHandler, func(), error) {
+					return nil, nil, errRelayHostObservationDenied
+				}
+			} else {
+				owner = func(context.Context, *membershipStore, string) (*relayMailboxHTTPHandler, func(), error) {
+					return newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: fixture.gate}, 1).(*relayMailboxHTTPHandler),
+						func() {}, nil
+				}
+				persist = func(context.Context) error { return errRelayHostObservationDenied }
+			}
+			err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 6,
+				strings.Repeat("a", 64), strings.Repeat("b", 64), persist)
+			if !errors.Is(err, errRelayHostObservationDenied) ||
+				relayCapacityDriverStateCode(err) != "CAPACITY_OWNER_"+stage ||
+				lifecycle.active != nil || !lifecycle.managedClosed {
+				t.Fatalf("failed successor stage: error=%v active=%v closed=%v", err,
+					lifecycle.active != nil, lifecycle.managedClosed)
+			}
+		})
+	}
+}
