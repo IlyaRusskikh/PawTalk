@@ -5,6 +5,7 @@ import { cp, lstat, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:
 import os from 'node:os';
 import path from 'node:path';
 import { friendsStockProbeEnv } from './friends-stock-probe-env.mjs';
+import { enableDM04InstalledQAGate } from './dm04-installed-qa-gate.mjs';
 
 // Manual, unpublished Windows qualification. The stock installer and its
 // production dependency manifest are never modified by this script.
@@ -24,6 +25,7 @@ assert.match(sourceHead, /^[a-f0-9]{40}$/);
 const selected = ['apps/client/windows/src', 'apps/client/windows/electron',
   'apps/client/windows/tests',
   'apps/client/windows/native', 'apps/client/windows/scripts/friends-installed-msvc-qa.mjs',
+  'apps/client/windows/scripts/dm04-installed-qa-gate.mjs',
   'apps/client/windows/scripts/friends-stock-probe-env.mjs',
   'apps/client/windows/assets', 'apps/client/windows/public', 'apps/client/windows/vite.config.ts',
   'shared', 'vite.config.ts', 'package.json', 'THIRD_PARTY_NOTICES.md', 'licenses',
@@ -53,6 +55,12 @@ await mkdir(project, { recursive: true });
 const archive = path.join(work, 'source.tar');
 run('git', ['archive', '-o', archive, sourceHead, ...selected]);
 run('tar.exe', ['-xf', archive, '-C', project]);
+const typingQAGate = await enableDM04InstalledQAGate({
+  source: { main: path.join(root, 'apps/client/windows/electron/main.cjs'),
+    preload: path.join(root, 'apps/client/windows/electron/preload.cjs') },
+  archived: { main: path.join(project, 'apps/client/windows/electron/main.cjs'),
+    preload: path.join(project, 'apps/client/windows/electron/preload.cjs') },
+});
 run('cmd.exe', ['/d', '/s', '/c', 'npm run build']);
 assert.equal(run('git', ['diff', '--name-only', 'HEAD', '--', ...selected]).trim(), '',
   'QA inputs changed during renderer build');
@@ -383,9 +391,13 @@ if (typingIntegration.error) throw typingIntegration.error;
 assert.equal(typingIntegration.status, 0,
   `Installed QA native typing fixture failed:\n${typingIntegration.stdout}\n${typingIntegration.stderr}`);
 assert.match(typingIntegration.stdout, /--- PASS: TestRelayTypingNativeTwoProfilesPinnedGoHTTPS/);
+for (const part of ['main', 'preload']) assert.equal(
+  await digest(path.join(root, `apps/client/windows/electron/${part}.cjs`)),
+  typingQAGate.productionSourceSha256[part], `Production DM-04 ${part} changed during installed QA`);
 const report = { result: 'INSTALLED_QA_NATIVE_PASS', sourceHead, electron: '45.2.1',
   installerSha256: await digest(installer), nativeSha256: hashes,
   work, installed, nativeRelayFixture: true, nativeTypingFixture: true, stockFriendsWindows: false,
+  typingCompileTimeGate: typingQAGate, stockTypingMainUI: false,
   noProductionActivation: true,
   ear16Negative: ear16NegativeReport,
   ...(ear16Report && { ear16: { installedNativePrompt: ear16Report,
