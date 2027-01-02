@@ -36,33 +36,35 @@ type relayDeviceBroker interface {
 }
 
 type relayDeviceMailbox struct {
-	communityDisclosureProbe   *communityDisclosureGuardProbe
-	gate                       *relayAuthorityGate
-	qualifiedCapacity          *relayCapacitySnapshot
-	broker                     relayDeviceBroker
-	limits                     relaypolicy.FriendRequestQueueLimits
-	admissionCapacity          *relaypolicy.Capacity // qualified limits for admission, nil when enrollment is unavailable
-	maxTTL                     time.Duration         // trusted operator policy
-	authorize                  authorizeRelayDirectRoute
-	friendRequests             *relayFriendRequestPolicy
-	signalPreKeys              *relaySignalPreKeyPolicy
-	attachments                *relayAttachmentMailbox
-	directConsent              *relayDirectConsentHTTPPolicy
-	closureControlCapacity     int // explicit operator quota; zero disables the stock lane
-	rosterPublisher            *relayRosterPublisher
-	commonCommunityWitness     func(context.Context) (relayCommunityPolicyFloor, error)
-	commonCommunityHostObserve func(context.Context, relayCommunityAuthorityHead, string, string, int64) (relayCommunityClientAttestation, error)
-	commonCommunityHostKey     ed25519.PublicKey // pinned independently; nil keeps public proof closed
-	friendDecisionHostObserve  func(context.Context, relayHostAuthorityHead, string, string, string, string) (relayFriendDecisionHostAttestation, error)
-	friendDecisionV7LeaseQuery func(context.Context, relayHostAuthorityHead, string, string, string, json.RawMessage, string, string, string) (relayFriendDecisionV7HolderLease, error)
-	friendDecisionHostKey      ed25519.PublicKey
-	friendDecisionHostScope    relayCommunityAuthorityScope
-	friendDecisionV7Qualified  bool                            // default false until the full Host/Client F7 route is accepted
-	opaqueFriendLimits         *relaypolicy.OpaqueFriendLimits // nil until Host v4 and receipt path qualify
-	ownRosterRead              bool
-	ownDeviceRevision          int64  // set only on the per-operation own-device mailbox view
-	ownDeviceSender            string // exact sender for own-device receive/discovery
-	ownDeviceContent           bool   // distinct transport purpose; never inferred from ciphertext
+	communityDisclosureProbe         *communityDisclosureGuardProbe
+	gate                             *relayAuthorityGate
+	qualifiedCapacity                *relayCapacitySnapshot
+	broker                           relayDeviceBroker
+	limits                           relaypolicy.FriendRequestQueueLimits
+	admissionCapacity                *relaypolicy.Capacity // qualified limits for admission, nil when enrollment is unavailable
+	maxTTL                           time.Duration         // trusted operator policy
+	authorize                        authorizeRelayDirectRoute
+	friendRequests                   *relayFriendRequestPolicy
+	signalPreKeys                    *relaySignalPreKeyPolicy
+	attachments                      *relayAttachmentMailbox
+	directConsent                    *relayDirectConsentHTTPPolicy
+	closureControlCapacity           int // explicit operator quota; zero disables the stock lane
+	rosterPublisher                  *relayRosterPublisher
+	commonCommunityWitness           func(context.Context) (relayCommunityPolicyFloor, error)
+	commonCommunityHostObserve       func(context.Context, relayCommunityAuthorityHead, string, string, int64) (relayCommunityClientAttestation, error)
+	commonCommunityHostKey           ed25519.PublicKey // pinned independently; nil keeps public proof closed
+	friendDecisionHostObserve        func(context.Context, relayHostAuthorityHead, string, string, string, string) (relayFriendDecisionHostAttestation, error)
+	friendDecisionV7LeaseQuery       func(context.Context, relayHostAuthorityHead, string, string, string, json.RawMessage, string, string, string) (relayFriendDecisionV7HolderLease, error)
+	friendEventFenceHostExchange     exchangeFriendEventFenceHost // nil until the exact pinned Host transport attaches
+	friendDecisionHostKey            ed25519.PublicKey
+	friendDecisionHostScope          relayCommunityAuthorityScope
+	friendDecisionV7Qualified        bool                            // default false until the full Host/Client F7 route is accepted
+	friendEventFenceOutcomeQualified bool                            // separate terminal-result gate, default false
+	opaqueFriendLimits               *relaypolicy.OpaqueFriendLimits // nil until Host v4 and receipt path qualify
+	ownRosterRead                    bool
+	ownDeviceRevision                int64  // set only on the per-operation own-device mailbox view
+	ownDeviceSender                  string // exact sender for own-device receive/discovery
+	ownDeviceContent                 bool   // distinct transport purpose; never inferred from ciphertext
 }
 
 type relayDeviceSubmission struct {

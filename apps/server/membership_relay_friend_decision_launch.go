@@ -88,5 +88,10 @@ func attachFriendDecisionHostIssuer(handler *relayMailboxHTTPHandler, binding re
 				secret, public, clock, exchange)
 		}
 	}
+	if handler.mailbox.gate.authority.protocol == 8 {
+		handler.mailbox.friendEventFenceHostExchange = func(ctx context.Context, wire []byte) ([]byte, error) {
+			return exchange(ctx, wire)
+		}
+	}
 	return nil
 }
