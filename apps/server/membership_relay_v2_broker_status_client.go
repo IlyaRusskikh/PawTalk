@@ -41,6 +41,42 @@ func (gate *relayAuthorityGate) confirmRelayV2LiveBrokerStatus(ctx context.Conte
 	return nil
 }
 
+// F8 first reads the exact retained Host approval. Runtime queue limits are
+// intentionally insufficient to reconstruct that stopped operator decision.
+func (gate *relayAuthorityGate) confirmRelayV2LiveBrokerStatusV8(ctx context.Context,
+	head relayHostAuthorityHead, broker *embeddedRelayBroker,
+	exchange exchangeRelayV2BrokerStatus) error {
+	if gate == nil || gate.authority.protocol != 8 || gate.runtime == nil ||
+		gate.runtime.store == nil || gate.runtime.authorityUncertain ||
+		gate.runtime.store.db != gate.authority.db ||
+		gate.runtime.scope != gate.authority.scope || !gate.authority.valid() ||
+		!head.valid() || broker == nil || exchange == nil || gate.clock == nil {
+		return errRelayV2BrokerStatus
+	}
+	binding := gate.runtime.hostBinding(gate.project)
+	approved, maxEnvelope, err := queryRelayV2BudgetLivePolicyV8(ctx, binding,
+		head, gate.authority.scope, gate.secret, exchange, gate.clock)
+	if err != nil {
+		return errRelayV2BrokerStatus
+	}
+	first, err := verifyStoppedRelayBrokerVerifySQL(ctx, gate.authority.db,
+		gate.authority.scope, head, approved, 8)
+	if err != nil {
+		return errRelayV2BrokerStatus
+	}
+	if err := requestRelayV2BrokerLiveStatus(ctx, binding, head, gate.secret,
+		gate.authority.scope, approved, maxEnvelope, first, broker, exchange,
+		gate.clock); err != nil {
+		return errRelayV2BrokerStatus
+	}
+	_, err = verifyStoppedRelayBrokerVerifySQL(ctx, gate.authority.db,
+		gate.authority.scope, head, approved, 8)
+	if err != nil {
+		return errRelayV2BrokerStatus
+	}
+	return nil
+}
+
 // Host gives a one-use challenge before the live broker is sampled. A valid
 // finish receipt authorizes only the Host's next one-use decision observation;
 // this function never opens a Relay route or signs a decision proof.

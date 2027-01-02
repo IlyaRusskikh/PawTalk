@@ -22,6 +22,7 @@ func (mailbox relayDeviceMailbox) issueFriendDecisionV7HolderCapability(ctx cont
 		mailbox.gate.authority.protocol != 8 || !mailbox.friendDecisionV7Qualified ||
 		!mailbox.qualifiedOpaqueFriendCapacityBase() || mailbox.friendRequests == nil ||
 		mailbox.friendDecisionV7LeaseQuery == nil || len(mailbox.friendDecisionHostKey) != 32 ||
+		mailbox.friendDecisionV7BrokerExchange == nil ||
 		!mailbox.friendDecisionHostScope.valid() || binding == [32]byte{} ||
 		!validHexID(requesterID, 64) || !validHexID(requestID, 64) ||
 		!validHexID(requestDigest, 64) || !validHexID(holderID, 64) ||
@@ -64,6 +65,11 @@ func (mailbox relayDeviceMailbox) issueFriendDecisionV7HolderCapability(ctx cont
 		}
 		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
 	}); err != nil {
+		return denied, errRelaySessionDenied
+	}
+	physicalBroker, ok := mailbox.broker.(*embeddedRelayBroker)
+	if !ok || gate.confirmRelayV2LiveBrokerStatusV8(held, observation.head,
+		physicalBroker, mailbox.friendDecisionV7BrokerExchange) != nil {
 		return denied, errRelaySessionDenied
 	}
 	lease, err := mailbox.friendDecisionV7LeaseQuery(held, observation.head,

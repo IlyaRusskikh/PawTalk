@@ -55,6 +55,7 @@ type relayDeviceMailbox struct {
 	commonCommunityHostKey           ed25519.PublicKey // pinned independently; nil keeps public proof closed
 	friendDecisionHostObserve        func(context.Context, relayHostAuthorityHead, string, string, string, string) (relayFriendDecisionHostAttestation, error)
 	friendDecisionV7LeaseQuery       func(context.Context, relayHostAuthorityHead, string, string, string, json.RawMessage, string, string, string) (relayFriendDecisionV7HolderLease, error)
+	friendDecisionV7BrokerExchange   exchangeRelayV2BrokerStatus  // private F8 live physical sample, nil by default
 	friendEventFenceHostExchange     exchangeFriendEventFenceHost // nil until the exact pinned Host transport attaches
 	friendDecisionHostKey            ed25519.PublicKey
 	friendDecisionHostScope          relayCommunityAuthorityScope

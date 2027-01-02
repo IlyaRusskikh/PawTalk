@@ -48,6 +48,7 @@ _F7_FRIEND_DECISION_HOST_QUALIFIED = False
 _F8_FRIEND_DECISION_HOST_QUALIFIED = False
 _F8_LIVE_BROKER_STATUS_QUALIFIED = False
 _F8_HOLDER_LEASE_QUALIFIED = False
+_F8_LIVE_BUDGET_READ_QUALIFIED = False
 
 
 def _manager_timer_snapshot():
@@ -400,7 +401,8 @@ def _decode_relay_host_request(data):
                                               'friend-decision-observe-v8',
                                               'relay-v2-broker-status-begin-v1',
                                               'relay-v2-broker-status-finish-v1',
-                                              'friend-decision-holder-lease-v7')
+                                              'friend-decision-holder-lease-v7',
+                                              'relay-v2-budget-live-read-v8')
                 and envelope['operation'] not in _DENY_POLICY_REQUEST_FIELDS)
             or type(envelope['request']) is not dict):
         raise ValueError('Invalid Relay host socket envelope')
@@ -1475,6 +1477,12 @@ class RelayRecoveryAuthority:
             response = issue_holder_lease(self, binding, request, secret,
                 time.time_ns() // 1_000_000, deadline, require_live,
                 status.consume_head, verifier)
+        elif operation == 'relay-v2-budget-live-read-v8':
+            if not _F8_LIVE_BUDGET_READ_QUALIFIED or require_live is None:
+                raise ValueError('F8 live budget read is unavailable')
+            from .relay_v2_budget_live_read import read_live_budget
+            response = read_live_budget(self, binding, request, secret,
+                time.time_ns() // 1_000_000, deadline, require_live)
         elif operation in _DENY_POLICY_REQUEST_FIELDS:
             response = self.deny_policy_runtime(operation, binding, request, secret, deadline, require_live)
         else:
