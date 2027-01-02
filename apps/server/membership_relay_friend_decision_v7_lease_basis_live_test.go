@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"database/sql"
@@ -743,5 +744,110 @@ func TestFriendDecisionV7LeaseBasisUsesSignedOriginAndCurrentHolder(t *testing.T
 	if _, _, err = readCurrentFriendDecisionV7LeaseBasis(ctx, tx, fixture.scope, current,
 		originalRaw, genesisRaw, holderID, nonce, fixture.now.Add(2*time.Hour)); err == nil {
 		t.Fatal("stale grant admitted")
+	}
+	if err = tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	// This is an actual protocol-8 SQLite successor, not a synthetic head:
+	// plan the exact two-marker write and then commit the same protected change.
+	mutateBatch := func(ctx context.Context, write *sql.Tx) error {
+		if err := recordFriendDecisionV7HolderCapability(ctx, write, authority, workerRequest.Scope,
+			lease, issuer.Public().(ed25519.PublicKey), genesisRaw, requesterID, requesterGrant,
+			bearer, fixture.now.Add(30*time.Second), fixture.now, opaqueLimits); err != nil {
+			return err
+		}
+		return recordFriendDecisionV7HolderCapabilityInBatch(ctx, write, authority, workerRequest.Scope,
+			secondLease, issuer.Public().(ed25519.PublicKey), genesisRaw, requesterID, requesterGrant,
+			secondBearer, fixture.now.Add(30*time.Second), fixture.now, opaqueLimits, true)
+	}
+	successor, err := authority.plan(ctx, leaseHead, strings.Repeat("a", 64), mutateBatch)
+	if err != nil {
+		t.Fatal("plan exact marker batch", err)
+	}
+	if err = authority.commitPrepared(ctx, leaseHead, successor, mutateBatch); err != nil {
+		t.Fatal("commit exact marker batch", err)
+	}
+	batchInput := relayFriendDecisionV7BatchReadRequest{Scope: workerRequest.Scope,
+		RequesterID: current.RequesterID, RequestID: requestID, RequestDigest: requestDigest,
+		GenesisRaw: string(genesisRaw), ExpectedSuccessor: successor,
+		IssuerPublicKey:    base64.RawURLEncoding.EncodeToString(issuer.Public().(ed25519.PublicKey)),
+		RequestClientNonce: strings.Repeat("c", 64), WorkerNonce: strings.Repeat("d", 64),
+		ExpiresAtMS: fixture.now.Add(30 * time.Second).UnixMilli()}
+	for _, entry := range holderRequests {
+		capDigest, digestErr := opaqueFriendBearerDigest(entry.OpaqueBearer)
+		if digestErr != nil {
+			t.Fatal(digestErr)
+		}
+		batchInput.Holders = append(batchInput.Holders, relayFriendDecisionV7BatchReadHolder{
+			RecipientDeviceID: entry.RecipientDeviceID, CapabilityDigest: hex.EncodeToString(capDigest[:]),
+			ClientNonce: entry.ClientNonce})
+	}
+	inputRaw, _ := json.Marshal(batchInput)
+	confirmed, verifyErr := verifyFriendDecisionV7CommittedBatchSnapshot(ctx, path, inputRaw,
+		func() time.Time { return fixture.now })
+	if verifyErr != nil || !confirmed.Verified || confirmed.Successor != successor ||
+		confirmed.AudienceCount != 2 || !validHexID(confirmed.MarkerDigest, 64) {
+		t.Fatal("read-only exact batch verification", verifyErr)
+	}
+	canonicalLeases := make([]string, 0, len(signedLeases))
+	for _, signed := range signedLeases {
+		leaseRaw, marshalErr := json.Marshal(signed)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		canonicalLeases = append(canonicalLeases, string(leaseRaw))
+	}
+	canonicalSet, _ := json.Marshal(canonicalLeases)
+	expectedMarkerDigest := sha256.Sum256(canonicalSet)
+	if confirmed.MarkerDigest != hex.EncodeToString(expectedMarkerDigest[:]) {
+		t.Fatal("ordered signed marker digest changed")
+	}
+	publicReceipt, _ := json.Marshal(confirmed)
+	if bytes.Contains(publicReceipt, []byte(bearer)) || bytes.Contains(publicReceipt, []byte(secondBearer)) {
+		t.Fatal("raw bearer leaked from read-only worker")
+	}
+	partial := batchInput
+	partial.Holders = partial.Holders[:1]
+	partialRaw, _ := json.Marshal(partial)
+	if _, verifyErr = verifyFriendDecisionV7CommittedBatchSnapshot(ctx, path, partialRaw,
+		func() time.Time { return fixture.now }); verifyErr == nil {
+		t.Fatal("partial batch verified")
+	}
+	wrongBatch := batchInput
+	wrongBatch.ExpectedSuccessor = leaseHead
+	wrongRaw, _ := json.Marshal(wrongBatch)
+	if _, verifyErr = verifyFriendDecisionV7CommittedBatchSnapshot(ctx, path, wrongRaw,
+		func() time.Time { return fixture.now }); verifyErr == nil {
+		t.Fatal("stale Host successor verified")
+	}
+	if _, verifyErr = verifyFriendDecisionV7CommittedBatchSnapshot(ctx, path, inputRaw,
+		func() time.Time { return fixture.now.Add(31 * time.Second) }); verifyErr == nil {
+		t.Fatal("expired committed batch verified")
+	}
+	for label, change := range map[string]func(*relayFriendDecisionV7BatchReadRequest){
+		"wrong holder digest": func(value *relayFriendDecisionV7BatchReadRequest) {
+			value.Holders[0].CapabilityDigest = strings.Repeat("f", 64)
+		},
+		"wrong holder nonce": func(value *relayFriendDecisionV7BatchReadRequest) {
+			value.Holders[0].ClientNonce = strings.Repeat("e", 64)
+		},
+		"wrong issuer key": func(value *relayFriendDecisionV7BatchReadRequest) {
+			value.IssuerPublicKey = base64.RawURLEncoding.EncodeToString(bytesRepeated(0x55, 32))
+		},
+		"wrong genesis bytes": func(value *relayFriendDecisionV7BatchReadRequest) {
+			value.GenesisRaw = " " + value.GenesisRaw
+		},
+		"mixed order": func(value *relayFriendDecisionV7BatchReadRequest) {
+			value.Holders[0], value.Holders[1] = value.Holders[1], value.Holders[0]
+		},
+	} {
+		candidate := batchInput
+		candidate.Holders = append([]relayFriendDecisionV7BatchReadHolder(nil), batchInput.Holders...)
+		change(&candidate)
+		candidateRaw, _ := json.Marshal(candidate)
+		if _, verifyErr = verifyFriendDecisionV7CommittedBatchSnapshot(ctx, path, candidateRaw,
+			func() time.Time { return fixture.now }); verifyErr == nil {
+			t.Fatal(label, "verified")
+		}
 	}
 }
