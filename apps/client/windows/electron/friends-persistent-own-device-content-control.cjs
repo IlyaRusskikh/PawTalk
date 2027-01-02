@@ -1,0 +1,103 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { createDMOwnDeviceSync } = require('./dm-own-device-sync.cjs');
+const { readOwnDeviceSyncAuthority } = require('./friends-own-device-sync-authority.cjs');
+const { persistentOwnDeviceContentConsentDigest: digest } =
+  require('./friends-persistent-own-device-content-consent.cjs');
+const { listPersistentOwnDeviceContentVotesFromTransaction: listVotes,
+  capturePersistentOwnDeviceContentVoteInTransaction: captureVote,
+  applyPersistentOwnDeviceContentVoteInTransaction: applyVote } =
+  require('./friends-persistent-own-device-content-votes.cjs');
+
+const maxSendPerPass = 3;
+const maxReceivePerPass = 8;
+const operationId = approvalDigest => createHash('sha256')
+  .update('pawtalk-content-vote-send-v1:').update(approvalDigest).digest('hex').slice(0, 32);
+
+function exactDirection(terms, context) {
+  const index = context.senderDeviceId === terms.deviceIds[0] ? 0 : 1;
+  return context.profileId === terms.profileId && context.rosterHead === terms.rosterHead &&
+    terms.deviceIds.includes(context.senderDeviceId) && terms.deviceIds.includes(context.recipientDeviceId) &&
+    context.senderDeviceId !== context.recipientDeviceId &&
+    context.route.relayId === terms.relayId && context.route.generationId === terms.generationId &&
+    context.route.origin === terms.origin && context.route.tlsFingerprint === terms.tlsFingerprint &&
+    context.routeRevision === terms.permissionRevisions[index];
+}
+
+// Current signed roster keys and exact pair/route fence come from the trusted
+// owner. The Relay sees only a content-purpose envelope, never a category or
+// friendship episode. All E2EE votes are applied inside the protected writer.
+async function dispatchPersistentOwnDeviceContentControl({ api, storage, sender, recipient,
+  profileId, localDeviceId, deviceKeys, requireCurrent, openTransport, signal, progress,
+  packetTTL, clock = Date.now }) {
+  const outbound = readOwnDeviceSyncAuthority(sender);
+  const inbound = readOwnDeviceSyncAuthority(recipient);
+  if (outbound?.contentTransport !== true || inbound?.contentTransport !== true ||
+      sender.role !== 'sender' || recipient.role !== 'recipient' ||
+      sender.deviceId !== localDeviceId || recipient.deviceId !== localDeviceId ||
+      sender.context.profileId !== profileId || recipient.context.profileId !== profileId ||
+      !(signal instanceof AbortSignal) || !progress || typeof requireCurrent !== 'function' ||
+      typeof openTransport !== 'function' || !Number.isSafeInteger(packetTTL) || packetTTL <= 0) return;
+  const live = terms => !signal.aborted && requireCurrent(terms) === true &&
+    outbound.current() && inbound.current() && clock() < terms.expiresAtMs;
+  const pending = await storage.transaction(tx => listVotes(tx,
+    { profileId, localDeviceId, deviceKeys, requireCurrent: live, nowMs: clock() }));
+  const termsByDigest = new Map((pending ?? []).filter(terms =>
+    exactDirection(terms, sender.context) && exactDirection(terms, recipient.context))
+    .map(terms => [digest(terms), terms]));
+  if (!termsByDigest.size) return;
+  const scope = terms => ({ terms, localDeviceId, deviceKeys, requireCurrent: live, nowMs: clock() });
+  let sendTransport;
+  for (const [approvalDigest, terms] of [...termsByDigest].slice(0, maxSendPerPass)) {
+    if (!live(terms)) break;
+    const engine = createDMOwnDeviceSync({ api, storage, capability: sender, clock,
+      contentOutbox: { kind: 'consent-vote', keyId: approvalDigest,
+        requireCurrent: () => live(terms), authorizeData: () => false, check: () => live(terms),
+        async capture(tx) {
+          const vote = await captureVote(tx, scope(terms));
+          return vote && { approvalDigest, ...vote };
+        } } });
+    const state = await engine.readContentProgress();
+    if (state.status !== 'progress') continue;
+    if (state.revision === 0) {
+      const expiresAtMs = Math.min(terms.expiresAtMs, sender.context.expiresAtMs,
+        recipient.context.expiresAtMs, clock() + packetTTL);
+      if (expiresAtMs > clock()) await engine.stageContentPacket({ operationId: operationId(approvalDigest),
+        expectedRevision: 0, expiresAtMs });
+    }
+    if (live(terms)) {
+      sendTransport ??= await openTransport(sender);
+      if (sendTransport) await engine.sendPending({ transport: sendTransport, signal });
+    }
+  }
+  const transport = await openTransport(recipient);
+  if (!transport || signal.aborted) return;
+  const receive = createDMOwnDeviceSync({ api, storage, capability: recipient, clock,
+    contentInbox: { requireCurrent: () => !signal.aborted && inbound.current(),
+      authorizeData: () => false,
+      async apply(tx, body) {
+        if (body.kind !== 'consent-vote') return null;
+        const { approvalDigest, deviceId, signature } = body.payload;
+        const terms = termsByDigest.get(approvalDigest);
+        if (!terms || !live(terms) || deviceId !== recipient.context.senderDeviceId) return null;
+        return applyVote(tx, scope(terms), { deviceId, signature });
+      } } });
+  if (progress.transport !== transport) {
+    progress.transport = transport;
+    progress.cursor = null;
+    progress.references = [];
+  }
+  if (!progress.references.length) {
+    const { items, nextCursor } = await transport.pending(progress.cursor, { signal });
+    progress.references = [...items];
+    progress.nextCursor = nextCursor;
+  }
+  for (const reference of progress.references.splice(0, maxReceivePerPass)) {
+    if (signal.aborted || !inbound.current()) return;
+    await receive.receive({ reference, transport, signal });
+  }
+  if (!progress.references.length) progress.cursor = progress.nextCursor !== progress.cursor ? progress.nextCursor : null;
+}
+
+module.exports = { dispatchPersistentOwnDeviceContentControl };

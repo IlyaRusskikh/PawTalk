@@ -8,6 +8,7 @@ const { runApprovedOwnSharedPin } = require('./friends-own-shared-pin-provider.c
 const { dispatchFriendsOwnRelationship } = require('./friends-own-relationship-dispatch.cjs');
 const { dispatchFriendsOwnSharedUnpin } = require('./friends-own-shared-unpin-dispatch.cjs');
 const { dispatchFriendsOwnTransfer } = require('./friends-own-transfer-dispatch.cjs');
+const { dispatchPersistentOwnDeviceContentControl } = require('./friends-persistent-own-device-content-control.cjs');
 const { openOwnDeviceRelayMailbox } = require('./dm-own-device-relay-mailbox.cjs');
 const { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority } = require('./friends-own-device-sync-authority.cjs');
 const { createAdmittedOwnDeviceSyncPermissionReader } = require('./friends-native-own-device-permission.cjs');
@@ -36,12 +37,15 @@ function ownDeviceBootstrapRetryCap(packetTTL) {
 // device IDs. Nothing here derives a selection from a roster or an admission.
 async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, rosters, api, storage,
   selection, packetTTL, preKeyTTL, sharedPinPolicy, sharedUnpinPolicy, sharedUnpinProgress, presencePolicy, presenceProgress = {}, retainReadyChannels = false,
-  interactiveAuthor, contentTransport = false, signal: lifetime, clock = Date.now, openTLS } = {}) {
+  interactiveAuthor, contentTransport = false, contentControl, signal: lifetime, clock = Date.now, openTLS } = {}) {
   const { profileId, deviceId, peerDeviceId, requireCurrent, withCurrent, temporary } = selection ?? {};
   const route = temporary ? null : readPrivateContactCardRoutes([selection?.route])?.[0];
   if ((!route && !temporary) || ![profileId, deviceId, peerDeviceId].every(isId) || deviceId === peerDeviceId ||
       typeof contentTransport !== 'boolean' || (contentTransport && (temporary || sharedPinPolicy || sharedUnpinPolicy ||
         sharedUnpinProgress || presencePolicy || interactiveAuthor)) ||
+      (contentControl !== undefined && (!contentTransport || !Array.isArray(contentControl.deviceKeys) ||
+        contentControl.deviceKeys.length !== 2 || typeof contentControl.requireCurrent !== 'function' ||
+        !contentControl.progress)) ||
       (temporary ? selection.route !== undefined || ![temporary.relayId, temporary.generationId].every(isId) ||
         typeof temporary.acquireCapability !== 'function' || !!sharedPinPolicy || !!sharedUnpinPolicy || !!presencePolicy : !isId(route.generationId)) ||
       typeof requireCurrent !== 'function' || typeof withCurrent !== 'function' || !positive(packetTTL) || !positive(preKeyTTL) ||
@@ -176,6 +180,21 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
             choice: temporary.transferChoice, openTransport,
             requireCurrent: () => live() && session === active, signal, progress, packetTTL, clock,
             interactiveAuthor });
+        } catch (error) {
+          if (error?.code === 'DM_RELAY_MAILBOX_DENIED') {
+            disconnect();
+            return awaitingPermission;
+          }
+        }
+      }
+      if (contentControl && live()) {
+        try {
+          await dispatchPersistentOwnDeviceContentControl({ api, storage,
+            sender: localInitiates ? session.forward : session.reverse,
+            recipient: localInitiates ? session.reverse : session.forward,
+            profileId, localDeviceId: deviceId, deviceKeys: contentControl.deviceKeys,
+            requireCurrent: terms => live() && session === active && contentControl.requireCurrent(terms),
+            openTransport, signal, progress: contentControl.progress, packetTTL, clock });
         } catch (error) {
           if (error?.code === 'DM_RELAY_MAILBOX_DENIED') {
             disconnect();

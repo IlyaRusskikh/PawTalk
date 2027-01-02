@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import test from 'node:test';
 import consent from '../electron/friends-persistent-own-device-content-consent.cjs';
+import contentVotes from '../electron/friends-persistent-own-device-content-votes.cjs';
 
 const id = value => createHash('sha256').update(value).digest('hex');
 const keyed = ['device-a', 'device-b'].map(name => ({ deviceId: id(name), pair: generateKeyPairSync('ed25519') }))
@@ -24,7 +25,12 @@ function store() {
     if (fence && !fence()) return null;
     const tx = { async readInboxActivityHead() { return null; },
       async getState(space, key) { const data = states.get(`${space}.${key}`); return data ? Buffer.from(data) : null; },
-      async putState(space, key, value) { states.set(`${space}.${key}`, Buffer.from(value)); } };
+      async putState(space, key, value) { states.set(`${space}.${key}`, Buffer.from(value)); },
+      async insertState(space, key, value) {
+        if (states.has(`${space}.${key}`)) return false;
+        states.set(`${space}.${key}`, Buffer.from(value));
+        return true;
+      } };
     const result = await work(tx);
     return fence && !fence() ? null : result;
   } };
@@ -63,4 +69,58 @@ test('revocation survives restart and cannot be reversed by an old pair of votes
   assert.equal(await storage.transaction(tx => consent.persistentOwnDeviceContentAuthorizedInTransaction(tx, args)), false);
   assert.equal(await consent.activatePersistentOwnDeviceContentConsent(args), null);
   assert.equal(storage.states.size, 1);
+});
+
+test('one protected local category vote retries and the exact remote vote activates consent in one transaction', async () => {
+  const storage = store();
+  const scope = { localDeviceId: deviceIds[0], terms, deviceKeys, nowMs: 1000, requireCurrent: () => true };
+  const stage = tx => contentVotes.stagePersistentOwnDeviceContentVoteInTransaction(tx, scope, votes[0]);
+  assert.ok(await storage.transaction(stage));
+  assert.ok(await storage.transaction(stage));
+  assert.deepEqual(await storage.transaction(tx => contentVotes.listPersistentOwnDeviceContentVotesFromTransaction(tx,
+    { ...scope, profileId: terms.profileId })), [terms]);
+  assert.deepEqual(await storage.transaction(tx => contentVotes.capturePersistentOwnDeviceContentVoteInTransaction(tx, scope)), votes[0]);
+  assert.equal(await storage.transaction(tx => contentVotes.applyPersistentOwnDeviceContentVoteInTransaction(tx,
+    scope, { ...votes[1], signature: votes[0].signature })), null);
+  assert.equal(await storage.transaction(tx => consent.persistentOwnDeviceContentAuthorizedInTransaction(tx, scope)), false);
+  assert.equal(await storage.transaction(tx => contentVotes.applyPersistentOwnDeviceContentVoteInTransaction(tx,
+    scope, votes[1])), 'applied');
+  assert.equal(await storage.transaction(tx => consent.persistentOwnDeviceContentAuthorizedInTransaction(tx, scope)), true);
+  assert.equal(await storage.transaction(tx => contentVotes.applyPersistentOwnDeviceContentVoteInTransaction(tx,
+    scope, votes[1])), 'duplicate');
+  assert.deepEqual(await storage.transaction(tx => contentVotes.capturePersistentOwnDeviceContentVoteInTransaction(tx, scope)), votes[0]);
+  assert.equal((await consent.revokePersistentOwnDeviceContentConsent({ storage, ...scope,
+    expectedDigest: digest }))?.status, 'revoked');
+  assert.equal(await storage.transaction(tx => contentVotes.capturePersistentOwnDeviceContentVoteInTransaction(tx, scope)), null);
+  assert.deepEqual(await storage.transaction(tx => contentVotes.listPersistentOwnDeviceContentVotesFromTransaction(tx,
+    { ...scope, profileId: terms.profileId })), []);
+  assert.equal(await storage.transaction(tx => contentVotes.applyPersistentOwnDeviceContentVoteInTransaction(tx,
+    scope, votes[1])), null);
+});
+
+test('parallel category digests remain separate in the protected pending index', async () => {
+  const storage = store();
+  const second = { ...terms, category: 'text-history', peerId: id('another-friend'),
+    nonce: randomBytes(32).toString('hex') };
+  const secondDigest = consent.persistentOwnDeviceContentConsentDigest(second);
+  const secondVotes = keys.map((pair, index) => ({ deviceId: deviceIds[index], signature: sign(null,
+    consent.persistentOwnDeviceContentVoteFrame(secondDigest, deviceIds[index]),
+    pair.privateKey).toString('base64url') }));
+  const base = { localDeviceId: deviceIds[0], deviceKeys, nowMs: 1000, requireCurrent: () => true };
+  const firstScope = { ...base, terms };
+  const secondScope = { ...base, terms: second };
+  assert.ok(await storage.transaction(tx => contentVotes.stagePersistentOwnDeviceContentVoteInTransaction(tx,
+    firstScope, votes[0])));
+  assert.ok(await storage.transaction(tx => contentVotes.stagePersistentOwnDeviceContentVoteInTransaction(tx,
+    secondScope, secondVotes[0])));
+  const listed = await storage.transaction(tx => contentVotes.listPersistentOwnDeviceContentVotesFromTransaction(tx,
+    { ...base, profileId: terms.profileId }));
+  assert.deepEqual(new Set(listed.map(value => consent.persistentOwnDeviceContentConsentDigest(value))),
+    new Set([digest, secondDigest]));
+  assert.equal(await storage.transaction(tx => contentVotes.applyPersistentOwnDeviceContentVoteInTransaction(tx,
+    firstScope, secondVotes[1])), null);
+  assert.equal(await storage.transaction(tx => contentVotes.applyPersistentOwnDeviceContentVoteInTransaction(tx,
+    secondScope, secondVotes[1])), 'applied');
+  assert.equal(await storage.transaction(tx => consent.persistentOwnDeviceContentAuthorizedInTransaction(tx, firstScope)), false);
+  assert.equal(await storage.transaction(tx => consent.persistentOwnDeviceContentAuthorizedInTransaction(tx, secondScope)), true);
 });

@@ -14,6 +14,8 @@ const { acquireNativeTemporaryOwnDeviceRelay } = require('./friends-native-tempo
 const { readTemporaryOwnDeviceSelection, acquireTemporaryOwnDeviceApproval, settleTemporaryOwnDeviceChoice } =
   require('./friends-temporary-own-device-choice.cjs');
 const { readCurrentOwnSharedUnpinGrantFromTransaction } = require('./friends-own-shared-unpin-approval.cjs');
+const { listPersistentOwnDeviceContentVotesFromTransaction } =
+  require('./friends-persistent-own-device-content-votes.cjs');
 
 const retryDelayMs = 5000;
 const idleDelayMs = 30000;
@@ -25,6 +27,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
   mayRun, presence, temporaryOwnDevice, clock = Date.now, openTLS, openWorker = createNativeFriendsOwnDeviceBootstrapWorker, queryPresencePermission }) {
   const publisherHandoff = typeof presence?.openPublisherExchange === 'function';
   const maySyncSharedUnpin = typeof policy.sharedUnpin?.authorizeEpisode === 'function';
+  const maySyncContent = policy.persistentContentTransport === true;
   const bootstrapDelayMs = ownDeviceBootstrapRetryCap(policy.packetTTL);
   const readyDelayMs = Math.min(publisherHandoff ? bootstrapDelayMs : idleDelayMs,
     ownDeviceBootstrapRetryCap(presence?.requestTTL), ownDeviceBootstrapRetryCap(presence?.activityReports?.maxAgeMs),
@@ -53,6 +56,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
     const presenceProgress = new Map();
     const relationshipProgress = new Map();
     const sharedUnpinProgress = new Map();
+    const contentProgress = new Map();
     const freshnessEpoch = new Map();
     const bumpFreshness = key => freshnessEpoch.set(key, (freshnessEpoch.get(key) ?? 0) + 1);
 
@@ -92,7 +96,19 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
         if (choice.route) {
           const admission = await acquireOwnDeviceRelayAdmission(scope, choice.route, clock);
           const sharedUnpin = approval?.peerDeviceId === peerDeviceId ? approval.approvalDigest : null;
-          candidates.push({ key, peerDeviceId, choice, roster, admission, sharedUnpin });
+          const deviceKeys = maySyncContent && roster.proof.record.devices
+            .filter(device => device.deviceId === localDeviceId || device.deviceId === peerDeviceId)
+            .sort((left, right) => left.deviceId.localeCompare(right.deviceId));
+          const contentPending = admission && deviceKeys?.length === 2 &&
+            (await storage.transaction(tx => listPersistentOwnDeviceContentVotesFromTransaction(tx,
+              { profileId, localDeviceId, deviceKeys, nowMs: clock(), requireCurrent: terms =>
+                live() && terms.rosterHead === roster.rosterHead &&
+                terms.deviceIds.join('.') === deviceKeys.map(device => device.deviceId).join('.') &&
+                terms.relayId === choice.route.relayId && terms.generationId === choice.route.generationId &&
+                terms.origin === choice.route.origin && terms.tlsFingerprint === choice.route.tlsFingerprint &&
+                terms.expiresAtMs <= roster.expiresAtMs && terms.expiresAtMs <= admission.expiresAtMs })))?.length > 0;
+          candidates.push({ key, peerDeviceId, choice, roster, admission, sharedUnpin,
+            contentPending: !!contentPending, deviceKeys });
         } else if (temporaryOwnDevice) {
           const choiceInput = { ...scope, deviceId: localDeviceId, peerDeviceId };
           const selected = await readTemporaryOwnDeviceSelection(choiceInput);
@@ -112,6 +128,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
     function matches(previous, next) {
       return previous?.choice.revision === next.choice.revision && previous.roster.rosterHead === next.roster.rosterHead &&
         previous.sharedUnpin === next.sharedUnpin &&
+        previous.contentPending === next.contentPending &&
         sameRoom(previous.temporary?.temporaryRoom, next.temporary?.temporaryRoom) &&
         previous.admission?.revision === next.admission?.revision && !previous.admission?.lease.policySignal?.aborted;
     }
@@ -123,6 +140,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
       let nextAt = Infinity;
       if (presence && !candidate.temporary && admission && status === 'ready') nextAt = clock() + readyDelayMs;
       if (candidate.sharedUnpin && admission && status === 'ready') nextAt = Math.min(nextAt, clock() + bootstrapDelayMs);
+      if (candidate.contentPending && admission && status === 'ready') nextAt = Math.min(nextAt, clock() + bootstrapDelayMs);
       if (candidate.temporary && admission && status === 'ready') nextAt = clock() + bootstrapDelayMs;
       if (admission && status !== 'ready') {
         const now = clock();
@@ -247,23 +265,64 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
         unpinProgress = { digest: candidate.sharedUnpin, state: {} };
         sharedUnpinProgress.set(candidate.key, unpinProgress);
       }
+      let content = contentProgress.get(candidate.key);
+      if (candidate.contentPending && !content) {
+        content = { state: {} };
+        contentProgress.set(candidate.key, content);
+      }
+      const withCurrent = work => retainOwnDeviceRelayChoice({ ...scope, requireCurrent: current }, peerDeviceId, choice, async () => {
+        const checked = await withOwnDeviceRelayRoster({ scope: { ...scope, requireCurrent: current }, rosters,
+          roster, peerDeviceId, clock }, () => true);
+        return checked === true && current() ? work() : null;
+      });
       const worker = await openWorker({ identity, devices, rosters, api, storage, clock, openTLS,
         packetTTL: policy.packetTTL, preKeyTTL: policy.preKeyTTL, signal: workerSignal, retainReadyChannels: retainReadyChannels || !!candidate.sharedUnpin,
         ...(candidate.sharedUnpin && { sharedUnpinPolicy: policy.sharedUnpin, sharedUnpinProgress: unpinProgress.state }),
         ...(policy.sharedPins && { sharedPinPolicy: policy.sharedPins }),
         ...(presence && { presencePolicy: presence, presenceProgress: presenceProgress.get(candidate.key) }),
         selection: { profileId, deviceId: localDeviceId, peerDeviceId, route: choice.route, requireCurrent: current,
-          withCurrent: work => retainOwnDeviceRelayChoice({ ...scope, requireCurrent: current }, peerDeviceId, choice, async () => {
-            const checked = await withOwnDeviceRelayRoster({ scope: { ...scope, requireCurrent: current }, rosters,
-              roster, peerDeviceId, clock }, () => true);
-            return checked === true && current() ? work() : null;
-          }) } });
+          withCurrent } });
       if (!worker || !current()) {
         controller.abort();
         await worker?.close();
         return null;
       }
-      return { candidate, controller, worker, passes: 0 };
+      if (!candidate.contentPending) return { candidate, controller, worker, passes: 0 };
+      const exactContent = terms => current() && terms.rosterHead === roster.rosterHead &&
+        terms.deviceIds.join('.') === candidate.deviceKeys.map(device => device.deviceId).join('.') &&
+        terms.relayId === choice.route.relayId && terms.generationId === choice.route.generationId &&
+        terms.origin === choice.route.origin && terms.tlsFingerprint === choice.route.tlsFingerprint &&
+        terms.expiresAtMs <= roster.expiresAtMs && terms.expiresAtMs <= candidate.admission.expiresAtMs;
+      let contentWorker;
+      try {
+        contentWorker = await openWorker({ identity, devices, rosters, api, storage, clock, openTLS,
+          packetTTL: policy.packetTTL, preKeyTTL: policy.preKeyTTL, signal: workerSignal,
+          contentTransport: true,
+          contentControl: { deviceKeys: candidate.deviceKeys, requireCurrent: exactContent, progress: content.state },
+          selection: { profileId, deviceId: localDeviceId, peerDeviceId, route: choice.route,
+            requireCurrent: current, withCurrent } });
+        // Category control may still be waiting for its distinct transport
+        // permission. Ordinary own-device work must remain available.
+        if (!current()) {
+          controller.abort();
+          await contentWorker?.close();
+          await worker.close();
+          return null;
+        }
+        if (!contentWorker) return { candidate, controller, worker, passes: 0 };
+        return { candidate, controller, passes: 0, worker: {
+          async poll() {
+            const ordinary = await worker.poll();
+            if (!current() || ordinary?.status === 'unavailable') return ordinary;
+            try { await contentWorker.poll(); } catch { /* Content consent cannot stop ordinary own-device work. */ }
+            return ordinary;
+          },
+          async close() { try { await contentWorker.close(); } finally { await worker.close(); } },
+        } };
+      } catch {
+        await contentWorker?.close();
+        return { candidate, controller, worker, passes: 0 };
+      }
     }
 
     lifecycle.retire = peerDeviceId => {
@@ -273,6 +332,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
       presenceProgress.delete(key);
       relationshipProgress.delete(key);
       sharedUnpinProgress.delete(key);
+      contentProgress.delete(key);
       if (active?.candidate.peerDeviceId === peerDeviceId) active.controller.abort();
     };
     try {
@@ -289,13 +349,15 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
         for (const key of presenceProgress.keys()) if (!visible.has(key)) presenceProgress.delete(key);
         for (const key of relationshipProgress.keys()) if (!visible.has(key)) relationshipProgress.delete(key);
         for (const key of sharedUnpinProgress.keys()) if (!visible.has(key)) sharedUnpinProgress.delete(key);
+        for (const key of contentProgress.keys()) if (!visible.has(key)) contentProgress.delete(key);
         const pending = candidates.filter(candidate => {
           const previous = statuses.get(candidate.key);
           if (!candidate.admission) {
             observe(candidate, 'unavailable');
             return false;
           }
-          return !!presence || !!candidate.temporary || !!candidate.sharedUnpin || !matches(previous, candidate) || previous.status !== 'ready';
+          return !!presence || !!candidate.temporary || !!candidate.sharedUnpin || !!candidate.contentPending ||
+            !matches(previous, candidate) || previous.status !== 'ready';
         });
         const now = clock();
         const due = pending.filter(candidate => {
@@ -319,7 +381,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
           }
           if (active) {
             active.passes++;
-            if (result?.status === 'ready' && !next.temporary && !next.sharedUnpin && !retainReadyChannels) {
+            if (result?.status === 'ready' && !next.temporary && !next.sharedUnpin && !next.contentPending && !retainReadyChannels) {
               after = active.candidate.peerDeviceId;
               await closeWorker();
             }
@@ -338,7 +400,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
   function wake(peerDeviceId) {
     if (!mayRun()) return;
     if (peerDeviceId && running) running.retire?.(peerDeviceId);
-    if ((presence || maySyncSharedUnpin) && !peerDeviceId) {
+    if ((presence || maySyncSharedUnpin || maySyncContent) && !peerDeviceId) {
       for (const state of statuses.values()) if (state.status === 'ready') state.nextAt = 0;
     }
     if (running) {

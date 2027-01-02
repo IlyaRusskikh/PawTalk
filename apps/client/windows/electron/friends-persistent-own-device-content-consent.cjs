@@ -98,7 +98,7 @@ async function write(tx, parsed, localDeviceId, row) {
 
 // Caller supplies device keys from the CURRENT verified signed roster and a
 // current exact transport-pair fence, held through the protected transaction.
-async function activate({ storage, localDeviceId, terms: input, votes, deviceKeys, requireCurrent, nowMs }) {
+async function activateInTransaction(tx, { localDeviceId, terms: input, votes, deviceKeys, requireCurrent, nowMs }) {
   const parsed = terms(input);
   const approvalDigest = digest(parsed);
   if (!parsed || !hex(localDeviceId) || !parsed.deviceIds.includes(localDeviceId) ||
@@ -107,15 +107,20 @@ async function activate({ storage, localDeviceId, terms: input, votes, deviceKey
       deviceKeys.some((key, index) => key?.deviceId !== parsed.deviceIds[index])) return null;
   const checkedVotes = verifiedVotes(votes, approvalDigest, deviceKeys);
   if (!checkedVotes) return null;
-  return storage.transaction(async tx => {
-    if (requireCurrent(parsed) !== true) return null;
-    const prior = await read(tx, parsed, localDeviceId);
-    if (prior?.status === 'revoked') return null;
-    if (prior?.status === 'active') return prior.digest === approvalDigest ? prior : null;
-    const row = { version: 1, revision: 1, status: 'active', digest: approvalDigest, terms: parsed, votes: checkedVotes };
-    await write(tx, parsed, localDeviceId, row);
-    return requireCurrent(parsed) === true ? Object.freeze(row) : null;
-  }, () => requireCurrent(parsed) === true);
+  if (requireCurrent(parsed) !== true) return null;
+  const prior = await read(tx, parsed, localDeviceId);
+  if (prior?.status === 'revoked') return null;
+  if (prior?.status === 'active') return prior.digest === approvalDigest ? prior : null;
+  const row = { version: 1, revision: 1, status: 'active', digest: approvalDigest, terms: parsed, votes: checkedVotes };
+  await write(tx, parsed, localDeviceId, row);
+  return requireCurrent(parsed) === true ? Object.freeze(row) : null;
+}
+
+async function activate({ storage, requireCurrent, terms: input, ...scope }) {
+  const parsed = terms(input);
+  if (!parsed || typeof storage?.transaction !== 'function' || typeof requireCurrent !== 'function') return null;
+  return storage.transaction(tx => activateInTransaction(tx,
+    { ...scope, terms: parsed, requireCurrent }), () => requireCurrent(parsed) === true);
 }
 
 async function revoke({ storage, localDeviceId, terms: input, expectedDigest, requireCurrent }) {
@@ -142,6 +147,15 @@ async function authorizedInTransaction(tx, { localDeviceId, terms: input, requir
   return row?.status === 'active' && row.digest === digest(parsed) && requireCurrent(parsed) === true;
 }
 
+async function statusInTransaction(tx, { localDeviceId, terms: input }) {
+  const parsed = terms(input);
+  if (!parsed || !hex(localDeviceId) || !parsed.deviceIds.includes(localDeviceId)) return null;
+  return (await read(tx, parsed, localDeviceId))?.status ?? null;
+}
+
 module.exports = { persistentOwnDeviceContentConsentDigest: digest, persistentOwnDeviceContentVoteFrame: voteFrame,
-  activatePersistentOwnDeviceContentConsent: activate, revokePersistentOwnDeviceContentConsent: revoke,
-  persistentOwnDeviceContentAuthorizedInTransaction: authorizedInTransaction };
+  activatePersistentOwnDeviceContentConsent: activate,
+  activatePersistentOwnDeviceContentConsentInTransaction: activateInTransaction,
+  revokePersistentOwnDeviceContentConsent: revoke,
+  persistentOwnDeviceContentAuthorizedInTransaction: authorizedInTransaction,
+  persistentOwnDeviceContentStatusInTransaction: statusInTransaction };

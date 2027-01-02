@@ -19,6 +19,10 @@ import { ownDeviceSignalState, permitsEstablishedOwnDeviceSync } from '../electr
 import { createDMOwnDeviceSync, encodeOwnDeviceContentPacket, decodeOwnDeviceContentPacket } from
   '../electron/dm-own-device-sync.cjs';
 import { openOwnDeviceRelayMailbox } from '../electron/dm-own-device-relay-mailbox.cjs';
+import contentConsent from '../electron/friends-persistent-own-device-content-consent.cjs';
+import contentVotes from '../electron/friends-persistent-own-device-content-votes.cjs';
+import { dispatchPersistentOwnDeviceContentControl } from
+  '../electron/friends-persistent-own-device-content-control.cjs';
 import { fixtureAdmissionStorage, fixtureProtector } from './dm-relay-roster-publication-client.cjs';
 import { registerFriendsOwnDeviceRelayIPC } from '../electron/friends-own-device-relay-ipc.cjs';
 import { registerPersistentOwnDeviceTransportVoteIPC, parsePersistentOwnDeviceTransportReview } from
@@ -383,6 +387,13 @@ test('one protected content decrypt routes two consent digests and interleaved d
     const tx = { getState: async (space, key) => space === 'own-device-signal-bootstrap'
       ? Buffer.from(JSON.stringify(bootstrap)) : staged.has(`${space}/${key}`) ? Buffer.from(staged.get(`${space}/${key}`)) : null,
     putState: async (space, key, value) => staged.set(`${space}/${key}`, Buffer.from(value)),
+    insertState: async (space, key, value) => {
+      if (staged.has(`${space}/${key}`)) return false;
+      staged.set(`${space}/${key}`, Buffer.from(value));
+      return true;
+    },
+    readInboxActivityHead: async () => null,
+    encryptMessage: async (_address, bytes) => Buffer.concat([Buffer.of(2), bytes]),
     decryptMessage: async (_address, bytes) => Buffer.from(bytes.subarray(1)) };
     const value = await work(tx);
     fence?.();
@@ -444,6 +455,48 @@ test('one protected content decrypt routes two consent digests and interleaved d
   }
   assert.deepEqual(applied, [['consent-vote', 'a'.repeat(64)], ['transfer-page', 'a'.repeat(64)],
     ['consent-vote', 'b'.repeat(64)]]);
+
+  const terms = { profileId: context.profileId, deviceIds: [local.deviceId, peer.deviceId].sort(),
+    relayId: context.route.relayId, generationId: context.route.generationId, origin: context.route.origin,
+    tlsFingerprint: context.route.tlsFingerprint, rosterHead: context.rosterHead,
+    transportDigest: 'a'.repeat(64), permissionRevisions: [context.routeRevision, context.routeRevision],
+    category: 'thumbnail', peerId: 'b'.repeat(64), episodeId: 'c'.repeat(64),
+    nonce: 'd'.repeat(64), expiresAtMs: context.expiresAtMs };
+  const approvalDigest = contentConsent.persistentOwnDeviceContentConsentDigest(terms);
+  const deviceKeys = [local, peer].sort((a, b) => a.deviceId.localeCompare(b.deviceId))
+    .map(device => ({ deviceId: device.deviceId, deviceKey: device.deviceKey }));
+  const localVote = { deviceId: local.deviceId, signature: sign(null,
+    contentConsent.persistentOwnDeviceContentVoteFrame(approvalDigest, local.deviceId),
+    local.privateKey).toString('base64url') };
+  const remoteVote = { deviceId: peer.deviceId, signature: sign(null,
+    contentConsent.persistentOwnDeviceContentVoteFrame(approvalDigest, peer.deviceId),
+    peer.privateKey).toString('base64url') };
+  const scope = { terms, localDeviceId: local.deviceId, deviceKeys, nowMs: input.clock(), requireCurrent: () => true };
+  assert.ok(await storage.transaction(tx => contentVotes.stagePersistentOwnDeviceContentVoteInTransaction(tx,
+    scope, localVote)));
+  const remoteEnvelopeId = '9'.repeat(64);
+  const remoteBody = encodeOwnDeviceContentPacket(binding, remoteEnvelopeId, expiresAtMs,
+    'consent-vote', { approvalDigest, ...remoteVote });
+  const remoteCiphertext = Buffer.concat([Buffer.of(2), Buffer.from(JSON.stringify(remoteBody))]);
+  const remoteReference = { address: { senderProfileId: context.profileId, senderDeviceId: peer.deviceId,
+    recipientProfileId: context.profileId, recipientDeviceId: local.deviceId, envelopeId: remoteEnvelopeId },
+  expiresAtMs, routeRevision: context.routeRevision };
+  const sentPackets = [];
+  const outgoingTransport = { context: senderCapability.context, role: 'sender', deviceId: local.deviceId,
+    requireCurrent: () => true,
+    async submit(value, { withSend }) { await withSend(() => {}); sentPackets.push(value); return { status: 'accepted' }; } };
+  const incomingTransport = { context, role: 'recipient', deviceId: local.deviceId, requireCurrent: () => true,
+    async pending() { return { items: [remoteReference], nextCursor: null }; },
+    async fetch(_value, { withSend }) { await withSend(() => {}); return { expiresAtMs, ciphertext: remoteCiphertext }; },
+    async acknowledge(_value, { withSend }) { await withSend(() => {}); return { status: 'acknowledged' }; } };
+  await dispatchPersistentOwnDeviceContentControl({ api: { CiphertextMessageType: { Whisper: 2 } },
+    storage, sender: senderCapability, recipient: capability, profileId: input.profileId,
+    localDeviceId: local.deviceId, deviceKeys, requireCurrent: () => true,
+    openTransport: candidate => candidate.role === 'sender' ? outgoingTransport : incomingTransport,
+    signal: input.signal, progress: {}, packetTTL: 5000, clock: input.clock });
+  assert.equal(sentPackets.length, 1, 'the reviewed local vote was not submitted');
+  assert.equal(await storage.transaction(tx => contentConsent.persistentOwnDeviceContentAuthorizedInTransaction(tx,
+    scope)), true);
 });
 
 test('the lookup rejects another device proof, extended expiry, wrong route and late foreground result', async t => {
@@ -789,6 +842,68 @@ test('the foreground runtime joins the cleared pair before opening another retai
   await runtime.stop();
   assert.equal(open, 0);
   assert.equal(runtime.status({ ...scope, peerDeviceId: first, revision: 1 }), 'unavailable');
+});
+
+test('gated category vote probes its own transport without blocking ordinary own-device readiness', async t => {
+  const { input, response, local, peer } = await fixture(t);
+  // The admission fixture predates insert-only state. Add that single SQLCipher
+  // writer operation for this focused runtime test.
+  const transaction = input.storage.transaction.bind(input.storage);
+  input.storage.transaction = (work, fence) => transaction(tx => work({ ...tx,
+    async insertState(space, key, value) {
+      if (await tx.getState(space, key) !== null) return false;
+      await tx.putState(space, key, value);
+      return true;
+    },
+    async readInboxActivityHead() { return null; },
+  }), fence);
+  const controller = new AbortController();
+  const scope = { storage: input.storage, profileId: input.profileId, localDeviceId: local.deviceId,
+    signal: controller.signal, requireCurrent: () => !controller.signal.aborted };
+  const roster = await readOwnDeviceRelayRoster({ identity: input.identity, devices: input.devices,
+    rosters: input.rosters, scope, clock: input.clock });
+  assert.deepEqual(await changeOwnDeviceRelayChoice({ ...input, scope, roster,
+    peerDeviceId: peer.deviceId, route: input.route,
+    expected: { revision: 0, route: null }, expectedAdmissionRevision: 1 }), { status: 'selected' });
+  const deviceKeys = [local, peer].map(device => ({ deviceId: device.deviceId, deviceKey: device.deviceKey }))
+    .sort((a, b) => a.deviceId.localeCompare(b.deviceId));
+  const terms = { profileId: input.profileId, deviceIds: deviceKeys.map(device => device.deviceId),
+    relayId: input.route.relayId, generationId: input.route.generationId,
+    origin: input.route.origin, tlsFingerprint: input.route.tlsFingerprint,
+    rosterHead: response.rosterHead, transportDigest: 'a'.repeat(64),
+    permissionRevisions: [2 ** 50, 2 ** 50], category: 'thumbnail', peerId: 'b'.repeat(64),
+    episodeId: 'c'.repeat(64), nonce: 'd'.repeat(64), expiresAtMs: response.expiresAtMs };
+  const approvalDigest = contentConsent.persistentOwnDeviceContentConsentDigest(terms);
+  const vote = { deviceId: local.deviceId, signature: sign(null,
+    contentConsent.persistentOwnDeviceContentVoteFrame(approvalDigest, local.deviceId),
+    local.privateKey).toString('base64url') };
+  assert.ok(await input.storage.transaction(tx =>
+    contentVotes.stagePersistentOwnDeviceContentVoteInTransaction(tx,
+      { localDeviceId: local.deviceId, terms, deviceKeys, nowMs: input.clock(), requireCurrent: scope.requireCurrent }, vote)));
+  const probed = Promise.withResolvers();
+  const ordinaryReady = Promise.withResolvers();
+  let ordinaryCloses = 0;
+  const runtime = createFriendsOwnDeviceRelayRuntime({ ...input, withAccess: work => work(scope),
+    mayRun: scope.requireCurrent, policy: { packetTTL: 1000, preKeyTTL: 2000, persistentContentTransport: true },
+    openWorker: async ({ contentTransport, contentControl }) => {
+      if (contentTransport) {
+        assert.deepEqual(contentControl.deviceKeys, deviceKeys);
+        assert.equal(contentControl.requireCurrent(terms), true);
+        probed.resolve();
+        return null; // Distinct transport permission is not issued yet.
+      }
+      return { async poll() { ordinaryReady.resolve(); return { status: 'ready' }; },
+        async close() { ordinaryCloses++; } };
+    } });
+  t.after(() => runtime.stop());
+  runtime.wake();
+  const watchdog = setTimeout(() => probed.reject(new Error('content transport was not probed')), 2000);
+  try { await Promise.all([probed.promise, ordinaryReady.promise]); } finally { clearTimeout(watchdog); }
+  assert.equal(runtime.status({ ...scope, peerDeviceId: peer.deviceId, revision: 1 }), 'ready');
+  assert.equal(ordinaryCloses, 0);
+  controller.abort();
+  await runtime.stop();
+  assert.equal(ordinaryCloses, 1);
 });
 
 test('a deny then allow retires cached readiness and rechecks the same own-device choice', { timeout: 15000 }, async t => {
