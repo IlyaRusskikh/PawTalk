@@ -699,16 +699,29 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                                     # F. Wait for the product watcher, never issue
                                     # a QA Host command to bypass its closure.
                                     deadline = time.monotonic() + 60
-                                    assert_community_http(503)
-                                    while time.monotonic() < deadline:
+                                    closed_checked = False
+                                    def confirmed_successor():
                                         refreshed = journal.read()
                                         floor = release.read_relay_recovery_floor(c.directory)
                                         current_f = floor['authority']['committed']['digest']
-                                        if (refreshed[-1]['phase'] == 'OPEN_CONFIRMED' and
+                                        return (refreshed[-1]['phase'] == 'OPEN_CONFIRMED' and
                                                 int(refreshed[-1]['command']['commandRevision']) > old_command and
-                                                refreshed[-1]['command']['hostAuthorityHead'] == current_f):
+                                                refreshed[-1]['command']['hostAuthorityHead'] == current_f)
+                                    while time.monotonic() < deadline:
+                                        if confirmed_successor():
                                             assert_community_http(200)
                                             return
+                                        if not closed_checked:
+                                            try:
+                                                assert_community_http(503)
+                                            except AssertionError:
+                                                # A fast successor may confirm between
+                                                # journal inspection and the HTTP probe.
+                                                if not confirmed_successor():
+                                                    raise
+                                                assert_community_http(200)
+                                                return
+                                            closed_checked = True
                                         time.sleep(0.25)
                                     output = subprocess.run(['docker', 'logs', current['Id']],
                                                             capture_output=True, timeout=10)
