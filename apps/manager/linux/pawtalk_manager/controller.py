@@ -157,6 +157,7 @@ _DENY_POLICY_REQUEST_FIELDS = {
 }
 _MAX_SAFE_INTEGER = 2**53 - 1
 _RELAY_HOST_SOCKET_LIMIT = 4096
+_F8_BATCH_REQUEST_LIMIT = 8192
 _RELAY_HOST_PEER = struct.Struct('iII')
 
 
@@ -393,9 +394,9 @@ def _reject_relay_socket_json_constant(_value):
     raise ValueError('Invalid Relay host socket JSON constant')
 
 
-def _read_relay_socket_request(connection, deadline):
+def _read_relay_socket_request(connection, deadline, *, batch=False):
     length = int.from_bytes(_recv_relay_socket_frame_bytes(connection, 4, deadline), 'big')
-    if not 1 <= length <= _RELAY_HOST_SOCKET_LIMIT:
+    if not 1 <= length <= (_F8_BATCH_REQUEST_LIMIT if batch else _RELAY_HOST_SOCKET_LIMIT):
         raise ValueError('Invalid Relay host socket frame length')
     data = _recv_relay_socket_frame_bytes(connection, length, deadline)
     connection.settimeout(_remaining_relay_host_window(deadline, 'host exchange'))
@@ -405,7 +406,7 @@ def _read_relay_socket_request(connection, deadline):
 
 
 def _decode_relay_host_request(data):
-    if not isinstance(data, bytes) or not 1 <= len(data) <= _RELAY_HOST_SOCKET_LIMIT:
+    if not isinstance(data, bytes) or not 1 <= len(data) <= _F8_BATCH_REQUEST_LIMIT:
         raise ValueError('Invalid Relay host frame length')
     envelope = json.loads(data.decode('utf-8'), object_pairs_hook=_unique_relay_socket_json_object,
                           parse_constant=_reject_relay_socket_json_constant)
@@ -418,10 +419,13 @@ def _decode_relay_host_request(data):
                                               'relay-v2-broker-status-begin-v1',
                                               'relay-v2-broker-status-finish-v1',
                                               'friend-decision-holder-lease-v7',
+                                              'friend-decision-holder-batch-v8',
                                               'relay-v2-budget-live-read-v8')
                 and envelope['operation'] not in _DENY_POLICY_REQUEST_FIELDS)
             or type(envelope['request']) is not dict):
         raise ValueError('Invalid Relay host socket envelope')
+    if len(data) > _RELAY_HOST_SOCKET_LIMIT and envelope['operation'] != 'friend-decision-holder-batch-v8':
+        raise ValueError('Invalid Relay host frame length')
     return envelope['operation'], envelope['request']
 
 
@@ -1495,6 +1499,13 @@ class RelayRecoveryAuthority:
             response = issue_holder_lease(self, binding, request, secret,
                 time.time_ns() // 1_000_000, deadline, require_live,
                 status.consume_head, verifier)
+        elif operation == 'friend-decision-holder-batch-v8':
+            verifier = getattr(self, '_holder_batch_verifier', None)
+            if not _F8_HOLDER_LEASE_QUALIFIED or require_live is None or not callable(verifier):
+                raise ValueError('F8 holder batch is unavailable')
+            from .relay_friend_decision_holder_lease_runtime import batch_response
+            response = batch_response(self, binding, request, secret, time.time_ns() // 1_000_000,
+                                      deadline, require_live, verifier)
         elif operation == 'relay-v2-budget-live-read-v8':
             if not _F8_LIVE_BUDGET_READ_QUALIFIED or require_live is None:
                 raise ValueError('F8 live budget read is unavailable')
@@ -1526,7 +1537,8 @@ class RelayRecoveryAuthority:
                         raise ValueError('Relay host socket peer is not the tracked process')
                     _process.require_live()
                     require_live = _process.require_live
-                request = _read_relay_socket_request(connection, deadline)
+                request = _read_relay_socket_request(connection, deadline, batch=(
+                    _F8_HOLDER_LEASE_QUALIFIED and callable(getattr(self, '_holder_batch_verifier', None))))
                 data = self.handle_runtime_request(request, binding, secret, deadline, require_live)
                 connection.settimeout(_remaining_relay_host_window(deadline, 'host exchange'))
                 connection.sendall(len(data).to_bytes(4, 'big') + data)
@@ -2888,14 +2900,19 @@ class Controller:
                     capacity_resources.callback(clear_broker_status)
                 if _F8_HOLDER_LEASE_QUALIFIED:
                     if (not _F8_LIVE_BROKER_STATUS_QUALIFIED or
-                            getattr(self.relay_recovery, '_holder_lease_verifier', None) is not None):
+                            getattr(self.relay_recovery, '_holder_lease_verifier', None) is not None or
+                            getattr(self.relay_recovery, '_holder_batch_verifier', None) is not None):
                         raise ValueError('F8 holder lease Host verifier is unavailable')
-                    from .relay_friend_decision_holder_lease_verify import verify_live_friend_decision_holder
+                    from .relay_friend_decision_holder_lease_verify import (
+                        verify_live_friend_decision_batch, verify_live_friend_decision_holder)
+                    self.relay_recovery._holder_batch_verifier = lambda *args: verify_live_friend_decision_batch(
+                        self.runtime, state, config, process, binding, *args)
                     self.relay_recovery._holder_lease_verifier = lambda scope, head, requester, request_id, digest, genesis, holder, nonce, now: verify_live_friend_decision_holder(
                         self.runtime, state, config, process, binding, scope, head,
                         requester, request_id, digest, genesis, holder, nonce, now)
 
                     def clear_holder_lease():
+                        self.relay_recovery._holder_batch_verifier = None
                         self.relay_recovery._holder_lease_verifier = None
 
                     capacity_resources.callback(clear_holder_lease)

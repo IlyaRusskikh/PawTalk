@@ -84,4 +84,49 @@ def response(request, fields, secret, artifact):
             'mac': _relay_host_mac(secret, RESPONSE_DOMAIN, (*fields, artifact['signature']))}
 
 
-__all__ = ['REQUEST_DOMAIN', 'RESPONSE_DOMAIN', 'request_fields', 'response']
+BATCH_REQUEST_DOMAIN = 'pawtalk-relay-friend-decision-holder-batch-request-v1'
+BATCH_RESPONSE_DOMAIN = 'pawtalk-relay-friend-decision-holder-batch-response-v1'
+
+
+def batch_response(authority, binding, request, secret, now_ms, deadline, require_live, verifier):
+    """Authenticate the separate read-only batch observation on the pinned Host channel."""
+    from .relay_friend_decision_holder_lease_issue import attest_committed_holder_batch
+
+    fields = (_FIELDS - {'holderDeviceId', 'capabilityDigest'}) | {'holders', 'leaseExpiresAtMs'}
+    _require_relay_host_secret(secret, 'friend decision holder batch')
+    expected = _relay_host_binding_scope(binding, 'friend decision holder batch')
+    if (type(request) is not dict or request.keys() != fields or request['binding'] != binding or
+            type(request['version']) is not int or request['version'] != 1):
+        raise ValueError('Invalid F8 holder batch request')
+    scope, head = _scope(request['scope']), _relay_authority_head(request['head'])
+    holders = request['holders']
+    if (scope['project'] != expected[0] or scope['relayId'] != expected[1] or
+            scope['generationId'] != expected[2] or type(holders) is not list or
+            not 1 <= len(holders) <= 17 or any(type(request[name]) is not str or not _HEX64.fullmatch(request[name])
+                for name in ('requesterId', 'requestId', 'friendRequestDigest', 'clientNonce', 'nonce', 'mac')) or
+            any(type(request[name]) is not int for name in ('issuedAtMs', 'expiresAtMs', 'leaseExpiresAtMs')) or
+            not request['issuedAtMs'] <= now_ms < request['expiresAtMs'] <= min(
+                request['issuedAtMs'] + 5000, request['leaseExpiresAtMs'])):
+        raise ValueError('Invalid F8 holder batch scope or lifetime')
+    genesis = _genesis_bytes(request['genesisBytes'])
+    values = (*expected, scope['serverId'], scope['cutoverDigest'], str(head['revision']),
+              head['operation'], head['digest'], request['requesterId'], request['requestId'],
+              request['friendRequestDigest'], request['genesisBytes'], str(len(holders)))
+    keys = ('recipientDeviceId', 'capabilityDigest', 'clientNonce')
+    for holder in holders:
+        if (type(holder) is not dict or holder.keys() != set(keys) or
+                any(type(holder[name]) is not str or not _HEX64.fullmatch(holder[name]) for name in keys)):
+            raise ValueError('Invalid F8 holder batch address')
+        values += tuple(holder[name] for name in keys)
+    values += (request['clientNonce'], request['nonce'], str(request['issuedAtMs']),
+               str(request['expiresAtMs']), str(request['leaseExpiresAtMs']))
+    if not hmac.compare_digest(_relay_host_mac(secret, BATCH_REQUEST_DOMAIN, values), request['mac']):
+        raise ValueError('Invalid F8 holder batch MAC')
+    artifact = attest_committed_holder_batch(authority, scope, head, request['requesterId'],
+        request['requestId'], request['friendRequestDigest'], genesis, request['clientNonce'],
+        request['leaseExpiresAtMs'], holders, request['expiresAtMs'], deadline, require_live, verifier)
+    return {'version': 1, 'nonce': request['nonce'], 'attestation': artifact,
+            'mac': _relay_host_mac(secret, BATCH_RESPONSE_DOMAIN, (*values, artifact['signature']))}
+
+
+__all__ = ['REQUEST_DOMAIN', 'RESPONSE_DOMAIN', 'request_fields', 'response', 'batch_response']
