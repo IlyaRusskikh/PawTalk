@@ -3,6 +3,7 @@
 // Client-side friendship/episode and SQLCipher gates are qualified separately.
 const assert = require('node:assert/strict');
 const { createHash, createPrivateKey, randomBytes } = require('node:crypto');
+const https = require('node:https');
 const { readFileSync, writeFileSync, renameSync } = require('node:fs');
 const { setTimeout: delay } = require('node:timers/promises');
 const { makeClient, credentialsAt, withTemporaryRelayAddress } = require('./b38-enrollment.cjs');
@@ -19,6 +20,56 @@ const id = () => randomBytes(32).toString('hex');
 const digest = value => createHash('sha256').update(value).digest('hex');
 const guard = { withSend: start => start() };
 const statePath = input => input.ownerFile + '.b38-route-state.json';
+
+// Diagnostic is deliberately limited to response shape. A real friend code,
+// credential, URL or response body must never enter the installed QA log.
+async function inspectIssuedCodeResponse(work) {
+  const original = https.request;
+  let observed = 'no issue-code response';
+  https.request = function (...args) {
+    let operation = '';
+    const callbackIndex = args.findLastIndex(value => typeof value === 'function');
+    if (callbackIndex >= 0) {
+      const callback = args[callbackIndex];
+      args[callbackIndex] = function (response) {
+        if (operation === 'issueFriendCode') {
+          const chunks = [];
+          let size = 0;
+          response.on('data', chunk => {
+            size += chunk.length;
+            if (size <= 4096) chunks.push(chunk);
+          });
+          response.once('end', () => {
+            let shape = { bytes: size, body: 'non-json' };
+            if (size <= 4096) {
+              try {
+                const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                shape = { bytes: size, keys: Object.keys(body).sort(),
+                  codeLength: typeof body.friendCode === 'string' ? body.friendCode.length : null,
+                  expiryType: typeof body.expiresAtMs };
+              } catch {}
+            }
+            observed = JSON.stringify({ status: response.statusCode,
+              contentType: response.headers['content-type'] ?? null, ...shape });
+          });
+        }
+        return callback(response);
+      };
+    }
+    const request = original.apply(this, args);
+    const end = request.end;
+    request.end = function (body, ...rest) {
+      if (body && typeof body !== 'function') {
+        try { operation = JSON.parse(Buffer.from(body).toString('utf8')).op; } catch {}
+      }
+      return end.call(this, body, ...rest);
+    };
+    return request;
+  };
+  try { return await work(); }
+  catch (error) { throw new Error(`${error.message}; safe response metadata: ${observed}`, { cause: error }); }
+  finally { https.request = original; }
+}
 
 function saveState(input, state) {
   const path = statePath(input), temporary = path + '.pending';
@@ -129,7 +180,8 @@ async function establishRoute(input, first, second) {
   await mailboxAction(input, second, (box, send) => box.publishSignalPreKey(prekey, send));
   const codeId = id();
   stage = 'issue-code';
-  const code = await mailboxAction(input, second, (box, send) => box.issueFriendCode(codeId, send));
+  const code = await inspectIssuedCodeResponse(() =>
+    mailboxAction(input, second, (box, send) => box.issueFriendCode(codeId, send)));
   stage = 'claim-prekey';
   const claimed = await mailboxAction(input, first, (box, send) => box.claimSignalPreKey({
     recipientId: second.info.friendsProfileId, recipientDeviceId: second.info.friendsDeviceId,
@@ -282,4 +334,5 @@ if (require.main === module) {
       process.exitCode = 1;
     });
 }
-module.exports = { loadState, saveState, run };
+
+module.exports = { inspectIssuedCodeResponse, loadState, saveState, run };
