@@ -2,15 +2,20 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
+import socket
 import sys
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
 import unittest
 from unittest.mock import patch
+from contextlib import contextmanager
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager.controller import _relay_host_mac
 from pawtalk_manager.relay_community_disclosure_guard_live import (
-    LiveCommunityDisclosureVerifier, decode_guard_sample,
+    LiveCommunityDisclosureVerifier, decode_guard_sample, read_guard_sample,
 )
 
 
@@ -81,6 +86,67 @@ class CommunityGuardLiveTests(unittest.TestCase):
                    side_effect=AssertionError('unexpected guard sample')):
             self.assertIs(verifier(self.scope, self.head, 'activate'), True)
         self.assertEqual(calls, [(self.scope, self.head, 'activate')])
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'pidfd_open'), 'Linux pidfd is required')
+    def test_exact_unix_peer_answers_one_fresh_guard_offer(self):
+        class Process:
+            peer = (os.getpid(), os.getuid(), os.getgid())
+            def __init__(self):
+                self.fd = os.pidfd_open(os.getpid())
+            def fileno(self):
+                return self.fd
+            def require_live(self):
+                if self.fd < 0:
+                    raise ValueError('closed peer')
+
+        def exact_read(channel, length):
+            data = bytearray()
+            while len(data) < length:
+                part = channel.recv(length - len(data))
+                if not part:
+                    raise ValueError('short guard challenge')
+                data.extend(part)
+            return bytes(data)
+
+        with TemporaryDirectory() as directory:
+            path = str(Path(directory) / 'guard.sock')
+            ready = Event()
+            failure = []
+            @contextmanager
+            def listener_factory():
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                    listener.bind(path)
+                    listener.listen(1)
+                    listener.setblocking(False)
+                    ready.set()
+                    yield listener
+            def server():
+                try:
+                    if not ready.wait(2):
+                        raise ValueError('missing listener')
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+                        channel.connect(path)
+                        length = int.from_bytes(exact_read(channel, 4), 'big')
+                        nonce = exact_read(channel, length)
+                        if length != 32 or exact_read(channel, 1) != b'\x07':
+                            raise ValueError('wrong guard offer')
+                        frame = self.frame(nonce=nonce)
+                        channel.sendall(len(frame).to_bytes(4, 'big') + frame)
+                        channel.shutdown(socket.SHUT_WR)
+                except (OSError, ValueError) as err:
+                    failure.append(err)
+            worker = Thread(target=server, daemon=True)
+            worker.start()
+            process = Process()
+            try:
+                instance = read_guard_sample(listener_factory, process, self.binding, self.secret,
+                                             lambda _: self.authority, self.scope, self.head)
+                self.assertEqual(instance, 'b' * 64)
+            finally:
+                worker.join(2)
+                os.close(process.fd)
+            self.assertFalse(worker.is_alive())
+            self.assertFalse(failure)
 
 
 if __name__ == '__main__':
