@@ -5,7 +5,7 @@ import test from 'node:test';
 import { signatureFrame } from '../../../../shared/framing.mjs';
 
 const require = createRequire(import.meta.url);
-const { verifyF7HolderLease, verifyF7HolderAudience } =
+const { verifyF7HolderLease, verifyF7HolderAudience, verifyF8CommittedHolderBatch } =
   require('../electron/friends-preaccept-f7-holder-lease.cjs');
 const hex = digit => digit.repeat(64);
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -92,4 +92,40 @@ test('F7 audience requires every distinct current Host lease from one signed sna
     expectedDeviceIds: mixed.map(entry => entry.lease.holder.deviceId) }), null);
   assert.equal(verifyF7HolderAudience({ ...base, entries, expectedDeviceIds,
     nowMs: first.lease.expiresAtMs }), null);
+});
+
+test('F8 proof binds the complete signed marker set to a fresh successor', () => {
+  const first = fixture();
+  const second = fixture({ issuer: first.issuer, nonceDigit: '4', bearerDigit: 8 });
+  const entries = [first, second].sort((a, b) => a.lease.holder.deviceId.localeCompare(b.lease.holder.deviceId));
+  const leases = entries.map(item => item.lease);
+  const { expectedScope, expectedHead: originalHead, expectedDecision, pinnedPublicKey, nowMs } = first;
+  const request = { senderProfileId: expectedDecision.requesterId, recipientProfileId: expectedDecision.recipientId,
+    requestId: expectedDecision.requestId, requestDigest: expectedDecision.friendRequestDigest };
+  const committedHead = { revision: originalHead.revision + 1, operation: hex('a'), digest: hex('b') };
+  const clientNonce = hex('9');
+  const intent = { originalHead, expiresAtMs: nowMs + 10000, holders: entries.map(entry => ({
+    recipientDeviceId: entry.lease.holder.deviceId, clientNonce: entry.clientNonce, opaqueBearer: entry.opaqueBearer,
+  })) };
+  const artifact = { schema: 1, scope: expectedScope, head: committedHead,
+    requesterId: request.senderProfileId, requestId: request.requestId, requestDigest: request.requestDigest,
+    clientNonce, markerDigest: hash(JSON.stringify(leases.map(lease => JSON.stringify(lease)))),
+    audienceCount: leases.length, expiresAtMs: nowMs + 5000, issuerKeyId: hash(pinnedPublicKey) };
+  const frame = signatureFrame('pawtalk-friend-decision-holder-batch-committed-v1',
+    ...Object.values(expectedScope), ...Object.values(committedHead).map(String),
+    artifact.requesterId, artifact.requestId, artifact.requestDigest, clientNonce, artifact.markerDigest,
+    String(artifact.audienceCount), String(artifact.expiresAtMs), artifact.issuerKeyId);
+  artifact.signature = sign(null, frame, first.issuer.privateKey).toString('base64url');
+  const input = { artifact, pinnedPublicKey, expectedScope, originalHead, committedHead,
+    request, clientNonce, leases, intent, nowMs };
+  assert.equal(verifyF8CommittedHolderBatch(input), true);
+  assert.equal(verifyF8CommittedHolderBatch({ ...input, leases: leases.map(({ signature, ...rest }) =>
+    ({ signature, ...rest })) }), true);
+  for (const change of [{ clientNonce: hex('1') }, { nowMs: artifact.expiresAtMs },
+    { leases: leases.slice(0, 1) }, { leases: leases.slice().reverse() },
+    { committedHead: { ...committedHead, operation: hex('c') } },
+    { artifact: { ...artifact, markerDigest: hex('1') } },
+    { artifact: { ...artifact, signature: Buffer.alloc(64).toString('base64url') } }]) {
+    assert.equal(verifyF8CommittedHolderBatch({ ...input, ...change }), false);
+  }
 });

@@ -7,7 +7,8 @@ from .controller import _remaining_relay_host_window
 from .relay_deny_policy import RelayDenyPolicy, _MAX_ROWS
 from .relay_deny_policy_bootstrap import read_key
 from .relay_f7_lease_marker_migration import qualified_host_marker
-from .relay_friend_decision_holder_lease import sign_holder_lease
+from .relay_community_disclosure_attestation import read_host_key_identity
+from .relay_friend_decision_holder_lease import sign_committed_batch, sign_holder_lease
 from .relay_friend_decision_holder_lease_runtime import _genesis_bytes, request_fields, response
 from .relay_friend_decision_runtime import lineage_fields
 from .relay_v2_budget_migration import _marker as v2_marker
@@ -114,4 +115,56 @@ def issue_holder_lease(authority, binding, request, secret, now_ms, deadline,
         return response(request, fields, secret, artifact)
 
 
-__all__ = ['issue_holder_lease']
+def attest_committed_holder_batch(authority, scope, head, requester_id, request_id, request_digest,
+                                  genesis_bytes, client_nonce, expires_at_ms, holders, proof_expiry,
+                                  deadline, require_live, verifier):
+    """Private post-commit check. No lease issuance, mutation or bearer transfer."""
+    authority._require_admin()
+    now = time.time_ns() // 1_000_000
+    if (type(proof_expiry) is not int or type(expires_at_ms) is not int or
+            not now < proof_expiry <= min(now + 5000, expires_at_ms)):
+        raise ValueError('F8 holder batch observation expired')
+    deadline = min(deadline, time.monotonic() + (proof_expiry - now) / 1000)
+    with lock(authority.lock_file, timeout=_remaining_relay_host_window(deadline, 'F8 holder batch')):
+        require_live()
+        current = authority._read(scope['project'], scope['generationId'], require_artifact=True,
+                                  relay_id=scope['relayId'])
+        host = current['authority']
+        state = read_relay_installation(authority.directory)
+        if (current['minimumProtocol'] != RELAY_F7_LEASE_PROTOCOL or host['committed'] != head or
+                host['pending'] is not None or any(host.get(name) for name in
+                    ('quarantined', 'genesisAvailable', 'reset', 'wipe')) or
+                state is None or state['project'] != scope['project']):
+            raise ValueError('F8 holder batch Host scope changed')
+        marker = qualified_host_marker(authority.directory, state, current, live=True)[0]
+        key = read_key(authority.directory)
+        if key is None:
+            raise ValueError('F8 holder batch deny policy unavailable')
+        policy = RelayDenyPolicy(authority.directory, scope['project'], scope['relayId'], key, max_rows=_MAX_ROWS)
+        protected = policy._read()
+        policy._require_confirmed_anchor(scope['generationId'], head)
+        if (protected['generation'] != scope['generationId'] or protected['head'] != head or
+                protected['pending'] is not None or protected['policyDigest'] != marker['denyPolicyDigest']):
+            raise ValueError('F8 holder batch policy changed')
+        identity = read_host_key_identity(authority.directory)
+
+        def recheck():
+            require_live()
+            _remaining_relay_host_window(deadline, 'F8 holder batch')
+            if (authority._read(scope['project'], scope['generationId'], require_artifact=True,
+                                relay_id=scope['relayId']) != current or policy._read() != protected or
+                    read_relay_installation(authority.directory) != state or
+                    qualified_host_marker(authority.directory, state, current, live=True)[0] != marker or
+                    time.time_ns() // 1_000_000 >= proof_expiry):
+                raise ValueError('F8 holder batch authority changed')
+
+        digest = verifier(scope, head, identity['publicKey'], requester_id, request_id, request_digest,
+                          genesis_bytes, client_nonce, expires_at_ms, holders, now)
+        recheck()
+        artifact = sign_committed_batch(authority.directory, identity, scope, head, requester_id, request_id,
+                                        request_digest, client_nonce, digest, len(holders), proof_expiry)
+        recheck()
+        return artifact
+
+
+__all__ = ['issue_holder_lease', 'attest_committed_holder_batch']

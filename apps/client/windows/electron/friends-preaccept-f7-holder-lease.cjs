@@ -123,4 +123,63 @@ function verifyF7HolderAudience({ entries, expectedDeviceIds, pinnedPublicKey,
     historicalHolderDeviceIds: Object.freeze([...expectedDeviceIds]), expiresAtMs });
 }
 
-module.exports = { verifyF7HolderLease, verifyF7HolderAudience };
+// Marker rows retain the exact signed Go struct JSON. Reconstruct the field
+// order explicitly because a Host-signed lease can arrive in another order.
+function committedMarkerDigest(leases) {
+  const ordered = (value, fields) => Object.fromEntries(fields.map(field => [field, value[field]]));
+  const rows = leases.map(lease => JSON.stringify({
+    ...ordered(lease, leaseFields),
+    scope: ordered(lease.scope, scopeFields),
+    head: ordered(lease.head, headFields),
+    lineage: {
+      predecessorHead: ordered(lease.lineage.predecessorHead, headFields),
+      transitionHead: ordered(lease.lineage.transitionHead, headFields),
+      approvalDigest: lease.lineage.approvalDigest,
+    },
+    decision: ordered(lease.decision, decisionFields),
+    holder: ordered(lease.holder, holderFields),
+    budget: ordered(lease.budget, budgetFields),
+  }));
+  return createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+}
+
+function verifyF8CommittedHolderBatch({ artifact, pinnedPublicKey, expectedScope, originalHead,
+  committedHead, request, clientNonce, leases, intent, nowMs }) {
+  try {
+    if (!exact(artifact, ['schema', 'scope', 'head', 'requesterId', 'requestId', 'requestDigest',
+      'clientNonce', 'markerDigest', 'audienceCount', 'expiresAtMs', 'issuerKeyId', 'signature']) ||
+        artifact.schema !== 1 || !scope(expectedScope) || !scope(artifact.scope) ||
+        !same(artifact.scope, expectedScope, scopeFields) || !head(originalHead) ||
+        !head(committedHead) || !head(artifact.head) || !same(artifact.head, committedHead, headFields) ||
+        committedHead.revision !== originalHead.revision + 1 ||
+        committedHead.operation === originalHead.operation || committedHead.digest === originalHead.digest ||
+        !hex(clientNonce) || artifact.clientNonce !== clientNonce ||
+        artifact.requesterId !== request.senderProfileId || artifact.requestId !== request.requestId ||
+        artifact.requestDigest !== request.requestDigest || !integer(nowMs) ||
+        !integer(artifact.expiresAtMs) || nowMs >= artifact.expiresAtMs ||
+        artifact.expiresAtMs > nowMs + 5000 || !Buffer.isBuffer(pinnedPublicKey) ||
+        pinnedPublicKey.length !== 32 || artifact.issuerKeyId !== createHash('sha256').update(pinnedPublicKey).digest('hex') ||
+        !base64(artifact.signature, 64) || !Array.isArray(leases) || leases.length < 1 ||
+        leases.length > 17 || leases.length !== artifact.audienceCount || leases.length !== intent.holders.length ||
+        intent.expiresAtMs < artifact.expiresAtMs || !same(intent.originalHead, originalHead, headFields)) return false;
+    const first = leases[0];
+    if (first.decision.requesterId !== artifact.requesterId || first.decision.requestId !== artifact.requestId ||
+        first.decision.friendRequestDigest !== artifact.requestDigest ||
+        first.decision.recipientId !== request.recipientProfileId ||
+        !verifyF7HolderAudience({
+          entries: leases.map((lease, index) => ({ lease, expectedHolder: lease.holder,
+            opaqueBearer: intent.holders[index].opaqueBearer, clientNonce: intent.holders[index].clientNonce })),
+          expectedDeviceIds: intent.holders.map(holder => holder.recipientDeviceId),
+          pinnedPublicKey, expectedScope, expectedHead: originalHead,
+          expectedLineage: first.lineage, expectedDecision: first.decision, nowMs,
+        }) || committedMarkerDigest(leases) !== artifact.markerDigest) return false;
+    const frame = signatureFrame('pawtalk-friend-decision-holder-batch-committed-v1',
+      ...scopeFields.map(key => artifact.scope[key]), ...headFields.map(key => String(artifact.head[key])),
+      artifact.requesterId, artifact.requestId, artifact.requestDigest, artifact.clientNonce,
+      artifact.markerDigest, String(artifact.audienceCount), String(artifact.expiresAtMs), artifact.issuerKeyId);
+    const key = createPublicKey({ key: Buffer.concat([spkiPrefix, pinnedPublicKey]), format: 'der', type: 'spki' });
+    return verify(null, frame, key, Buffer.from(artifact.signature, 'base64url'));
+  } catch { return false; }
+}
+
+module.exports = { verifyF7HolderLease, verifyF7HolderAudience, verifyF8CommittedHolderBatch };

@@ -11,7 +11,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager.config import lock
-from pawtalk_manager.relay_friend_decision_holder_lease_issue import issue_holder_lease
+from pawtalk_manager.relay_friend_decision_holder_lease_issue import (
+    attest_committed_holder_batch, issue_holder_lease)
 
 
 MODULE = 'pawtalk_manager.relay_friend_decision_holder_lease_issue.'
@@ -129,6 +130,34 @@ class HolderLeaseIssueTests(unittest.TestCase):
                         now, time.monotonic() + 5, lambda: None,
                         lambda *args: None, verifier)
                 self.assertEqual(calls, [])
+
+                identity = {'publicKey': 'pinned-host-key', 'issuerKeyId': 'c' * 64}
+                stack.enter_context(patch(MODULE + 'read_host_key_identity', return_value=identity))
+                signed = stack.enter_context(patch(MODULE + 'sign_committed_batch',
+                                                   return_value={'verified': True}))
+                holders = [{'recipientDeviceId': 'c' * 64, 'capabilityDigest': 'e' * 64,
+                            'clientNonce': 'd' * 64}]
+
+                def verify_batch(*args):
+                    self.assertEqual(args[2], identity['publicKey'])
+                    self.assertEqual(args[9], holders)
+                    if change_on_verify[0]:
+                        changed[0] = True
+                    return 'f' * 64
+
+                def observe_batch():
+                    observed = time.time_ns() // 1_000_000
+                    return attest_committed_holder_batch(Authority(), scope, head, request['requesterId'],
+                        request['requestId'], request['friendRequestDigest'], b'{}', 'a' * 64,
+                        observed + 60000, holders, observed + 5000, time.monotonic() + 5,
+                        lambda: None, verify_batch)
+
+                self.assertEqual(observe_batch(), {'verified': True})
+                self.assertEqual(signed.call_args.args[-3:-1], ('f' * 64, 1))
+                change_on_verify[0] = True
+                with self.assertRaisesRegex(ValueError, 'batch authority changed'):
+                    observe_batch()
+                signed.assert_called_once()
 
 
 if __name__ == '__main__':

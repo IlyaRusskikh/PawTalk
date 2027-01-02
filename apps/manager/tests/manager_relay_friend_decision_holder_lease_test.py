@@ -7,13 +7,15 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'apps/manager/linux'))
 from pawtalk_manager.relay_community_disclosure_attestation import provision_host_key
-from pawtalk_manager.relay_friend_decision_holder_lease import lease_frame, sign_holder_lease
+from pawtalk_manager.relay_friend_decision_holder_lease import (
+    committed_batch_frame, lease_frame, sign_committed_batch, sign_holder_lease)
 
 
 def fixture():
@@ -67,6 +69,31 @@ class FriendDecisionHolderLeaseTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == 'linux' and shutil.which('node'), 'requires Linux Host signer and Node')
 class FriendDecisionHolderLeaseSignerTests(unittest.TestCase):
+    def test_committed_batch_signature_binds_the_exact_markers_and_successor(self):
+        value = fixture()
+        with TemporaryDirectory() as home:
+            identity = provision_host_key(home)
+            decision = value['decision']
+            artifact = sign_committed_batch(home, identity, value['scope'], value['head'],
+                decision['requesterId'], decision['requestId'], decision['friendRequestDigest'],
+                'a' * 64, 'b' * 64, 2, time.time_ns() // 1_000_000 + 5000)
+            signature = artifact.pop('signature')
+            frames = [committed_batch_frame(artifact), committed_batch_frame({**artifact, 'markerDigest': 'c' * 64}),
+                      committed_batch_frame({**artifact, 'head': {**artifact['head'], 'digest': 'd' * 64}})]
+            script = """
+              const {createPublicKey, verify} = require('node:crypto');
+              const {frames, key, signature} = JSON.parse(require('node:fs').readFileSync(0));
+              const der = Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(key, 'base64url')]);
+              const publicKey = createPublicKey({key: der, format: 'der', type: 'spki'});
+              const matches = frames.map(frame => verify(null, Buffer.from(frame, 'base64'),
+                publicKey, Buffer.from(signature, 'base64url')));
+              if (matches.join(',') !== 'true,false,false') process.exit(1);
+            """
+            payload = json.dumps({'frames': [base64.b64encode(frame).decode() for frame in frames],
+                                  'key': identity['publicKey'], 'signature': signature}).encode()
+            result = subprocess.run(['node', '-e', script], input=payload, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+
     def test_existing_host_key_signs_exact_holder_frame(self):
         value = fixture()
         with TemporaryDirectory() as home:

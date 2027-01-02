@@ -34,6 +34,19 @@ def verify_live_friend_decision_holder(runtime, state, config, process, binding,
     genesis = json.loads(genesis_bytes, object_pairs_hook=_unique_pairs)
     if type(genesis) is not dict:
         raise ValueError('F7 holder genesis changed')
+    nonce = secrets.token_hex(32)
+    worker = {'scope': scope, 'head': head, 'requesterId': requester_id,
+              'requestId': request_id, 'friendRequestDigest': request_digest,
+              'genesis': genesis, 'holderDeviceId': holder_device_id,
+              'clientNonce': client_nonce, 'nonce': nonce}
+    receipt = _read_installed_worker(runtime, state, config, process,
+                                     'relay-friend-decision-holder-verify-v7', worker, 4096)
+    return _verified_holder(receipt, nonce, client_nonce, head, now_ms, requester_id,
+                            request_id, request_digest, holder_device_id)
+
+
+def _read_installed_worker(runtime, state, config, process, command, worker, maximum):
+    """Keep the live process, image and exact data volume pinned across the read."""
     process.require_live()
     runtime.check_volume(state)
     image = runtime.pinned_image(state)
@@ -56,16 +69,11 @@ def verify_live_friend_decision_holder(runtime, state, config, process, binding,
 
     require_exact_container()
     process.require_live()
-    nonce = secrets.token_hex(32)
-    worker = {'scope': scope, 'head': head, 'requesterId': requester_id,
-              'requestId': request_id, 'friendRequestDigest': request_digest,
-              'genesis': genesis, 'holderDeviceId': holder_device_id,
-              'clientNonce': client_nonce, 'nonce': nonce}
     raw = json.dumps(worker, separators=(',', ':'), sort_keys=True).encode('ascii')
-    if len(raw) > 4096:
+    if len(raw) > maximum:
         raise ValueError('F7 holder verifier request too large')
     result = _docker_run('exec', '-i', epoch[0], '/pawtalk', 'serve',
-                         'relay-friend-decision-holder-verify-v7', input=raw, timeout=4)
+                         command, input=raw, timeout=4)
     if len(result) > 4096:
         raise ValueError('F7 holder verifier response too large')
     receipt = json.loads(result, object_pairs_hook=_unique_pairs)
@@ -73,6 +81,11 @@ def verify_live_friend_decision_holder(runtime, state, config, process, binding,
     runtime.check_volume(state)
     require_exact_container()
     process.require_live()
+    return receipt
+
+
+def _verified_holder(receipt, nonce, client_nonce, head, now_ms, requester_id, request_id,
+                     request_digest, holder_device_id):
     if (type(receipt) is not dict or set(receipt) != {'schema', 'nonce', 'clientNonce',
             'head', 'decision', 'holder', 'audienceCount', 'expiresAtMs'} or
             type(receipt['schema']) is not int or receipt['schema'] != 1 or
@@ -100,4 +113,52 @@ def verify_live_friend_decision_holder(runtime, state, config, process, binding,
     return decision, holder, receipt['audienceCount'], receipt['expiresAtMs']
 
 
-__all__ = ['verify_live_friend_decision_holder']
+def verify_live_friend_decision_batch(runtime, state, config, process, binding, scope, head,
+                                      issuer_key, requester_id, request_id, request_digest,
+                                      genesis_bytes, client_nonce, expires_at_ms, holders, now_ms):
+    """Verify exact committed markers without passing a bearer to the Host worker."""
+    scope, head = _scope(scope), _relay_authority_head(head)
+    if (type(binding) is not dict or set(binding) != {'project', 'relayId', 'generation', 'runtimeId'} or
+            scope['project'] != binding['project'] or scope['relayId'] != binding['relayId'] or
+            scope['generationId'] != binding['generation'] or type(state) is not dict or
+            state.get('project') != binding['project'] or type(state.get('volume')) is not str or
+            not state['volume'] or not callable(getattr(process, 'require_live', None)) or
+            type(now_ms) is not int or type(expires_at_ms) is not int or
+            not 0 < now_ms < expires_at_ms <= 2**53 - 1 or
+            any(type(value) is not str or not _HEX64.fullmatch(value)
+                for value in (requester_id, request_id, request_digest, client_nonce)) or
+            type(genesis_bytes) is not bytes or not 2 <= len(genesis_bytes) <= 2048 or
+            type(holders) is not list or not 1 <= len(holders) <= 17):
+        raise ValueError('F8 holder batch scope changed')
+    _key(issuer_key, 32)
+    genesis = genesis_bytes.decode('ascii')
+    if type(json.loads(genesis, object_pairs_hook=_unique_pairs)) is not dict:
+        raise ValueError('F8 holder batch genesis changed')
+    fields = {'recipientDeviceId', 'capabilityDigest', 'clientNonce'}
+    if any(type(holder) is not dict or holder.keys() != fields or
+           any(type(value) is not str or not _HEX64.fullmatch(value) for value in holder.values())
+           for holder in holders):
+        raise ValueError('F8 holder batch address changed')
+    devices = [holder['recipientDeviceId'] for holder in holders]
+    if devices != sorted(set(devices)) or any(
+            len({holder[field] for holder in holders}) != len(holders)
+            for field in ('capabilityDigest', 'clientNonce')):
+        raise ValueError('F8 holder batch is not an exact ordered audience')
+    nonce = secrets.token_hex(32)
+    worker = {'scope': scope, 'expectedSuccessor': head, 'issuerPublicKey': issuer_key,
+              'requesterId': requester_id, 'requestId': request_id, 'requestDigest': request_digest,
+              'genesisRaw': genesis, 'requestClientNonce': client_nonce, 'workerNonce': nonce,
+              'expiresAtMs': expires_at_ms, 'holders': holders}
+    receipt = _read_installed_worker(runtime, state, config, process,
+                                     'relay-friend-decision-holder-batch-verify-v8', worker, 8192)
+    if (type(receipt) is not dict or receipt.keys() != {'verified', 'successor', 'requestClientNonce',
+            'workerNonce', 'audienceCount', 'markerDigest'} or receipt['verified'] is not True or
+            _relay_authority_head(receipt['successor']) != head or receipt['workerNonce'] != nonce or
+            receipt['requestClientNonce'] != client_nonce or type(receipt['audienceCount']) is not int or
+            receipt['audienceCount'] != len(holders) or type(receipt['markerDigest']) is not str or
+            not _HEX64.fullmatch(receipt['markerDigest'])):
+        raise ValueError('F8 holder batch receipt changed')
+    return receipt['markerDigest']
+
+
+__all__ = ['verify_live_friend_decision_holder', 'verify_live_friend_decision_batch']
