@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"database/sql"
@@ -458,6 +459,141 @@ func TestFriendEventFencePinnedHoldersRequireSignedProtectedRoster(t *testing.T)
 		t.Fatal("wrong current Host head accepted through lineage")
 	}
 	_ = read.Rollback()
+	// A broker ACK is insufficient. Only the original holder's signed
+	// application receipt can complete the frozen historical audience.
+	application := friendEventFenceReceipt{Version: 1,
+		ScopeDigest: protectedFence.ScopeDigest, RecipientDeviceID: device.DeviceID,
+		EventID: strings.Repeat("7", 64), ReceiptID: strings.Repeat("8", 64),
+		IssuedAtMS: 1800000005000, ExpiresAtMS: 1800000009000}
+	receiptFrame, err := signatureFrame("pawtalk-friends-preaccept-event-fence-receipt-v1",
+		application.ScopeDigest, application.RecipientDeviceID, application.EventID,
+		application.ReceiptID, strconv.FormatInt(application.IssuedAtMS, 10),
+		strconv.FormatInt(application.ExpiresAtMS, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	application.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(writer, receiptFrame))
+	protectedEvidence.Holders[0].Receipt = &application
+	completeJSON, err := json.Marshal(protectedEvidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiptsJSON, err := json.Marshal([]friendEventFenceReceipt{application})
+	if err != nil {
+		t.Fatal(err)
+	}
+	completeFence := protectedFence
+	completeFence.Phase, completeFence.ReceiptCount = "COMPLETE", 1
+	completeFence.ReceiptsRoot = friendEventFenceHash(friendEventFencePartialDomain, receiptsJSON)
+	completeFence.EvidenceJSON, completeFence.CommittedAtMS = string(completeJSON), 1800000006000
+	write, err = db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := relaypolicy.AdvanceFriendDecisionEventFence(ctx, write, scope,
+		protectedFence, completeFence); err != nil {
+		t.Fatal(err)
+	}
+	if err := write.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	read, err = db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	completeRead, err := inspectFriendEventFenceProtectedRead(ctx, read, scope,
+		fence.RequesterID, fence.RequestID, fence.EventDigest, time.UnixMilli(1800000007000))
+	if err != nil || completeRead.Phase != "COMPLETE" || completeRead.ReceiptCount != 1 ||
+		completeRead.ReceiptsRoot != completeFence.ReceiptsRoot {
+		t.Fatal("signed complete historical audience rejected", err, completeRead)
+	}
+	_ = read.Rollback()
+	var hostSecret [32]byte
+	for i := range hostSecret {
+		hostSecret[i] = byte(i + 1)
+	}
+	hostPrivate := ed25519.NewKeyFromSeed(bytesRepeated(0x71, 32))
+	hostPublic := hostPrivate.Public().(ed25519.PublicKey)
+	binding := relayHostBinding{Project: "pawtalk-012345abcdef", RelayID: scope.RelayID,
+		Generation: scope.GenerationID, RuntimeID: strings.Repeat("c", 32)}
+	hostScope := relayCommunityAuthorityScope{Project: binding.Project,
+		ServerID: strings.Repeat("d", 32), CutoverDigest: strings.Repeat("e", 64),
+		RelayID: scope.RelayID, GenerationID: scope.GenerationID}
+	hostHead := relayHostAuthorityHead{Revision: 10, Operation: strings.Repeat("f", 64),
+		Digest: strings.Repeat("1", 64)}
+	hostLineage := &relayFriendDecisionHostLineage{
+		PredecessorHead: relayHostAuthorityHead{Revision: 8, Operation: strings.Repeat("2", 64),
+			Digest: strings.Repeat("3", 64)},
+		TransitionHead: relayHostAuthorityHead{Revision: 9, Operation: strings.Repeat("4", 64),
+			Digest: strings.Repeat("5", 64)}, ApprovalDigest: strings.Repeat("6", 64)}
+	readComplete := func() (friendEventFenceProtectedRead, error) {
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return friendEventFenceProtectedRead{}, err
+		}
+		defer tx.Rollback()
+		return inspectFriendEventFenceProtectedRead(ctx, tx, scope,
+			fence.RequesterID, fence.RequestID, fence.EventDigest, time.UnixMilli(1800000007000))
+	}
+	exchangeComplete := func(_ context.Context, wire []byte) ([]byte, error) {
+		var outer struct {
+			Operation string                    `json:"operation"`
+			Request   friendEventFenceLiveFrame `json:"request"`
+		}
+		if json.Unmarshal(wire, &outer) != nil {
+			return nil, errFriendEventFenceOutcome
+		}
+		if outer.Operation == friendEventFenceLiveBeginOperation {
+			response := friendEventFenceLiveBeginResponse{Version: 1, Nonce: outer.Request.Nonce,
+				Challenge: strings.Repeat("7", 64), ExpiresAtMS: outer.Request.IssuedAtMS + 4000}
+			var err error
+			response.MAC, err = response.mac(hostSecret, outer.Request)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(response)
+		}
+		if outer.Operation != friendEventFenceLiveFinishOperation {
+			return nil, errFriendEventFenceOutcome
+		}
+		response := friendEventFenceLiveFinishResponse{Version: 1, Nonce: outer.Request.Nonce,
+			Challenge: outer.Request.Challenge, EvidenceDigest: outer.Request.EvidenceDigest}
+		var err error
+		response.MAC, err = response.mac(hostSecret, outer.Request)
+		if err != nil {
+			return nil, err
+		}
+		outcome := friendEventFenceOutcome{Schema: 1, Scope: hostScope, Head: hostHead,
+			Lineage: hostLineage, RequesterID: fence.RequesterID, RequestID: fence.RequestID,
+			EventDigest: fence.EventDigest, DecisionHeadDigest: completeRead.FrozenHeadDigest,
+			CurrentDecisionHeadDigest: completeRead.CurrentHeadDigest,
+			AudienceDigest:            completeRead.AudienceDigest, AudienceCount: 1, ReceiptCount: 1,
+			ReceiptsRoot: completeRead.ReceiptsRoot, EvidenceDigest: completeRead.EvidenceDigest,
+			ClientNonce: outer.Request.Nonce, IssuedAtMS: outer.Request.IssuedAtMS,
+			ExpiresAtMS: outer.Request.ExpiresAtMS, IssuerKeyID: publicKeyID(hostPublic)}
+		frame, err := outcome.frame()
+		if err != nil {
+			return nil, err
+		}
+		outcome.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(hostPrivate, frame))
+		return json.Marshal(struct {
+			Version        int                     `json:"version"`
+			Nonce          string                  `json:"nonce"`
+			Challenge      string                  `json:"challenge"`
+			EvidenceDigest string                  `json:"evidenceDigest"`
+			MAC            string                  `json:"mac"`
+			Outcome        friendEventFenceOutcome `json:"outcome"`
+		}{response.Version, response.Nonce, response.Challenge, response.EvidenceDigest, response.MAC, outcome})
+	}
+	gotRead, gotOutcome, err := exchangeFriendEventFenceLiveProtectedOutcome(ctx,
+		binding, hostScope, hostHead, hostLineage, fence.RequesterID, fence.RequestID,
+		fence.EventDigest, hostSecret, hostPublic, func() time.Time { return time.UnixMilli(1800000007000) },
+		readComplete, exchangeComplete)
+	if err != nil || gotRead != completeRead || gotOutcome.ReceiptCount != 1 ||
+		gotOutcome.ReceiptsRoot != completeFence.ReceiptsRoot {
+		t.Fatal("protected DB/Host complete round trip rejected", err, gotRead, gotOutcome)
+	}
+	protectedFence = completeFence
 	closedFence := protectedFence
 	closedFence.Phase, closedFence.CommittedAtMS = "CLOSED", 1800000010001
 	write, err = db.BeginTx(ctx, nil)
