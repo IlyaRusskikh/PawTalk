@@ -25,6 +25,13 @@ func TestQualifiedRelayInvitationTLSAndGeneration(t *testing.T) {
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	ctx, gate := t.Context(), fixture.gate
 	stamp := fixture.clock
+	// This HTTPS test can take longer than a Host observation's short
+	// deadline on Windows CI. Use wall time for fresh Host observations and
+	// signed request deadlines; the fixture's frozen clock would make a
+	// context deadline expire before the next request is sent.
+	gate.clock = time.Now
+	gate.runtime.clock = time.Now
+	fixture.runtime.store.now = time.Now
 	policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 2, ReservedMembers: 1})
 	gate.operatorAccess = &policy
 	gate.runtime.authorizeSelected = relayLedgerSessionAuthority(relayRequestReceive)
@@ -123,7 +130,7 @@ func TestQualifiedRelayInvitationTLSAndGeneration(t *testing.T) {
 	signed := func(create bool, operation, id, profile string, token [32]byte) map[string]any {
 		t.Helper()
 		operation, id = strings.Repeat(operation, 64), strings.Repeat(id, 64)
-		deadline := stamp.Add(30 * time.Second).UnixMilli()
+		deadline := time.Now().Add(30 * time.Second).UnixMilli()
 		wire := map[string]any{"serverId": access.ServerID, "cutoverDigest": access.CutoverDigest, "relayId": access.RelayID,
 			"generationId": access.GenerationID, "originalProfileId": access.OriginalProfileID, "effectiveProfileId": access.EffectiveProfileID,
 			"deviceId": access.DeviceID, "assignmentRevision": actorRevision, "headRevision": head.Revision, "headOperation": head.Operation,
@@ -134,7 +141,7 @@ func TestQualifiedRelayInvitationTLSAndGeneration(t *testing.T) {
 		if create {
 			hash := sha256.Sum256(token[:])
 			digest := hex.EncodeToString(hash[:])
-			expires, grantExpires := stamp.Add(time.Minute).UnixMilli(), stamp.Add(time.Hour).UnixMilli()
+			expires, grantExpires := stamp.Add(5 * time.Minute).UnixMilli(), stamp.Add(time.Hour).UnixMilli()
 			wire["tokenDigest"], wire["expiresAtMs"], wire["grantExpiresAtMs"] = digest, expires, grantExpires
 			fields[0] = "pawtalk-protected-relay-invitation-create-v1"
 			fields = append(fields, digest, strconv.FormatInt(expires, 10), strconv.FormatInt(grantExpires, 10))
@@ -175,7 +182,7 @@ func TestQualifiedRelayInvitationTLSAndGeneration(t *testing.T) {
 		key ed25519.PrivateKey, signBinding [32]byte, want int) relayInvitationUseResult {
 		t.Helper()
 		hash := sha256.Sum256(value[:])
-		deadline := stamp.Add(30 * time.Second).UnixMilli()
+		deadline := time.Now().Add(30 * time.Second).UnixMilli()
 		id = strings.Repeat(id, 64)
 		frame, err := signatureFrame("pawtalk-relay-admission-invitation-redeem-v1", fixture.scope.RelayID, fixture.scope.GenerationID,
 			id, hex.EncodeToString(hash[:]), roster.profileID, roster.proof.Approval.WriterDevice,
