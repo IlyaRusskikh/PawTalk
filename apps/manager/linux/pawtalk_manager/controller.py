@@ -2576,6 +2576,7 @@ class Controller:
                         pass
                 if launch_options:
                     launch_options['capacity_observation_only'] = capacity_observation_only
+                launched_disclosure_plan = disclosure_plan
                 try:
                     launched = self.runtime.start_relay(state, config, run_directory, binding,
                                                         **bootstrap, **stage_options, **launch_options)
@@ -2587,6 +2588,7 @@ class Controller:
                     # channel; unrelated launch failures are never retried.
                     capacity_options = {}
                     capacity_wire_factory = None
+                    launched_disclosure_plan = None
                     launched = self.runtime.start_relay(state, config, run_directory, binding,
                                                         **bootstrap, **stage_options,
                                                         **{key: launch_options[key] for key in ('friend_decision_issuer_public',)
@@ -2594,8 +2596,11 @@ class Controller:
                 if type(launched) is dict and launched.get(RELAY_CAPACITY_FALLBACK_MARKER) is True:
                     capacity_options = {}
                     capacity_wire_factory = None
+                    launched_disclosure_plan = None
             attachment_options = dict(stage_options, checkpoint_binding=dict(binding)) if stage_options else {}
             attachment_options['runtime_binding'] = dict(binding)
+            if launched_disclosure_plan is not None:
+                attachment_options['community_disclosure_plan'] = launched_disclosure_plan
             attachment_options.update({name: value for name, value in capacity_options.items()
                                        if name != 'capacity_plan_bytes'})
             if operator_checkpoint:

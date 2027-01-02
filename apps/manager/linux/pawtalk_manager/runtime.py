@@ -616,7 +616,8 @@ class RetiredRelayWriter:
 
 
 def _relay_compose_epoch(info, image_id, run_directory, checkpoint_directory=None, checkpoint_state_binding=None,
-                         checkpoint_binding=None, runtime_binding=None, capacity_directory=None):
+                         checkpoint_binding=None, runtime_binding=None, capacity_directory=None,
+                         community_disclosure_plan=None):
     state = info.get('State') or {}
     config = info.get('Config') or {}
     host = info.get('HostConfig') or {}
@@ -637,7 +638,7 @@ def _relay_compose_epoch(info, image_id, run_directory, checkpoint_directory=Non
     _require_relay_checkpoint_mount(info, checkpoint_directory, checkpoint_state_binding, checkpoint_binding)
     _require_relay_capacity_mount(info, capacity_directory)
     if runtime_binding is not None:
-        _require_relay_launch_identity(info, run_directory, runtime_binding)
+        _require_relay_launch_identity(info, run_directory, runtime_binding, community_disclosure_plan)
     return (container_id, pid, started_at)
 
 
@@ -1484,6 +1485,7 @@ class Runtime:
     @contextmanager
     def relay_process(self, state, config, run_directory, *, checkpoint_directory=None, checkpoint_state_binding=None,
                       checkpoint_binding=None, runtime_binding=None, capacity_directory=None,
+                      community_disclosure_plan=None,
                       terminal_checkpoint=False, terminal_checkpoint_on_request=False):
         """Hold a qualified one-launch Compose process reference for Relay."""
         if sys.platform != 'linux' or os.geteuid() != 0 or self.control is None:
@@ -1528,7 +1530,8 @@ class Runtime:
             if terminal_checkpoint:
                 _require_terminal_relay_container(info, state['volume'])
             epoch = _relay_compose_epoch(info, image_id, run_directory, stage,
-                                        checkpoint_state_binding, checkpoint_binding, runtime_binding, capacity)
+                                        checkpoint_state_binding, checkpoint_binding, runtime_binding, capacity,
+                                        community_disclosure_plan)
             container_id, pid, _ = epoch
             process = RelayRuntimeProcess(pid)
             process.compose_epoch = epoch
@@ -1539,7 +1542,8 @@ class Runtime:
                 if terminal_checkpoint:
                     _require_terminal_relay_container(current, state['volume'])
                 if _relay_compose_epoch(current, image_id, run_directory, stage,
-                                        checkpoint_state_binding, checkpoint_binding, runtime_binding, capacity) != epoch:
+                                        checkpoint_state_binding, checkpoint_binding, runtime_binding, capacity,
+                                        community_disclosure_plan) != epoch:
                     raise ValueError('Relay Server process changed during attachment')
                 require_stage()
                 require_capacity()
