@@ -2,8 +2,8 @@
 
 const { createHash } = require('node:crypto');
 
-const space = 'own-content-purpose-receipt-bucket';
-const indexSpace = 'own-content-purpose-receipt-index';
+const space = 'odm3-content-receipt-v1';
+const indexSpace = 'odm3-content-receipt-index-v1';
 const dayMs = 86_400_000;
 const maxReceiptAgeMs = dayMs;
 const maxBuckets = 512;

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import state from '../electron/dm-transactional-state.cjs';
+import contentReceipts from '../electron/friends-own-content-receipts.cjs';
 
 const id = value => createHash('sha256').update(value).digest('hex');
 const files = [
@@ -17,6 +18,7 @@ const files = [
   'friends-persistent-own-interactive-inbox.cjs',
   'friends-persistent-own-interactive-send.cjs',
   'friends-persistent-own-interactive-author.cjs',
+  'friends-own-content-receipts.cjs',
 ];
 
 test('every protected own-device namespace writes beside an older transactional slice', async () => {
@@ -48,4 +50,13 @@ test('every protected own-device namespace writes beside an older transactional 
   assert.deepEqual(await store.transaction(tx => tx.getState('session', 'old-ratchet')), Buffer.from('old'));
   for (const namespace of namespaces) assert.deepEqual(
     await store.transaction(tx => tx.getState(namespace, id(namespace))), Buffer.from('v1'));
+  const packet = { binding: id('old approved content binding'), envelopeId: id('envelope'),
+    digest: id('ciphertext'), nowMs: 1000, expiresAtMs: 2000 };
+  assert.equal(await store.transaction(tx => contentReceipts.recordOwnContentReceipt(tx, packet)), 'recorded');
+  assert.equal((await store.transaction(tx => contentReceipts.readOwnContentReceipt(tx, packet))).digest,
+    packet.digest);
+  assert.equal(await store.transaction(tx => contentReceipts.recordOwnContentReceipt(tx, packet)), 'duplicate');
+  await assert.rejects(store.transaction(tx => contentReceipts.recordOwnContentReceipt(tx,
+    { ...packet, digest: id('tampered') })));
+  assert.deepEqual(await store.transaction(tx => tx.getState('session', 'old-ratchet')), Buffer.from('old'));
 });
