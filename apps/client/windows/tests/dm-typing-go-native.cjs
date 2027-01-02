@@ -75,6 +75,10 @@ async function killAfterProtectedRead(database, storageKey, profileId, budgetKey
 }
 
 async function exercise(fixture, api, native) {
+  const startedAt = performance.now();
+  const rssBeforeBytes = process.memoryUsage().rss;
+  let activeTLS = 0;
+  let peakTLS = 0;
   const { origin, certPem } = fixture;
   const endpoint = new URL(origin);
   assert.equal(endpoint.hostname, '127.0.0.1');
@@ -87,8 +91,13 @@ async function exercise(fixture, api, native) {
     assert.equal(fingerprint, pin);
     const socket = connect({ host: '127.0.0.1', port: Number(endpoint.port), rejectUnauthorized: false,
       minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', ALPNProtocols: ['http/1.1'], signal });
+    let tracked = false;
+    socket.once('close', () => { if (tracked) activeTLS--; });
     try {
       await once(socket, 'secureConnect', { signal });
+      tracked = true;
+      activeTLS++;
+      peakTLS = Math.max(peakTLS, activeTLS);
       assert.equal(socket.getProtocol(), 'TLSv1.3');
       assert.equal(digest(socket.getPeerCertificate().raw), pin);
       return { socket, origin };
@@ -154,6 +163,8 @@ async function exercise(fixture, api, native) {
       .decryptMessage(backward, ordinaryResponse))).toString(), 'ordinary response');
     const delayedOrdinary = await sender.store.transaction(tx => ordinary(sender, receiver)(tx)
       .encryptMessage(forward, Buffer.from('delayed ordinary'), { requireWhisper: true }));
+    const delayedOrdinaryReverse = await receiver.store.transaction(tx => ordinary(receiver, sender)(tx)
+      .encryptMessage(backward, Buffer.from('delayed ordinary reverse'), { requireWhisper: true }));
 
     const typingKeys = prekeys(api, receiver, 501);
     await receiver.store.transaction(tx => provisionDMSignalTypingPreKeys(tx, receiver.local, scope.sessionId, typingKeys.records));
@@ -204,11 +215,23 @@ async function exercise(fixture, api, native) {
     const delivered = await waiting;
     try {
       assert.equal(delivered.challenge, challenge);
+      await assert.rejects(receiverPulse.receive(scope, delivered.address, randomBytes(16).toString('hex'),
+        delivered.ciphertext), 'a hostile Relay cannot substitute a receiver challenge');
+      const tampered = Buffer.from(delivered.ciphertext);
+      tampered[tampered.length - 1] ^= 1;
+      try {
+        await assert.rejects(receiverPulse.receive(scope, delivered.address, challenge, tampered),
+          'a hostile Relay cannot alter the Signal packet');
+      } finally { tampered.fill(0); }
       assert.ok((await receiverPulse.receive(scope, delivered.address, challenge,
         delivered.ciphertext)).expiresAtMs > Date.now());
+      await assert.rejects(receiverPulse.receive(scope, delivered.address, challenge, delivered.ciphertext),
+        'the same live ciphertext cannot be applied twice');
     } finally { delivered.ciphertext.fill(0); }
     assert.equal((await receiver.store.transaction(tx => ordinary(receiver, sender)(tx)
       .decryptMessage(forward, delayedOrdinary))).toString(), 'delayed ordinary');
+    assert.equal((await sender.store.transaction(tx => ordinary(sender, receiver)(tx)
+      .decryptMessage(backward, delayedOrdinaryReverse))).toString(), 'delayed ordinary reverse');
 
     const ordinaryEnvelope = hex();
     const ordinaryAddress = { ...forward, envelopeId: ordinaryEnvelope };
@@ -308,20 +331,45 @@ async function exercise(fixture, api, native) {
       .encryptMessage(afterCrash, Buffer.from('ordinary after ambiguous typing'), { requireWhisper: true }));
     assert.equal((await receiver.store.transaction(tx => ordinary(receiver, sender)(tx)
       .decryptMessage(afterCrash, afterCrashCiphertext))).toString(), 'ordinary after ambiguous typing');
+    // Exhaust the protected lifetime limit without network handoff. The
+    // recipient cannot prove progress for any lost pulse, so this exact
+    // isolated session must stay closed across another SQLCipher reopen.
+    for (let index = 3; index < 64; index++) {
+      const wire = await sender.store.transaction(tx => typing(sender, receiver, 'live')(tx)
+        .encryptTypingPulse({ ...forward, envelopeId: hex() }, Buffer.from('budget slot')));
+      wire.fill(0);
+    }
+    assert.deepEqual(await budget(), Buffer.from([1, 64]));
+    const exhausted = () => sender.store.transaction(tx => typing(sender, receiver, 'live')(tx)
+      .encryptTypingPulse({ ...forward, envelopeId: hex() }, Buffer.from('budget slot')));
+    await assert.rejects(exhausted(), /budget exhausted/);
+    await sender.store.close();
+    sender.store = sender.open('open');
+    assert.deepEqual(await budget(), Buffer.from([1, 64]));
+    await assert.rejects(exhausted(), /budget exhausted/);
+    const ordinaryAfterBudget = { ...forward, envelopeId: hex() };
+    const ordinaryAfterBudgetWire = await sender.store.transaction(tx => ordinary(sender, receiver)(tx)
+      .encryptMessage(ordinaryAfterBudget, Buffer.from('ordinary after typing budget'), { requireWhisper: true }));
+    assert.equal((await receiver.store.transaction(tx => ordinary(receiver, sender)(tx)
+      .decryptMessage(ordinaryAfterBudget, ordinaryAfterBudgetWire))).toString(), 'ordinary after typing budget');
 	for (const local of parties) {
 	  await local.store.close();
 	  local.store = null;
 	  for (const file of readdirSync(directory).filter(name => name.startsWith(`${local.name}.db`))) {
 	    const disk = readFileSync(path.join(directory, file));
 	    for (const marker of ['typing-mutual-v1', 'typing-loss-budget-v1',
-        'ordinary while typing wait', 'ordinary after ambiguous typing', 'friends-live-typing', lostChallenge]) {
+        'ordinary while typing wait', 'ordinary after ambiguous typing', 'ordinary after typing budget',
+        'delayed ordinary reverse', 'budget slot', 'friends-live-typing', lostChallenge]) {
 	      assert.equal(disk.includes(Buffer.from(marker)), false, `SQLCipher exposed ${marker} in ${file}`);
 	    }
 	  }
 	}
     return { profiles: 2, pulseDelivered: true, ordinaryIntact: true, reopened: true,
       hostileReplyLost: true, durableBudget: true, processKilled: true,
-      postRestartPulse: true, physicalStorageOpaque: true };
+      postRestartPulse: true, physicalStorageOpaque: true, budgetExhaustionDurable: true,
+      hostilePacketRejected: true, bidirectionalOrdinaryIntact: true,
+      peakTlsConnections: peakTLS, rssBeforeBytes, rssAfterBytes: process.memoryUsage().rss,
+      elapsedMs: Math.round(performance.now() - startedAt) };
   } finally {
     for (const session of sessions) await session.close();
     for (const local of parties) {

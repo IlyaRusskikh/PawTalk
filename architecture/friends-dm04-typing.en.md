@@ -2,6 +2,8 @@
 
 The installed QA flow now includes a separate two-profile typing test against the real Go Relay over pinned HTTPS, using the same unpublished installed Electron, libsignal and SQLCipher bytes as the attachment check. It covers pulse delivery, isolation of the ordinary Signal session, a lost Relay response, durable budget use, restart, process termination and inspection for plaintext storage. This new installed check has not run on the exact SHA yet; it does not activate stock typing or exercise Main/UI and the full adversarial matrix. Main now wires the protected ordinary-delivery priority probe together with any future typing enablement. `enableLiveTyping` remains `false`.
 
+On 2 January 2027, a separate source-native check of two SQLCipher profiles over the real Go Relay and pinned HTTPS passed on Windows. It additionally rejected challenge substitution, changed and replayed Signal packets, preserved delayed ordinary delivery in both directions, exhausted 64 protected slots without network progress, and kept that limit after reopening the database. Ordinary DM continued afterward. In one run, the two-client fixture peaked at 4 TLS connections; Electron RSS grew from 80.4 to 101.8 MB, and the client scenario took 7.0 s. These are QA fixture measurements, not installed-user or load limits. This fixture directly seeds the control state instead of running the full stock handshake; the real stock exchange, full Client connection budget, installed NSIS path, and hostile Relay throughout the lifecycle remain open. The old session budget must never reset: a new session requires a fresh ID and complete bilateral qualification.
+
 ## Current isolated qualification slice
 
 The separate `typing-session-v1` now binds the conversation as well as the
