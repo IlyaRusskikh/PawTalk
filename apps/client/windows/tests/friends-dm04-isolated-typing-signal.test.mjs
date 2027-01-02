@@ -839,15 +839,7 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     await assert.rejects(openQualified(alice, bob, { qualificationDigest: id('f') }),
       /qualification unavailable/);
     const qualifiedWait = qualifiedReceiver.receiveOnce();
-    let qualifiedPublished;
-    const qualifiedDeadline = Date.now() + 2000;
-    while (!qualifiedPublished) {
-      try { qualifiedPublished = await qualifiedSender.publish(); }
-      catch (error) {
-        if (error.code !== 'DM_RELAY_MAILBOX_DENIED' || Date.now() >= qualifiedDeadline) throw error;
-        await new Promise(resolve => setTimeout(resolve, 10));
-      }
-    }
+    const qualifiedPublished = await qualifiedSender.publish();
     assert.deepEqual(qualifiedPublished, { attempted: true });
     assert.ok((await qualifiedWait).expiresAtMs > Date.now());
     const beforePriority = relay.observed.length;
@@ -868,6 +860,26 @@ test('DM04 isolated Signal setup and loss budget survive real SQLCipher reopen w
     assert.deepEqual(await alice.store.transaction(tx => tx.getState('typing-loss-budget-v1', budgetKey)),
       beforePreemption, 'ordinary preemption before encryption does not consume a loss slot');
     preempted.close();
+    ordinaryReady = true;
+    let challengeAttempts = 0;
+    let prematureHandoffs = 0;
+    const lateWaiter = await openQualified(alice, bob, { openHTTPS: async () => ({
+      challenge: async () => {
+        challengeAttempts++;
+        if (challengeAttempts < 3) {
+          throw Object.assign(new Error('waiter not registered'), { code: 'DM_RELAY_MAILBOX_DENIED' });
+        }
+        ordinaryReady = false;
+        return 'c'.repeat(32);
+      },
+      send: async () => { prematureHandoffs++; }, close() {},
+    }) });
+    await assert.rejects(lateWaiter.publish(), /authority expired/);
+    assert.equal(challengeAttempts, 3, 'only a denied challenge lookup may be retried');
+    assert.equal(prematureHandoffs, 0);
+    assert.deepEqual(await alice.store.transaction(tx => tx.getState('typing-loss-budget-v1', budgetKey)),
+      beforePreemption, 'waiter registration cannot spend the Signal loss budget');
+    lateWaiter.close();
     ordinaryReady = true;
     let lostHandoffs = 0;
     const lost = await openQualified(alice, bob, { openHTTPS: async () => ({

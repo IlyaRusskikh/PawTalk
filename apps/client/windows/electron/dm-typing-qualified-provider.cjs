@@ -90,7 +90,20 @@ async function openQualifiedTypingPair({ api, storage, audience, lease, local, p
     async publish() {
       if (!localSends) throw new Error('Live typing direction unavailable');
       if (!live()) throw new Error('Live typing authority expired');
-      const challenge = await transport.challenge(scope, signal);
+      // The receiver may still be registering its short-lived waiter. Retry
+      // only the challenge lookup: no Signal packet or loss-budget slot has
+      // been created yet. A pulse itself is never retried after handoff.
+      let challenge;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+          challenge = await transport.challenge(scope, signal);
+          break;
+        } catch (error) {
+          if (error?.code !== 'DM_RELAY_MAILBOX_DENIED' || attempt === 3 || !live()) throw error;
+          await new Promise(resolve => setTimeout(resolve, [25, 75, 150][attempt]));
+          if (!live()) throw new Error('Live typing authority expired');
+        }
+      }
       if (!live()) throw new Error('Live typing authority expired');
       return pulse.send(scope, challenge);
     },
