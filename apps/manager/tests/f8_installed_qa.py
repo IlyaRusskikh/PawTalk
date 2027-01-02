@@ -14,6 +14,24 @@ _V2_BYTES = 4000000
 _V2_RECORDS = 100
 
 
+def select_live_preaccept_budget(plan, limits):
+    """Include the full 17-holder bound in the Host-signed QA selection."""
+    from pawtalk_manager.relay_capacity_operator_plan import validate_operator_plan
+    from pawtalk_manager.relay_f7_lease_marker_record import migration_budget
+
+    approved = migration_budget()
+    slots = 3 + 2 * approved['maxAudienceCount']
+    events = approved['maxEventsPerCapability']
+    envelope = approved['maxEnvelopeBytes']
+    selected = {**plan, 'preaccept': {
+        'maxCapabilities': '64', 'maxRetainedEvents': str(slots * events),
+        'maxEventsPerCapability': str(events), 'maxEnvelopeBytes': str(envelope),
+        'maxReservedBytes': str(slots * events * envelope),
+        'maxTTLms': str(approved['maxCapabilityLifetimeMs'])}}
+    validate_operator_plan(selected, limits)
+    return selected
+
+
 def _decimal(value):
     if type(value) is not str or not value.isascii() or not value.isdecimal() or value.startswith('0'):
         raise ValueError('F8 QA requires canonical positive budget decimals')
@@ -160,7 +178,8 @@ def verify_live_issuer(c, installed, identity, authority, issuer, runtime_root,
         b38_friendship_proof('f8_live')
         print('PASS F8 QA two authenticated pinned HTTPS holder-lease capabilities')
 
-    with patch.multiple(controller, _F8_LIVE_BROKER_STATUS_QUALIFIED=True,
+    with patch.multiple(controller, _F8_FRIEND_DECISION_HOST_QUALIFIED=True,
+                        _F8_LIVE_BROKER_STATUS_QUALIFIED=True,
                         _F8_HOLDER_LEASE_QUALIFIED=True, _F8_LIVE_BUDGET_READ_QUALIFIED=True):
         capacity_supervisor(observe, installed_closed_observer_factory(
             c.directory, runtime_root=runtime_root), expected_relay=200)

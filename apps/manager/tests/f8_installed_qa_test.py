@@ -4,10 +4,21 @@ import copy
 import hashlib
 import unittest
 
-from f8_installed_qa import policy_for_installed_split
+from f8_installed_qa import policy_for_installed_split, select_live_preaccept_budget
 
 
 class F8InstalledSelectionTests(unittest.TestCase):
+    def test_live_selection_covers_full_holder_audience_without_extending_baseline(self):
+        from manager_relay_capacity_operator_plan_test import LIMITS, plan
+        initial = plan()
+        selected = select_live_preaccept_budget(initial, LIMITS)
+        self.assertNotIn('preaccept', initial)
+        budget = selected['preaccept']
+        self.assertEqual(int(budget['maxRetainedEvents']), 37 * 16)
+        self.assertEqual(int(budget['maxReservedBytes']), 37 * 16 * 8192)
+        with self.assertRaises(ValueError):
+            select_live_preaccept_budget(initial, {**LIMITS, 'messageTTLMs': '899999'})
+
     def setUp(self):
         self.relay_id, self.generation = 'a' * 64, 'b' * 64
         v1 = 'PAWTALK_MAILBOX_' + hashlib.sha256(

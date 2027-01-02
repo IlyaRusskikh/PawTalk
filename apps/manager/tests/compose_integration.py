@@ -629,6 +629,9 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                 operator_plan = qa_roster_operator_choice(sample_plan(budgets), b38_stock_roster)
                 qa_require_roster_window(operator_plan, b38_stock_roster)
                 operator_plan['checkpoint']['maxBrokerBytes'] = limits['maxQueuedBytes']
+                if '--f8-qa-live' in sys.argv[1:]:
+                    from f8_installed_qa import select_live_preaccept_budget
+                    operator_plan = select_live_preaccept_budget(operator_plan, limits)
                 selection = {'schemaVersion': '2', 'relayID': relay_id,
                     'relayGeneration': generation, 'limits': limits,
                     'operatorPlan': operator_plan, 'brokerBudgets': budgets}
