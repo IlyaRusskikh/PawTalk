@@ -111,6 +111,9 @@ type relayAuthorityGate struct {
 	grantActivity    *relayGrantActivityBuffer
 	grantInactivity  *relayGrantInactivity
 	operatorDenials  *relayOperatorDenialLimiter
+	// Capacity owners install a fast, nonblocking admission fence. It runs
+	// before Host PREPARE so a changed F cannot leave the old OPEN serving.
+	closeCapacityAdmission func()
 }
 
 func (gate *relayAuthorityGate) observeCurrent(ctx context.Context) (relayHostAuthorityHead, verifiedRelayHostObservation, error) {
@@ -379,6 +382,9 @@ func (gate *relayAuthorityGate) changeObservedWithSettlementMode(ctx, settlement
 	// A lost response can hide a durable host write. Leave this gate closed
 	// until the runtime is recovered regardless of which later step failed.
 	gate.runtime.authorityUncertain = true
+	if gate.closeCapacityAdmission != nil {
+		gate.closeCapacityAdmission()
+	}
 	defer func() {
 		if gate.runtime.authorityUncertain {
 			gate.recordOperation(relayOperationAuthorityUncertain, 1)

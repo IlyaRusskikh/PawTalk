@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -121,11 +123,33 @@ func TestLinuxCommunityDisclosureGuardPrecedesCapacityOwnerAttach(t *testing.T) 
 	}
 	var live atomic.Bool
 	live.Store(true)
-	probe := &communityDisclosureGuardProbe{live: live.Load}
+	lifecycle := newManagedRelayLifecycleHTTP(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	probe := &communityDisclosureGuardProbe{live: live.Load,
+		closeCapacityAdmission: lifecycle.closeManagedAdmissionForAuthorityTransition}
 	attach, closeGuard := startLinuxCommunityDisclosureGuard(t.Context(), fixture.runtime.store,
 		binding, secret, exchange, probe)
 	if attach == nil || closeGuard == nil || len(actions) == 0 {
 		t.Fatalf("B38 genesis was not completed before capacity owner: actions=%v", actions)
+	}
+	if probe.guard == nil || probe.guard.closeCapacityAdmission == nil {
+		t.Fatal("managed B38 guard did not receive capacity admission latch")
+	}
+	// The guard is installed before OPEN. A later mutation closes the exact
+	// shared lifecycle even if the driver has not polled Host F yet.
+	lifecycle.mu.Lock()
+	lifecycle.active = &relayLifecycleInstance{handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), drained: make(chan struct{}), released: make(chan struct{})}
+	lifecycle.managedClosed = false
+	lifecycle.managedAction = "OPEN"
+	lifecycle.mu.Unlock()
+	probe.guard.closeCapacityAdmission()
+	response := httptest.NewRecorder()
+	lifecycle.ServeHTTP(response, httptest.NewRequest(http.MethodGet, relayCapabilityPath, nil))
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("old managed OPEN remained available after B38 guard latch: %d", response.Code)
 	}
 	read := func() relayCommunityAuthorityHead {
 		tx, err := fixture.runtime.store.db.BeginTx(t.Context(), nil)

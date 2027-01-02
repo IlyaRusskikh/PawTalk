@@ -77,6 +77,9 @@ func openCommunityDisclosureGuard(ctx context.Context, db *sql.DB, scope relayCo
 	if err != nil {
 		return nil, err
 	}
+	if len(probes) == 1 && probes[0] != nil {
+		guard.closeCapacityAdmission = probes[0].closeCapacityAdmission
+	}
 	unregister, err := access.RegisterDisclosureCommitGuard(db, guard)
 	if err != nil {
 		return nil, errors.Join(errCommunityDisclosureHead, errCommunityDisclosureOpenRegister, err)
@@ -136,6 +139,9 @@ func installCommunityDisclosureGenesisUnderGuard(ctx context.Context, db *sql.DB
 	guard, err := newCommunityDisclosureLedgerGuard(scope, head, 0, client.prepare, client.finalize)
 	if err != nil {
 		return nil, err
+	}
+	if len(probes) == 1 && probes[0] != nil {
+		guard.closeCapacityAdmission = probes[0].closeCapacityAdmission
 	}
 	unregister, err := access.RegisterDisclosureCommitGuard(db, guard)
 	if err != nil {

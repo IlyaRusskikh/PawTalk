@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -213,9 +215,31 @@ func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *te
 	}
 	now := fixture.clock
 	pressure.lastAllowed.Store(&now)
+	community := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	lifecycle := newManagedRelayLifecycleHTTP(community)
+	lifecycle.mu.Lock()
+	lifecycle.active = &relayLifecycleInstance{handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), drained: make(chan struct{}), released: make(chan struct{})}
+	lifecycle.managedClosed = false
+	lifecycle.managedAction = "OPEN"
+	lifecycle.mu.Unlock()
+	gate.closeCapacityAdmission = lifecycle.closeManagedAdmissionForAuthorityTransition
 	grant, err := enroll(intent, intent, member.Token, genesis, friends.device)
 	if err != nil || grant.GrantID != "member-enrollment-"+intent.Nonce || grant.ExpiresAtMS != intent.GrantExpiresAt || grant.Reused || fixture.transitions != 2 {
 		t.Fatalf("accepted genesis enrollment: grant=%+v transitions=%d error=%v", grant, fixture.transitions, err)
+	}
+	// The Host commit has completed, but the managed capacity driver has not
+	// polled its successor yet. The old OPEN must already be unavailable.
+	for _, tc := range []struct {
+		path string
+		want int
+	}{{relayCapabilityPath, http.StatusServiceUnavailable}, {"/api/config", http.StatusNoContent}} {
+		response := httptest.NewRecorder()
+		lifecycle.ServeHTTP(response, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if response.Code != tc.want {
+			t.Fatalf("post-commit pre-poll route %s returned %d, want %d", tc.path, response.Code, tc.want)
+		}
 	}
 	if _, err := loadRelayRoster(ctx, runtime.store.db, scope, first.profileID); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("grant admission published a roster outside the separate writer protocol: %v", err)

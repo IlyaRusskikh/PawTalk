@@ -372,7 +372,7 @@ func installedRelayCapacityStarterWithPlan(base standaloneRelayPolicy, launch *r
 		disclosureServing.Store(true)
 		disclosureProbe := &communityDisclosureGuardProbe{live: func() bool {
 			return disclosureServing.Load() && ctx.Err() == nil
-		}}
+		}, closeCapacityAdmission: lifecycle.closeManagedAdmissionForAuthorityTransition}
 		attachDisclosure, closeDisclosure := startLinuxCommunityDisclosureGuard(ctx, runtime.store,
 			binding, secret, transport.exchangeCommunityDisclosureHost, disclosureProbe)
 		// The capacity owner opens after the neutral process has already started.
@@ -390,6 +390,9 @@ func installedRelayCapacityStarterWithPlan(base standaloneRelayPolicy, launch *r
 					return handler, release, openErr
 				}
 				handler.mailbox.communityDisclosureProbe = disclosureProbe
+				if handler.mailbox.gate != nil {
+					handler.mailbox.gate.closeCapacityAdmission = lifecycle.closeManagedAdmissionForAuthorityTransition
+				}
 				if attachDisclosure != nil {
 					attachDisclosure(handler)
 				}

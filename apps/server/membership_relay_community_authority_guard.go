@@ -14,13 +14,14 @@ import (
 // caller must first check the complete projection and begin the Host runtime
 // before registering this guard on the Community DB.
 type communityDisclosureLedgerGuard struct {
-	scope          relayCommunityAuthorityScope
-	mu             sync.Mutex
-	expected       relayCommunityAuthorityHead
-	expectedSerial int64
-	dirty          bool
-	prepare        func(context.Context, relayCommunityAuthorityHead, int64, string) error
-	finalize       func(context.Context, relayCommunityAuthorityHead, relayCommunityAuthorityHead) error
+	scope                  relayCommunityAuthorityScope
+	mu                     sync.Mutex
+	expected               relayCommunityAuthorityHead
+	expectedSerial         int64
+	dirty                  bool
+	prepare                func(context.Context, relayCommunityAuthorityHead, int64, string) error
+	finalize               func(context.Context, relayCommunityAuthorityHead, relayCommunityAuthorityHead) error
+	closeCapacityAdmission func()
 }
 
 func newCommunityDisclosureLedgerGuard(scope relayCommunityAuthorityScope, verified relayCommunityAuthorityHead, verifiedSerial int64,
@@ -118,6 +119,9 @@ func (guard *communityDisclosureLedgerGuard) BeforeCommit(ctx context.Context, t
 	operationID := hex.EncodeToString(random[:])
 	successor := relayCommunityAuthorityHead{Sequence: previous.Sequence + 1,
 		OperationID: operationID, AuthorityDigest: digest}
+	if guard.closeCapacityAdmission != nil {
+		guard.closeCapacityAdmission()
+	}
 	if err := guard.prepare(ctx, previous, successor.Sequence, operationID); err != nil {
 		return unlockDenied(err)
 	}

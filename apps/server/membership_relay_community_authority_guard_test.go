@@ -46,10 +46,13 @@ func TestCommunityDisclosureGuardTracksProtectedAndMembershipWriters(t *testing.
 			if err := tx.Commit(); err != nil {
 				t.Fatal(err)
 			}
-			prepares, finalizes := 0, 0
+			prepares, finalizes, closures := 0, 0, 0
 			guard, err := newCommunityDisclosureLedgerGuard(scope, genesis, 0,
 				func(_ context.Context, predecessor relayCommunityAuthorityHead, next int64, operation string) error {
 					prepares++
+					if closures != prepares {
+						t.Fatal("old capacity OPEN was not closed before Community Host PREPARE")
+					}
 					if predecessor.Sequence != int64(prepares) || next != predecessor.Sequence+1 || !validHexID(operation, 64) ||
 						(prepares == 1 && predecessor != genesis) {
 						t.Fatal("incorrect Host PREPARE")
@@ -70,6 +73,7 @@ func TestCommunityDisclosureGuardTracksProtectedAndMembershipWriters(t *testing.
 			if err != nil {
 				t.Fatal(err)
 			}
+			guard.closeCapacityAdmission = func() { closures++ }
 			unregister, err := access.RegisterDisclosureCommitGuard(store.db, guard)
 			if err != nil {
 				t.Fatal(err)

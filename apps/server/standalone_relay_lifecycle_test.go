@@ -9,6 +9,52 @@ import (
 	"time"
 )
 
+func TestManagedRelayAuthorityTransitionClosesAdmissionWithoutWaitingForCurrentRequest(t *testing.T) {
+	community := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	lifecycle := newManagedRelayLifecycleHTTP(community)
+	entered, resume := make(chan struct{}), make(chan struct{})
+	lifecycle.mu.Lock()
+	lifecycle.active = &relayLifecycleInstance{handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(entered)
+		lifecycle.closeManagedAdmissionForAuthorityTransition()
+		<-resume
+		w.WriteHeader(http.StatusAccepted)
+	}), drained: make(chan struct{}), released: make(chan struct{})}
+	lifecycle.managedClosed = false
+	lifecycle.managedAction = "OPEN"
+	lifecycle.mu.Unlock()
+	finished := make(chan int, 1)
+	go func() {
+		response := httptest.NewRecorder()
+		lifecycle.ServeHTTP(response, httptest.NewRequest(http.MethodGet, relayCapabilityPath, nil))
+		finished <- response.Code
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("in-flight request did not reach authority transition")
+	}
+	for _, tc := range []struct {
+		path string
+		want int
+	}{{relayCapabilityPath, http.StatusServiceUnavailable}, {"/api/config", http.StatusNoContent}} {
+		response := httptest.NewRecorder()
+		lifecycle.ServeHTTP(response, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if response.Code != tc.want {
+			t.Fatalf("during transition %s returned %d, want %d", tc.path, response.Code, tc.want)
+		}
+	}
+	close(resume)
+	select {
+	case code := <-finished:
+		if code != http.StatusAccepted {
+			t.Fatalf("in-flight response = %d", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("authority transition deadlocked its in-flight request")
+	}
+}
+
 func TestStandaloneRelayLifecycleDrainsOnlyRelayAndDepartureRequests(t *testing.T) {
 	bound := []struct{ method, path string }{
 		{http.MethodGet, relayCapabilityPath},

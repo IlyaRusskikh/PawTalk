@@ -10,6 +10,9 @@ type communityDisclosureGuardProbe struct {
 	instance  string
 	runtimeID string
 	live      func() bool
+	// The managed Linux owner closes its old OPEN before a guarded F change.
+	// Ordinary and Windows owners leave this nil.
+	closeCapacityAdmission func()
 }
 
 func (probe *communityDisclosureGuardProbe) enable(guard *communityDisclosureLedgerGuard, runtimeID string) bool {

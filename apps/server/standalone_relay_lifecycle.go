@@ -342,6 +342,18 @@ func (l *relayLifecycleHTTP) drain(ctx context.Context) error {
 	}
 }
 
+// A Host authority transition closes admission synchronously without waiting
+// for the request that initiated it to finish. The capacity driver later
+// drains that in-flight request and obtains a new Host-confirmed OPEN.
+func (l *relayLifecycleHTTP) closeManagedAdmissionForAuthorityTransition() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.managed {
+		l.managedClosed = true
+		l.epoch++
+	}
+}
+
 // A transient Host policy or observation refresh closes the Relay without
 // retiring the exact confirmed command. Retained accepted activity may reach
 // this call after an earlier drain already set CLOSED; other CLOSED states
