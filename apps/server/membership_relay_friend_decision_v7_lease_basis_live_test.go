@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -801,6 +802,25 @@ func TestFriendDecisionV7LeaseBasisUsesSignedOriginAndCurrentHolder(t *testing.T
 	expectedMarkerDigest := sha256.Sum256(canonicalSet)
 	if confirmed.MarkerDigest != hex.EncodeToString(expectedMarkerDigest[:]) {
 		t.Fatal("ordered signed marker digest changed")
+	}
+	if output := os.Getenv("PAWTALK_DM10_BATCH_INTEROP_OUTPUT"); output != "" {
+		// QA only: all bearer bytes and signing keys stay outside this public
+		// fixture. The Node checker reconstructs its fixed synthetic bearers.
+		fixtureBytes, marshalErr := json.Marshal(struct {
+			Scope         relayCommunityAuthorityScope       `json:"scope"`
+			OriginalHead  relayHostAuthorityHead             `json:"originalHead"`
+			CommittedHead relayHostAuthorityHead             `json:"committedHead"`
+			RequesterID   string                             `json:"requesterId"`
+			RecipientID   string                             `json:"recipientId"`
+			RequestID     string                             `json:"requestId"`
+			RequestDigest string                             `json:"requestDigest"`
+			MarkerDigest  string                             `json:"markerDigest"`
+			Leases        []relayFriendDecisionV7HolderLease `json:"leases"`
+		}{workerRequest.Scope, leaseHead, successor, current.RequesterID, current.RecipientID,
+			requestID, requestDigest, confirmed.MarkerDigest, signedLeases})
+		if marshalErr != nil || os.WriteFile(output, fixtureBytes, 0600) != nil {
+			t.Fatal("cannot write public DM10 interop fixture", marshalErr)
+		}
 	}
 	publicReceipt, _ := json.Marshal(confirmed)
 	if bytes.Contains(publicReceipt, []byte(bearer)) || bytes.Contains(publicReceipt, []byte(secondBearer)) {
