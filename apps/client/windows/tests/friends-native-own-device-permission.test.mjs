@@ -900,9 +900,24 @@ test('gated category vote probes its own transport without blocking ordinary own
   const watchdog = setTimeout(() => probed.reject(new Error('content transport was not probed')), 2000);
   try { await Promise.all([probed.promise, ordinaryReady.promise]); } finally { clearTimeout(watchdog); }
   assert.equal(runtime.status({ ...scope, peerDeviceId: peer.deviceId, revision: 1 }), 'ready');
+  assert.equal(runtime.contentStatus({ ...scope, peerDeviceId: peer.deviceId, revision: 1 }), 'transport-pending');
   assert.equal(ordinaryCloses, 0);
-  controller.abort();
   await runtime.stop();
+  const failed = Promise.withResolvers();
+  const next = createFriendsOwnDeviceRelayRuntime({ ...input, withAccess: work => work(scope),
+    mayRun: scope.requireCurrent, policy: { packetTTL: 1000, preKeyTTL: 2000, persistentContentTransport: true },
+    openWorker: async ({ contentTransport }) => contentTransport
+      ? { async poll() { throw new Error('injected content-only failure'); }, async close() {} }
+      : { async poll() { setImmediate(() => failed.resolve()); return { status: 'ready' }; }, async close() {} } });
+  t.after(() => next.stop());
+  next.wake();
+  await failed.promise;
+  // The composite poll catches the content failure after the ordinary poll.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(next.status({ ...scope, peerDeviceId: peer.deviceId, revision: 1 }), 'ready');
+  assert.equal(next.contentStatus({ ...scope, peerDeviceId: peer.deviceId, revision: 1 }), 'worker-failed');
+  controller.abort();
+  await next.stop();
   assert.equal(ordinaryCloses, 1);
 });
 

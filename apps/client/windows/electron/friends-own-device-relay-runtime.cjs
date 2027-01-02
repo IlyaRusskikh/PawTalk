@@ -34,6 +34,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
     ownDeviceBootstrapRetryCap(presence?.activityReports?.maxActivityAgeMs));
   const retainReadyChannels = publisherHandoff || readyDelayMs < idleDelayMs;
   const statuses = new Map();
+  const contentStatuses = new Map();
   let projectionLifetime = new AbortController();
   let running;
   const keyFor = ({ profileId, localDeviceId, peerDeviceId }) => [profileId, localDeviceId, peerDeviceId].join('.');
@@ -44,6 +45,12 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
     if (state?.admission?.lease.policySignal?.aborted) return 'unavailable';
     return state && state.revision === input.revision && sameRoom(state.temporary?.temporaryRoom, input.temporaryRoom)
       ? state.status : 'awaiting-permission';
+  }
+
+  function contentStatus(input) {
+    if (!mayRun()) return 'unavailable';
+    const state = contentStatuses.get(keyFor(input));
+    return state?.revision === input.revision ? state.reason : 'not-requested';
   }
 
   async function supervise(access, lifecycle) {
@@ -287,7 +294,10 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
         await worker?.close();
         return null;
       }
-      if (!candidate.contentPending) return { candidate, controller, worker, passes: 0 };
+      if (!candidate.contentPending) {
+        contentStatuses.delete(candidate.key);
+        return { candidate, controller, worker, passes: 0 };
+      }
       const exactContent = terms => current() && terms.rosterHead === roster.rosterHead &&
         terms.deviceIds.join('.') === candidate.deviceKeys.map(device => device.deviceId).join('.') &&
         terms.relayId === choice.route.relayId && terms.generationId === choice.route.generationId &&
@@ -309,18 +319,31 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
           await worker.close();
           return null;
         }
-        if (!contentWorker) return { candidate, controller, worker, passes: 0 };
+        if (!contentWorker) {
+          contentStatuses.set(candidate.key, { revision: choice.revision, reason: 'transport-pending' });
+          return { candidate, controller, worker, passes: 0 };
+        }
+        contentStatuses.set(candidate.key, { revision: choice.revision, reason: 'establishing' });
         return { candidate, controller, passes: 0, worker: {
           async poll() {
             const ordinary = await worker.poll();
             if (!current() || ordinary?.status === 'unavailable') return ordinary;
-            try { await contentWorker.poll(); } catch { /* Content consent cannot stop ordinary own-device work. */ }
+            try {
+              const contentResult = await contentWorker.poll();
+              contentStatuses.set(candidate.key, { revision: choice.revision,
+                reason: contentResult?.status === 'ready' ? 'ready' : 'transport-pending' });
+            } catch {
+              // Keep the ordinary lane available while exposing a bounded
+              // diagnostic reason. Never include a vote or ciphertext here.
+              contentStatuses.set(candidate.key, { revision: choice.revision, reason: 'worker-failed' });
+            }
             return ordinary;
           },
           async close() { try { await contentWorker.close(); } finally { await worker.close(); } },
         } };
       } catch {
         await contentWorker?.close();
+        contentStatuses.set(candidate.key, { revision: choice.revision, reason: 'worker-failed' });
         return { candidate, controller, worker, passes: 0 };
       }
     }
@@ -333,6 +356,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
       relationshipProgress.delete(key);
       sharedUnpinProgress.delete(key);
       contentProgress.delete(key);
+      contentStatuses.delete(key);
       if (active?.candidate.peerDeviceId === peerDeviceId) active.controller.abort();
     };
     try {
@@ -350,6 +374,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
         for (const key of relationshipProgress.keys()) if (!visible.has(key)) relationshipProgress.delete(key);
         for (const key of sharedUnpinProgress.keys()) if (!visible.has(key)) sharedUnpinProgress.delete(key);
         for (const key of contentProgress.keys()) if (!visible.has(key)) contentProgress.delete(key);
+        for (const key of contentStatuses.keys()) if (!visible.has(key)) contentStatuses.delete(key);
         const pending = candidates.filter(candidate => {
           const previous = statuses.get(candidate.key);
           if (!candidate.admission) {
@@ -420,6 +445,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
 
   function stop() {
     statuses.clear();
+    contentStatuses.clear();
     projectionLifetime.abort();
     projectionLifetime = new AbortController();
     if (!running) return Promise.resolve();
@@ -493,7 +519,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
     });
   }
 
-  return Object.freeze({ wake, stop, status, preparePresenceProjection });
+  return Object.freeze({ wake, stop, status, contentStatus, preparePresenceProjection });
 }
 
 module.exports = { createFriendsOwnDeviceRelayRuntime };
