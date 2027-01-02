@@ -82,7 +82,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, friendsIdentityRecovery, copyChatText, copyFriendsProfileId, copyFriendsContactCard, inspectFriendsContactCard,
     getFriendsProfileDetails, setFriendsProfileDetails, getFriendsPeerProfile, shareFriendsProfile, getFriendsProfilePublication,
     friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply, listFriendsOwnDevices, renameFriendsOwnDevice, revokeFriendsOwnDevice,
-    listFriendsOwnDeviceRelays, applyFriendsOwnDeviceRelay,
+    listFriendsOwnDeviceRelays, applyFriendsOwnDeviceRelay, signPersistentOwnDeviceTransportVote,
     friendsOwnPresenceReviewAvailable, previewFriendsOwnPresenceRequest, confirmFriendsOwnPresenceRequest, cancelFriendsOwnPresenceRequest,
     friendsPresenceAssignmentAvailable, assignFriendsPresencePublisher,
     publishFriendsOwnRoster, refreshFriendsOwnRoster, issueFriendsRosterTransfer, acceptFriendsRosterTransfer, linkFriendsDevice,
@@ -133,6 +133,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           publish: publishFriendsOwnRoster, refreshRoster: refreshFriendsOwnRoster,
           issueTransfer: issueFriendsRosterTransfer, acceptTransfer: acceptFriendsRosterTransfer,
           listRelays: listFriendsOwnDeviceRelays, applyRelay: applyFriendsOwnDeviceRelay,
+          signTransportVote: signPersistentOwnDeviceTransportVote,
           presenceAssignment: friendsPresenceAssignmentAvailable && assignFriendsPresencePublisher
             ? { available: friendsPresenceAssignmentAvailable, apply: assignFriendsPresencePublisher } : undefined,
           presenceReview: friendsOwnPresenceReviewAvailable && previewFriendsOwnPresenceRequest &&

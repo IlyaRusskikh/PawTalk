@@ -32,6 +32,7 @@ const { createFriendsFirstDeviceSetup } = require('./friends-first-device-setup.
 const { registerFriendsFirstDeviceSetupIPC } = require('./friends-first-device-setup-ipc.cjs');
 const { registerFriendsDeviceRosterIPC } = require('./friends-device-roster-ipc.cjs');
 const { registerFriendsOwnDeviceRelayIPC } = require('./friends-own-device-relay-ipc.cjs');
+const { registerPersistentOwnDeviceTransportVoteIPC } = require('./friends-persistent-own-device-transport-ipc.cjs');
 const { registerTemporaryFriendsOwnDeviceSyncIPC } = require('./friends-temporary-own-device-ipc.cjs');
 const { registerTemporaryFriendsRelationshipIPC } = require('./friends-temporary-relationship-ipc.cjs');
 const { registerTemporarySiblingRenewalIPC } = require('./friends-temporary-sibling-renewal-ipc.cjs');
@@ -904,6 +905,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   });
   clearOwnDeviceRelayPreview = registerFriendsOwnDeviceRelayIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
     captureForeground, captureAccess: access.capture, withSelectionAccess: withRelaySelection, identity, devices: relayDevice, rosters: rosterReader,
+    contentVoteEnabled: nativeSignal?.ownDeviceSync?.persistentContentTransport === true,
     readStatus: ownDeviceRelay?.status,
     onChanged(peerDeviceId) { ownDeviceRelay?.wake(peerDeviceId); },
     async confirmChoice({ route, peerDeviceId }) {
@@ -913,6 +915,23 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
         t('Отпечаток TLS') + ' ' + route.tlsFingerprint].join('\n');
       const result = await dialog.showMessageBox(win, { type: 'question', title: action, message: action, detail,
         buttons: [t('Отмена'), t('Выбрать Relay')], cancelId: 0, defaultId: 0, noLink: true });
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
+  });
+  registerPersistentOwnDeviceTransportVoteIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
+    captureForeground, withSelectionAccess: withRelaySelection, identity, devices: relayDevice, rosters: rosterReader,
+    enabled: nativeSignal?.ownDeviceSync?.persistentContentTransport === true,
+    async confirmVote({ terms, digest, route, peerDeviceId, localDeviceId }) {
+      const title = t('Подтвердить транспорт для переноса данных');
+      const expiry = new Date(terms.confirmUntilMs).toLocaleString(language === 'ru' ? 'ru-RU' : 'en-US');
+      const result = await dialog.showMessageBox(win, { type: 'question', title, message: title,
+        detail: [t('Оба устройства должны отдельно подтвердить эту точную пару. Данные не переносятся до отдельного согласия на категорию и диалог.'),
+          t('Ваше устройство') + ' ' + localDeviceId, t('Другое устройство') + ' ' + peerDeviceId,
+          t('Адрес Relay') + ' ' + route.origin, t('ID Relay') + ' ' + terms.relayId,
+          t('Поколение Relay') + ' ' + terms.generationId, t('Отпечаток TLS') + ' ' + route.tlsFingerprint,
+          t('Контрольный код') + ' ' + digest, t('Срок подтверждения') + ' ' + expiry].join('\n'),
+        buttons: [t('Отмена'), t('Подтвердить')], cancelId: 0, defaultId: 0, noLink: true });
       await new Promise(resolve => setImmediate(resolve));
       return result.response === 1;
     },

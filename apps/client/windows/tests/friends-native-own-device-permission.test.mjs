@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +15,8 @@ import { createAdmittedOwnDeviceSyncPermissionReader, readAdmittedOwnDeviceSyncP
 import { createFriendsOwnDeviceSyncAuthority } from '../electron/friends-own-device-sync-authority.cjs';
 import { fixtureAdmissionStorage, fixtureProtector } from './dm-relay-roster-publication-client.cjs';
 import { registerFriendsOwnDeviceRelayIPC } from '../electron/friends-own-device-relay-ipc.cjs';
+import { registerPersistentOwnDeviceTransportVoteIPC, parsePersistentOwnDeviceTransportReview } from
+  '../electron/friends-persistent-own-device-transport-ipc.cjs';
 import { registerTemporaryFriendsOwnDeviceSyncIPC } from '../electron/friends-temporary-own-device-ipc.cjs';
 import { beginTemporaryOwnDeviceChoice, readTemporaryOwnDeviceSelection } from '../electron/friends-temporary-own-device-choice.cjs';
 import { changeOwnDeviceRelayChoice, readOwnDeviceRelayChoice, readOwnDeviceRelayRoster } from '../electron/friends-own-device-relay-choice.cjs';
@@ -514,6 +516,68 @@ test('own-device choice IPC binds the verified roster, admitted route, modal gen
   assert.deepEqual(changes, [input.recipientDeviceId, input.recipientDeviceId]);
   advance(31_000);
   assert.deepEqual(await list(), { status: 'unavailable' });
+});
+
+test('persistent content transport vote is signed only for the selected admitted pair after native review', async t => {
+  const { input, response, local, peer, admission } = await fixture(t);
+  const scope = { storage: input.storage, profileId: input.profileId, localDeviceId: input.deviceId,
+    signal: input.signal, requireCurrent: () => true };
+  const roster = await readOwnDeviceRelayRoster({ ...input, scope });
+  assert.deepEqual(await changeOwnDeviceRelayChoice({ ...input, scope, roster,
+    peerDeviceId: peer.deviceId, expected: { revision: 0, route: null }, route: input.route,
+    expectedAdmissionRevision: 1 }), { status: 'selected' });
+  const terms = { relayId: input.route.relayId, generationId: input.route.generationId,
+    profileId: input.profileId, deviceIds: [local.deviceId, peer.deviceId].sort(), category: 'content-transfer',
+    rosterHead: response.rosterHead, grantId: admission.grantId, nonce: 'a'.repeat(64),
+    permissionRevisions: [2 ** 50, 2 ** 50], expiresAtMs: input.clock() + 15_000,
+    confirmUntilMs: input.clock() + 5_000 };
+  const review = JSON.stringify(terms);
+  assert.ok(parsePersistentOwnDeviceTransportReview(review));
+  const handlers = new Map();
+  const event = {};
+  let reviewed = 0;
+  const devices = { ...input.devices, signPermanentOwnDeviceConfirmation: async options => {
+    const prepared = preparePermanentOwnDeviceConfirmation(options.terms, {
+      expected: options.expected, reviewedDigest: options.reviewedDigest, nowMs: input.clock(),
+    });
+    assert.ok(prepared);
+    assert.equal(options.expected.grantId, admission.grantId);
+    assert.deepEqual(options.expected.permissionRevisions, [2 ** 50, 2 ** 50]);
+    const signature = sign(null, prepared.frame, local.privateKey).toString('base64url');
+    return options.withCurrent(current => current() ? { deviceId: local.deviceId, digest: options.reviewedDigest, signature } : null);
+  } };
+  registerPersistentOwnDeviceTransportVoteIPC({ ...input, devices, enabled: true,
+    ipcMain: { handle: (name, work) => handlers.set(name, work) },
+    authorized: candidate => { if (candidate !== event) throw new Error('unauthorized'); },
+    captureDocument: () => () => {}, captureForeground: () => () => {},
+    withSelectionAccess: work => work(scope), confirmVote: facts => {
+      reviewed++;
+      assert.equal(facts.digest, permanentOwnDevicePairDigest(terms));
+      assert.equal(facts.peerDeviceId, peer.deviceId);
+      assert.deepEqual(facts.route, input.route);
+      return true;
+    } });
+  const vote = handlers.get('friends-persistent-own-device-transport-vote');
+  assert.deepEqual(await vote(event, input.profileId, peer.deviceId, response.rosterHead,
+    review.replace('content-transfer', 'shared-unpin')), { status: 'unavailable' });
+  assert.equal(reviewed, 0);
+  const result = await vote(event, input.profileId, peer.deviceId, response.rosterHead, review);
+  assert.equal(reviewed, 1, 'trusted review was not reached');
+  assert.equal(result.status, 'signed');
+  const exported = JSON.parse(result.code);
+  assert.equal(exported.terms.category, 'content-transfer');
+  assert.equal(exported.vote.digest, permanentOwnDevicePairDigest(terms));
+  const checked = preparePermanentOwnDeviceConfirmation(terms, { expected: { ...terms,
+    deviceId: local.deviceId, peerDeviceId: peer.deviceId }, reviewedDigest: exported.vote.digest,
+  nowMs: input.clock() });
+  assert.equal(verify(null, checked.frame, local.privateKey, Buffer.from(exported.vote.signature, 'base64url')), true);
+  assert.equal(reviewed, 1);
+  assert.deepEqual(await vote(event, input.profileId, peer.deviceId, 'f'.repeat(64), review), { status: 'unavailable' });
+  assert.equal(reviewed, 1);
+  assert.equal((await input.admissions.retire({ result: admission, expectedRevision: 1,
+    requireCurrent: input.requireCurrent })).status, 'retired');
+  assert.deepEqual(await vote(event, input.profileId, peer.deviceId, response.rosterHead, review), { status: 'unavailable' });
+  assert.equal(reviewed, 1);
 });
 
 test('the foreground runtime joins the cleared pair before opening another retained choice', async t => {

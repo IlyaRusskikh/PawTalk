@@ -2586,5 +2586,18 @@
   "Настройте Windows Hello для этой учётной записи.": "Set up Windows Hello for this Windows account.",
   "Проверка Windows Hello запрещена политикой Windows.": "Windows policy prevents Windows Hello verification.",
   "Windows Hello занят. Повторите попытку.": "Windows Hello is busy. Try again.",
-  "Лимит попыток Windows Hello исчерпан. Повторите позже.": "The Windows Hello attempt limit was reached. Try again later."
+  "Лимит попыток Windows Hello исчерпан. Повторите позже.": "The Windows Hello attempt limit was reached. Try again later.",
+  "Подтвердить транспорт для переноса данных": "Approve transport for data transfer",
+  "Оба устройства должны отдельно подтвердить эту точную пару. Данные не переносятся до отдельного согласия на категорию и диалог.": "Both devices must approve this exact pair separately. Data is not transferred until the category and conversation are approved separately.",
+  "Ваше устройство": "Your device",
+  "Другое устройство": "Other device",
+  "Контрольный код": "Verification code",
+  "Срок подтверждения": "Approval deadline",
+  "Подтверждение создано. Передайте этот код только оператору выбранного Relay.": "Approval created. Give this code only to the operator of the selected Relay.",
+  "Пакет подтверждения устарел или не подходит выбранному Relay.": "The approval packet has expired or does not match the selected Relay.",
+  "Не удалось подтвердить пакет для выбранного Relay.": "Could not approve the packet for the selected Relay.",
+  "Для переноса данных оба устройства должны подтвердить точную пару. Вставьте пакет оператора на каждом устройстве. После выдачи допуска отдельно выберите категорию и диалог.": "Both devices must approve the exact pair for data transfer. Paste the operator packet on each device. After access is issued, choose the category and conversation separately.",
+  "Пакет подтверждения от оператора": "Approval packet from operator",
+  "Проверить и подтвердить допуск": "Review and approve access",
+  "Подписанное подтверждение для оператора": "Signed approval for operator"
 }

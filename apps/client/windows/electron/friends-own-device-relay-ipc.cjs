@@ -12,7 +12,8 @@ const token = () => randomBytes(16).toString('hex');
 const previewLifetimeMs = 30_000;
 
 function registerFriendsOwnDeviceRelayIPC({ ipcMain, authorized, captureDocument, captureForeground, captureAccess,
-  withSelectionAccess, identity, devices, rosters, confirmChoice, onChanged, readStatus, clock = Date.now }) {
+  withSelectionAccess, identity, devices, rosters, confirmChoice, onChanged, readStatus,
+  contentVoteEnabled = false, clock = Date.now }) {
   let epoch = 0;
   let active;
   let applying = false;
@@ -80,7 +81,8 @@ function registerFriendsOwnDeviceRelayIPC({ ipcMain, authorized, captureDocument
       const nextCursor = nextPage === null ? null : token();
       active = { profileId, localDeviceId, peerDeviceId, rosterHead, expected, issuedAtMs: started, expiresAtMs, access, document,
         foreground, candidates, cursor: nextCursor, nextPage };
-      return { status: 'ready', choices: [...candidates].filter(([, choice]) => choice.route).map(([choiceToken, choice]) => ({
+      return { status: 'ready', canReviewContentTransport: contentVoteEnabled === true && !!selected,
+        choices: [...candidates].filter(([, choice]) => choice.route).map(([choiceToken, choice]) => ({
         token: choiceToken, route: choice.route, selected: sameOwnDeviceRelayRoute(selected, choice.route),
       })), nextCursor, clearToken, selected,
       phase: selected ? readStatus?.({ profileId, localDeviceId, peerDeviceId, revision: expected.revision }) ?? 'unavailable'
