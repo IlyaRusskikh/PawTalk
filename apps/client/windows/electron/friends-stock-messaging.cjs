@@ -153,9 +153,21 @@ async function loadStockFriendsMessaging({ packaged, platform, resourcesPath, pa
     firstContactRequests: Object.freeze({ nativeSignal: Object.freeze({ api, policy: profile.policy,
       maximumRequests: profile.maximumRequests, directTextTTL: profile.directTextTTL,
       requireCompleteTextRoster: true, ordinaryPreKeys: profile.ordinaryPreKeys,
-      ...(profile.ownContentQualification === true && { ownDeviceSync: Object.freeze({
-        packetTTL: 45_000, preKeyTTL: 50_000, persistentContentTransport: true,
-      }) }),
+      ...(profile.ownContentQualification === true && {
+        ownDeviceSync: Object.freeze({
+          packetTTL: 45_000, preKeyTTL: 50_000, persistentContentTransport: true,
+        }),
+        // The author scanner needs the original interactive journal and the
+        // same addressed permission as the ordinary interactive transport.
+        interactive: Object.freeze({
+          ttl: 30_000, pageLimit: 8, supportsPeer: supportsStockAttachmentPeer,
+          limits: Object.freeze({
+            maxPayloadBytes: 8192, maxPendingEnvelopes: 16, maxEnvelopeRecords: 32,
+            maxAdmissionBytes: 64 * 1024,
+            journal: Object.freeze({ maxEventBytes: 4096, maxEvents: 32, maxJournalBytes: 64 * 1024 }),
+          }),
+        }),
+      }),
       ...(profile.sharedCommunityQualification === true && { sharedCommunity: Object.freeze({
         supportsPeer: supportsStockSharedCommunityPeer,
       }) }),

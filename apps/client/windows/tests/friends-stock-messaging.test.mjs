@@ -137,6 +137,14 @@ test('only an exact v6 QA profile supplies persistent own-device content transpo
   const { input } = qualification({ packageMetadata: { pawtalkFriendsNativeMessaging: candidate } });
   const messaging = await loadStockFriendsMessaging(input);
   assert.equal(messaging.firstContactRequests.nativeSignal.ownDeviceSync.persistentContentTransport, true);
+  const interactive = messaging.firstContactRequests.nativeSignal.interactive;
+  assert.equal(interactive.supportsPeer({}), false);
+  const permission = { localProfileId: '1'.repeat(64), localDeviceId: '2'.repeat(64),
+    peerProfileId: '3'.repeat(64), peerDeviceId: '4'.repeat(64), consentDigest: '5'.repeat(64),
+    route: { relayId: '6'.repeat(64), generationId: '7'.repeat(64), origin: 'https://relay.example' } };
+  assert.equal(interactive.supportsPeer(permission), true);
+  assert.equal(interactive.supportsPeer({ ...permission, consentDigest: undefined }), false);
+  assert.equal(interactive.supportsPeer({ ...permission, peerDeviceId: permission.localDeviceId }), false);
   for (const bad of [{ ...candidate, version: 5 }, { ...candidate, ownContentQualification: false },
     { ...candidate, sharedCommunityQualification: false }]) {
     assert.throws(() => parseStockProfile(bad), /Unqualified Friends stock policy/);
