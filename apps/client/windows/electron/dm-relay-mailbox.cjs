@@ -484,14 +484,16 @@ function mailboxRateLimitedOperation(op) {
     'submitOpaqueFriendEvent'].includes(op);
 }
 
-function readMailboxResponse(response, socket, maxBytes, resolve, reject, allowBusy = false) {
+function readMailboxResponse(response, socket, maxBytes, resolve, reject, allowBusy = false,
+  allowUnavailable = false) {
   response.once('aborted', () => reject(mailboxError('CLOSED')));
   response.once('error', () => reject(mailboxError('CLOSED')));
   const length = response.headers['content-length'];
   const contentType = response.headers['content-type'];
   const contentEncoding = response.headers['content-encoding'];
   if (response.socket !== socket || response.httpVersion !== '1.1'
-    || (response.statusCode !== 200 && response.statusCode !== 403 && !(allowBusy && response.statusCode === 503))
+    || (response.statusCode !== 200 && response.statusCode !== 403 &&
+      !((allowBusy || allowUnavailable) && response.statusCode === 503))
     || typeof length !== 'string' || !/^[1-9][0-9]{0,8}$/.test(length) || Number(length) > maxBytes
     || typeof contentType !== 'string' || !/^application\/json(?:\s*;|$)/i.test(contentType)
     || (contentEncoding && contentEncoding !== 'identity') || response.headers['transfer-encoding']) {
@@ -522,7 +524,11 @@ function readMailboxResponse(response, socket, maxBytes, resolve, reject, allowB
         return;
       }
       if (response.statusCode === 503) {
-        reject(isShape(reply, ['error']) && reply.error === 'unavailable' ? mailboxError('BUSY') : mailboxError('PROTOCOL'));
+        // A pinned Relay can pause operations while its Host authority is
+        // refreshed. This is not a successful authorization or a local queue
+        // capacity signal; callers must retain their exact protected intent.
+        reject(isShape(reply, ['error']) && reply.error === 'unavailable'
+          ? mailboxError(allowUnavailable ? 'UNAVAILABLE' : 'BUSY') : mailboxError('PROTOCOL'));
         return;
       }
       resolve(reply);
@@ -741,6 +747,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsDecisionHead = false;
   let supportsDecisionHost = false;
   let supportsDecisionV7Transfer = false;
+  let supportsDecisionV7HolderLease = false;
   let supportsDirectConsent = false;
   let supportsDirectConsentTTL = false;
   let supportsClosureControl = false;
@@ -850,6 +857,9 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsDecisionV7Transfer = supportsDecisionHost &&
               response.headersDistinct['pawtalk-friend-decision-v7-transfer']?.length === 1 &&
               response.headersDistinct['pawtalk-friend-decision-v7-transfer'][0] === '1';
+            supportsDecisionV7HolderLease = supportsDecisionHost && supportsPreacceptEvents &&
+              response.headersDistinct['pawtalk-friend-decision-v7-holder-lease']?.length === 1 &&
+              response.headersDistinct['pawtalk-friend-decision-v7-holder-lease'][0] === '1';
             const consent = response.headersDistinct['pawtalk-direct-consent'];
             supportsDirectConsent = consent?.length === 1 && consent[0] === '1';
             const consentTTL = response.headersDistinct['pawtalk-direct-consent-ttl'];
@@ -914,7 +924,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             const preview = response.headersDistinct['pawtalk-file-preview-capability'];
             supportsFilePreviewCapability = supportsFileGalleryCapability && preview?.length === 1 && preview[0] === '1';
           }
-          readMailboxResponse(response, socket, maxBytes, resolve, reject, allowBusy);
+          readMailboxResponse(response, socket, maxBytes, resolve, reject, allowBusy,
+            payload.op === 'begin' || payload.op === 'finish');
         });
         request.once('socket', actual => {
           if (actual !== socket) request.destroy(mailboxError('CLOSED'));
@@ -1345,6 +1356,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsDecisionHead() { return !lifetime.signal.aborted && supportsDecisionHead; },
     get supportsDecisionHost() { return !lifetime.signal.aborted && supportsDecisionHost; },
     get supportsDecisionV7Transfer() { return !lifetime.signal.aborted && supportsDecisionV7Transfer; },
+    get supportsDecisionV7HolderLease() { return !lifetime.signal.aborted && supportsDecisionV7HolderLease; },
     get supportsDirectConsent() { return supportsDirectConsent; },
     get supportsDirectConsentTTL() { return supportsDirectConsentTTL; },
     get supportsClosureControl() { return supportsClosureControl; },
@@ -1843,6 +1855,46 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
           throw mailboxError('PROTOCOL');
         }
         return reply;
+      }, maxControlBytes, ...sendGuard(guard));
+    },
+    // Transport only. The returned Host lease is untrusted until a separate
+    // verifier checks its signature, current head, exact holder and roster.
+    // Neither this method nor the negotiated header enables remote withdraw.
+    async issueFriendDecisionV7HolderCapability(input, guard) {
+      if (!supportsDecisionV7HolderLease || !(selected.scopes & friendRequestScopes.submit)) {
+        throw mailboxError('DENIED');
+      }
+      if (!isShape(input, ['requesterId', 'requestId', 'digest', 'decisionGenesis',
+            'recipientDeviceId', 'opaqueBearer', 'clientNonce', 'expiresAtMs']) ||
+          input.requesterId !== selected.profileId || !hex(input.requestId) || !hex(input.digest) ||
+          !hex(input.recipientDeviceId) || !hex(input.clientNonce) ||
+          !base64url(input.opaqueBearer, 32) || !timestamp(input.expiresAtMs) ||
+          !f7Proof(input.decisionGenesis, 'genesis') ||
+          input.decisionGenesis.originProtocol !== 7 ||
+          input.decisionGenesis.scope.peerProfileId !== selected.profileId ||
+          input.decisionGenesis.scope.requestId !== input.requestId ||
+          input.decisionGenesis.scope.requestDigest !== input.digest ||
+          input.expiresAtMs > input.decisionGenesis.expiresAtMs) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'issueFriendDecisionV7HolderCapability', ...input }), reply => {
+        const lease = reply?.lease;
+        if (!isShape(reply, ['lease']) || !isShape(lease, ['schema', 'scope', 'head', 'lineage',
+              'decision', 'holder', 'budget', 'capabilityDigest', 'clientNonce', 'issuedAtMs',
+              'expiresAtMs', 'issuerKeyId', 'signature']) || lease.schema !== 1 ||
+            lease.scope?.relayId !== selected.relayId ||
+            lease.scope?.generationId !== selected.generationId ||
+            lease.decision?.requesterId !== selected.profileId ||
+            lease.decision?.requestId !== input.requestId ||
+            lease.decision?.friendRequestDigest !== input.digest ||
+            lease.decision?.recipientId !== input.decisionGenesis.scope.localProfileId ||
+            lease.holder?.deviceId !== input.recipientDeviceId ||
+            lease.clientNonce !== input.clientNonce ||
+            lease.capabilityDigest !== createHash('sha256')
+              .update(Buffer.from(input.opaqueBearer, 'base64url')).digest('hex') ||
+            !hex(lease.issuerKeyId) || !base64url(lease.signature, 64) ||
+            !timestamp(lease.issuedAtMs) || !timestamp(lease.expiresAtMs) ||
+            lease.expiresAtMs <= lease.issuedAtMs ||
+            lease.expiresAtMs - lease.issuedAtMs > 30_000) throw mailboxError('PROTOCOL');
+        return Object.freeze({ status: 'unverified', lease });
       }, maxControlBytes, ...sendGuard(guard));
     },
     async confirmFriendDecisionTransfer(input, { signal: operationSignal, beforeSend, withSend } = {}) {

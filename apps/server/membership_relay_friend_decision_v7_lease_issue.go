@@ -9,9 +9,9 @@ import (
 	"pawtalk/server/internal/relaypolicy"
 )
 
-// This issuer has no public dispatch while F7 remains unqualified. The Host
-// signs a type-neutral lease only after checking its pinned authority and
-// exact holder basis; the Server then rechecks the live submit session and
+// The public dispatch remains inert until the separate F7 qualification flag
+// is enabled. The Host signs a type-neutral lease only after checking its
+// pinned authority and exact holder basis. The Server rechecks the live submit session and
 // commits the capability under its protected writer and current Host fence.
 func (mailbox relayDeviceMailbox) issueFriendDecisionV7HolderCapability(ctx context.Context,
 	binding [32]byte, credential, requesterID, requestID, requestDigest string,

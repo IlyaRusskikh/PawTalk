@@ -803,7 +803,8 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
     refreshedConsentReceiptHeader, alternateConsentHeader, alternateConsentRosterHeader, alternateConsentLookupHeader,
     readReceiptCapabilityHeader, fileGalleryCapabilityHeader, candidateConsentHeader, ownDeviceHeader, relayStorageHeader,
     sessionMaxAgeHeader, sessionReleaseHeader, preacceptEventsHeader, preacceptControlHeader,
-    decisionHeadHeader, decisionHostHeader, decisionV7TransferHeader, directConsentTTLHeader,
+    decisionHeadHeader, decisionHostHeader, decisionV7TransferHeader, decisionV7HolderLeaseHeader, directConsentTTLHeader,
+    beginUnavailable,
     temporaryOwnDeviceConsentHeader, temporarySiblingRosterHeader, temporarySiblingReactivationHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
@@ -850,6 +851,10 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
           assert.equal(request.headers.authorization, undefined);
           assert.deepEqual(input, { op: 'begin', profileId: expected.profileId, deviceId: expected.deviceId,
             rosterHead: expected.rosterHead, scopes: expected.scopes });
+          if (beginUnavailable) {
+            reply(response, 503, { error: 'unavailable' });
+            break;
+          }
           reply(response, 200, { challenge: mutateChallenge(challenge) });
           break;
         case 'finish': {
@@ -876,6 +881,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(decisionHeadHeader !== undefined && { 'PawTalk-Decision-Head': decisionHeadHeader }),
             ...(decisionHostHeader !== undefined && { 'PawTalk-Friend-Decision-Host-Observe': decisionHostHeader }),
             ...(decisionV7TransferHeader !== undefined && { 'PawTalk-Friend-Decision-V7-Transfer': decisionV7TransferHeader }),
+            ...(decisionV7HolderLeaseHeader !== undefined && { 'PawTalk-Friend-Decision-V7-Holder-Lease': decisionV7HolderLeaseHeader }),
             ...(attachmentHeader !== undefined && { 'PawTalk-Attachments': attachmentHeader }),
             ...(ownDeviceHeader !== undefined && { 'PawTalk-Own-Device-Sync': ownDeviceHeader }),
             ...(resumeHeader !== undefined && { 'PawTalk-Attachment-Resume': resumeHeader }),
@@ -2344,6 +2350,66 @@ test('F7 transfer uses its own explicit qualified header and exact two-proof bod
     assert.equal(open.supportsDecisionV7Transfer, false);
     await assert.rejects(open.beginFriendDecisionTransferV7(input), denied);
   }
+});
+
+test('F7 exact holder lease remains untrusted and requires an independently negotiated route', async t => {
+  const capabilities = { scopes: 1, relayStorageHeader: 'persistent', preacceptEventsHeader: '1',
+    preacceptControlHeader: '1', decisionHeadHeader: '1', decisionHostHeader: '1',
+    decisionV7HolderLeaseHeader: '1' };
+  const bearer = Buffer.alloc(32, 7).toString('base64url');
+  const scope = { localProfileId: hexId('a'), peerProfileId: hexId('3'),
+    requestId: hexId('b'), requestDigest: hexId('c') };
+  const decisionGenesis = { version: 2, originProtocol: 7, scope,
+    holderDeviceId: hexId('d'), holderDeviceKey: Buffer.alloc(32, 2).toString('base64url'),
+    rosterHead: hexId('e'), issuedAtMs: 1_800_000_000_000, expiresAtMs: 1_800_000_100_000,
+    signature: Buffer.alloc(64, 3).toString('base64url') };
+  const input = { requesterId: hexId('3'), requestId: scope.requestId, digest: scope.requestDigest,
+    decisionGenesis, recipientDeviceId: decisionGenesis.holderDeviceId,
+    opaqueBearer: bearer, clientNonce: hexId('f'), expiresAtMs: 1_800_000_090_000 };
+  const lease = { schema: 1, scope: { relayId: hexId('1'), generationId: hexId('2') },
+    head: {}, lineage: {}, decision: { requesterId: input.requesterId, requestId: input.requestId,
+      friendRequestDigest: input.digest, recipientId: scope.localProfileId },
+    holder: { deviceId: input.recipientDeviceId }, budget: {},
+    capabilityDigest: createHash('sha256').update(Buffer.from(bearer, 'base64url')).digest('hex'),
+    clientNonce: input.clientNonce, issuedAtMs: 1_800_000_000_000,
+    expiresAtMs: 1_800_000_020_000, issuerKeyId: hexId('9'),
+    signature: Buffer.alloc(64, 4).toString('base64url') };
+  let responseLease = lease;
+  const relay = await fixture(t, (sent, response, reply) => {
+    if (sent.op !== 'issueFriendDecisionV7HolderCapability') return false;
+    reply(response, 200, { lease: responseLease });
+    return true;
+  }, undefined, capabilities);
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsDecisionV7HolderLease, true);
+  assert.deepEqual(await mailbox.issueFriendDecisionV7HolderCapability(input),
+    { status: 'unverified', lease });
+  assert.deepEqual(relay.seen.at(-1), { op: 'issueFriendDecisionV7HolderCapability', ...input });
+  for (const bad of [
+    { ...input, clientNonce: 'bad' },
+    { ...input, decisionGenesis: { ...decisionGenesis, scope: { ...scope, requestDigest: hexId('f') } } },
+    { ...input, expiresAtMs: decisionGenesis.expiresAtMs + 1 },
+    { ...input, kind: 'withdraw' },
+  ]) await assert.rejects(mailbox.issueFriendDecisionV7HolderCapability(bad), invalid);
+  responseLease = { ...lease, holder: { deviceId: hexId('f') } };
+  await assert.rejects(mailbox.issueFriendDecisionV7HolderCapability(input), protocol);
+  for (const unavailable of [
+    { ...capabilities, decisionV7HolderLeaseHeader: undefined },
+    { ...capabilities, decisionHostHeader: undefined },
+    { ...capabilities, decisionV7HolderLeaseHeader: '0' },
+    { ...capabilities, scopes: 2 },
+  ]) {
+    const other = await fixture(t, undefined, undefined, unavailable);
+    const open = await other.open();
+    await assert.rejects(open.issueFriendDecisionV7HolderCapability(input), denied);
+  }
+});
+
+test('pinned Relay Host pause during begin is temporary unavailability', async t => {
+  const relay = await fixture(t, undefined, undefined, { beginUnavailable: true });
+  await assert.rejects(relay.open(), { code: 'DM_RELAY_MAILBOX_UNAVAILABLE' });
+  assert.deepEqual(relay.seen.map(entry => entry.op), ['begin']);
+  assert.equal(relay.counts().signingCalls, 0);
 });
 
 test('F7 ACK and confirmation require exact bound proofs and never use F6 operations', async t => {

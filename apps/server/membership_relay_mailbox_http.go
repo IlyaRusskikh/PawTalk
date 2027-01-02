@@ -408,6 +408,16 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			request.expiresAtMS <= 0 || request.expiresAtMS > relayHostSafeInteger {
 			return request, errRelaySessionDenied
 		}
+	case "issueFriendDecisionV7HolderCapability":
+		expected = []string{"requesterId", "requestId", "digest", "decisionGenesis", "recipientDeviceId", "opaqueBearer", "clientNonce", "expiresAtMs"}
+		if !validHexID(request.requesterID, 64) || !validHexID(request.requestID, 64) ||
+			!validHexID(request.digest, 64) || !validHexID(request.recipientDeviceID, 64) ||
+			!validHexID(request.clientNonce, 64) ||
+			len(request.decisionGenesisRaw) < 2 || len(request.decisionGenesisRaw) > 2048 ||
+			request.decisionGenesisRaw[0] != '{' ||
+			request.expiresAtMS <= 0 || request.expiresAtMS > relayHostSafeInteger {
+			return request, errRelaySessionDenied
+		}
 	case "confirmFriendDecisionTransfer":
 		expected = []string{"requesterId", "requestId", "decisionTransfer", "decisionAck", "decisionConfirmation"}
 		if len(request.decisionTransferRaw) < 2 || len(request.decisionTransferRaw) > 2048 ||
@@ -740,6 +750,14 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if request.op == "finish" && handler.mailbox.gate != nil &&
 			handler.mailbox.gate.authority.protocol == 7 && handler.mailbox.friendDecisionMutationAllowed() {
 			w.Header().Set("PawTalk-Friend-Decision-V7-Transfer", "1")
+		}
+		if request.op == "finish" && handler.mailbox.gate != nil &&
+			handler.mailbox.gate.authority.protocol == 8 && handler.mailbox.friendDecisionV7Qualified &&
+			handler.mailbox.friendDecisionHostObservationEnabled() &&
+			handler.mailbox.friendDecisionV7LeaseQuery != nil &&
+			handler.mailbox.friendDecisionV7BrokerExchange != nil &&
+			handler.mailbox.qualifiedOpaqueFriendCapacityBase() {
+			w.Header().Set("PawTalk-Friend-Decision-V7-Holder-Lease", "1")
 		}
 		if request.op == "finish" && handler.mailbox.readReceiptCapabilityHTTPEnabled() {
 			w.Header().Set("PawTalk-Read-Receipt-Capability", "1")
@@ -1215,6 +1233,18 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		return reply(struct {
 			ExpiresAtMS int64 `json:"expiresAtMs"`
 		}{ExpiresAtMS: expiry.UnixMilli()})
+	}
+	if request.op == "issueFriendDecisionV7HolderCapability" {
+		lease, err := mailbox.issueFriendDecisionV7HolderCapability(ctx, binding, credential,
+			request.requesterID, request.requestID, request.digest,
+			request.decisionGenesisRaw, request.recipientDeviceID,
+			request.opaqueBearer, request.clientNonce, time.UnixMilli(request.expiresAtMS))
+		if err != nil {
+			return err
+		}
+		return reply(struct {
+			Lease relayFriendDecisionV7HolderLease `json:"lease"`
+		}{Lease: lease})
 	}
 	if request.op == "confirmFriendDecisionTransfer" {
 		if err := mailbox.confirmFriendDecisionTransfer(ctx, binding, credential,
