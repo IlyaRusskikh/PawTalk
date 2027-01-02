@@ -26,7 +26,7 @@ def select_live_preaccept_budget(plan, limits):
     selected = {**plan, 'preaccept': {
         'maxCapabilities': '64', 'maxRetainedEvents': str(slots * events),
         'maxEventsPerCapability': str(events), 'maxEnvelopeBytes': str(envelope),
-        'maxReservedBytes': str(slots * events * envelope),
+        'maxReservedBytes': str(2 * slots * events * envelope),
         'maxTTLms': str(approved['maxCapabilityLifetimeMs'])}}
     validate_operator_plan(selected, limits)
     return selected
@@ -66,11 +66,11 @@ def policy_for_installed_split(selection, relay_id, generation):
     v2_bytes, v2_records = _V2_BYTES, _V2_RECORDS
     preaccept = selection.get('operatorPlan', {}).get('preaccept')
     if preaccept is not None:
-        v2_bytes, v2_records = 6000000, 600
+        v2_bytes, v2_records = 11000000, 1200
         retained = _decimal(preaccept['maxRetainedEvents'])
-        charge = _decimal(preaccept['maxReservedBytes']) + retained * (
+        charge = _decimal(preaccept['maxReservedBytes']) + 2 * retained * (
             _decimal(v1['payloadOverheadBytes']) + _decimal(v1['markerBytes']))
-        if retained > v2_records or charge > v2_bytes:
+        if 2 * retained > v2_records or charge > v2_bytes:
             raise ValueError('F8 QA signed events exceed V2 physical headroom')
     if (v1_bytes + first_bytes + v2_bytes > _CHECKPOINT_BYTES or
             _decimal(selection['limits']['maxQueuedBytes']) > v1_bytes + first_bytes):

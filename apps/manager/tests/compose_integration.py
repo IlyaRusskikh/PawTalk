@@ -329,7 +329,7 @@ def qa_initial_capacity_choice(sample_limits, sample_budgets, device_max_bytes=N
         budgets['device']['maxBytes'] = '123846400'
     else:
         # Both F8 fixtures reserve V2 headroom before the first V1 launch.
-        if device_max_bytes not in (119650000, 117650000):
+        if device_max_bytes not in (119650000, 112846400):
             raise ValueError('Unsupported test-only initial device budget')
         budgets['device']['maxBytes'] = str(device_max_bytes)
         limits['maxQueuedBytes'] = str(device_max_bytes + 4153600)
@@ -1339,7 +1339,7 @@ def main():
                                         changed_epoch_v2=changed_epoch_v2,
                                         foreign_f_v2=foreign_f_v2, b38_qa=b38_qa_base,
                                         b38_full=b38_qa_full, b38_stock_roster=b38_stock_roster,
-                                        initial_device_max_bytes=(117650000 if f8_live else
+                                        initial_device_max_bytes=(112846400 if f8_live else
                                                                   119650000 if f8_qa else None),
                                         after_verified_b38=after_verified_b38 if f8_qa else None)
                 else:

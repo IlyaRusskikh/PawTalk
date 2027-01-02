@@ -15,7 +15,7 @@ class F8InstalledSelectionTests(unittest.TestCase):
         self.assertNotIn('preaccept', initial)
         budget = selected['preaccept']
         self.assertEqual(int(budget['maxRetainedEvents']), 37 * 16)
-        self.assertEqual(int(budget['maxReservedBytes']), 37 * 16 * 8192)
+        self.assertEqual(int(budget['maxReservedBytes']), 2 * 37 * 16 * 8192)
         with self.assertRaises(ValueError):
             select_live_preaccept_budget(initial, {**LIMITS, 'messageTTLMs': '899999'})
 
@@ -61,13 +61,13 @@ class F8InstalledSelectionTests(unittest.TestCase):
         choice['operatorPlan'] = select_live_preaccept_budget(plan(), LIMITS)
         with self.assertRaisesRegex(ValueError, 'headroom'):
             self.policy(choice)
-        choice['brokerBudgets']['device']['maxBytes'] = '117650000'
-        choice['limits']['maxQueuedBytes'] = '121803600'
+        choice['brokerBudgets']['device']['maxBytes'] = '112846400'
+        choice['limits']['maxQueuedBytes'] = '117000000'
         policy = self.policy(choice)
-        self.assertEqual(policy['v2']['maxBytes'], '6000000')
-        self.assertEqual(policy['v2']['maxRecords'], '600')
-        self.assertEqual(policy['totalStoreBytes'], '127803600')
-        choice['operatorPlan']['preaccept']['maxReservedBytes'] = '6000000'
+        self.assertEqual(policy['v2']['maxBytes'], '11000000')
+        self.assertEqual(policy['v2']['maxRecords'], '1200')
+        self.assertEqual(policy['totalStoreBytes'], '128000000')
+        choice['operatorPlan']['preaccept']['maxReservedBytes'] = '11000000'
         with self.assertRaisesRegex(ValueError, 'headroom'):
             self.policy(choice)
 
