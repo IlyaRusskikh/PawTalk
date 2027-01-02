@@ -25,6 +25,22 @@ _DECISION = ('requesterId', 'requestId', 'friendRequestDigest', 'recipientId',
              'currentDeviceId', 'epoch', 'headDigest', 'phase', 'pendingDigest',
              'ackDigest', 'closedAtMs')
 _HOLDER = ('deviceId', 'deviceKey', 'rosterHead', 'signalPublicKey', 'grantCommitment')
+_BUDGET = ('audienceCount', 'maxCapabilitiesPerRequest', 'maxEventsPerCapability',
+           'maxEnvelopeBytes', 'maxReservedBytes', 'maxCapabilityLifetimeMs')
+
+
+def budget_fields(value):
+    if type(value) is not dict or set(value) != set(_BUDGET) or any(type(value[key]) is not int for key in _BUDGET):
+        raise ValueError('Invalid F7 Host lease budget')
+    audience = value['audienceCount']
+    if (not 1 <= audience <= 17 or value['maxCapabilitiesPerRequest'] != 3 + 2 * audience or
+            not 16 <= value['maxEventsPerCapability'] <= 64 or
+            not 3072 <= value['maxEnvelopeBytes'] <= 65536 or
+            not value['maxCapabilitiesPerRequest'] * value['maxEnvelopeBytes'] *
+                value['maxEventsPerCapability'] <= value['maxReservedBytes'] <= 1 << 30 or
+            not 1 <= value['maxCapabilityLifetimeMs'] <= 900000):
+        raise ValueError('F7 Host lease budget is not bounded')
+    return tuple(str(value[name]) for name in _BUDGET)
 
 
 def _key(encoded, length):
@@ -40,7 +56,7 @@ def _key(encoded, length):
 
 
 def lease_frame(artifact):
-    required = {'schema', 'scope', 'head', 'lineage', 'decision', 'holder',
+    required = {'schema', 'scope', 'head', 'lineage', 'decision', 'holder', 'budget',
                 'capabilityDigest', 'clientNonce', 'issuedAtMs', 'expiresAtMs', 'issuerKeyId'}
     if (type(artifact) is not dict or set(artifact) != required or
             type(artifact['schema']) is not int or artifact['schema'] != 1 or
@@ -64,16 +80,17 @@ def lease_frame(artifact):
     signal = _key(holder['signalPublicKey'], 33)
     if hashlib.sha256(device).hexdigest() != holder['deviceId'] or signal[0] != 0x05:
         raise ValueError('F7 holder identity changed')
+    budget = budget_fields(artifact['budget'])
     return _frame((DOMAIN, *(scope[name] for name in _SCOPE), str(head['revision']),
                    head['operation'], head['digest'], *lineage,
                    *(str(decision[name]) if name in ('epoch', 'closedAtMs') else decision[name]
-                     for name in _DECISION), *(holder[name] for name in _HOLDER),
+                   for name in _DECISION), *(holder[name] for name in _HOLDER), *budget,
                    artifact['capabilityDigest'], artifact['clientNonce'],
                    str(artifact['issuedAtMs']), str(artifact['expiresAtMs']),
                    artifact['issuerKeyId']))
 
 
-def sign_holder_lease(directory, scope, head, lineage, decision, holder,
+def sign_holder_lease(directory, scope, head, lineage, decision, holder, budget,
                       capability_digest, client_nonce, issued_at_ms, expires_at_ms, *, now_ms=None):
     current = time.time_ns() // 1_000_000 if now_ms is None else now_ms
     if type(current) is not int or not issued_at_ms <= current < expires_at_ms:
@@ -83,7 +100,7 @@ def sign_holder_lease(directory, scope, head, lineage, decision, holder,
     if len(public) != 44 or not public.startswith(PUBLIC_DER_PREFIX):
         raise ValueError('Invalid F7 holder issuer')
     artifact = {'schema': 1, 'scope': scope, 'head': head, 'lineage': lineage,
-                'decision': decision, 'holder': holder,
+                'decision': decision, 'holder': holder, 'budget': budget,
                 'capabilityDigest': capability_digest, 'clientNonce': client_nonce,
                 'issuedAtMs': issued_at_ms, 'expiresAtMs': expires_at_ms,
                 'issuerKeyId': hashlib.sha256(public[len(PUBLIC_DER_PREFIX):]).hexdigest()}
@@ -102,4 +119,4 @@ def sign_holder_lease(directory, scope, head, lineage, decision, holder,
     return artifact
 
 
-__all__ = ['lease_frame', 'sign_holder_lease']
+__all__ = ['budget_fields', 'lease_frame', 'sign_holder_lease']

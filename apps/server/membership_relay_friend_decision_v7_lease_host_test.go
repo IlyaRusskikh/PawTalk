@@ -91,6 +91,8 @@ func TestFriendDecisionV7LeaseHostQueryRequiresExactSignedResponse(t *testing.T)
 				Holder: relayFriendDecisionV7LeaseHolder{DeviceID: holderID,
 					DeviceKey: base64.RawURLEncoding.EncodeToString(device), RosterHead: strings.Repeat("f", 64),
 					SignalPublicKey: base64.RawURLEncoding.EncodeToString(signal), GrantCommitment: strings.Repeat("1", 64)},
+				Budget: relayFriendDecisionV7LeaseBudget{AudienceCount: 1, MaxCapabilitiesPerRequest: 5,
+					MaxEventsPerCapability: 16, MaxEnvelopeBytes: 3072, MaxReservedBytes: 1048576, MaxCapabilityLifetimeMS: 900000},
 				CapabilityDigest: request.CapabilityDigest, ClientNonce: request.ClientNonce,
 				IssuedAtMS: issued.UnixMilli(), ExpiresAtMS: issued.Add(30 * time.Second).UnixMilli(), IssuerKeyID: publicKeyID(public)}
 			frame, err := lease.frame()

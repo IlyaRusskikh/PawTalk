@@ -107,7 +107,7 @@ func queryFriendDecisionV7HolderLeaseHost(ctx context.Context, binding relayHost
 	public ed25519.PublicKey, clock func() time.Time,
 	exchange exchangeCommunityDisclosureHost) (relayFriendDecisionV7HolderLease, error) {
 	var denied relayFriendDecisionV7HolderLease
-	if ctx.Err() != nil || clock == nil || exchange == nil || len(public) != ed25519.PublicKeySize ||
+	if ctx == nil || ctx.Err() != nil || clock == nil || exchange == nil || len(public) != ed25519.PublicKeySize ||
 		len(genesisRaw) < 2 || len(genesisRaw) > 2048 || !json.Valid(genesisRaw) {
 		return denied, errFriendDecisionHostClient
 	}

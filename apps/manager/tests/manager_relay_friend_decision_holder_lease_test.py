@@ -36,6 +36,9 @@ def fixture():
                          'currentDeviceId': 'e' * 64, 'epoch': 2, 'headDigest': 'f' * 64,
                          'phase': 'ACTIVE', 'pendingDigest': '', 'ackDigest': '', 'closedAtMs': 0},
             'holder': holder, 'capabilityDigest': '2' * 64, 'clientNonce': '3' * 64,
+            'budget': {'audienceCount': 2, 'maxCapabilitiesPerRequest': 7,
+                       'maxEventsPerCapability': 16, 'maxEnvelopeBytes': 3072,
+                       'maxReservedBytes': 1048576, 'maxCapabilityLifetimeMs': 900000},
             'issuedAtMs': 1800000000000, 'expiresAtMs': 1800000029999,
             'issuerKeyId': '4' * 64}
 
@@ -45,7 +48,7 @@ class FriendDecisionHolderLeaseTests(unittest.TestCase):
         value = fixture()
         frame = lease_frame(value)
         self.assertEqual(hashlib.sha256(frame).hexdigest(),
-                         '651c822d76ae7304c73828b890d850b9d4d2e769c82aeab6231f74dd465ec275')
+                         'df9a0d8fb18d1275907f16610aa5c16a2b112e774d0f2f1ca8967ce81b283915')
         self.assertIn(b'pawtalk-friend-decision-holder-lease-v1', frame)
         self.assertNotIn(b'withdraw', frame)
         self.assertNotIn(b'deadline', frame)
@@ -56,6 +59,10 @@ class FriendDecisionHolderLeaseTests(unittest.TestCase):
             lease_frame({**value, 'expiresAtMs': value['issuedAtMs'] + 30001})
         with self.assertRaises(ValueError):
             lease_frame({**value, 'holder': {**value['holder'], 'deviceId': '5' * 64}})
+        with self.assertRaises(ValueError):
+            lease_frame({**value, 'budget': {**value['budget'], 'maxCapabilitiesPerRequest': 38}})
+        with self.assertRaises(ValueError):
+            lease_frame({**value, 'budget': {**value['budget'], 'maxReservedBytes': 1 << 31}})
 
 
 @unittest.skipUnless(sys.platform == 'linux' and shutil.which('node'), 'requires Linux Host signer and Node')
@@ -65,7 +72,7 @@ class FriendDecisionHolderLeaseSignerTests(unittest.TestCase):
         with TemporaryDirectory() as home:
             identity = provision_host_key(home)
             artifact = sign_holder_lease(home, value['scope'], value['head'], value['lineage'],
-                                         value['decision'], value['holder'], value['capabilityDigest'],
+                                         value['decision'], value['holder'], value['budget'], value['capabilityDigest'],
                                          value['clientNonce'], value['issuedAtMs'], value['expiresAtMs'],
                                          now_ms=value['issuedAtMs'])
             self.assertEqual(artifact['issuerKeyId'], identity['issuerKeyId'])

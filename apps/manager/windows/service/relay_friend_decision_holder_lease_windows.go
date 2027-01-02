@@ -21,6 +21,34 @@ type windowsFriendDecisionLeaseHolder struct {
 	GrantCommitment string `json:"grantCommitment"`
 }
 
+type windowsFriendDecisionLeaseBudget struct {
+	AudienceCount             int   `json:"audienceCount"`
+	MaxCapabilitiesPerRequest int64 `json:"maxCapabilitiesPerRequest"`
+	MaxEventsPerCapability    int64 `json:"maxEventsPerCapability"`
+	MaxEnvelopeBytes          int64 `json:"maxEnvelopeBytes"`
+	MaxReservedBytes          int64 `json:"maxReservedBytes"`
+	MaxCapabilityLifetimeMS   int64 `json:"maxCapabilityLifetimeMs"`
+}
+
+func (budget windowsFriendDecisionLeaseBudget) valid() bool {
+	return budget.AudienceCount >= 1 && budget.AudienceCount <= 17 &&
+		budget.MaxCapabilitiesPerRequest == int64(3+2*budget.AudienceCount) &&
+		budget.MaxEventsPerCapability >= 16 && budget.MaxEventsPerCapability <= 64 &&
+		budget.MaxEnvelopeBytes >= 3072 && budget.MaxEnvelopeBytes <= 65536 &&
+		budget.MaxReservedBytes >= budget.MaxCapabilitiesPerRequest*budget.MaxEnvelopeBytes*budget.MaxEventsPerCapability &&
+		budget.MaxReservedBytes <= 1<<30 && budget.MaxCapabilityLifetimeMS >= 1 &&
+		budget.MaxCapabilityLifetimeMS <= 900000
+}
+
+func (budget windowsFriendDecisionLeaseBudget) fields() []string {
+	return []string{strconv.Itoa(budget.AudienceCount),
+		strconv.FormatInt(budget.MaxCapabilitiesPerRequest, 10),
+		strconv.FormatInt(budget.MaxEventsPerCapability, 10),
+		strconv.FormatInt(budget.MaxEnvelopeBytes, 10),
+		strconv.FormatInt(budget.MaxReservedBytes, 10),
+		strconv.FormatInt(budget.MaxCapabilityLifetimeMS, 10)}
+}
+
 type windowsFriendDecisionHolderLease struct {
 	Schema           int                              `json:"schema"`
 	Scope            windowsCommunityDisclosureScope  `json:"scope"`
@@ -28,6 +56,7 @@ type windowsFriendDecisionHolderLease struct {
 	Lineage          windowsFriendDecisionLineage     `json:"lineage"`
 	Decision         windowsFriendDecisionHead        `json:"decision"`
 	Holder           windowsFriendDecisionLeaseHolder `json:"holder"`
+	Budget           windowsFriendDecisionLeaseBudget `json:"budget"`
 	CapabilityDigest string                           `json:"capabilityDigest"`
 	ClientNonce      string                           `json:"clientNonce"`
 	IssuedAtMS       int64                            `json:"issuedAtMs"`
@@ -38,7 +67,7 @@ type windowsFriendDecisionHolderLease struct {
 
 func windowsFriendDecisionHolderLeaseFrame(a windowsFriendDecisionHolderLease) ([]byte, error) {
 	d, h := a.Decision, a.Holder
-	if a.Schema != 1 || !a.Head.valid() || !a.Lineage.valid(a.Head) || !d.valid() ||
+	if a.Schema != 1 || !a.Head.valid() || !a.Lineage.valid(a.Head) || !d.valid() || !a.Budget.valid() ||
 		d.Phase != "ACTIVE" || !windowsRelayFloorProject.MatchString(a.Scope.Project) ||
 		!windowsRelayLaunchHex(a.Scope.ServerID, 32) || !windowsRelayLaunchHex(a.Scope.CutoverDigest, 64) ||
 		!windowsRelayLaunchHex(a.Scope.RelayID, 64) || !windowsRelayLaunchHex(a.Scope.GenerationID, 64) ||
@@ -70,8 +99,9 @@ func windowsFriendDecisionHolderLeaseFrame(a windowsFriendDecisionHolderLease) (
 	fields = append(fields, d.RequesterID, d.RequestID, d.FriendRequestDigest,
 		d.RecipientID, d.CurrentDeviceID, strconv.Itoa(d.Epoch), d.HeadDigest,
 		d.Phase, d.PendingDigest, d.AckDigest, strconv.FormatInt(d.ClosedAtMS, 10),
-		h.DeviceID, h.DeviceKey, h.RosterHead, h.SignalPublicKey, h.GrantCommitment,
-		a.CapabilityDigest, a.ClientNonce, strconv.FormatInt(a.IssuedAtMS, 10),
+		h.DeviceID, h.DeviceKey, h.RosterHead, h.SignalPublicKey, h.GrantCommitment)
+	fields = append(fields, a.Budget.fields()...)
+	fields = append(fields, a.CapabilityDigest, a.ClientNonce, strconv.FormatInt(a.IssuedAtMS, 10),
 		strconv.FormatInt(a.ExpiresAtMS, 10), a.IssuerKeyID)
 	return windowsRelayHostFrame(windowsFriendDecisionHolderLeaseDomain, fields)
 }

@@ -126,6 +126,8 @@ func (owner *windowsRelayResidentOwner) handleFriendDecisionHolderLeaseHost(ctx 
 		Lineage: lineage, Decision: worker.Decision, Holder: worker.Holder,
 		CapabilityDigest: request.CapabilityDigest, ClientNonce: request.ClientNonce,
 		IssuedAtMS: now.UnixMilli(), ExpiresAtMS: until}
+	// Budget intentionally remains zero until a distinct durable Host-approved
+	// F7 policy is read and checked here; the signer rejects the zero value.
 	signed, err := signWindowsFriendDecisionHolderLease(artifact, seed, now)
 	if err != nil || !live() || ctx.Err() != nil || time.Now().UnixMilli() >= request.ExpiresAtMS {
 		return nil, errWindowsFriendDecisionHost

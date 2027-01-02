@@ -19,13 +19,14 @@ import (
 )
 
 type windowsFriendDecisionHolderVerifyReceipt struct {
-	Schema      int                              `json:"schema"`
-	Nonce       string                           `json:"nonce"`
-	ClientNonce string                           `json:"clientNonce"`
-	Head        windowsRelayAuthorityHead        `json:"head"`
-	Decision    windowsFriendDecisionHead        `json:"decision"`
-	Holder      windowsFriendDecisionLeaseHolder `json:"holder"`
-	ExpiresAtMS int64                            `json:"expiresAtMs"`
+	Schema        int                              `json:"schema"`
+	Nonce         string                           `json:"nonce"`
+	ClientNonce   string                           `json:"clientNonce"`
+	Head          windowsRelayAuthorityHead        `json:"head"`
+	Decision      windowsFriendDecisionHead        `json:"decision"`
+	Holder        windowsFriendDecisionLeaseHolder `json:"holder"`
+	AudienceCount int                              `json:"audienceCount"`
+	ExpiresAtMS   int64                            `json:"expiresAtMs"`
 }
 
 func decodeWindowsFriendDecisionHolderVerifyReceipt(raw []byte,
@@ -35,7 +36,7 @@ func decodeWindowsFriendDecisionHolderVerifyReceipt(raw []byte,
 	if len(raw) < 2 || len(raw) > 4096 || raw[len(raw)-1] != '\n' ||
 		rejectDuplicateJSON(raw[:len(raw)-1]) != nil ||
 		!windowsRelayMigrationExactObject(raw[:len(raw)-1], "schema", "nonce", "clientNonce",
-			"head", "decision", "holder", "expiresAtMs") {
+			"head", "decision", "holder", "audienceCount", "expiresAtMs") {
 		return denied, errWindowsFriendDecisionVerify
 	}
 	var fields map[string]json.RawMessage
@@ -56,6 +57,7 @@ func decodeWindowsFriendDecisionHolderVerifyReceipt(raw []byte,
 		receipt.Decision.RequestID != request.RequestID ||
 		receipt.Decision.FriendRequestDigest != request.FriendRequestDigest ||
 		receipt.Holder.DeviceID != request.HolderDeviceID ||
+		receipt.AudienceCount < 1 || receipt.AudienceCount > 17 ||
 		!windowsRelayLaunchHex(receipt.Holder.RosterHead, 64) ||
 		!windowsRelayLaunchHex(receipt.Holder.GrantCommitment, 64) ||
 		receipt.ExpiresAtMS <= nowMS || receipt.ExpiresAtMS > 1<<53-1 {

@@ -74,10 +74,11 @@ def verify_live_friend_decision_holder(runtime, state, config, process, binding,
     require_exact_container()
     process.require_live()
     if (type(receipt) is not dict or set(receipt) != {'schema', 'nonce', 'clientNonce',
-            'head', 'decision', 'holder', 'expiresAtMs'} or
+            'head', 'decision', 'holder', 'audienceCount', 'expiresAtMs'} or
             type(receipt['schema']) is not int or receipt['schema'] != 1 or
             receipt['nonce'] != nonce or receipt['clientNonce'] != client_nonce or
             receipt['head'] != head or type(receipt['expiresAtMs']) is not int or
+            type(receipt['audienceCount']) is not int or not 1 <= receipt['audienceCount'] <= 17 or
             receipt['expiresAtMs'] <= now_ms or receipt['expiresAtMs'] > 2**53-1):
         raise ValueError('F7 holder verifier receipt changed')
     decision = decision_head(receipt['decision'])
@@ -96,7 +97,7 @@ def verify_live_friend_decision_holder(runtime, state, config, process, binding,
     signal = _key(holder['signalPublicKey'], 33)
     if hashlib.sha256(device).hexdigest() != holder_device_id or signal[0] != 5:
         raise ValueError('F7 holder Signal identity changed')
-    return decision, holder, receipt['expiresAtMs']
+    return decision, holder, receipt['audienceCount'], receipt['expiresAtMs']
 
 
 __all__ = ['verify_live_friend_decision_holder']

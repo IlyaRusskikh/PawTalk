@@ -30,13 +30,14 @@ type friendDecisionV7LeaseVerifyRequest struct {
 }
 
 type friendDecisionV7LeaseVerifyReceipt struct {
-	Schema      int                              `json:"schema"`
-	Nonce       string                           `json:"nonce"`
-	ClientNonce string                           `json:"clientNonce"`
-	Head        relayHostAuthorityHead           `json:"head"`
-	Decision    friendDecisionVerifyHead         `json:"decision"`
-	Holder      relayFriendDecisionV7LeaseHolder `json:"holder"`
-	ExpiresAtMS int64                            `json:"expiresAtMs"`
+	Schema        int                              `json:"schema"`
+	Nonce         string                           `json:"nonce"`
+	ClientNonce   string                           `json:"clientNonce"`
+	Head          relayHostAuthorityHead           `json:"head"`
+	Decision      friendDecisionVerifyHead         `json:"decision"`
+	Holder        relayFriendDecisionV7LeaseHolder `json:"holder"`
+	AudienceCount int                              `json:"audienceCount"`
+	ExpiresAtMS   int64                            `json:"expiresAtMs"`
 }
 
 func verifyFriendDecisionV7LeaseSnapshot(ctx context.Context, path string, raw []byte,
@@ -103,7 +104,15 @@ func verifyFriendDecisionV7LeaseSnapshot(ctx context.Context, path string, raw [
 	holder, until, err := readCurrentFriendDecisionV7LeaseBasis(ctx, tx, scope,
 		decision, json.RawMessage(original), request.Genesis, request.HolderDeviceID,
 		request.ClientNonce, clock())
-	if err != nil || tx.Commit() != nil || ctx.Err() != nil {
+	if err != nil {
+		return denied, errFriendDecisionVerifyWorker
+	}
+	var signedOriginal relayFriendRequestCommitment
+	if json.Unmarshal([]byte(original), &signedOriginal) != nil {
+		return denied, errFriendDecisionVerifyWorker
+	}
+	holders, err := readVerifiedFriendDecisionV7Holders(ctx, tx, scope, decision, signedOriginal, request.Genesis)
+	if err != nil || len(holders) < 1 || len(holders) > 17 || tx.Commit() != nil || ctx.Err() != nil {
 		return denied, errFriendDecisionVerifyWorker
 	}
 	return friendDecisionV7LeaseVerifyReceipt{Schema: 1, Nonce: request.Nonce,
@@ -113,7 +122,7 @@ func verifyFriendDecisionV7LeaseSnapshot(ctx context.Context, path string, raw [
 			RecipientID: decision.RecipientID, CurrentDeviceID: decision.CurrentDeviceID,
 			Epoch: decision.Epoch, HeadDigest: decision.HeadDigest, Phase: decision.Phase,
 			PendingDigest: decision.PendingDigest, AckDigest: decision.AckDigest,
-			ClosedAtMS: decision.ClosedAtMS}, Holder: holder, ExpiresAtMS: until}, nil
+			ClosedAtMS: decision.ClosedAtMS}, Holder: holder, AudienceCount: len(holders), ExpiresAtMS: until}, nil
 }
 
 func runFriendDecisionV7LeaseVerifyWorker() error {

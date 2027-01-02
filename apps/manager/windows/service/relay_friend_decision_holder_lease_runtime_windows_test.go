@@ -62,7 +62,7 @@ func TestWindowsFriendDecisionHolderLeaseHostRequestMAC(t *testing.T) {
 		Holder: windowsFriendDecisionLeaseHolder{DeviceID: request.HolderDeviceID,
 			DeviceKey:  base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("r", 32))),
 			RosterHead: strings.Repeat("1", 64), SignalPublicKey: base64.RawURLEncoding.EncodeToString(signal),
-			GrantCommitment: strings.Repeat("2", 64)}, ExpiresAtMS: request.IssuedAtMS + 30000}
+			GrantCommitment: strings.Repeat("2", 64)}, AudienceCount: 2, ExpiresAtMS: request.IssuedAtMS + 30000}
 	receiptRaw, err := json.Marshal(receipt)
 	if err != nil {
 		t.Fatal(err)

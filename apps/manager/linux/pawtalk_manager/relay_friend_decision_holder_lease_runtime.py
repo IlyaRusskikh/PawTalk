@@ -67,7 +67,7 @@ def request_fields(binding, request, secret, now_ms):
 def response(request, fields, secret, artifact):
     from .relay_friend_decision_holder_lease import lease_frame
     if (type(artifact) is not dict or set(artifact) != {
-            'schema', 'scope', 'head', 'lineage', 'decision', 'holder',
+            'schema', 'scope', 'head', 'lineage', 'decision', 'holder', 'budget',
             'capabilityDigest', 'clientNonce', 'issuedAtMs', 'expiresAtMs',
             'issuerKeyId', 'signature'} or
             artifact['scope'] != request['scope'] or artifact['head'] != request['head'] or

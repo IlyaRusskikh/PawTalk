@@ -29,6 +29,8 @@ func TestWindowsFriendDecisionHolderLeaseExactFrame(t *testing.T) {
 			CurrentDeviceID: strings.Repeat("e", 64), Epoch: 2, HeadDigest: strings.Repeat("f", 64), Phase: "ACTIVE"},
 		Holder: windowsFriendDecisionLeaseHolder{DeviceID: hex.EncodeToString(digest[:]), DeviceKey: base64.RawURLEncoding.EncodeToString(device),
 			RosterHead: strings.Repeat("0", 64), SignalPublicKey: base64.RawURLEncoding.EncodeToString(signal), GrantCommitment: strings.Repeat("1", 64)},
+		Budget: windowsFriendDecisionLeaseBudget{AudienceCount: 2, MaxCapabilitiesPerRequest: 7,
+			MaxEventsPerCapability: 16, MaxEnvelopeBytes: 3072, MaxReservedBytes: 1048576, MaxCapabilityLifetimeMS: 900000},
 		CapabilityDigest: strings.Repeat("2", 64), ClientNonce: strings.Repeat("3", 64),
 		IssuedAtMS: 1800000000000, ExpiresAtMS: 1800000029999}
 	signed, err := signWindowsFriendDecisionHolderLease(a, []byte(strings.Repeat("q", 32)), time.UnixMilli(a.IssuedAtMS))
@@ -60,6 +62,11 @@ func TestWindowsFriendDecisionHolderLeaseExactFrame(t *testing.T) {
 	if _, err := windowsFriendDecisionHolderLeaseFrame(mutated); err == nil {
 		t.Fatal("changed holder key")
 	}
+	mutated = signed
+	mutated.Budget.MaxCapabilitiesPerRequest = 38
+	if _, err := windowsFriendDecisionHolderLeaseFrame(mutated); err == nil {
+		t.Fatal("overbudget holder lease")
+	}
 	// The same public test vector is checked by Server Go and Linux Host Python.
 	vector := a
 	vector.Holder.DeviceKey = base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("r", 32)))
@@ -70,7 +77,7 @@ func TestWindowsFriendDecisionHolderLeaseExactFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	vectorDigest := sha256.Sum256(vectorFrame)
-	if hex.EncodeToString(vectorDigest[:]) != "651c822d76ae7304c73828b890d850b9d4d2e769c82aeab6231f74dd465ec275" {
+	if hex.EncodeToString(vectorDigest[:]) != "df9a0d8fb18d1275907f16610aa5c16a2b112e774d0f2f1ca8967ce81b283915" {
 		t.Fatal("Windows F7 lease frame differs from Server and Linux")
 	}
 }

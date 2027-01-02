@@ -339,7 +339,7 @@ func TestFriendDecisionV7LeaseBasisUsesSignedOriginAndCurrentHolder(t *testing.T
 		HolderDeviceID: holderID, ClientNonce: nonce, Nonce: strings.Repeat("7", 64)}
 	workerRaw, _ := json.Marshal(workerRequest)
 	receipt, err := verifyFriendDecisionV7LeaseSnapshot(ctx, path, workerRaw, func() time.Time { return fixture.now })
-	if err != nil || receipt.Head != currentHostHead || receipt.Decision.Epoch != 2 ||
+	if err != nil || receipt.Head != currentHostHead || receipt.Decision.Epoch != 2 || receipt.AudienceCount != 2 ||
 		receipt.Holder.DeviceID != holderID || receipt.Holder.GrantCommitment != want ||
 		receipt.ExpiresAtMS <= fixture.now.UnixMilli() {
 		t.Fatalf("positive pinned F7 worker = %+v, %v", receipt, err)

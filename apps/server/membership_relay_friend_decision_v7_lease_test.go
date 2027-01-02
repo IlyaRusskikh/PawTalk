@@ -36,6 +36,8 @@ func TestFriendDecisionV7HolderLeaseIsSignedAndTypeNeutral(t *testing.T) {
 			RosterHead:      strings.Repeat("0", 64),
 			SignalPublicKey: base64.RawURLEncoding.EncodeToString(signal),
 			GrantCommitment: strings.Repeat("1", 64)},
+		Budget: relayFriendDecisionV7LeaseBudget{AudienceCount: 2, MaxCapabilitiesPerRequest: 7,
+			MaxEventsPerCapability: 16, MaxEnvelopeBytes: 3072, MaxReservedBytes: 1048576, MaxCapabilityLifetimeMS: 900000},
 		CapabilityDigest: strings.Repeat("2", 64), ClientNonce: strings.Repeat("3", 64),
 		IssuedAtMS: 1800000000000, ExpiresAtMS: 1800000029999,
 		IssuerKeyID: publicKeyID(issuer.Public().(ed25519.PublicKey))}
@@ -54,6 +56,8 @@ func TestFriendDecisionV7HolderLeaseIsSignedAndTypeNeutral(t *testing.T) {
 		func(l *relayFriendDecisionV7HolderLease) { l.Holder.SignalPublicKey = "bad" },
 		func(l *relayFriendDecisionV7HolderLease) { l.Lineage.ApprovalDigest = strings.Repeat("4", 64) },
 		func(l *relayFriendDecisionV7HolderLease) { l.ExpiresAtMS += 2 },
+		func(l *relayFriendDecisionV7HolderLease) { l.Budget.MaxCapabilitiesPerRequest = 38 },
+		func(l *relayFriendDecisionV7HolderLease) { l.Budget.MaxReservedBytes = 1 << 31 },
 	} {
 		changed := lease
 		mutation(&changed)
@@ -84,6 +88,8 @@ func TestFriendDecisionV7HolderLeaseCrossLanguageFrame(t *testing.T) {
 		Holder: relayFriendDecisionV7LeaseHolder{DeviceID: hex.EncodeToString(deviceID[:]),
 			DeviceKey: base64.RawURLEncoding.EncodeToString(device), RosterHead: strings.Repeat("0", 64),
 			SignalPublicKey: base64.RawURLEncoding.EncodeToString(signal), GrantCommitment: strings.Repeat("1", 64)},
+		Budget: relayFriendDecisionV7LeaseBudget{AudienceCount: 2, MaxCapabilitiesPerRequest: 7,
+			MaxEventsPerCapability: 16, MaxEnvelopeBytes: 3072, MaxReservedBytes: 1048576, MaxCapabilityLifetimeMS: 900000},
 		CapabilityDigest: strings.Repeat("2", 64), ClientNonce: strings.Repeat("3", 64),
 		IssuedAtMS: 1800000000000, ExpiresAtMS: 1800000029999, IssuerKeyID: strings.Repeat("4", 64)}
 	frame, err := a.frame()
@@ -91,7 +97,7 @@ func TestFriendDecisionV7HolderLeaseCrossLanguageFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	digest := sha256.Sum256(frame)
-	if got := hex.EncodeToString(digest[:]); got != "651c822d76ae7304c73828b890d850b9d4d2e769c82aeab6231f74dd465ec275" {
+	if got := hex.EncodeToString(digest[:]); got != "df9a0d8fb18d1275907f16610aa5c16a2b112e774d0f2f1ca8967ce81b283915" {
 		t.Fatalf("Go/Linux F7 lease frame mismatch: %s", got)
 	}
 }

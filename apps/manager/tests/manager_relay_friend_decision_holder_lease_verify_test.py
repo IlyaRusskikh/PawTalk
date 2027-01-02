@@ -33,6 +33,7 @@ class FriendDecisionHolderLeaseVerifyTests(unittest.TestCase):
         return json.dumps({'schema': 1, 'nonce': request['nonce'],
                            'clientNonce': request['clientNonce'], 'head': request['head'],
                            'decision': self.value['decision'], 'holder': self.value['holder'],
+                           'audienceCount': self.value['budget']['audienceCount'],
                            'expiresAtMs': self.value['expiresAtMs']}).encode('ascii')
 
     def verify(self, docker=None, **changes):
@@ -48,9 +49,10 @@ class FriendDecisionHolderLeaseVerifyTests(unittest.TestCase):
             return verify_live_friend_decision_holder(**inputs)
 
     def test_exact_pinned_worker_and_holder(self):
-        decision, holder, expiry = self.verify()
+        decision, holder, audience, expiry = self.verify()
         self.assertEqual(decision, self.value['decision'])
         self.assertEqual(holder, self.value['holder'])
+        self.assertEqual(audience, self.value['budget']['audienceCount'])
         self.assertEqual(expiry, self.value['expiresAtMs'])
         self.assertEqual(self.calls[1][-1], 'relay-friend-decision-holder-verify-v7')
         self.assertEqual(self.process.checks, 4)
