@@ -334,13 +334,14 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
     authority = None
     enrolled_parties = None
     b38_guest_file = client_file.with_name('b38-guest-credentials.json')
-    def b38_enrollment(phase):
+    def b38_enrollment(phase, participant=None, operation=None):
         certificate = ssl.get_server_certificate(('127.0.0.1', int(config['PAWTALK_PORT'])), timeout=10)
         request = {'phase': phase, 'ownerFile': str(client_file), 'guestFile': str(b38_guest_file),
                    'origin': 'https://127.0.0.1:' + str(config['PAWTALK_PORT']),
                    'certPem': certificate, 'serverId': client.server_id,
                    'cutoverDigest': cutover_digest, 'relayId': relay_id,
-                   'generationId': generation}
+                   'generationId': generation,
+                   'participant': participant, 'operation': operation}
         run = subprocess.run(['node', str(source/'tests/integration/b38-enrollment.cjs')],
                              input=json.dumps(request), capture_output=True, text=True, timeout=90)
         if run.returncode:
@@ -353,8 +354,12 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
         result = json.loads(run.stdout)
         if phase == 'enroll':
             qa = result.pop('qa')
-            assert type(qa['firstGrantElapsedMs']) is int and qa['firstGrantElapsedMs'] >= 0
-            print(f'B38 installed first grant after {qa["firstGrantElapsedMs"]} ms from enrollment start')
+            if operation == 'grant':
+                assert type(qa['firstGrantElapsedMs']) is int and qa['firstGrantElapsedMs'] >= 0
+                print(f'B38 installed {participant} grant after {qa["firstGrantElapsedMs"]} ms')
+            if participant is not None:
+                assert set(result) == {'party'}
+                return result['party']
         assert set(result) == {'first', 'second'}
         return result
     if b38_qa:
@@ -689,30 +694,36 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                                 assert (active_guard['phase'] == 'clean' and active_guard['runtimeId'] is not None
                                         and active_guard['committed']['sequence'] >= 1)
                                 print('PASS B38 installed Host genesis and active writer guard')
-                                enrolled_parties = b38_enrollment('enroll')
-                                assert all(party['grantId'] and party['friendsRosterHead']
-                                           for party in enrolled_parties.values())
-                                print('PASS B38 installed bilateral Community-backed Relay grants and rosters')
-                                # Each public enrollment/roster mutation advances
-                                # F. The old OPEN must close; only the automatic
-                                # live watcher may confirm a successor command.
-                                old_command = int(records[-1]['command']['commandRevision'])
-                                refresh_deadline = time.monotonic() + 60
-                                while time.monotonic() < refresh_deadline:
-                                    refreshed = journal.read()
-                                    floor = release.read_relay_recovery_floor(c.directory)
-                                    current_f = floor['authority']['committed']['digest']
-                                    if (refreshed[-1]['phase'] == 'OPEN_CONFIRMED' and
-                                            int(refreshed[-1]['command']['commandRevision']) > old_command and
-                                            refreshed[-1]['command']['hostAuthorityHead'] == current_f):
-                                        assert_community_http(200)
-                                        print('PASS B38 installed automatic live F refresh and exact successor OPEN')
-                                        break
-                                    assert_community_http(503)
-                                    time.sleep(0.25)
-                                else:
-                                    raise AssertionError('B38 live F refresh did not confirm the current Host head: '
+                                def wait_current_f(old_command):
+                                    # Every grant and roster mutation can advance
+                                    # F. Wait for the product watcher, never issue
+                                    # a QA Host command to bypass its closure.
+                                    deadline = time.monotonic() + 60
+                                    while time.monotonic() < deadline:
+                                        refreshed = journal.read()
+                                        floor = release.read_relay_recovery_floor(c.directory)
+                                        current_f = floor['authority']['committed']['digest']
+                                        if (refreshed[-1]['phase'] == 'OPEN_CONFIRMED' and
+                                                int(refreshed[-1]['command']['commandRevision']) > old_command and
+                                                refreshed[-1]['command']['hostAuthorityHead'] == current_f):
+                                            assert_community_http(200)
+                                            return
+                                        assert_community_http(503)
+                                        time.sleep(0.25)
+                                    raise AssertionError('B38 live F refresh did not confirm current Host head: '
                                         + repr([record['phase'] for record in journal.read()[-8:]]))
+
+                                enrolled_parties = {}
+                                for participant in ('first', 'second'):
+                                    for operation in ('grant', 'roster'):
+                                        old_command = int(journal.read()[-1]['command']['commandRevision'])
+                                        party = b38_enrollment('enroll', participant, operation)
+                                        assert party['grantId'] and party['friendsRosterHead']
+                                        enrolled_parties[participant] = party
+                                        wait_current_f(old_command)
+                                assert enrolled_parties['first']['friendsProfileId'] != enrolled_parties['second']['friendsProfileId']
+                                print('PASS B38 installed bilateral Community-backed Relay grants and rosters')
+                                print('PASS B38 installed automatic live F refresh and exact successor OPEN')
                             break
                         if time.monotonic() >= deadline:
                             relay_logs = subprocess.run(['docker', 'logs', current['Id']],

@@ -141,10 +141,16 @@ async function enroll(input, factory = makeClient) {
   const { serverId, relayId, generationId } = input;
   assert.match(serverId, /^[a-f0-9]{32}$/);
   for (const value of [relayId, generationId]) assert.match(value, /^[a-f0-9]{64}$/);
+  if (input.participant !== undefined || input.operation !== undefined) {
+    assert.ok(['first', 'second'].includes(input.participant));
+    assert.ok(['grant', 'roster'].includes(input.operation));
+  }
   const parties = [];
   const startedAt = Date.now();
   let firstGrantElapsedMs = null;
-  for (const file of [input.ownerFile, input.guestFile]) {
+  const files = input.participant === 'first' ? [input.ownerFile] :
+    input.participant === 'second' ? [input.guestFile] : [input.ownerFile, input.guestFile];
+  for (const file of files) {
     const { client: membership, fingerprint, approvedOrigin, openTLS } = factory(file, input, { mustExist: true });
     assert.ok(approvedOrigin && openTLS);
     const record = (await membership.registry()).find(item => item.serverId === serverId);
@@ -171,7 +177,7 @@ async function enroll(input, factory = makeClient) {
     // The Server's signed one-minute roster window cannot begin during the
     // several-minute stopped Host bootstrap. Generate each real device and
     // initial signed roster only once its live Relay is ready.
-    await friendsDevice(credentials);
+    const friends = await friendsDevice(credentials);
     const root = await identity.get();
     assert.ok(root, 'current Friends root required');
     const local = await devices.get(root.profileId);
@@ -187,25 +193,34 @@ async function enroll(input, factory = makeClient) {
       membership[method] = (...args) => retryExplicitEnrollmentUnavailable(method, () => original(...args));
     }
     let grant;
-    try {
-      grant = await enrollCurrentFriendsDevice({ ...common, ...policy });
-    } catch (error) {
-      throw new Error(`B38 public grant enrollment failed: ${error?.message ?? String(error)}`);
+    if (input.operation === 'roster') {
+      const saved = await admissions.read({ relayId, deviceId: local.deviceId });
+      grant = saved?.retired ? null : saved?.result;
+    } else {
+      try {
+        grant = await enrollCurrentFriendsDevice({ ...common, ...policy });
+      } catch (error) {
+        throw new Error(`B38 public grant enrollment failed: ${error?.message ?? String(error)}`);
+      }
     }
     assert.ok(grant, 'current Community-backed Relay grant required');
-    if (firstGrantElapsedMs === null) firstGrantElapsedMs = Date.now() - startedAt;
+    if (input.operation !== 'roster' && firstGrantElapsedMs === null) firstGrantElapsedMs = Date.now() - startedAt;
     let publication;
-    try {
-      publication = await publishCurrentFriendsRoster({ ...common, openTLS });
-    } catch (error) {
-      throw new Error(`B38 signed roster publication failed: ${error?.message ?? String(error)}`);
+    if (input.operation !== 'grant') {
+      try {
+        publication = await publishCurrentFriendsRoster({ ...common, openTLS });
+      } catch (error) {
+        throw new Error(`B38 signed roster publication failed: ${error?.message ?? String(error)}`);
+      }
+      assert.ok(['accepted', 'unchanged'].includes(publication?.decision));
     }
-    assert.ok(['accepted', 'unchanged'].includes(publication?.decision));
     parties.push({ communityProfileId: oldSession.profileId, communityDeviceId: oldSession.deviceId,
       friendsProfileId: root.profileId, friendsDeviceId: local.deviceId,
-      friendsRosterHead: publication.rosterHead, grantId: grant.grantId });
+      friendsRosterHead: publication?.rosterHead ?? friends.friendsRosterHead,
+      grantId: grant.grantId });
     });
   }
+  if (input.participant) return { party: parties[0], qa: { firstGrantElapsedMs } };
   assert.notEqual(parties[0].friendsProfileId, parties[1].friendsProfileId);
   return { first: parties[0], second: parties[1], qa: { firstGrantElapsedMs } };
 }
