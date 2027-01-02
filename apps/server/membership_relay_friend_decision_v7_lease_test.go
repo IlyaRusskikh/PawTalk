@@ -5,9 +5,50 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"strings"
 	"testing"
 )
+
+func TestFriendDecisionV7HolderBatchConsumesOneFreshBrokerProofPerHolder(t *testing.T) {
+	holders := []relayFriendDecisionV7HolderRequest{
+		{RecipientDeviceID: strings.Repeat("a", 64)},
+		{RecipientDeviceID: strings.Repeat("b", 64)},
+	}
+	var available, confirms, consumed int
+	confirm := func() error {
+		if available != 0 {
+			return errors.New("unconsumed broker proof")
+		}
+		available, confirms = 1, confirms+1
+		return nil
+	}
+	query := func(holder relayFriendDecisionV7HolderRequest) (relayFriendDecisionV7HolderLease, error) {
+		if available != 1 {
+			return relayFriendDecisionV7HolderLease{}, errors.New("one-use Host proof missing")
+		}
+		available, consumed = 0, consumed+1
+		return relayFriendDecisionV7HolderLease{Holder: relayFriendDecisionV7LeaseHolder{
+			DeviceID: holder.RecipientDeviceID}}, nil
+	}
+	leases, err := collectFriendDecisionV7HolderLeases(holders, confirm, query)
+	if err != nil || len(leases) != 2 || confirms != 2 || consumed != 2 || available != 0 ||
+		leases[0].Holder.DeviceID != holders[0].RecipientDeviceID ||
+		leases[1].Holder.DeviceID != holders[1].RecipientDeviceID {
+		t.Fatalf("two one-use Host proofs not consumed exactly: %d %d %d %v", confirms, consumed, available, err)
+	}
+	confirms, consumed, available = 0, 0, 0
+	leases, err = collectFriendDecisionV7HolderLeases(holders, confirm,
+		func(holder relayFriendDecisionV7HolderRequest) (relayFriendDecisionV7HolderLease, error) {
+			if consumed == 1 {
+				return relayFriendDecisionV7HolderLease{}, errors.New("second Host lease denied")
+			}
+			return query(holder)
+		})
+	if err == nil || leases != nil || confirms != 2 || consumed != 1 {
+		t.Fatalf("second Host denial retained a partial batch: %d %d %v", confirms, consumed, err)
+	}
+}
 
 func TestFriendDecisionV7HolderLeaseIsSignedAndTypeNeutral(t *testing.T) {
 	issuer := ed25519.NewKeyFromSeed(bytesRepeated(0x71, 32))

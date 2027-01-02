@@ -21,6 +21,27 @@ type relayFriendDecisionV7HolderRequest struct {
 	ClientNonce       string `json:"clientNonce"`
 }
 
+func collectFriendDecisionV7HolderLeases(holders []relayFriendDecisionV7HolderRequest,
+	confirm func() error,
+	query func(relayFriendDecisionV7HolderRequest) (relayFriendDecisionV7HolderLease, error),
+) ([]relayFriendDecisionV7HolderLease, error) {
+	if len(holders) < 1 || len(holders) > 17 || confirm == nil || query == nil {
+		return nil, errRelaySessionDenied
+	}
+	leases := make([]relayFriendDecisionV7HolderLease, 0, len(holders))
+	for _, holder := range holders {
+		if confirm() != nil {
+			return nil, errRelaySessionDenied
+		}
+		lease, err := query(holder)
+		if err != nil {
+			return nil, errRelaySessionDenied
+		}
+		leases = append(leases, lease)
+	}
+	return leases, nil
+}
+
 func validFriendDecisionV7LeaseBatch(leases []relayFriendDecisionV7HolderLease,
 	holders []relayFriendDecisionV7HolderRequest, head relayHostAuthorityHead,
 	scope relayCommunityAuthorityScope, requesterID, requestID, requestDigest string,
@@ -117,19 +138,22 @@ func (mailbox relayDeviceMailbox) issueFriendDecisionV7HolderCapabilities(ctx co
 		return denied, errRelaySessionDenied
 	}
 	physicalBroker, ok := mailbox.broker.(*embeddedRelayBroker)
-	if !ok || gate.confirmRelayV2LiveBrokerStatusV8(held, observation.head,
-		physicalBroker, mailbox.friendDecisionV7BrokerExchange) != nil {
+	if !ok {
 		return denied, errRelaySessionDenied
 	}
-	leases := make([]relayFriendDecisionV7HolderLease, 0, len(holders))
-	for _, holder := range holders {
-		lease, err := mailbox.friendDecisionV7LeaseQuery(held, observation.head,
-			requesterID, requestID, requestDigest, genesis, holder.RecipientDeviceID,
-			holder.OpaqueBearer, holder.ClientNonce)
-		if err != nil {
-			return denied, errRelaySessionDenied
-		}
-		leases = append(leases, lease)
+	// Each Host lease query consumes exactly one fresh broker-status receipt.
+	// Keep one observed authority head and one later SQLite transition.
+	leases, err := collectFriendDecisionV7HolderLeases(holders,
+		func() error {
+			return gate.confirmRelayV2LiveBrokerStatusV8(held, observation.head,
+				physicalBroker, mailbox.friendDecisionV7BrokerExchange)
+		}, func(holder relayFriendDecisionV7HolderRequest) (relayFriendDecisionV7HolderLease, error) {
+			return mailbox.friendDecisionV7LeaseQuery(held, observation.head,
+				requesterID, requestID, requestDigest, genesis, holder.RecipientDeviceID,
+				holder.OpaqueBearer, holder.ClientNonce)
+		})
+	if err != nil {
+		return denied, errRelaySessionDenied
 	}
 	if !validFriendDecisionV7LeaseBatch(leases, holders, observation.head, scope,
 		requesterID, requestID, requestDigest, mailbox.friendDecisionHostKey,

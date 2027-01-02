@@ -507,6 +507,11 @@ func TestFriendDecisionV7LeaseBasisUsesSignedOriginAndCurrentHolder(t *testing.T
 	if !batchValid(signedLeases) || batchValid(signedLeases[:1]) {
 		t.Fatal("complete signed holder set accepted incompletely")
 	}
+	if validFriendDecisionV7LeaseBatch(signedLeases, holderRequests, leaseHead,
+		workerRequest.Scope, current.RequesterID, requestID, requestDigest,
+		issuer.Public().(ed25519.PublicKey), lease.ExpiresAtMS) {
+		t.Fatal("expired second-holder batch admitted")
+	}
 	mixedHead := append([]relayFriendDecisionV7HolderLease(nil), signedLeases...)
 	mixedHead[1].Head = currentHostHead
 	if batchValid(mixedHead) {
