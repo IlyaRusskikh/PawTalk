@@ -2163,7 +2163,7 @@ test('qualified decision-head Relay requires and sends the exact request commitm
 test('decision Host observation is gated and returns an untrusted exact artifact', async t => {
   const input = { requesterId: friendReference.senderId, requestId: friendReference.requestId,
     digest: hexId('a'), clientNonce: hexId('b') };
-  const artifact = { schema: 1, scope: {}, head: {}, decision: {}, clientNonce: input.clientNonce,
+  let artifact = { schema: 1, scope: {}, head: {}, decision: {}, clientNonce: input.clientNonce,
     expiresAtMs: 2000, issuerKeyId: hexId('c'), signature: 'unverified' };
   const relay = await fixture(t, (sent, response, reply) => {
     if (sent.op !== 'observeFriendDecisionHost') return false;
@@ -2175,6 +2175,15 @@ test('decision Host observation is gated and returns an untrusted exact artifact
   assert.equal(mailbox.supportsDecisionHost, true);
   assert.deepEqual(await mailbox.observeFriendDecisionHost(input), artifact);
   assert.deepEqual(relay.seen.at(-1), { op: 'observeFriendDecisionHost', ...input });
+  const lineage = { predecessorHead: { revision: 1, operation: hexId('1'), digest: hexId('2') },
+    transitionHead: { revision: 2, operation: hexId('3'), digest: hexId('4') },
+    approvalDigest: hexId('5') };
+  const v7 = { ...artifact, schema: 3, lineage };
+  artifact = v7;
+  assert.deepEqual(await mailbox.observeFriendDecisionHost(input), v7);
+  artifact = { ...v7, lineage: { ...lineage, unexpected: true } };
+  await assert.rejects(mailbox.observeFriendDecisionHost(input), protocol);
+  artifact = v7;
   await assert.rejects(mailbox.observeFriendDecisionHost({ ...input, clientNonce: 'bad' }), invalid);
   const unqualified = await fixture(t, undefined, undefined, { scopes: 2,
     decisionHostHeader: '1' });

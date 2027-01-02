@@ -41,6 +41,24 @@ test('decision Host proof binds the pinned issuer, exact request, nonce and full
       decision.headDigest, decision.phase, decision.pendingDigest, decision.ackDigest, '0',
       artifact.clientNonce, '2000', artifact.issuerKeyId), privateKey).toString('base64url') };
   assert.equal(verifyFriendDecisionHostProof({ ...input, artifact: v6, expectedSchema: 2 }), true);
+  const lineage = { predecessorHead: { revision: 9, operation: repeat('1'), digest: repeat('2') },
+    transitionHead: { revision: 10, operation: repeat('3'), digest: repeat('4') },
+    approvalDigest: repeat('5') };
+  const v7 = { ...artifact, schema: 3, lineage, signature: sign(null,
+    signatureFrame('pawtalk-friend-decision-host-attestation-v3',
+      scope.project, scope.serverId, scope.cutoverDigest, scope.relayId, scope.generationId,
+      '12', artifact.head.operation, artifact.head.digest,
+      '9', lineage.predecessorHead.operation, lineage.predecessorHead.digest,
+      '10', lineage.transitionHead.operation, lineage.transitionHead.digest,
+      lineage.approvalDigest, decision.requesterId, decision.requestId,
+      decision.friendRequestDigest, decision.recipientId, decision.currentDeviceId, '2',
+      decision.headDigest, decision.phase, decision.pendingDigest, decision.ackDigest, '0',
+      artifact.clientNonce, '2000', artifact.issuerKeyId), privateKey).toString('base64url') };
+  assert.equal(verifyFriendDecisionHostProof({ ...input, artifact: v7,
+    expectedSchema: 3, expectedLineage: lineage }), true);
+  assert.equal(verifyFriendDecisionHostProof({ ...input, artifact: v7, expectedSchema: 3 }), false);
+  assert.equal(verifyFriendDecisionHostProof({ ...input, artifact: v7,
+    expectedSchema: 3, expectedLineage: { ...lineage, approvalDigest: repeat('0') } }), false);
   assert.equal(verifyFriendDecisionHostProof({ ...input, artifact: v6 }), false, 'F5 cannot accept F6 artifact');
   assert.equal(verifyFriendDecisionHostProof({ ...input, expectedSchema: 2 }), false, 'F6 cannot accept F5 artifact');
   assert.equal(verifyFriendDecisionHostProof({ ...input, nowMs: 2000 }), false);
@@ -107,6 +125,22 @@ test('fresh Host head must match signed holder chain and protected checkpoint', 
   assert.deepEqual(await observeFriendDecisionHostChain(input), { matched: true, epoch: 1,
     phase: 'active', holderDeviceId: holderID, historicalHolderDeviceIds: [holderID],
     head: headDigest, authoritative: false });
+  const lineage = { predecessorHead: { revision: 1, operation: repeat('1'), digest: repeat('2') },
+    transitionHead: { revision: 2, operation: repeat('3'), digest: repeat('4') },
+    approvalDigest: repeat('5') };
+  const f7 = { ...artifact, schema: 3, lineage, signature: sign(null,
+    signatureFrame('pawtalk-friend-decision-host-attestation-v3',
+      hostScope.project, hostScope.serverId, hostScope.cutoverDigest, hostScope.relayId,
+      hostScope.generationId, '3', artifact.head.operation, artifact.head.digest,
+      '1', lineage.predecessorHead.operation, lineage.predecessorHead.digest,
+      '2', lineage.transitionHead.operation, lineage.transitionHead.digest,
+      lineage.approvalDigest, decision.requesterId, decision.requestId,
+      decision.friendRequestDigest, decision.recipientId, decision.currentDeviceId, '1',
+      decision.headDigest, 'ACTIVE', '', '', '0', artifact.clientNonce,
+      '3000', artifact.issuerKeyId), host.privateKey).toString('base64url') };
+  const f7Input = { ...input, artifact: f7, expectedHostSchema: 3, expectedLineage: lineage };
+  assert.deepEqual(matchFriendDecisionHostChain(f7Input), matchFriendDecisionHostChain(input));
+  assert.equal(matchFriendDecisionHostChain({ ...f7Input, expectedLineage: undefined }), null);
   assert.equal(matchFriendDecisionHostChain(input)?.authoritative, false);
   // A crash after the independent pin and before a SQLCipher transaction
   // commits must not promote the request or make exact retry ambiguous.

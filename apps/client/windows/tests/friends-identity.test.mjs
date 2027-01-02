@@ -386,6 +386,20 @@ test('request signing uses the existing root and resolution signing requires the
     nowMs: time + 2, verifySenderDevice: () => ({ authoritative: true,
       deviceId: senderDeviceId, deviceKey: senderDeviceKey,
       rosterHead: v2Request.senderRosterHead }) })).status, 'verified');
+  const deadlineInput = { expectedProfileId: profileId, expectedDeviceId: senderDeviceId,
+    request: v2Request, issuedAtMs: time + 1, revision: 1,
+    expiresAtMs: time + 50, requireCurrent: () => true };
+  assert.deepEqual(await signer.issuePreacceptDeadlineRevision({ ...deadlineInput,
+    expectedDeviceId: recipientDeviceId }), { status: 'device-authority-required' });
+  assert.deepEqual(await signer.issuePreacceptDeadlineRevision({ ...deadlineInput,
+    requireCurrent: () => false }), { status: 'device-authority-required' });
+  const issuedDeadline = await signer.issuePreacceptDeadlineRevision(deadlineInput);
+  assert.equal(issuedDeadline.status, 'issued-deadline');
+  const { verifyDeadlineRevision } = createRequire(import.meta.url)(
+    '../electron/friends-preaccept-deadline-prototype.cjs');
+  assert.deepEqual(verifyDeadlineRevision({ request: v2Request, proof: issuedDeadline.proof,
+    pinnedSenderRoot: issuedV2.proof.senderRoot, nowMs: time + 2 }),
+  { revision: 1, expiresAtMs: time + 50 });
   const successorKey = generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x;
   const successorId = createHash('sha256').update(Buffer.from(successorKey, 'base64url')).digest('hex');
   const intent = { version: 1, scope: { localProfileId: recipientProfileId,

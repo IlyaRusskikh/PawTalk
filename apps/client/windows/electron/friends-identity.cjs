@@ -10,6 +10,7 @@ const { preparePrivateFriendRequest, preparePrivateFriendResolution } = require(
 const { preparePrivateFriendRequestDeviceV2, preparePrivateFriendRequestV2 } = require('./friends-request-v2.cjs');
 const { preparePreacceptWithdrawalDeviceV2, preparePreacceptWithdrawalV2 } =
   require('./friends-preaccept-withdraw-v2.cjs');
+const { prepareDeadlineRevision } = require('./friends-preaccept-deadline-prototype.cjs');
 const { preparePreacceptDecisionAck, matchesAuthority } = require('./friends-preaccept-decision-ack.cjs');
 const { prepareFriendRequestCommitment } = require('./friends-request-commitment.cjs');
 
@@ -499,6 +500,26 @@ class FriendsIdentity {
     const proof = { ...prepared.proof,
       signature: sign(null, prepared.frame, root.privateKey).toString('base64url') };
     return { status: 'issued-withdrawal', proof: Object.freeze(proof) };
+  }
+
+  async issuePreacceptDeadlineRevision({ expectedProfileId, expectedDeviceId, request,
+    issuedAtMs, revision, expiresAtMs, requireCurrent }) {
+    if (typeof requireCurrent !== 'function' || requireCurrent() !== true ||
+        request?.version !== 2 || request.decisionFloor !== 'decision-epoch-v2' ||
+        request.senderDeviceId !== expectedDeviceId) return { status: 'device-authority-required' };
+    const root = await this.#loadBoundRoot(expectedProfileId);
+    if (root.status) return root;
+    if (!root.privateKey || root.recovered || root.profileId !== request.senderProfileId ||
+        root.profileKey !== request.senderRoot || requireCurrent() !== true) {
+      return { status: 'root-authority-required' };
+    }
+    const prepared = prepareDeadlineRevision({ request, senderRoot: root.profileKey,
+      issuedAtMs, revision, expiresAtMs });
+    if (!prepared) return { status: 'invalid-deadline' };
+    if (requireCurrent() !== true) return { status: 'device-authority-required' };
+    const signature = sign(null, prepared.frame, root.privateKey).toString('base64url');
+    if (requireCurrent() !== true) return { status: 'device-authority-required' };
+    return { status: 'issued-deadline', proof: Object.freeze({ ...prepared.event, signature }) };
   }
 
   async #loadBoundRoot(expectedProfileId) {

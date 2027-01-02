@@ -1650,10 +1650,17 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
           !hex(input.requestId) || !hex(input.digest) || !hex(input.clientNonce) ||
           !validSendGuards(beforeSend, withSend)) throw mailboxError('INVALID');
       return serial(() => ({ op: 'observeFriendDecisionHost', ...input }), reply => {
+        const artifact = reply?.hostAttestation;
+        const fields = artifact?.schema === 3 ? ['schema', 'scope', 'head', 'decision',
+          'clientNonce', 'expiresAtMs', 'issuerKeyId', 'signature', 'lineage'] :
+          ['schema', 'scope', 'head', 'decision', 'clientNonce', 'expiresAtMs', 'issuerKeyId', 'signature'];
         if (!isShape(reply, ['hostAttestation']) ||
-            !isShape(reply.hostAttestation, ['schema', 'scope', 'head', 'decision',
-              'clientNonce', 'expiresAtMs', 'issuerKeyId', 'signature']) ||
-            reply.hostAttestation.clientNonce !== input.clientNonce) throw mailboxError('PROTOCOL');
+            ![1, 2, 3].includes(artifact?.schema) || !isShape(artifact, fields) ||
+            (artifact.schema === 3 && (!isShape(artifact.lineage,
+              ['predecessorHead', 'transitionHead', 'approvalDigest']) ||
+              !isShape(artifact.lineage.predecessorHead, ['revision', 'operation', 'digest']) ||
+              !isShape(artifact.lineage.transitionHead, ['revision', 'operation', 'digest']))) ||
+            artifact.clientNonce !== input.clientNonce) throw mailboxError('PROTOCOL');
         // The caller must verify the Host signature against an independently
         // installed key, the signed holder chain and the protected checkpoint.
         return reply.hostAttestation;
