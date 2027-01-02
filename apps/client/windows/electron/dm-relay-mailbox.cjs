@@ -1792,6 +1792,26 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         return proof;
       }, maxControlBytes, beforeSend, operationSignal, withSend);
     },
+    // The F7 continuation uses a distinct Server operation and the full signed
+    // genesis/transfer/ACK tuple. No caller is enabled until Host and audience
+    // gates can authorize a current successor route.
+    async claimFriendDecisionSuccessorPreKeyV7(input, { signal: operationSignal, beforeSend, withSend } = {}) {
+      if (!supportsDecisionV7Transfer || !(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
+      if (!isShape(input, ['requesterId', 'requestId', 'decisionGenesis', 'decisionTransfer', 'decisionAck']) ||
+          input.requesterId !== selected.profileId || !hex(input.requestId) || !f7Handoff(input) ||
+          input.decisionGenesis.scope.peerProfileId !== selected.profileId ||
+          !validSendGuards(beforeSend, withSend)) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'claimFriendDecisionSuccessorPreKeyV7', ...input }), reply => {
+        if (!isShape(reply, ['proof'])) throw mailboxError('PROTOCOL');
+        const proof = parseFriendsSignalPreKeyProof(reply.proof);
+        if (!proof || proof.relayId !== selected.relayId || proof.generationId !== selected.generationId ||
+            proof.profileId !== input.decisionTransfer.scope.localProfileId ||
+            proof.deviceId !== input.decisionTransfer.toDeviceId) throw mailboxError('PROTOCOL');
+        // The protected caller must verify the signed publication against the
+        // current exact roster before initializing any Signal session.
+        return proof;
+      }, maxControlBytes, beforeSend, operationSignal, withSend);
+    },
     async issueFriendDecisionSuccessorControl(input, guard) {
       if (!supportsDecisionHead || !supportsPreacceptControl ||
           !(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
@@ -1803,6 +1823,22 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
           input.decisionAck?.requestId !== input.requestId ||
           input.decisionAck?.toDeviceId !== input.decisionTransfer?.toDeviceId) throw mailboxError('INVALID');
       return serial(() => ({ op: 'issueFriendDecisionSuccessorControl', ...input }), reply => {
+        if (!isShape(reply, ['expiresAtMs']) || reply.expiresAtMs !== input.expiresAtMs) {
+          throw mailboxError('PROTOCOL');
+        }
+        return reply;
+      }, maxControlBytes, ...sendGuard(guard));
+    },
+    async issueFriendDecisionSuccessorControlV7(input, guard) {
+      if (!supportsDecisionV7Transfer || !supportsPreacceptControl ||
+          !(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
+      if (!isShape(input, ['requesterId', 'requestId', 'decisionGenesis', 'decisionTransfer',
+            'decisionAck', 'opaqueBearer', 'expiresAtMs']) ||
+          input.requesterId !== selected.profileId || !hex(input.requestId) || !f7Handoff(input) ||
+          input.decisionGenesis.scope.peerProfileId !== selected.profileId ||
+          !base64url(input.opaqueBearer, 32) || !timestamp(input.expiresAtMs) ||
+          input.expiresAtMs > input.decisionTransfer.expiresAtMs) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'issueFriendDecisionSuccessorControlV7', ...input }), reply => {
         if (!isShape(reply, ['expiresAtMs']) || reply.expiresAtMs !== input.expiresAtMs) {
           throw mailboxError('PROTOCOL');
         }

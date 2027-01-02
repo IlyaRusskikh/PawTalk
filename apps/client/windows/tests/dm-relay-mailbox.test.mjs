@@ -5963,6 +5963,55 @@ test('successor continuation claim is exact requester-only and remains separate 
   await assert.rejects((await legacy.open()).claimFriendDecisionSuccessorPreKey(input), denied);
 });
 
+test('F7 successor prekey and control require exact signed handoff tuple and qualified header', async t => {
+  const proof = claimedPreKeyProof();
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op === 'claimFriendDecisionSuccessorPreKeyV7') reply(response, 200, { proof });
+    else if (input.op === 'issueFriendDecisionSuccessorControlV7') {
+      reply(response, 200, { expiresAtMs: input.expiresAtMs });
+    } else return false;
+    return true;
+  }, undefined, { scopes: 1, relayStorageHeader: 'persistent', preacceptEventsHeader: '1',
+    preacceptControlHeader: '1', decisionHeadHeader: '1', decisionHostHeader: '1',
+    decisionV7TransferHeader: '1' });
+  const mailbox = await relay.open();
+  const requestId = hexId('7');
+  const scope = { localProfileId: proof.profileId, peerProfileId: relay.expected.profileId,
+    requestId, requestDigest: hexId('8') };
+  const decisionGenesis = { version: 2, originProtocol: 7, scope,
+    holderDeviceId: hexId('a'), holderDeviceKey: Buffer.alloc(32, 1).toString('base64url'),
+    rosterHead: hexId('b'), issuedAtMs: 1800000000000, expiresAtMs: 1800000010000,
+    signature: Buffer.alloc(64, 2).toString('base64url') };
+  const decisionTransfer = { version: 2, originProtocol: 7, predecessorProtocol: 7,
+    scope, fromEpoch: 1, toEpoch: 2, fromDeviceId: hexId('a'), toDeviceId: proof.deviceId,
+    toDeviceKey: Buffer.alloc(32, 3).toString('base64url'), rosterHead: hexId('c'),
+    predecessor: hexId('d'), issuedAtMs: 1800000000100, expiresAtMs: 1800000010000,
+    signature: Buffer.alloc(64, 4).toString('base64url') };
+  const decisionAck = { version: 2, originProtocol: 7, predecessorProtocol: 7,
+    kind: 'handoff-ack', requestId, requestDigest: scope.requestDigest,
+    intentDigest: createHash('sha256').update(JSON.stringify(decisionTransfer)).digest('hex'),
+    fromEpoch: 1, toEpoch: 2, fromDeviceId: decisionTransfer.fromDeviceId,
+    toDeviceId: proof.deviceId, predecessor: decisionTransfer.predecessor,
+    issuedAtMs: 1800000000101, signature: Buffer.alloc(64, 5).toString('base64url') };
+  const input = { requesterId: relay.expected.profileId, requestId,
+    decisionGenesis, decisionTransfer, decisionAck };
+  assert.deepEqual(await mailbox.claimFriendDecisionSuccessorPreKeyV7(input), proof);
+  assert.deepEqual(relay.seen.at(-1), { op: 'claimFriendDecisionSuccessorPreKeyV7', ...input });
+  const control = { ...input, opaqueBearer: Buffer.alloc(32, 7).toString('base64url'),
+    expiresAtMs: 1800000001000 };
+  assert.deepEqual(await mailbox.issueFriendDecisionSuccessorControlV7(control),
+    { expiresAtMs: control.expiresAtMs });
+  assert.deepEqual(relay.seen.at(-1), { op: 'issueFriendDecisionSuccessorControlV7', ...control });
+  await assert.rejects(mailbox.claimFriendDecisionSuccessorPreKeyV7({ ...input,
+    decisionAck: { ...decisionAck, intentDigest: hexId('f') } }), invalid);
+  await assert.rejects(mailbox.issueFriendDecisionSuccessorControlV7({ ...control,
+    expiresAtMs: decisionTransfer.expiresAtMs + 1 }), invalid);
+  const old = await fixture(t, undefined, undefined, { scopes: 1,
+    relayStorageHeader: 'persistent', preacceptEventsHeader: '1',
+    preacceptControlHeader: '1', decisionHeadHeader: '1', decisionHostHeader: '1' });
+  await assert.rejects((await old.open()).claimFriendDecisionSuccessorPreKeyV7(input), denied);
+});
+
 test('ordinary prekey claim can retry after a canonical busy response on the pinned socket', async t => {
   let claims = 0;
   const relay = await fixture(t, (input, response, reply) => {
