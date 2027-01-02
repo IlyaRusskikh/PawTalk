@@ -2350,6 +2350,44 @@ class Controller:
         with self.qualified_relay_service(legacy_launch=legacy_launch, closed_launch=closed_launch) as relay_id:
             return relay_id
 
+    def start_f7_community_only(self):
+        """Keep Community available after an F7 Relay fault on an exact bridge image.
+
+        The ordinary Community-only launch records a durable Relay-closing
+        barrier and replaces any prior container without Relay mounts. An
+        unqualified image cannot use this fallback.
+        """
+        from .release import community_start_mode, has_relay_v2_budget_evidence
+        self.relay_recovery._require_admin()
+        if sys.platform != 'linux':
+            return False
+        with lock(self.directory / 'relay-supervisor.lock', timeout=0), \
+                lock(self.relay_recovery.lock_file, timeout=5):
+            retained_f7 = has_relay_v2_budget_evidence(self.directory)
+            if not retained_f7:
+                try:
+                    raw_floor = _read_relay_record(self.directory / FLOOR_FILE, 4096,
+                                                   'Relay recovery floor')
+                except ValueError:
+                    raw_floor = None
+                retained_f7 = (type(raw_floor) is dict and
+                               type(raw_floor.get('minimumProtocol')) is int and
+                               raw_floor['minimumProtocol'] >= RELAY_V2_BUDGET_PROTOCOL)
+            if not retained_f7:
+                return False
+            state = self.state()
+            installed = read_relay_installation(self.directory)
+            if installed != state:
+                raise ValueError('Community-only fallback installed Server state changed')
+            try:
+                mode = community_start_mode(self.directory, state, windows=False)
+            except ValueError:
+                return False
+            if mode != 'community-only':
+                return False
+            self.runtime.start(state, self.config())
+            return True
+
     def qualified_relay_scope(self):
         """Return only the current installed Relay scope after Host preflight."""
         self.relay_recovery._require_admin()

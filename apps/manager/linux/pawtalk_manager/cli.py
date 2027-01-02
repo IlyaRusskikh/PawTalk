@@ -3141,7 +3141,19 @@ def relay_authority_command(controller, args):
     if args.action != 'supervise':
         raise ValueError('Unknown Relay authority operation')
 
-    relay_id = controller.registered_relay_id(closed_launch=True)
+    def start_f7_closed_community():
+        # A failed Relay startup may still launch an exact-qualified
+        # Community-only bridge. The Controller records the closing barrier
+        # before replacing the shared container; no Relay socket is issued.
+        fallback = getattr(type(controller), 'start_f7_community_only', None)
+        return fallback is not None and controller.start_f7_community_only()
+
+    try:
+        relay_id = controller.registered_relay_id(closed_launch=True)
+    except (OSError, ValueError):
+        if start_f7_closed_community():
+            return 0
+        raise
     notify_address = _relay_supervisor_notify_address()
     from .relay_checkpoint_operator import RelayCheckpointOperator
     operator = RelayCheckpointOperator(controller, _RELAY_SUPERVISOR_RUNTIME)
@@ -3164,12 +3176,16 @@ def relay_authority_command(controller, args):
             capacity_factory = installed_closed_observer_factory(controller.directory)
         except (OSError, ValueError, CapacityRecordError):
             capacity_factory = None
-        controller.serve_relay_authority(_RELAY_SUPERVISOR_RUNTIME, relay_id, preserve_mount=True, on_ready=ready,
-                                         checkpoint_stage=operator.prepare_stage, checkpoint_job=operator.serve,
-                                         operator_checkpoint=True,
-                                         launch_guard=lambda: _linux_require_no_stop_intent(controller),
-                                         capacity_wire_factory=capacity_factory,
-                                         capacity_observation_only=capacity_factory is not None)
+        try:
+            controller.serve_relay_authority(_RELAY_SUPERVISOR_RUNTIME, relay_id, preserve_mount=True, on_ready=ready,
+                                             checkpoint_stage=operator.prepare_stage, checkpoint_job=operator.serve,
+                                             operator_checkpoint=True,
+                                             launch_guard=lambda: _linux_require_no_stop_intent(controller),
+                                             capacity_wire_factory=capacity_factory,
+                                             capacity_observation_only=capacity_factory is not None)
+        except (OSError, ValueError):
+            if not start_f7_closed_community():
+                raise
     finally:
         signal.signal(signal.SIGTERM, previous)
         operator.close()

@@ -482,6 +482,47 @@ class RelaySupervisorCommandTests(unittest.TestCase):
                 atomic.assert_not_called()
                 run.assert_not_called()
 
+    def test_f7_supervisor_failure_starts_only_qualified_closed_community(self):
+        class ClosedController(SimpleNamespace):
+            def start_f7_community_only(self):
+                self.closed_calls += 1
+                return self.closed_result
+
+        original = self.controller
+        self.controller = ClosedController(**vars(original), closed_calls=0, closed_result=True)
+        self.controller.registered_relay_id.side_effect = ValueError('F7 broker checkpoint changed')
+        stack, atomic, run = self.host_operations()
+        with stack:
+            stack.enter_context(patch.object(cli, '_registered_relay_unit',
+                                             return_value=(self.unit_path, cli.RELAY_SUPERVISOR_UNIT)))
+            self.assertEqual(cli.relay_authority_command(self.controller, self.arguments('supervise')), 0)
+            self.controller.closed_result = False
+            with self.assertRaisesRegex(ValueError, 'F7 broker checkpoint changed'):
+                cli.relay_authority_command(self.controller, self.arguments('supervise'))
+        self.assertEqual(self.controller.closed_calls, 2)
+        self.controller.serve_relay_authority.assert_not_called()
+        atomic.assert_not_called()
+        run.assert_not_called()
+
+
+    def test_f7_closed_community_requires_retained_evidence_and_exact_bridge(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Mock()
+            manager = Controller(temporary, runtime=runtime)
+            manager.directory.mkdir(parents=True)
+            state = {'project': 'pawtalk-' + '1' * 12, 'volume': 'pawtalk-' + '1' * 12,
+                     'image': 'ghcr.io/ilyarusskikh/pawtalk-server@sha256:' + 'a' * 64}
+            manager.state_file.write_text(json.dumps(state), encoding='utf-8')
+            with patch.object(manager.relay_recovery, '_require_admin'), \
+                    patch.object(manager, 'config', return_value={}), \
+                    patch('pawtalk_manager.release.community_start_mode', return_value='community-only') as mode:
+                self.assertFalse(manager.start_f7_community_only())
+                mode.assert_not_called()
+                (manager.directory / 'relay-v2-broker-checkpoint-v1.json').write_bytes(b'damaged')
+                self.assertTrue(manager.start_f7_community_only())
+                runtime.start.assert_called_once_with(state, {})
+                mode.assert_called_once_with(manager.directory, state, windows=False)
+
     def test_registered_authority_with_unavailable_policy_can_register_or_stop_but_cannot_launch(self):
         def check_authority(*, closed_launch):
             if closed_launch:

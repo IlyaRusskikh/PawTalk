@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager import cli, config, controller, native, relay_deny_policy, relay_deny_policy_bootstrap, relay_host_worker, release as recovery, runtime
@@ -121,6 +121,32 @@ class RecoveryFloorTests(unittest.TestCase):
             selected = dict(self.state, image=IMAGE + '@' + current)
             self.assertEqual(recovery.community_start_mode(self.control, selected, windows=False),
                              'community-only')
+
+    def test_f7_supervisor_fallback_keeps_only_exact_community_bridge(self):
+        self.write_floor(protocol=7)
+        (self.control / 'relay-v2-broker-checkpoint-v1.json').write_bytes(b'damaged checkpoint')
+        current = 'sha256:' + 'c' * 64
+        selected = dict(self.state, image=IMAGE + '@' + current)
+        (self.control / 'installed.json').write_text(json.dumps(selected), encoding='utf-8')
+        runtime_owner = Mock()
+        manager = controller.Controller(self.root, runtime=runtime_owner)
+        with patch.object(manager.relay_recovery, '_require_admin'), \
+                patch.object(manager, 'config', return_value={}), \
+                patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS',
+                             {'compose': {self.digest, current}, 'windows': set()}), \
+                patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS',
+                             {'compose': {self.digest: 6, current: 7}, 'windows': {}}):
+            self.assertTrue(manager.start_f7_community_only())
+            runtime_owner.start.assert_called_once_with(selected, {})
+            runtime_owner.start.reset_mock()
+            (self.control / 'relay-v2-broker-checkpoint-v1.json').unlink()
+            self.assertTrue(manager.start_f7_community_only())
+            runtime_owner.start.assert_called_once_with(selected, {})
+            runtime_owner.start.reset_mock()
+            stale = dict(selected, image=IMAGE + '@' + self.digest)
+            (self.control / 'installed.json').write_text(json.dumps(stale), encoding='utf-8')
+            self.assertFalse(manager.start_f7_community_only())
+            runtime_owner.start.assert_not_called()
 
     def test_partial_native_host_key_directory_is_not_a_fresh_installation(self):
         key_directory = self.control / 'relay-host-authority'
