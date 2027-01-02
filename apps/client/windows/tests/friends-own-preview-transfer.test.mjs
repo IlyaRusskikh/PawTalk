@@ -10,6 +10,9 @@ const { dmFileManifestDigest, dmFileCaptionDigest } = require('../electron/dm-fi
 const { maxGalleryFiles } = require('../electron/friends-media-publication.cjs');
 const { createOwnPreviewTransfer, readOwnPreviewTransfer, splitOwnPreviewTransfer,
   ownPreviewPage, assembleOwnPreviewTransfer, maxPageBytes } = require('../electron/friends-own-preview-transfer.cjs');
+const { splitPersistentOwnPreviewPages, assemblePersistentOwnPreviewPages } =
+  require('../electron/friends-persistent-own-preview-pages.cjs');
+const { encodeOwnDeviceContentPacket } = require('../electron/dm-own-device-sync.cjs');
 const hash = value => createHash('sha256').update(value).digest('hex');
 const id = digit => digit.repeat(64);
 const profileId = id('1');
@@ -79,7 +82,7 @@ test('gallery preview must name the exact original manifest at its own position'
   assert.throws(() => createOwnPreviewTransfer({ ...input, group: { ...group, index: 1 } }), /binding or format mismatch/);
 });
 
-test('maximum accepted JPEG fits the 32-page plaintext budget with all bindings', () => {
+test('maximum accepted JPEG fits the 32-page plaintext budget with all bindings', t => {
   const filler = Buffer.alloc(12_288 - jpeg.length - 4, 0x41);
   const comment = Buffer.alloc(4);
   comment[0] = 0xff; comment[1] = 0xfe;
@@ -98,4 +101,28 @@ test('maximum accepted JPEG fits the 32-page plaintext budget with all bindings'
     })) };
   const grouped = splitOwnPreviewTransfer(createOwnPreviewTransfer({ ...input, group }), now + 60_000);
   assert.ok(grouped.fragments.length <= 32, 'the largest gallery must fit without increasing the queue');
+  const consentDigest = id('d');
+  const compact = splitPersistentOwnPreviewPages(createOwnPreviewTransfer({ ...input, group }), consentDigest);
+  assert.ok(compact.pages.length <= 32, 'the largest gallery fits the permanent content queue');
+  let maxPayload = 0;
+  let maxPlaintext = 0;
+  for (const page of compact.pages) {
+    maxPayload = Math.max(maxPayload, Buffer.byteLength(JSON.stringify(page)));
+    maxPlaintext = Math.max(maxPlaintext, Buffer.byteLength(JSON.stringify(
+      encodeOwnDeviceContentPacket(id('e'), id('f'), now + 60_000, 'transfer-page', page))));
+  }
+  assert.ok(maxPayload <= 1024, `content payload exceeded 1024 bytes: ${maxPayload}`);
+  assert.ok(maxPlaintext <= 2048, `Signal plaintext exceeded 2048 bytes: ${maxPlaintext}`);
+  t.diagnostic(`permanent JPEG worst case: ${compact.pages.length} pages, ` +
+    `${maxPayload} bytes/page payload, ${maxPlaintext} bytes/page Signal plaintext; native ciphertext and HTTP remain unmeasured`);
+  assert.deepEqual(assemblePersistentOwnPreviewPages(compact.pages,
+    { profileId, peerId, episodeId, approvalDigest: consentDigest, snapshotDigest: compact.snapshotDigest }),
+  createOwnPreviewTransfer({ ...input, group }));
+  assert.throws(() => assemblePersistentOwnPreviewPages(compact.pages,
+    { profileId, peerId, episodeId, approvalDigest: id('e'), snapshotDigest: compact.snapshotDigest }), /Invalid protected/);
+  assert.throws(() => assemblePersistentOwnPreviewPages(compact.pages.map((page, index) => index === 1
+    ? { ...page, f: compact.pages[0].f } : page),
+  { profileId, peerId, episodeId, approvalDigest: consentDigest, snapshotDigest: compact.snapshotDigest }), /Invalid protected/);
+  assert.throws(() => assemblePersistentOwnPreviewPages(compact.pages.slice(1),
+    { profileId, peerId, episodeId, approvalDigest: consentDigest, snapshotDigest: compact.snapshotDigest }), /Invalid protected/);
 });
