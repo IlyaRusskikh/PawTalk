@@ -21,6 +21,20 @@ func recordFriendDecisionV7HolderCapability(ctx context.Context, tx *sql.Tx,
 	lease relayFriendDecisionV7HolderLease, hostKey ed25519.PublicKey,
 	genesisRaw json.RawMessage, senderDeviceID, senderGrantID, bearer string,
 	requestedExpiry, now time.Time, approved relaypolicy.OpaqueFriendLimits) error {
+	return recordFriendDecisionV7HolderCapabilityInBatch(ctx, tx, authority, scope,
+		lease, hostKey, genesisRaw, senderDeviceID, senderGrantID, bearer,
+		requestedExpiry, now, approved, false)
+}
+
+// skipHeadCheck is allowed only for later members of a prevalidated complete
+// batch in one SQLite writer transaction. The first member checks the exact
+// Host head; earlier inserts change the projection before FINALIZE.
+func recordFriendDecisionV7HolderCapabilityInBatch(ctx context.Context, tx *sql.Tx,
+	authority relayAuthorityDatabase, scope relayCommunityAuthorityScope,
+	lease relayFriendDecisionV7HolderLease, hostKey ed25519.PublicKey,
+	genesisRaw json.RawMessage, senderDeviceID, senderGrantID, bearer string,
+	requestedExpiry, now time.Time, approved relaypolicy.OpaqueFriendLimits,
+	skipHeadCheck bool) error {
 	if ctx == nil || tx == nil || ctx.Err() != nil || authority.protocol != 8 || now.IsZero() ||
 		!lease.verifySignature(hostKey, now.UnixMilli()) || lease.Scope != scope ||
 		authority.scope.RelayID != scope.RelayID || authority.scope.GenerationID != scope.GenerationID ||
@@ -29,9 +43,11 @@ func recordFriendDecisionV7HolderCapability(ctx context.Context, tx *sql.Tx,
 		verifyCommunityDisclosureScopeSnapshot(ctx, tx, scope) != nil {
 		return errRelaySessionDenied
 	}
-	currentHead, err := authority.current(ctx, tx)
-	if err != nil || currentHead != lease.Head {
-		return errRelaySessionDenied
+	if !skipHeadCheck {
+		currentHead, err := authority.current(ctx, tx)
+		if err != nil || currentHead != lease.Head {
+			return errRelaySessionDenied
+		}
 	}
 	digest, err := opaqueFriendBearerDigest(bearer)
 	if err != nil || hex.EncodeToString(digest[:]) != lease.CapabilityDigest {

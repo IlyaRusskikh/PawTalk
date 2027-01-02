@@ -1867,24 +1867,40 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     // Transport only. The returned Host lease is untrusted until a separate
     // verifier checks its signature, current head, exact holder and roster.
     // Neither this method nor the negotiated header enables remote withdraw.
-    async issueFriendDecisionV7HolderCapability(input, guard) {
+    async issueFriendDecisionV7HolderCapabilities(input, guard) {
       if (!supportsDecisionV7HolderLease || !(selected.scopes & friendRequestScopes.submit)) {
         throw mailboxError('DENIED');
       }
       if (!isShape(input, ['requesterId', 'requestId', 'digest', 'decisionGenesis',
-            'recipientDeviceId', 'opaqueBearer', 'clientNonce', 'expiresAtMs']) ||
+            'holderCapabilities', 'expiresAtMs']) ||
           input.requesterId !== selected.profileId || !hex(input.requestId) || !hex(input.digest) ||
-          !hex(input.recipientDeviceId) || !hex(input.clientNonce) ||
-          !base64url(input.opaqueBearer, 32) || !timestamp(input.expiresAtMs) ||
+          !Array.isArray(input.holderCapabilities) || input.holderCapabilities.length < 1 ||
+          input.holderCapabilities.length > 17 || !timestamp(input.expiresAtMs) ||
           !f7Proof(input.decisionGenesis, 'genesis') ||
           input.decisionGenesis.originProtocol !== 7 ||
           input.decisionGenesis.scope.peerProfileId !== selected.profileId ||
           input.decisionGenesis.scope.requestId !== input.requestId ||
           input.decisionGenesis.scope.requestDigest !== input.digest ||
           input.expiresAtMs > input.decisionGenesis.expiresAtMs) throw mailboxError('INVALID');
-      return serial(() => ({ op: 'issueFriendDecisionV7HolderCapability', ...input }), reply => {
-        const lease = reply?.lease;
-        if (!isShape(reply, ['lease']) || !isShape(lease, ['schema', 'scope', 'head', 'lineage',
+      let previous = '';
+      const bearers = new Set(), nonces = new Set();
+      for (const holder of input.holderCapabilities) {
+        if (!isShape(holder, ['recipientDeviceId', 'opaqueBearer', 'clientNonce']) ||
+            !hex(holder.recipientDeviceId) || holder.recipientDeviceId <= previous ||
+            !hex(holder.clientNonce) || !base64url(holder.opaqueBearer, 32) ||
+            bearers.has(holder.opaqueBearer) || nonces.has(holder.clientNonce)) throw mailboxError('INVALID');
+        previous = holder.recipientDeviceId;
+        bearers.add(holder.opaqueBearer);
+        nonces.add(holder.clientNonce);
+      }
+      return serial(() => ({ op: 'issueFriendDecisionV7HolderCapabilities', ...input }), reply => {
+        const leases = reply?.leases;
+        if (!isShape(reply, ['leases']) || !Array.isArray(leases) ||
+            leases.length !== input.holderCapabilities.length) throw mailboxError('PROTOCOL');
+        let first;
+        for (let index = 0; index < leases.length; index++) {
+          const lease = leases[index], holder = input.holderCapabilities[index];
+          if (!isShape(lease, ['schema', 'scope', 'head', 'lineage',
               'decision', 'holder', 'budget', 'capabilityDigest', 'clientNonce', 'issuedAtMs',
               'expiresAtMs', 'issuerKeyId', 'signature']) || lease.schema !== 1 ||
             lease.scope?.relayId !== selected.relayId ||
@@ -1893,16 +1909,25 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             lease.decision?.requestId !== input.requestId ||
             lease.decision?.friendRequestDigest !== input.digest ||
             lease.decision?.recipientId !== input.decisionGenesis.scope.localProfileId ||
-            lease.holder?.deviceId !== input.recipientDeviceId ||
-            lease.clientNonce !== input.clientNonce ||
+            lease.holder?.deviceId !== holder.recipientDeviceId ||
+            lease.clientNonce !== holder.clientNonce ||
             lease.capabilityDigest !== createHash('sha256')
-              .update(Buffer.from(input.opaqueBearer, 'base64url')).digest('hex') ||
+              .update(Buffer.from(holder.opaqueBearer, 'base64url')).digest('hex') ||
+            lease.budget?.audienceCount !== leases.length ||
             !hex(lease.issuerKeyId) || !base64url(lease.signature, 64) ||
             !timestamp(lease.issuedAtMs) || !timestamp(lease.expiresAtMs) ||
             lease.expiresAtMs <= lease.issuedAtMs ||
-            lease.expiresAtMs - lease.issuedAtMs > 30_000) throw mailboxError('PROTOCOL');
-        return Object.freeze({ status: 'unverified', lease });
-      }, maxControlBytes, ...sendGuard(guard));
+            lease.expiresAtMs - lease.issuedAtMs > 30_000 ||
+            first && (JSON.stringify(lease.scope) !== JSON.stringify(first.scope) ||
+              JSON.stringify(lease.head) !== JSON.stringify(first.head) ||
+              JSON.stringify(lease.lineage) !== JSON.stringify(first.lineage) ||
+              JSON.stringify(lease.decision) !== JSON.stringify(first.decision) ||
+              JSON.stringify(lease.budget) !== JSON.stringify(first.budget) ||
+              lease.issuerKeyId !== first.issuerKeyId)) throw mailboxError('PROTOCOL');
+          first ??= lease;
+        }
+        return Object.freeze({ status: 'unverified', leases: Object.freeze(leases) });
+      }, maxWireBytes, ...sendGuard(guard));
     },
     async confirmFriendDecisionTransfer(input, { signal: operationSignal, beforeSend, withSend } = {}) {
       if (!supportsDecisionHead || !(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');

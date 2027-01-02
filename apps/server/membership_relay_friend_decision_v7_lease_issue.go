@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"time"
 
@@ -13,11 +15,44 @@ import (
 // is enabled. The Host signs a type-neutral lease only after checking its
 // pinned authority and exact holder basis. The Server rechecks the live submit session and
 // commits the capability under its protected writer and current Host fence.
-func (mailbox relayDeviceMailbox) issueFriendDecisionV7HolderCapability(ctx context.Context,
+type relayFriendDecisionV7HolderRequest struct {
+	RecipientDeviceID string `json:"recipientDeviceId"`
+	OpaqueBearer      string `json:"opaqueBearer"`
+	ClientNonce       string `json:"clientNonce"`
+}
+
+func validFriendDecisionV7LeaseBatch(leases []relayFriendDecisionV7HolderLease,
+	holders []relayFriendDecisionV7HolderRequest, head relayHostAuthorityHead,
+	scope relayCommunityAuthorityScope, requesterID, requestID, requestDigest string,
+	hostKey ed25519.PublicKey, nowMS int64) bool {
+	if len(holders) < 1 || len(holders) > 17 || len(leases) != len(holders) {
+		return false
+	}
+	for index, lease := range leases {
+		holder := holders[index]
+		digest, err := opaqueFriendBearerDigest(holder.OpaqueBearer)
+		if err != nil || lease.CapabilityDigest != hex.EncodeToString(digest[:]) {
+			return false
+		}
+		if !lease.verifySignature(hostKey, nowMS) || lease.Head != head || lease.Scope != scope ||
+			lease.Budget.AudienceCount != len(holders) ||
+			lease.Decision.RequesterID != requesterID || lease.Decision.RequestID != requestID ||
+			lease.Decision.FriendRequestDigest != requestDigest ||
+			lease.Holder.DeviceID != holder.RecipientDeviceID ||
+			lease.ClientNonce != holder.ClientNonce ||
+			index > 0 && (lease.Decision != leases[0].Decision ||
+				lease.Lineage != leases[0].Lineage || lease.Budget != leases[0].Budget) {
+			return false
+		}
+	}
+	return true
+}
+
+func (mailbox relayDeviceMailbox) issueFriendDecisionV7HolderCapabilities(ctx context.Context,
 	binding [32]byte, credential, requesterID, requestID, requestDigest string,
-	genesis json.RawMessage, holderID, bearer, nonce string,
-	requestedExpiry time.Time) (relayFriendDecisionV7HolderLease, error) {
-	var denied relayFriendDecisionV7HolderLease
+	genesis json.RawMessage, holders []relayFriendDecisionV7HolderRequest,
+	requestedExpiry time.Time) ([]relayFriendDecisionV7HolderLease, error) {
+	var denied []relayFriendDecisionV7HolderLease
 	if ctx == nil || ctx.Err() != nil || mailbox.gate == nil ||
 		mailbox.gate.authority.protocol != 8 || !mailbox.friendDecisionV7Qualified ||
 		!mailbox.qualifiedOpaqueFriendCapacityBase() || mailbox.friendRequests == nil ||
@@ -25,10 +60,24 @@ func (mailbox relayDeviceMailbox) issueFriendDecisionV7HolderCapability(ctx cont
 		mailbox.friendDecisionV7BrokerExchange == nil ||
 		!mailbox.friendDecisionHostScope.valid() || binding == [32]byte{} ||
 		!validHexID(requesterID, 64) || !validHexID(requestID, 64) ||
-		!validHexID(requestDigest, 64) || !validHexID(holderID, 64) ||
-		!validHexID(nonce, 64) || len(genesis) < 2 || len(genesis) > 2048 ||
+		!validHexID(requestDigest, 64) || len(holders) < 1 || len(holders) > 17 ||
+		len(genesis) < 2 || len(genesis) > 2048 ||
 		!json.Valid(genesis) || !requestedExpiry.Equal(time.UnixMilli(requestedExpiry.UnixMilli())) {
 		return denied, errRelaySessionDenied
+	}
+	previous := ""
+	bearers, nonces := make(map[string]bool, len(holders)), make(map[string]bool, len(holders))
+	for _, holder := range holders {
+		if !validHexID(holder.RecipientDeviceID, 64) || holder.RecipientDeviceID <= previous ||
+			!validHexID(holder.ClientNonce, 64) || bearers[holder.OpaqueBearer] ||
+			nonces[holder.ClientNonce] {
+			return denied, errRelaySessionDenied
+		}
+		if _, err := opaqueFriendBearerDigest(holder.OpaqueBearer); err != nil {
+			return denied, errRelaySessionDenied
+		}
+		previous = holder.RecipientDeviceID
+		bearers[holder.OpaqueBearer], nonces[holder.ClientNonce] = true, true
 	}
 	gate := mailbox.gate
 	scope := mailbox.friendDecisionHostScope
@@ -72,10 +121,19 @@ func (mailbox relayDeviceMailbox) issueFriendDecisionV7HolderCapability(ctx cont
 		physicalBroker, mailbox.friendDecisionV7BrokerExchange) != nil {
 		return denied, errRelaySessionDenied
 	}
-	lease, err := mailbox.friendDecisionV7LeaseQuery(held, observation.head,
-		requesterID, requestID, requestDigest, genesis, holderID, bearer, nonce)
-	if err != nil || !lease.verifySignature(mailbox.friendDecisionHostKey, gate.clock().UnixMilli()) ||
-		lease.Head != observation.head || lease.Scope != scope {
+	leases := make([]relayFriendDecisionV7HolderLease, 0, len(holders))
+	for _, holder := range holders {
+		lease, err := mailbox.friendDecisionV7LeaseQuery(held, observation.head,
+			requesterID, requestID, requestDigest, genesis, holder.RecipientDeviceID,
+			holder.OpaqueBearer, holder.ClientNonce)
+		if err != nil {
+			return denied, errRelaySessionDenied
+		}
+		leases = append(leases, lease)
+	}
+	if !validFriendDecisionV7LeaseBatch(leases, holders, observation.head, scope,
+		requesterID, requestID, requestDigest, mailbox.friendDecisionHostKey,
+		gate.clock().UnixMilli()) {
 		return denied, errRelaySessionDenied
 	}
 	operation, err := randomHex(32)
@@ -97,12 +155,18 @@ func (mailbox relayDeviceMailbox) issueFriendDecisionV7HolderCapability(ctx cont
 		if err != nil || session.Claim.DeviceID != device || session.GrantID != grant {
 			return errRelaySessionDenied
 		}
-		return recordFriendDecisionV7HolderCapability(ctx, tx, gate.authority, scope,
-			lease, mailbox.friendDecisionHostKey, genesis, device, grant, bearer,
-			requestedExpiry, gate.clock(), *mailbox.opaqueFriendLimits)
+		for index, lease := range leases {
+			if err := recordFriendDecisionV7HolderCapabilityInBatch(ctx, tx, gate.authority, scope,
+				lease, mailbox.friendDecisionHostKey, genesis, device, grant,
+				holders[index].OpaqueBearer, requestedExpiry, gate.clock(),
+				*mailbox.opaqueFriendLimits, index > 0); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil || !requestedExpiry.After(gate.clock()) {
 		return denied, errRelaySessionDenied
 	}
-	return lease, nil
+	return leases, nil
 }

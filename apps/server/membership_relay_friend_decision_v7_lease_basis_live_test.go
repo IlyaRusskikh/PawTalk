@@ -310,6 +310,21 @@ func TestFriendDecisionV7LeaseBasisUsesSignedOriginAndCurrentHolder(t *testing.T
 	}
 	current.Phase, current.PendingDigest, current.AckDigest = "ACTIVE", "", ""
 	current.Epoch, current.CurrentDeviceID, current.HeadDigest = 2, successorID, confirmDigest
+	successorIdentity := identity
+	successorIdentity.DeviceID = successorID
+	frame, err = signatureFrame(relaySignalIdentityDomain, "1", successorIdentity.ProfileID,
+		successorIdentity.DeviceID, successorIdentity.RosterHead, successorIdentity.SignalPublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	successorIdentity.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(successorDevice, frame))
+	if _, err = tx.ExecContext(ctx, `INSERT INTO relay_signal_identities
+		(relay_id,generation_id,profile_id,device_id,roster_head,signal_public_key,signature)
+		VALUES(?,?,?,?,?,?,?)`, fixture.scope.RelayID, fixture.scope.GenerationID,
+		successorIdentity.ProfileID, successorIdentity.DeviceID, successorIdentity.RosterHead,
+		successorIdentity.SignalPublicKey, successorIdentity.Signature); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err = readCurrentFriendDecisionV7LeaseBasis(ctx, tx, fixture.scope, current,
 		originalRaw, genesisRaw, holderID, nonce, fixture.now); err != nil {
 		t.Fatal("complete confirmed transfer lost historical holder", err)
@@ -451,6 +466,94 @@ func TestFriendDecisionV7LeaseBasisUsesSignedOriginAndCurrentHolder(t *testing.T
 	opaqueLimits := relaypolicy.OpaqueFriendLimits{MaxCapabilities: 64, MaxCapabilitiesPerRequest: 3,
 		MaxRetainedEvents: 256, MaxEventsPerCapability: 16, MaxEnvelopeBytes: 3072,
 		MaxReservedBytes: 1048576, MaxLifetime: 15 * time.Minute}
+	// Both historical holders must be recorded under the same pre-transition
+	// Host head. A failed second write must leave neither capability behind.
+	secondNonce := strings.Repeat("9", 64)
+	secondBearer := base64.RawURLEncoding.EncodeToString(bytesRepeated(0x77, 32))
+	secondDigest, err := opaqueFriendBearerDigest(secondBearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookupTx := fixture.tx(t)
+	secondHolder, _, err := readCurrentFriendDecisionV7LeaseBasis(ctx, lookupTx, fixture.scope,
+		current, originalRaw, genesisRaw, successorID, secondNonce, fixture.now)
+	_ = lookupTx.Rollback()
+	if err != nil {
+		t.Fatal("successor holder basis", err)
+	}
+	secondLease := lease
+	secondLease.Holder = secondHolder
+	secondLease.CapabilityDigest = hex.EncodeToString(secondDigest[:])
+	secondLease.ClientNonce = secondNonce
+	secondFrame, err := secondLease.frame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondLease.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(issuer, secondFrame))
+	holderRequests := []relayFriendDecisionV7HolderRequest{
+		{RecipientDeviceID: holderID, OpaqueBearer: bearer, ClientNonce: nonce},
+		{RecipientDeviceID: successorID, OpaqueBearer: secondBearer, ClientNonce: secondNonce},
+	}
+	signedLeases := []relayFriendDecisionV7HolderLease{lease, secondLease}
+	if holderRequests[0].RecipientDeviceID > holderRequests[1].RecipientDeviceID {
+		holderRequests[0], holderRequests[1] = holderRequests[1], holderRequests[0]
+		signedLeases[0], signedLeases[1] = signedLeases[1], signedLeases[0]
+	}
+	batchValid := func(candidate []relayFriendDecisionV7HolderLease) bool {
+		return validFriendDecisionV7LeaseBatch(candidate, holderRequests, leaseHead,
+			workerRequest.Scope, current.RequesterID, requestID, requestDigest,
+			issuer.Public().(ed25519.PublicKey), fixture.now.UnixMilli())
+	}
+	if !batchValid(signedLeases) || batchValid(signedLeases[:1]) {
+		t.Fatal("complete signed holder set accepted incompletely")
+	}
+	mixedHead := append([]relayFriendDecisionV7HolderLease(nil), signedLeases...)
+	mixedHead[1].Head = currentHostHead
+	if batchValid(mixedHead) {
+		t.Fatal("mixed Host heads admitted as one holder set")
+	}
+	failedTx := fixture.tx(t)
+	if err = recordFriendDecisionV7HolderCapability(ctx, failedTx, authority, workerRequest.Scope,
+		lease, issuer.Public().(ed25519.PublicKey), genesisRaw, requesterID, requesterGrant,
+		bearer, fixture.now.Add(30*time.Second), fixture.now, opaqueLimits); err != nil {
+		t.Fatal("first holder before failed batch", err)
+	}
+	badSecond := secondLease
+	badSecond.Holder.GrantCommitment = strings.Repeat("f", 64)
+	if err = recordFriendDecisionV7HolderCapabilityInBatch(ctx, failedTx, authority,
+		workerRequest.Scope, badSecond, issuer.Public().(ed25519.PublicKey), genesisRaw,
+		requesterID, requesterGrant, secondBearer, fixture.now.Add(30*time.Second),
+		fixture.now, opaqueLimits, true); err == nil {
+		t.Fatal("invalid second holder admitted after first insert")
+	}
+	if err = failedTx.Rollback(); err != nil {
+		t.Fatal("failed holder batch rollback", err)
+	}
+	batchTx := fixture.tx(t)
+	if err = recordFriendDecisionV7HolderCapability(ctx, batchTx, authority, workerRequest.Scope,
+		lease, issuer.Public().(ed25519.PublicKey), genesisRaw, requesterID, requesterGrant,
+		bearer, fixture.now.Add(30*time.Second), fixture.now, opaqueLimits); err != nil {
+		t.Fatal("first holder of atomic batch", err)
+	}
+	if err = recordFriendDecisionV7HolderCapabilityInBatch(ctx, batchTx, authority, workerRequest.Scope,
+		secondLease, issuer.Public().(ed25519.PublicKey), genesisRaw, requesterID, requesterGrant,
+		secondBearer, fixture.now.Add(30*time.Second), fixture.now, opaqueLimits, true); err != nil {
+		t.Fatal("second holder of atomic batch", err)
+	}
+	var batchCount int
+	if err = batchTx.QueryRowContext(ctx, `SELECT COUNT(*) FROM relay_friend_opaque_capabilities
+		WHERE relay_id=? AND generation_id=? AND request_id=?`, fixture.scope.RelayID,
+		fixture.scope.GenerationID, requestID).Scan(&batchCount); err != nil || batchCount != 2 {
+		t.Fatalf("atomic holder count = %d, %v", batchCount, err)
+	}
+	_ = batchTx.Rollback()
+	rolledBack := fixture.tx(t)
+	if err = rolledBack.QueryRowContext(ctx, `SELECT COUNT(*) FROM relay_friend_opaque_capabilities
+		WHERE relay_id=? AND generation_id=? AND request_id=?`, fixture.scope.RelayID,
+		fixture.scope.GenerationID, requestID).Scan(&batchCount); err != nil || batchCount != 0 {
+		t.Fatalf("rolled-back holder count = %d, %v", batchCount, err)
+	}
+	_ = rolledBack.Rollback()
 	recordTx := fixture.tx(t)
 	defer recordTx.Rollback()
 	record := func(candidate relayFriendDecisionV7HolderLease, limits relaypolicy.OpaqueFriendLimits) error {

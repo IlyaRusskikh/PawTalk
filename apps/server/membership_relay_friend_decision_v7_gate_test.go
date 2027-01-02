@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
 	"strings"
 	"testing"
 
@@ -111,25 +112,26 @@ func TestFriendDecisionV7SuccessorHTTPProofShape(t *testing.T) {
 	}
 }
 
-func TestFriendDecisionV7HolderCapabilityHTTPRequiresExactTypeNeutralFields(t *testing.T) {
+func TestFriendDecisionV7HolderCapabilitiesHTTPRequiresExactTypeNeutralFields(t *testing.T) {
 	ident := strings.Repeat("a", 64)
-	body := `{"op":"issueFriendDecisionV7HolderCapability","requesterId":"` + ident +
+	bearer := base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("x", 32)))
+	body := `{"op":"issueFriendDecisionV7HolderCapabilities","requesterId":"` + ident +
 		`","requestId":"` + ident + `","digest":"` + ident +
-		`","decisionGenesis":{},"recipientDeviceId":"` + ident +
-		`","opaqueBearer":"bearer","clientNonce":"` + ident +
-		`","expiresAtMs":1800000000000}`
+		`","decisionGenesis":{},"holderCapabilities":[{"recipientDeviceId":"` + ident +
+		`","opaqueBearer":"` + bearer + `","clientNonce":"` + ident +
+		`"}],"expiresAtMs":1800000000000}`
 	if request, err := readRelayMailboxHTTPRequest(strings.NewReader(body)); err != nil ||
-		request.op != "issueFriendDecisionV7HolderCapability" {
+		request.op != "issueFriendDecisionV7HolderCapabilities" {
 		t.Fatalf("exact type-neutral holder request rejected: %v", err)
 	}
 	for _, invalid := range []string{
 		strings.Replace(body, `,"decisionGenesis":{}`, "", 1),
 		strings.Replace(body, `"decisionGenesis":{}`, `"decisionGenesis":null`, 1),
-		strings.Replace(body, `"clientNonce":"`+ident+`"`, `"clientNonce":"bad"`, 1),
+		strings.Replace(body, `"clientNonce":"`+ident+`"`, `"clientNonce":null`, 1),
 		strings.Replace(body, `"recipientDeviceId":"`+ident+`"`, `"recipientDeviceId":null`, 1),
 		strings.Replace(body, `,"digest":"`+ident+`"`, "", 1),
-		strings.Replace(body, `"op":"issueFriendDecisionV7HolderCapability"`,
-			`"op":"issueFriendDecisionV7HolderCapability","kind":"withdraw"`, 1),
+		strings.Replace(body, `"op":"issueFriendDecisionV7HolderCapabilities"`,
+			`"op":"issueFriendDecisionV7HolderCapabilities","kind":"withdraw"`, 1),
 	} {
 		if _, err := readRelayMailboxHTTPRequest(strings.NewReader(invalid)); err == nil {
 			t.Fatalf("invalid holder request accepted: %s", invalid)

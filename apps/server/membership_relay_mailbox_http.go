@@ -114,6 +114,8 @@ type relayMailboxHTTPRequest struct {
 	decisionTransferRaw                       json.RawMessage
 	decisionAckRaw                            json.RawMessage
 	decisionConfirmationRaw                   json.RawMessage
+	holderCapabilitiesRaw                     json.RawMessage
+	holderCapabilities                        []relayFriendDecisionV7HolderRequest
 	commonCommunity                           relayCommonCommunityRequest
 	commonCommunityStored                     relayCommonCommunityStoredRequest
 	sharedCommunityConsentRaw                 json.RawMessage
@@ -137,6 +139,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"decisionTransfer":     &request.decisionTransferRaw,
 		"decisionAck":          &request.decisionAckRaw,
 		"decisionConfirmation": &request.decisionConfirmationRaw,
+		"holderCapabilities":   &request.holderCapabilitiesRaw,
 		"requesterId":          &request.requesterID, "includeRouteExpiry": &request.includeRouteExpiry,
 		"clientNonce":  &request.clientNonce,
 		"eventDigest":  &request.eventDigest,
@@ -408,15 +411,40 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			request.expiresAtMS <= 0 || request.expiresAtMS > relayHostSafeInteger {
 			return request, errRelaySessionDenied
 		}
-	case "issueFriendDecisionV7HolderCapability":
-		expected = []string{"requesterId", "requestId", "digest", "decisionGenesis", "recipientDeviceId", "opaqueBearer", "clientNonce", "expiresAtMs"}
+	case "issueFriendDecisionV7HolderCapabilities":
+		expected = []string{"requesterId", "requestId", "digest", "decisionGenesis", "holderCapabilities", "expiresAtMs"}
 		if !validHexID(request.requesterID, 64) || !validHexID(request.requestID, 64) ||
-			!validHexID(request.digest, 64) || !validHexID(request.recipientDeviceID, 64) ||
-			!validHexID(request.clientNonce, 64) ||
+			!validHexID(request.digest, 64) ||
 			len(request.decisionGenesisRaw) < 2 || len(request.decisionGenesisRaw) > 2048 ||
 			request.decisionGenesisRaw[0] != '{' ||
 			request.expiresAtMS <= 0 || request.expiresAtMS > relayHostSafeInteger {
 			return request, errRelaySessionDenied
+		}
+		var entries []json.RawMessage
+		if json.Unmarshal(request.holderCapabilitiesRaw, &entries) != nil || len(entries) < 1 || len(entries) > 17 {
+			return request, errRelaySessionDenied
+		}
+		previous := ""
+		bearers, nonces := make(map[string]bool, len(entries)), make(map[string]bool, len(entries))
+		for _, raw := range entries {
+			if _, err := decodeRelayDenyPolicyObject(raw, "recipientDeviceId", "opaqueBearer", "clientNonce"); err != nil {
+				return request, errRelaySessionDenied
+			}
+			var holder relayFriendDecisionV7HolderRequest
+			if json.Unmarshal(raw, &holder) != nil {
+				return request, errRelaySessionDenied
+			}
+			if !validHexID(holder.RecipientDeviceID, 64) || holder.RecipientDeviceID <= previous ||
+				!validHexID(holder.ClientNonce, 64) || bearers[holder.OpaqueBearer] ||
+				nonces[holder.ClientNonce] {
+				return request, errRelaySessionDenied
+			}
+			if _, err := opaqueFriendBearerDigest(holder.OpaqueBearer); err != nil {
+				return request, errRelaySessionDenied
+			}
+			previous = holder.RecipientDeviceID
+			bearers[holder.OpaqueBearer], nonces[holder.ClientNonce] = true, true
+			request.holderCapabilities = append(request.holderCapabilities, holder)
 		}
 	case "confirmFriendDecisionTransfer":
 		expected = []string{"requesterId", "requestId", "decisionTransfer", "decisionAck", "decisionConfirmation"}
@@ -1234,17 +1262,16 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 			ExpiresAtMS int64 `json:"expiresAtMs"`
 		}{ExpiresAtMS: expiry.UnixMilli()})
 	}
-	if request.op == "issueFriendDecisionV7HolderCapability" {
-		lease, err := mailbox.issueFriendDecisionV7HolderCapability(ctx, binding, credential,
+	if request.op == "issueFriendDecisionV7HolderCapabilities" {
+		leases, err := mailbox.issueFriendDecisionV7HolderCapabilities(ctx, binding, credential,
 			request.requesterID, request.requestID, request.digest,
-			request.decisionGenesisRaw, request.recipientDeviceID,
-			request.opaqueBearer, request.clientNonce, time.UnixMilli(request.expiresAtMS))
+			request.decisionGenesisRaw, request.holderCapabilities, time.UnixMilli(request.expiresAtMS))
 		if err != nil {
 			return err
 		}
 		return reply(struct {
-			Lease relayFriendDecisionV7HolderLease `json:"lease"`
-		}{Lease: lease})
+			Leases []relayFriendDecisionV7HolderLease `json:"leases"`
+		}{Leases: leases})
 	}
 	if request.op == "confirmFriendDecisionTransfer" {
 		if err := mailbox.confirmFriendDecisionTransfer(ctx, binding, credential,
