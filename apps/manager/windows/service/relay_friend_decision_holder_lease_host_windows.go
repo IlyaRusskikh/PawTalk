@@ -55,7 +55,7 @@ func (owner *windowsRelayResidentOwner) handleFriendDecisionHolderLeaseHost(ctx 
 	snapshot, err := dir.readHostVerifiedSnapshot(owner.root)
 	floor, decodeErr := relayfloor.Decode(snapshot.raw)
 	if err != nil || decodeErr != nil || snapshot.state != windowsRelayFloorClean ||
-		floor.MinimumProtocol != 7 || floor.Project != binding.Project ||
+		floor.MinimumProtocol != 8 || floor.Project != binding.Project ||
 		floor.Authority.RelayID != binding.RelayID || floor.Authority.Generation != binding.Generation ||
 		floor.Authority.Pending != nil || floor.Authority.Quarantined != nil ||
 		floor.Authority.Reset != nil || floor.Authority.GenesisAvailable != nil ||
@@ -69,7 +69,12 @@ func (owner *windowsRelayResidentOwner) handleFriendDecisionHolderLeaseHost(ctx 
 	defer clear(key[:])
 	marker, markerErr := readWindowsRelayV2BudgetMarkerHeld(lock, key)
 	checkpoint, checkpointErr := readWindowsRelayV2BrokerCheckpointHeld(lock, key)
+	f7Marker, f7Err := readWindowsRelayProtocolMigrationMarkerHeld(lock,
+		windowsRelayF7LeaseMarkerMigration, key)
 	if markerErr != nil || checkpointErr != nil || marker == nil || checkpoint == nil ||
+		f7Err != nil || f7Marker == nil || f7Marker.F7Budget == nil ||
+		!windowsRelayMigrationEvidenceInLineage(snapshot, *f7Marker) ||
+		verifyWindowsRelayProtocolMigrationEvidenceHeld(lock, dir, owner.root, snapshot, floor) != nil ||
 		!windowsRelayV2BudgetEvidenceInLineage(snapshot, *marker) ||
 		!windowsRelayV2BrokerCheckpointMatchesMarker(*checkpoint, *marker) ||
 		!active.consumeWindowsRelayV2BrokerStatus(binding, request.Head, checkpoint.PhysicalDigest) ||
@@ -101,6 +106,10 @@ func (owner *windowsRelayResidentOwner) handleFriendDecisionHolderLeaseHost(ctx 
 	if err != nil || !live() || ctx.Err() != nil || time.Now().UnixMilli() >= request.ExpiresAtMS {
 		return nil, errWindowsFriendDecisionHost
 	}
+	budget, ok := f7Marker.F7Budget.forAudience(worker.AudienceCount)
+	if !ok {
+		return nil, errWindowsFriendDecisionHost
+	}
 	freshFloor, err := dir.readHostVerifiedSnapshot(owner.root)
 	if err != nil {
 		return nil, errWindowsFriendDecisionHost
@@ -124,10 +133,9 @@ func (owner *windowsRelayResidentOwner) handleFriendDecisionHolderLeaseHost(ctx 
 	until := min(worker.ExpiresAtMS, now.UnixMilli()+30000)
 	artifact := windowsFriendDecisionHolderLease{Schema: 1, Scope: request.Scope, Head: request.Head,
 		Lineage: lineage, Decision: worker.Decision, Holder: worker.Holder,
+		Budget:           budget,
 		CapabilityDigest: request.CapabilityDigest, ClientNonce: request.ClientNonce,
 		IssuedAtMS: now.UnixMilli(), ExpiresAtMS: until}
-	// Budget intentionally remains zero until a distinct durable Host-approved
-	// F7 policy is read and checked here; the signer rejects the zero value.
 	signed, err := signWindowsFriendDecisionHolderLease(artifact, seed, now)
 	if err != nil || !live() || ctx.Err() != nil || time.Now().UnixMilli() >= request.ExpiresAtMS {
 		return nil, errWindowsFriendDecisionHost

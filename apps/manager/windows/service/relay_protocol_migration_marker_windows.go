@@ -23,16 +23,17 @@ var errWindowsRelayProtocolMigrationMarker = errors.New("Windows Relay protocol 
 const windowsRelayMigrationMarkerLimit = 4096
 
 type windowsRelayProtocolMigrationMarker struct {
-	Schema       int                       `json:"schema"`
-	Kind         windowsRelayMigrationKind `json:"kind"`
-	Project      string                    `json:"project"`
-	RelayID      string                    `json:"relayId"`
-	Generation   string                    `json:"generation"`
-	ImageSHA256  string                    `json:"imageSha256"`
-	Predecessor  windowsRelayAuthorityHead `json:"predecessor"`
-	Successor    windowsRelayAuthorityHead `json:"successor"`
-	PolicyDigest string                    `json:"policyDigest"`
-	MAC          string                    `json:"mac"`
+	Schema       int                                  `json:"schema"`
+	Kind         windowsRelayMigrationKind            `json:"kind"`
+	Project      string                               `json:"project"`
+	RelayID      string                               `json:"relayId"`
+	Generation   string                               `json:"generation"`
+	ImageSHA256  string                               `json:"imageSha256"`
+	Predecessor  windowsRelayAuthorityHead            `json:"predecessor"`
+	Successor    windowsRelayAuthorityHead            `json:"successor"`
+	PolicyDigest string                               `json:"policyDigest"`
+	F7Budget     *windowsFriendDecisionF7BudgetPolicy `json:"f7Budget,omitempty"`
+	MAC          string                               `json:"mac"`
 }
 
 func windowsRelayProtocolMarkerFilename(kind windowsRelayMigrationKind) (string, bool) {
@@ -58,15 +59,21 @@ func (marker windowsRelayProtocolMigrationMarker) valid() bool {
 		marker.Successor.valid() && marker.Predecessor.Revision < 1<<53-1 &&
 		marker.Successor.Revision == marker.Predecessor.Revision+1 &&
 		marker.Successor.Operation != marker.Predecessor.Operation &&
-		windowsRelayLaunchHex(marker.PolicyDigest, 64)
+		windowsRelayLaunchHex(marker.PolicyDigest, 64) &&
+		((marker.Kind == windowsRelayF7LeaseMarkerMigration && marker.F7Budget != nil && marker.F7Budget.valid()) ||
+			(marker.Kind != windowsRelayF7LeaseMarkerMigration && marker.F7Budget == nil))
 }
 
 func (marker windowsRelayProtocolMigrationMarker) fields() []string {
-	return []string{"1", string(marker.Kind), marker.Project, marker.RelayID, marker.Generation,
+	fields := []string{"1", string(marker.Kind), marker.Project, marker.RelayID, marker.Generation,
 		marker.ImageSHA256, strconv.FormatUint(marker.Predecessor.Revision, 10),
 		marker.Predecessor.Operation, marker.Predecessor.Digest,
 		strconv.FormatUint(marker.Successor.Revision, 10), marker.Successor.Operation,
 		marker.Successor.Digest, marker.PolicyDigest}
+	if marker.F7Budget != nil {
+		fields = append(fields, marker.F7Budget.fields()...)
+	}
+	return fields
 }
 
 func encodeWindowsRelayProtocolMigrationMarker(marker windowsRelayProtocolMigrationMarker, key [32]byte) ([]byte, error) {
@@ -89,14 +96,15 @@ func decodeWindowsRelayProtocolMigrationMarker(raw []byte, key [32]byte) (window
 	var marker windowsRelayProtocolMigrationMarker
 	if len(raw) < 2 || len(raw) > windowsRelayMigrationMarkerLimit || raw[len(raw)-1] != '\n' ||
 		key == [32]byte{} || rejectDuplicateJSON(raw[:len(raw)-1]) != nil ||
-		!windowsRelayMigrationExactObject(raw[:len(raw)-1], "schema", "kind", "project", "relayId",
-			"generation", "imageSha256", "predecessor", "successor", "policyDigest", "mac") {
+		!windowsRelayMigrationMarkerExactFields(raw[:len(raw)-1]) {
 		return marker, errWindowsRelayProtocolMigrationMarker
 	}
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(raw[:len(raw)-1], &fields)
 	if !windowsRelayMigrationExactObject(fields["predecessor"], "revision", "operation", "digest") ||
 		!windowsRelayMigrationExactObject(fields["successor"], "revision", "operation", "digest") ||
+		(len(fields["f7Budget"]) != 0 && !windowsRelayMigrationExactObject(fields["f7Budget"],
+			"maxAudienceCount", "maxEventsPerCapability", "maxEnvelopeBytes", "maxCapabilityLifetimeMs")) ||
 		json.Unmarshal(raw, &marker) != nil || !marker.valid() || !windowsRelayLaunchHex(marker.MAC, 64) {
 		return windowsRelayProtocolMigrationMarker{}, errWindowsRelayProtocolMigrationMarker
 	}
@@ -110,6 +118,19 @@ func decodeWindowsRelayProtocolMigrationMarker(raw []byte, key [32]byte) (window
 		return windowsRelayProtocolMigrationMarker{}, errWindowsRelayProtocolMigrationMarker
 	}
 	return marker, nil
+}
+
+func windowsRelayMigrationMarkerExactFields(raw []byte) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return false
+	}
+	if _, f7 := fields["f7Budget"]; f7 {
+		return windowsRelayMigrationExactObject(raw, "schema", "kind", "project", "relayId",
+			"generation", "imageSha256", "predecessor", "successor", "policyDigest", "f7Budget", "mac")
+	}
+	return windowsRelayMigrationExactObject(raw, "schema", "kind", "project", "relayId",
+		"generation", "imageSha256", "predecessor", "successor", "policyDigest", "mac")
 }
 
 func readWindowsRelayProtocolMigrationMarkerHeld(lease *windowsRelayHostOperationLease,

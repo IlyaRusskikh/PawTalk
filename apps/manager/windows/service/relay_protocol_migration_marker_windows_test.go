@@ -15,12 +15,17 @@ import (
 )
 
 func testWindowsRelayMigrationMarker(kind windowsRelayMigrationKind) windowsRelayProtocolMigrationMarker {
-	return windowsRelayProtocolMigrationMarker{Schema: 1, Kind: kind,
+	marker := windowsRelayProtocolMigrationMarker{Schema: 1, Kind: kind,
 		Project: "pawtalk-aaaaaaaaaaaa", RelayID: strings.Repeat("1", 64),
 		Generation: strings.Repeat("2", 64), ImageSHA256: strings.Repeat("3", 64),
 		Predecessor:  windowsRelayAuthorityHead{Revision: 7, Operation: strings.Repeat("4", 64), Digest: strings.Repeat("5", 64)},
 		Successor:    windowsRelayAuthorityHead{Revision: 8, Operation: strings.Repeat("6", 64), Digest: strings.Repeat("7", 64)},
 		PolicyDigest: strings.Repeat("8", 64)}
+	if kind == windowsRelayF7LeaseMarkerMigration {
+		budget := windowsFriendDecisionF7MigrationBudget()
+		marker.F7Budget = &budget
+	}
+	return marker
 }
 
 func TestWindowsRelayMigrationMarkerBindsExactIntent(t *testing.T) {
@@ -95,6 +100,15 @@ func TestWindowsF7LeaseMarkerIsDistinctDurableIntent(t *testing.T) {
 	}
 	if _, target, ok := windowsRelayMigrationTarget(marker.Kind); !ok || target != 8 {
 		t.Fatal("F7 marker did not target protocol 8")
+	}
+	changed = bytes.Replace(raw, []byte(`"maxEnvelopeBytes":8192`), []byte(`"maxEnvelopeBytes":65536`), 1)
+	if _, err := decodeWindowsRelayProtocolMigrationMarker(changed, key); err == nil {
+		t.Fatal("changed F7 Host budget accepted")
+	}
+	without := marker
+	without.F7Budget = nil
+	if _, err := encodeWindowsRelayProtocolMigrationMarker(without, key); err == nil {
+		t.Fatal("F7 marker without Host budget accepted")
 	}
 }
 

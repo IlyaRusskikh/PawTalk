@@ -185,6 +185,10 @@ func driveWindowsRelayProtocolMigrationHeld(ctx context.Context, root string,
 			Generation:  floor.Authority.Generation,
 			ImageSHA256: hex.EncodeToString(plan.imageSHA256[:]),
 			Predecessor: prior, Successor: successor, PolicyDigest: digest}
+		if kind == windowsRelayF7LeaseMarkerMigration {
+			budget := windowsFriendDecisionF7MigrationBudget()
+			candidate.F7Budget = &budget
+		}
 		if !candidate.valid() || saveWindowsRelayProtocolMigrationMarkerHeld(lease, candidate, key) != nil {
 			return denied, errWindowsRelayProtocolMigrationDrive
 		}
