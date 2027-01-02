@@ -99,6 +99,7 @@ func runRelayTypingElectronNativeHTTPS(t *testing.T, ctx context.Context, electr
 		BudgetExhaustionDurable     bool  `json:"budgetExhaustionDurable"`
 		HostilePacketRejected       bool  `json:"hostilePacketRejected"`
 		BidirectionalOrdinaryIntact bool  `json:"bidirectionalOrdinaryIntact"`
+		StockDriverQualified       bool  `json:"stockDriverQualified"`
 		PeakTLSConnections          int   `json:"peakTlsConnections"`
 		RSSBeforeBytes              int64 `json:"rssBeforeBytes"`
 		RSSAfterBytes               int64 `json:"rssAfterBytes"`
@@ -108,7 +109,7 @@ func runRelayTypingElectronNativeHTTPS(t *testing.T, ctx context.Context, electr
 		!result.PulseDelivered || !result.OrdinaryIntact || !result.Reopened ||
 		!result.HostileReplyLost || !result.DurableBudget || !result.ProcessKilled || !result.PostRestartPulse ||
 		!result.PhysicalStorageOpaque || !result.BudgetExhaustionDurable ||
-		!result.HostilePacketRejected || !result.BidirectionalOrdinaryIntact ||
+		!result.HostilePacketRejected || !result.BidirectionalOrdinaryIntact || !result.StockDriverQualified ||
 		result.PeakTLSConnections < 2 || result.PeakTLSConnections > 4 ||
 		result.RSSBeforeBytes <= 0 || result.RSSAfterBytes <= 0 || result.ElapsedMs <= 0 {
 		t.Fatalf("native Go Relay typing receipt incomplete: %s", output)
