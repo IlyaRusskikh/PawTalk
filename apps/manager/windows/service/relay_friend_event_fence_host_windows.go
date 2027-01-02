@@ -60,7 +60,8 @@ func (owner *windowsRelayResidentOwner) qualifyWindowsFriendEventFenceHost(ctx c
 	snapshot, err := dir.readHostVerifiedSnapshot(owner.root)
 	floor, decodeErr := relayfloor.Decode(snapshot.raw)
 	if err != nil || decodeErr != nil || snapshot.state != windowsRelayFloorClean ||
-		floor.Schema != 2 || floor.MinimumProtocol != 7 || floor.Project != request.Binding.Project ||
+		floor.Schema != 2 || floor.MinimumProtocol != 8 ||
+		!windowsRelayF7LeaseMarkerStartupQualified || floor.Project != request.Binding.Project ||
 		floor.Authority.RelayID != request.Binding.RelayID ||
 		floor.Authority.Generation != request.Binding.Generation ||
 		floor.Authority.Committed != windowsRelayMigrationFloorHead(request.Head) ||
@@ -76,7 +77,11 @@ func (owner *windowsRelayResidentOwner) qualifyWindowsFriendEventFenceHost(ctx c
 	defer clear(key[:])
 	marker, markerErr := readWindowsRelayV2BudgetMarkerHeld(lease, key)
 	checkpoint, checkpointErr := readWindowsRelayV2BrokerCheckpointHeld(lease, key)
+	f7Marker, f7Err := readWindowsRelayProtocolMigrationMarkerHeld(lease,
+		windowsRelayF7LeaseMarkerMigration, key)
 	if markerErr != nil || checkpointErr != nil || marker == nil || checkpoint == nil ||
+		f7Err != nil || f7Marker == nil ||
+		!windowsRelayMigrationEvidenceInLineage(snapshot, *f7Marker) ||
 		!windowsFriendEventFenceLineageMatches(marker, request.Lineage) ||
 		!windowsRelayV2BudgetEvidenceInLineage(snapshot, *marker) ||
 		!windowsRelayV2BrokerCheckpointMatchesMarker(*checkpoint, *marker) ||
@@ -165,5 +170,5 @@ func (owner *windowsRelayResidentOwner) handleWindowsFriendEventFenceFinish(ctx 
 		!active.host.matchesPinnedProcess() || ctx.Err() != nil {
 		return nil, errWindowsFriendEventFence
 	}
-	return response, nil
+	return owner.signWindowsFriendEventFenceCompletedResult(ctx, active, proof, response, secret, live)
 }

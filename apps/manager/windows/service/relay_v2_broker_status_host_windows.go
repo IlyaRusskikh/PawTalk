@@ -53,7 +53,9 @@ func (owner *windowsRelayResidentOwner) readWindowsRelayV2BrokerHostState(ctx co
 	snapshot, err := dir.readHostVerifiedSnapshot(owner.root)
 	floor, decodeErr := relayfloor.Decode(snapshot.raw)
 	if err != nil || decodeErr != nil || snapshot.state != windowsRelayFloorClean ||
-		floor.Schema != 2 || floor.MinimumProtocol != 7 || floor.Project != binding.Project ||
+		floor.Schema != 2 || (floor.MinimumProtocol != 7 &&
+		!(floor.MinimumProtocol == 8 && windowsRelayF7LeaseMarkerStartupQualified)) ||
+		floor.Project != binding.Project ||
 		floor.Authority.RelayID != binding.RelayID ||
 		floor.Authority.Generation != binding.Generation ||
 		floor.Authority.Committed != windowsRelayMigrationFloorHead(head) ||

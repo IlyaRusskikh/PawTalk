@@ -35,11 +35,12 @@ type windowsFriendEventFenceLiveBeginReceipt struct {
 }
 
 type windowsFriendEventFenceLiveFinishReceipt struct {
-	Version        int    `json:"version"`
-	Nonce          string `json:"nonce"`
-	Challenge      string `json:"challenge"`
-	EvidenceDigest string `json:"evidenceDigest"`
-	MAC            string `json:"mac"`
+	Version        int                             `json:"version"`
+	Nonce          string                          `json:"nonce"`
+	Challenge      string                          `json:"challenge"`
+	EvidenceDigest string                          `json:"evidenceDigest"`
+	MAC            string                          `json:"mac"`
+	Outcome        *windowsFriendEventFenceOutcome `json:"outcome,omitempty"`
 }
 
 func decodeWindowsFriendEventFenceLive(raw []byte, operation string,
