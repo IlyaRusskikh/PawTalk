@@ -1,0 +1,125 @@
+"""Stopped F3→F8 acceptance callback for the ordinary installed Compose Server.
+
+This module is deliberately separate from compose_integration.py, whose B38
+scenario owns enrollment and live capacity refresh. The callback starts only
+after that scenario has stopped its verified successor Server. It never turns
+on the F7 public lease issuer or a Client-facing operation.
+"""
+
+import hashlib
+
+
+_CHECKPOINT_BYTES = 128000000
+_V2_BYTES = 4000000
+_V2_RECORDS = 100
+
+
+def _decimal(value):
+    if type(value) is not str or not value.isascii() or not value.isdecimal() or value.startswith('0'):
+        raise ValueError('F8 QA requires canonical positive budget decimals')
+    number = int(value)
+    if number <= 0 or number > 2**63 - 1:
+        raise ValueError('F8 QA budget is outside the supported range')
+    return number
+
+
+def policy_for_installed_split(selection, relay_id, generation):
+    """Use the pinned V1 choice exactly and reserve a real, bounded V2 stream."""
+    from pawtalk_manager.relay_v2_budget_policy import split_digest
+
+    if (type(selection) is not dict or selection.get('relayID') != relay_id or
+            selection.get('relayGeneration') != generation or
+            selection.get('schemaVersion') != '2'):
+        raise ValueError('F8 QA selection does not match the installed Relay')
+    budgets = selection['brokerBudgets']
+    v1 = dict(budgets['device'])
+    first = budgets['firstContact']
+    first_records = max(_decimal(first['maxReservations']),
+                        _decimal(first['maxRetainedReservations']))
+    if first['resolutions'] == '1':
+        first_records *= 2
+    elif first['resolutions'] != '0':
+        raise ValueError('F8 QA first-contact resolution policy changed')
+    first_bytes = (_decimal(first['maxReservedBytes']) +
+                   _decimal(first['maxReservations']) * _decimal(v1['payloadOverheadBytes']) +
+                   first_records * _decimal(v1['markerBytes']))
+    v1_bytes = _decimal(v1['maxBytes'])
+    v1_records = _decimal(v1['maxRecords'])
+    if (v1_bytes + first_bytes + _V2_BYTES > _CHECKPOINT_BYTES or
+            _decimal(selection['limits']['maxQueuedBytes']) > v1_bytes + first_bytes):
+        raise ValueError('F8 QA has no independently approved physical V2 headroom')
+    v2_stream = 'PAWTALK_MAILBOX_V2_' + hashlib.sha256(
+        ('pawtalk-mailbox-v2-stream\x00' + relay_id + '\x00' + generation).encode('ascii')).hexdigest()
+    policy = {
+        'previousV1': v1, 'nextV1': dict(v1),
+        'v2': {'streamID': v2_stream, 'maxRecords': str(_V2_RECORDS),
+               'maxBytes': str(_V2_BYTES), 'payloadOverheadBytes': v1['payloadOverheadBytes'],
+               'markerBytes': v1['markerBytes']},
+        'mailboxBytes': str(v1_bytes + _V2_BYTES),
+        'queueMaxReservations': str(_V2_RECORDS),
+        'queueMaxRetainedReservations': str(v1_records + _V2_RECORDS),
+        'queueMaxReservedBytes': str(_V2_BYTES),
+        'firstContactBytes': str(first_bytes),
+        'totalStoreBytes': str(v1_bytes + _V2_BYTES + first_bytes),
+        'authorityEvidenceBytes': '65536',
+    }
+    split_digest({'relayId': relay_id, 'generation': generation}, policy)
+    return policy
+
+
+def after_verified_b38(c, installed, config, runtime_root, relay_id, generation,
+                       enrolled_parties, selection, image_digest, source):
+    """Prove stopped Host floors and physical broker continuity on real SQL/NATS."""
+    from pawtalk_manager import release
+    from pawtalk_manager.relay_capacity_store import CapacityStore
+    from pawtalk_manager.relay_f7_lease_marker_migration import qualified_host_marker
+    from pawtalk_manager.relay_v2_budget_migration import qualified_host_checkpoint
+
+    if (enrolled_parties is None or set(enrolled_parties) != {'first', 'second'} or
+            any(not enrolled_parties[name].get('grantId') or
+                not enrolled_parties[name].get('friendsRosterHead')
+                for name in ('first', 'second'))):
+        raise AssertionError('F8 QA requires both verified installed parties')
+    if c.runtime.container(installed, config)['State']['Running']:
+        raise AssertionError('F8 migration requires the installed Server stopped')
+    active = CapacityStore.open(c.directory, c.directory.parent / 'pawtalk-relay-capacity-witness').read()
+    if (active['status'] != 'ready' or active['policy']['relayID'] != relay_id or
+            active['policy']['relayGeneration'] != generation):
+        raise AssertionError('F8 QA requires retained current Host capacity')
+    if release.RELAY_RECOVERY_ARTIFACTS['compose'].get(image_digest) != 3:
+        raise AssertionError('F8 QA expected exact temporary protocol-3 artifact bridge')
+    policy = policy_for_installed_split(selection, relay_id, generation)
+    # This is scoped to the disposable installed QA image. Its production
+    # allowlist remains empty until full qualification of the exact artifact.
+    release.RELAY_RECOVERY_ARTIFACTS['compose'][image_digest] = 8
+    transitions = (
+        (4, c.establish_relay_preaccept_migration),
+        (5, c.establish_relay_decision_migration),
+        (6, c.establish_relay_successor_prekey_migration),
+        (7, lambda: c.establish_relay_v2_budget_migration(policy)),
+        (8, c.establish_relay_f7_lease_marker_migration),
+    )
+    for protocol, migrate in transitions:
+        result = migrate()
+        floor = release.read_relay_recovery_floor(c.directory)
+        if (result['status'] != 'migrated-closed' or
+                floor['minimumProtocol'] != protocol or
+                floor['authority']['pending'] is not None or
+                floor['authority']['committed'] != result['head']):
+            raise AssertionError(f'F8 installed Host/Server floor {protocol} did not finalize cleanly')
+        if protocol == 7:
+            f7_marker, approved, key, envelope, checkpoint = qualified_host_checkpoint(
+                c.directory, installed, floor)
+            if approved['policy'] != policy or not checkpoint['physicalDigest']:
+                raise AssertionError('F7 physical broker checkpoint changed')
+            print('PASS F8 QA exact V1 retention and physical two-stream F7 checkpoint')
+        if protocol == 8:
+            f8_marker, approved, key, envelope, checkpoint = qualified_host_marker(
+                c.directory, installed, floor)
+            if (f8_marker['brokerPhysicalDigest'] != checkpoint['physicalDigest'] or
+                    not f8_marker['brokerManifestDigest']):
+                raise AssertionError('F8 physical broker continuity changed')
+            print('PASS F8 QA stopped protocol-8 Host marker and broker continuity')
+    if c.establish_relay_f7_lease_marker_migration() != result:
+        raise AssertionError('F8 installed repeat changed the committed Host head')
+    print('PASS F8 QA idempotent finalization on exact stopped image')
