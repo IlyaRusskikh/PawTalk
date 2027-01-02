@@ -13,6 +13,7 @@ const { sharedCommunityReadQueryDigest } = require('./friends-common-community-r
 const { storedRequestDigest } = require('./friends-common-community-stored-proof.cjs');
 const { rosterPublicationWire } = require('./dm-roster-reader.cjs');
 const { parseFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
+const { prepareF7DecisionFrame } = require('./friends-preaccept-decision-frame-v7.cjs');
 const { readTemporaryOwnDeviceConsentOffer, readTemporaryOwnDeviceConsentPrepare, readTemporaryOwnDeviceConsentConfirm,
   readTemporaryOwnDeviceConsentRevoke, readTemporaryOwnDeviceConsentConfirmation, readTemporaryOwnDeviceConsentRevocation } =
   require('./friends-temporary-own-device-consent.cjs');
@@ -716,6 +717,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsPreacceptControl = false;
   let supportsDecisionHead = false;
   let supportsDecisionHost = false;
+  let supportsDecisionV7Transfer = false;
   let supportsDirectConsent = false;
   let supportsDirectConsentTTL = false;
   let supportsClosureControl = false;
@@ -822,6 +824,9 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsDecisionHost = supportsDecisionHead &&
               response.headersDistinct['pawtalk-friend-decision-host-observe']?.length === 1 &&
               response.headersDistinct['pawtalk-friend-decision-host-observe'][0] === '1';
+            supportsDecisionV7Transfer = supportsDecisionHost &&
+              response.headersDistinct['pawtalk-friend-decision-v7-transfer']?.length === 1 &&
+              response.headersDistinct['pawtalk-friend-decision-v7-transfer'][0] === '1';
             const consent = response.headersDistinct['pawtalk-direct-consent'];
             supportsDirectConsent = consent?.length === 1 && consent[0] === '1';
             const consentTTL = response.headersDistinct['pawtalk-direct-consent-ttl'];
@@ -1316,6 +1321,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsPreacceptControl() { return !lifetime.signal.aborted && supportsPreacceptControl; },
     get supportsDecisionHead() { return !lifetime.signal.aborted && supportsDecisionHead; },
     get supportsDecisionHost() { return !lifetime.signal.aborted && supportsDecisionHost; },
+    get supportsDecisionV7Transfer() { return !lifetime.signal.aborted && supportsDecisionV7Transfer; },
     get supportsDirectConsent() { return supportsDirectConsent; },
     get supportsDirectConsentTTL() { return supportsDirectConsentTTL; },
     get supportsClosureControl() { return supportsClosureControl; },
@@ -1680,6 +1686,32 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
           input.decisionTransfer.fromDeviceId !== selected.deviceId ||
           !validSendGuards(beforeSend, withSend)) throw mailboxError('INVALID');
       return serial(() => ({ op: 'beginFriendDecisionTransfer', ...input }), reply => {
+        if (!isShape(reply, ['ok']) || reply.ok !== true) throw mailboxError('PROTOCOL');
+        return true;
+      }, 128, beforeSend, operationSignal, withSend);
+    },
+    // Transport surface only. No production caller is wired until v7 ACK,
+    // confirmation, complete-audience routing and Host/checkpoint gates exist.
+    async beginFriendDecisionTransferV7(input, { signal: operationSignal, beforeSend, withSend } = {}) {
+      if (!supportsDecisionV7Transfer || !(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
+      if (!isShape(input, ['requesterId', 'requestId', 'decisionGenesis', 'decisionTransfer']) ||
+          !hex(input.requesterId) || input.requesterId === selected.profileId || !hex(input.requestId) ||
+          !prepareF7DecisionFrame('genesis', input.decisionGenesis) ||
+          !prepareF7DecisionFrame('transfer', input.decisionTransfer) ||
+          Buffer.byteLength(JSON.stringify(input.decisionGenesis)) > 2048 ||
+          Buffer.byteLength(JSON.stringify(input.decisionTransfer)) > 2048 ||
+          input.decisionGenesis.scope.localProfileId !== selected.profileId ||
+          input.decisionGenesis.scope.peerProfileId !== input.requesterId ||
+          input.decisionGenesis.scope.requestId !== input.requestId ||
+          input.decisionTransfer.scope.localProfileId !== selected.profileId ||
+          input.decisionTransfer.scope.peerProfileId !== input.requesterId ||
+          input.decisionTransfer.scope.requestId !== input.requestId ||
+          input.decisionTransfer.scope.requestDigest !== input.decisionGenesis.scope.requestDigest ||
+          input.decisionTransfer.predecessorProtocol !== 7 ||
+          input.decisionTransfer.fromDeviceId !== selected.deviceId ||
+          input.decisionTransfer.rosterHead !== selected.rosterHead ||
+          !validSendGuards(beforeSend, withSend)) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'beginFriendDecisionTransferV7', ...input }), reply => {
         if (!isShape(reply, ['ok']) || reply.ok !== true) throw mailboxError('PROTOCOL');
         return true;
       }, 128, beforeSend, operationSignal, withSend);

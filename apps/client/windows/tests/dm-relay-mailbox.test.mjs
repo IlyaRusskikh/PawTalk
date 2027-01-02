@@ -803,7 +803,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
     refreshedConsentReceiptHeader, alternateConsentHeader, alternateConsentRosterHeader, alternateConsentLookupHeader,
     readReceiptCapabilityHeader, fileGalleryCapabilityHeader, candidateConsentHeader, ownDeviceHeader, relayStorageHeader,
     sessionMaxAgeHeader, sessionReleaseHeader, preacceptEventsHeader, preacceptControlHeader,
-    decisionHeadHeader, decisionHostHeader, directConsentTTLHeader,
+    decisionHeadHeader, decisionHostHeader, decisionV7TransferHeader, directConsentTTLHeader,
     temporaryOwnDeviceConsentHeader, temporarySiblingRosterHeader, temporarySiblingReactivationHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
@@ -875,6 +875,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(preacceptControlHeader !== undefined && { 'PawTalk-Preaccept-Control': preacceptControlHeader }),
             ...(decisionHeadHeader !== undefined && { 'PawTalk-Decision-Head': decisionHeadHeader }),
             ...(decisionHostHeader !== undefined && { 'PawTalk-Friend-Decision-Host-Observe': decisionHostHeader }),
+            ...(decisionV7TransferHeader !== undefined && { 'PawTalk-Friend-Decision-V7-Transfer': decisionV7TransferHeader }),
             ...(attachmentHeader !== undefined && { 'PawTalk-Attachments': attachmentHeader }),
             ...(ownDeviceHeader !== undefined && { 'PawTalk-Own-Device-Sync': ownDeviceHeader }),
             ...(resumeHeader !== undefined && { 'PawTalk-Attachment-Resume': resumeHeader }),
@@ -2266,6 +2267,52 @@ test('decision transfer can only be submitted by the qualified current holder ma
   assert.deepEqual(requester.seen.at(-1), { op: 'ackFriendDecisionTransfer', ...requesterInput });
   await assert.rejects(requesterMailbox.ackFriendDecisionTransfer({ ...requesterInput,
     requesterId: hexId('f') }), invalid);
+});
+
+test('F7 transfer uses its own explicit qualified header and exact two-proof body', async t => {
+  const respond = (input, response, reply) => {
+    if (input.op !== 'beginFriendDecisionTransferV7') return false;
+    reply(response, 200, { ok: true });
+    return true;
+  };
+  const capabilities = { scopes: 2, relayStorageHeader: 'persistent', preacceptEventsHeader: '1',
+    preacceptControlHeader: '1', decisionHeadHeader: '1', decisionHostHeader: '1',
+    decisionV7TransferHeader: '1' };
+  const relay = await fixture(t, respond, undefined, capabilities);
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsDecisionV7Transfer, true);
+  const scope = { localProfileId: relay.expected.profileId, peerProfileId: friendReference.senderId,
+    requestId: friendReference.requestId, requestDigest: hexId('a') };
+  const decisionGenesis = { version: 2, originProtocol: 7, scope,
+    holderDeviceId: hexId('b'), holderDeviceKey: Buffer.alloc(32, 1).toString('base64url'),
+    rosterHead: hexId('c'), issuedAtMs: 1800000000000, expiresAtMs: 1800000010000,
+    signature: Buffer.alloc(64, 2).toString('base64url') };
+  const decisionTransfer = { version: 2, originProtocol: 7, predecessorProtocol: 7, scope,
+    fromEpoch: 1, toEpoch: 2, fromDeviceId: relay.expected.deviceId,
+    toDeviceId: hexId('d'), toDeviceKey: Buffer.alloc(32, 3).toString('base64url'),
+    rosterHead: relay.expected.rosterHead, predecessor: hexId('e'),
+    issuedAtMs: 1800000000100, expiresAtMs: 1800000010000,
+    signature: Buffer.alloc(64, 4).toString('base64url') };
+  const input = { requesterId: friendReference.senderId, requestId: friendReference.requestId,
+    decisionGenesis, decisionTransfer };
+  assert.equal(await mailbox.beginFriendDecisionTransferV7(input), true);
+  assert.deepEqual(relay.seen.at(-1), { op: 'beginFriendDecisionTransferV7', ...input });
+  for (const bad of [
+    { ...input, decisionGenesis: { ...decisionGenesis, holderDeviceId: hexId('f'), extra: true } },
+    { ...input, decisionTransfer: { ...decisionTransfer, predecessorProtocol: 6 } },
+    { ...input, decisionTransfer: { ...decisionTransfer, rosterHead: hexId('f') } },
+    { ...input, decisionTransfer: { ...decisionTransfer, fromDeviceId: hexId('f') } },
+  ]) await assert.rejects(mailbox.beginFriendDecisionTransferV7(bad), invalid);
+  for (const missing of [
+    { ...capabilities, decisionV7TransferHeader: undefined },
+    { ...capabilities, decisionHostHeader: undefined },
+    { ...capabilities, decisionV7TransferHeader: '0' },
+  ]) {
+    const old = await fixture(t, respond, undefined, missing);
+    const open = await old.open();
+    assert.equal(open.supportsDecisionV7Transfer, false);
+    await assert.rejects(open.beginFriendDecisionTransferV7(input), denied);
+  }
 });
 
 test('addressed friend request rejects invalid device proofs and scope before traffic', async t => {
