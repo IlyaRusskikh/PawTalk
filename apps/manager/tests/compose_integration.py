@@ -179,6 +179,7 @@ def protected_migration(c, client_file, source, *, cutover=True):
         return json.loads(result.stdout)
 
     activate_and_verify(restarted,prepared,client)
+    client.server_id = server_id
     print('PASS protected cutover in real Compose, TLS and decrypted history after restart, original API 2 archive preserved')
     return client, restarted.migration_status()['activation']['cutoverDigest']
 
@@ -348,7 +349,7 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                     reconcile_v2=False, kill_f_v2=False, kill_after_f_v2=False,
                     kill_after_closed_v2=False, kill_twice_v2=False,
                     changed_epoch_v2=False, foreign_f_v2=False, b38_qa=False,
-                    b38_full=False, initial_device_max_bytes=None):
+                    b38_full=False, initial_device_max_bytes=None, after_verified_b38=None):
     """Use the ordinary Supervisor path and a real sibling Compose Server.
 
     This is a Linux test: Docker must see the same runtime mount source as
@@ -1014,6 +1015,9 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                     capacity_supervisor(retired_restart, installed_closed_observer_factory(c.directory,
                         runtime_root=runtime_root if b38_qa else None),
                                         expected_relay=None if b38_full else 200 if reopen_v2 else 503)
+                    if after_verified_b38 is not None:
+                        after_verified_b38(c, installed, config, Path(runtime_root), relay_id,
+                                           generation, enrolled_parties, selection, image_digest, source)
                 if not (kill_f_v2 or kill_after_f_v2 or kill_after_closed_v2 or kill_twice_v2):
                     print('PASS EAR-24 exact retired runtime and second OPEN' if reopen_v2 else
                           'PASS EAR-24 prior installed OPEN retired before replacement; new Relay closed')
@@ -1103,7 +1107,13 @@ def main():
     changed_epoch_v2 = '--ear24-v2-changed-epoch' in sys.argv[1:]
     foreign_f_v2 = '--ear24-v2-foreign-f' in sys.argv[1:]
     b38_qa_full = '--b38-qa-compose-full' in sys.argv[1:]
-    b38_qa_base = '--b38-qa-compose-base' in sys.argv[1:] or b38_qa_full
+    f8_qa = '--f8-qa-compose' in sys.argv[1:]
+    if f8_qa and (b38_qa_full or reconcile_v2 or kill_f_v2 or kill_after_f_v2 or
+                  kill_after_closed_v2 or kill_twice_v2 or changed_epoch_v2 or foreign_f_v2):
+        raise SystemExit('F8 QA requires the standard B38 baseline')
+    if f8_qa:
+        from f8_installed_qa import after_verified_b38
+    b38_qa_base = '--b38-qa-compose-base' in sys.argv[1:] or b38_qa_full or f8_qa
     ear24_open = ('--ear24-v2-open' in sys.argv[1:] or
                   '--ear24-v2-reopen' in sys.argv[1:] or b38_qa_base or reconcile_v2 or kill_f_v2 or
                   kill_after_f_v2 or kill_after_closed_v2 or kill_twice_v2 or
@@ -1276,7 +1286,9 @@ def main():
                                         kill_twice_v2=kill_twice_v2,
                                         changed_epoch_v2=changed_epoch_v2,
                                         foreign_f_v2=foreign_f_v2, b38_qa=b38_qa_base,
-                                        b38_full=b38_qa_full)
+                                        b38_full=b38_qa_full,
+                                        initial_device_max_bytes=119650000 if f8_qa else None,
+                                        after_verified_b38=after_verified_b38 if f8_qa else None)
                 else:
                     with lock(c.directory/'operation.lock'):
                         if ear23:
