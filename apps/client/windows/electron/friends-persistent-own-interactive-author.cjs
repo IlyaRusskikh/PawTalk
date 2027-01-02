@@ -7,6 +7,8 @@ const { readPersistentOwnTransferApprovalFromTransaction: readApproval,
 const { enqueueOwnInteractiveAuthorJobFromTransaction: enqueue,
   readCompletedOriginalFromTransaction: completed } =
   require('./friends-own-interactive-author-jobs.cjs');
+const { registerPersistentOwnTransferArtifact: registerArtifact } =
+  require('./friends-persistent-own-transfer-receipts.cjs');
 
 const space = 'own-device-persistent-interactive-author-cursor';
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -14,7 +16,8 @@ const invalid = () => new Error('Invalid protected persistent interactive author
 const keyFor = (terms, localDeviceId) => createHash('sha256').update(JSON.stringify([
   'pawtalk-persistent-interactive-author-cursor-v1', terms.profileId, localDeviceId,
   terms.deviceIds, terms.relayId, terms.generationId, terms.peerId, terms.episodeId,
-  terms.category, terms.nonce])).digest('hex');
+  terms.category, terms.nonce, terms.transportDigest, terms.permissionRevisions,
+  terms.rosterHead, terms.expiresAtMs])).digest('hex');
 
 async function readCursor(tx, key) {
   const raw = await tx.getState(space, key);
@@ -39,8 +42,8 @@ async function saveCursor(tx, key, cursor) {
 // entry cannot appear in this index. The cursor and resulting jobs commit in
 // the same protected transaction, so a crash repeats the exact scan.
 async function scanPersistentOwnInteractiveAuthors({ storage, terms, localDeviceId,
-  requireCurrent, readOriginals, clock = Date.now }) {
-  if (!['poll', 'checklist'].includes(terms?.category) || !id(localDeviceId) ||
+  approvalDigest, requireCurrent, readOriginals, clock = Date.now }) {
+  if (!['poll', 'checklist'].includes(terms?.category) || !id(localDeviceId) || !id(approvalDigest) ||
       !terms.deviceIds?.includes(localDeviceId) || typeof readOriginals !== 'function' ||
       typeof requireCurrent !== 'function') return 0;
   const current = () => requireCurrent(terms) === true && clock() < terms.expiresAtMs;
@@ -80,7 +83,11 @@ async function scanPersistentOwnInteractiveAuthors({ storage, terms, localDevice
       if (result) queued++;
     }
     if (!current() || !await readApproval(tx, { ...scope, nowMs: clock() })) return 0;
-    if (page.cursor > prior) await saveCursor(tx, key, page.cursor);
+    if (page.cursor > prior) {
+      await registerArtifact(tx, { terms, localDeviceId, approvalDigest,
+        role: 'sender', nowMs: clock() }, space, key);
+      await saveCursor(tx, key, page.cursor);
+    }
     return queued;
   }, current);
 }

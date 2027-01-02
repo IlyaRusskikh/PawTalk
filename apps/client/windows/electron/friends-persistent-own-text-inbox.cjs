@@ -8,7 +8,9 @@ const { readPersistentOwnTextManifest: readManifest,
 const { listCurrentPersistentOwnTransferJobsFromTransaction: listJobs } =
   require('./friends-persistent-own-device-transfer-gate.cjs');
 const { recordPersistentOwnTransferApplied: recordApplied,
-  recordPersistentOwnTransferAck: recordAck } = require('./friends-persistent-own-transfer-receipts.cjs');
+  recordPersistentOwnTransferAck: recordAck,
+  registerPersistentOwnTransferArtifact: registerArtifact } =
+  require('./friends-persistent-own-transfer-receipts.cjs');
 
 const space = 'own-device-persistent-text-inbox';
 const indexSpace = 'own-device-persistent-text-inbox-index';
@@ -20,9 +22,10 @@ const hash = value => createHash('sha256').update(JSON.stringify(value)).digest(
 const exact = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 
-function keyFor(terms, localDeviceId, t, segment) {
+function keyFor(terms, localDeviceId, approvalDigest, t, segment) {
   return hash(['pawtalk-persistent-text-inbox-v1', terms.profileId, localDeviceId,
-    terms.relayId, terms.generationId, terms.peerId, terms.episodeId, terms.category, t, segment]);
+    terms.deviceIds, terms.relayId, terms.generationId, terms.peerId, terms.episodeId,
+    terms.category, approvalDigest, t, segment]);
 }
 
 async function readHead(tx, key) {
@@ -92,9 +95,19 @@ function createPersistentOwnTextInbox({ storage, localDeviceId, terms, approvalD
       !terms.deviceIds?.includes(localDeviceId) || typeof requireCurrent !== 'function') throw invalid();
   const current = () => requireCurrent(terms) === true && clock() < terms.expiresAtMs;
   const scope = () => ({ storage, terms, localDeviceId, requireCurrent, nowMs: clock() });
-  const headKey = t => keyFor(terms, localDeviceId, t, 'manifest');
-  const segmentKey = (t, s) => keyFor(terms, localDeviceId, t, s);
-  const indexKey = t => keyFor(terms, localDeviceId, `index-${t[0]}`, 'index');
+  const headKey = t => keyFor(terms, localDeviceId, approvalDigest, t, 'manifest');
+  const segmentKey = (t, s) => keyFor(terms, localDeviceId, approvalDigest, t, s);
+  const indexKey = t => keyFor(terms, localDeviceId, approvalDigest, `index-${t[0]}`, 'index');
+  const artifactScope = () => ({ terms, localDeviceId, approvalDigest,
+    role: 'recipient', nowMs: clock() });
+  const saveHead = async (tx, key, value) => {
+    await registerArtifact(tx, artifactScope(), space, key);
+    await save(tx, key, value);
+  };
+  const saveShard = async (tx, key, rows) => {
+    await registerArtifact(tx, artifactScope(), indexSpace, key);
+    await saveIndex(tx, key, rows);
+  };
   const shards = '0123456789abcdef';
 
   async function authorized(tx, body) {
@@ -129,7 +142,7 @@ function createPersistentOwnTextInbox({ storage, localDeviceId, terms, approvalD
         const rows = await readIndex(tx, key);
         const updated = rows.map(row => row.t === payload.t ? { ...row,
           e: Math.min(row.e, clock() + packetTTL) } : row);
-        await saveIndex(tx, key, updated);
+        await saveShard(tx, key, updated);
       }
       return previous ? 'applied' : null;
     }
@@ -145,15 +158,15 @@ function createPersistentOwnTextInbox({ storage, localDeviceId, terms, approvalD
           await tx.removeState(space, headKey(entry.t));
           for (let s = 0; s < entry.g; s++) await tx.removeState(space, segmentKey(entry.t, s));
         }
-        if (retained.length) await saveIndex(tx, shardKey, retained);
+        if (retained.length) await saveShard(tx, shardKey, retained);
         else await tx.removeState(indexSpace, shardKey);
         if (shard === selected.t[0]) selectedShard = retained;
       }
       if (selectedShard.length >= maxTransfers) return null;
       selectedShard.push({ t: selected.t, e: terms.expiresAtMs, g: selected.g });
       selectedShard.sort((a, b) => a.t.localeCompare(b.t));
-      await save(tx, key, { version: 1, manifest: selected, complete: false });
-      await saveIndex(tx, indexKey(selected.t), selectedShard);
+      await saveHead(tx, key, { version: 1, manifest: selected, complete: false });
+      await saveShard(tx, indexKey(selected.t), selectedShard);
       return current() ? 'applied' : null;
     }
     if (!head || payload.s >= head.manifest.g) return null;
@@ -171,7 +184,7 @@ function createPersistentOwnTextInbox({ storage, localDeviceId, terms, approvalD
       const expectedPages = index + 1 < head.manifest.g ? 32 : head.manifest.p - index * 32;
       if (selected.n !== expectedPages) return null;
       if (part) return JSON.stringify(part.offer) === JSON.stringify(selected) ? 'duplicate' : null;
-      await save(tx, partKey, { version: 1, offer: selected, pages: Array(selected.n).fill(null) });
+      await saveHead(tx, partKey, { version: 1, offer: selected, pages: Array(selected.n).fill(null) });
       return current() ? 'applied' : null;
     }
     const selected = readPage(payload);
@@ -181,7 +194,7 @@ function createPersistentOwnTextInbox({ storage, localDeviceId, terms, approvalD
     }
     const pages = [...part.pages];
     pages[selected.i] = selected;
-    await save(tx, partKey, { ...part, pages });
+    await saveHead(tx, partKey, { ...part, pages });
     const segments = [];
     const allPages = [];
     for (let s = 0; s < head.manifest.g; s++) {
@@ -197,11 +210,11 @@ function createPersistentOwnTextInbox({ storage, localDeviceId, terms, approvalD
       await tx.importFriendsHistoryText({ profileId: terms.profileId, peerId: terms.peerId,
         rows: captured.slice(offset, offset + 25) });
     }
-    await save(tx, key, { ...head, complete: true });
+    await saveHead(tx, key, { ...head, complete: true });
     await recordApplied(tx, { terms, localDeviceId, approvalDigest, role: 'recipient', nowMs: clock() },
       payload.t, head.manifest.h);
     for (let s = 0; s < head.manifest.g; s++) {
-      await save(tx, segmentKey(payload.t, s), { version: 2, offer: segments[s],
+      await saveHead(tx, segmentKey(payload.t, s), { version: 2, offer: segments[s],
         digests: allPages[s].map(hash) });
     }
     return current() ? 'applied' : null;

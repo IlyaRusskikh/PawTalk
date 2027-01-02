@@ -76,7 +76,7 @@ async function dispatchPersistentOwnDeviceContentControl({ api, storage, sender,
     ? [...termsByDigest].filter(([, terms]) => ['poll', 'checklist'].includes(terms.category))
       .map(([approvalDigest, terms]) => [approvalDigest, createPersistentOwnInteractiveInbox({
         storage, localDeviceId, terms, approvalDigest, requireCurrent: live,
-        interactiveAuthor, clock })]) : []);
+        interactiveAuthor, packetTTL, clock })]) : []);
   const interactiveReceipts = new Map([...interactiveInboxes].map(([approvalDigest]) =>
     [approvalDigest, createPersistentOwnInteractiveReceipt({ storage, localDeviceId,
       terms: termsByDigest.get(approvalDigest), approvalDigest, requireCurrent: live, clock })]));
@@ -181,7 +181,7 @@ async function dispatchPersistentOwnDeviceContentControl({ api, storage, sender,
     if (live(terms) && ['poll', 'checklist'].includes(terms.category) &&
         typeof interactiveAuthor?.listOriginals === 'function') {
       try {
-        await scanPersistentOwnInteractiveAuthors({ storage, terms, localDeviceId,
+        await scanPersistentOwnInteractiveAuthors({ storage, terms, localDeviceId, approvalDigest,
           requireCurrent: live, readOriginals: interactiveAuthor.listOriginals, clock });
       } catch { progress.transferReason = 'transfer-failed'; }
     }

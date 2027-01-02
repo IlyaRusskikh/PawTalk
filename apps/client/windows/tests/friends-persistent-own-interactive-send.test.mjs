@@ -79,6 +79,8 @@ function fixture() {
     './friends-own-interactive-author-jobs.cjs': {
       listOwnInteractiveAuthorJobsFromTransaction: () => allowed ? [job] : [] },
     './friends-persistent-own-interactive-pages.cjs': pages,
+    './friends-persistent-own-transfer-receipts.cjs': {
+      registerPersistentOwnTransferArtifact: () => true },
   };
   const module = { exports: {} };
   runInNewContext(source, { module, Buffer, AbortSignal, Date,

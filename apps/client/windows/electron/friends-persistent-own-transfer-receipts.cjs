@@ -6,9 +6,18 @@ const rowSpace = 'own-device-persistent-transfer-receipt';
 const proofSpace = 'own-device-persistent-transfer-proof';
 const indexSpace = 'own-device-persistent-transfer-receipt-index';
 const scopesSpace = 'own-device-persistent-transfer-receipt-scopes';
+const artifactsSpace = 'own-device-persistent-transfer-artifacts';
 const maxRows = 128;
 const maxScopes = 128;
 const shards = '0123456789abcdef';
+const artifactNamespaces = new Set([
+  'own-device-persistent-text-inbox', 'own-device-persistent-text-inbox-index',
+  'own-device-persistent-preview-inbox', 'own-device-persistent-preview-inbox-index',
+  'own-device-persistent-interactive-inbox', 'own-device-persistent-interactive-inbox-index',
+  'own-device-persistent-text-send-progress', 'own-device-persistent-preview-send-snapshot',
+  'own-device-persistent-preview-send-progress', 'own-device-persistent-interactive-send-progress',
+  'own-device-persistent-interactive-author-cursor',
+]);
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const transferId = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
 const exact = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
@@ -33,6 +42,7 @@ function rowKey(scope, t) {
 }
 const rowKeyAt = (key, t) => hash(['pawtalk-own-transfer-receipt-row-v1', key, t]);
 const shardKey = (key, shard) => hash(['pawtalk-own-transfer-receipt-index-shard-v2', key, shard]);
+const artifactShardKey = (key, shard) => hash(['pawtalk-own-transfer-artifact-shard-v1', key, shard]);
 const scopesKey = scope => hash(['pawtalk-own-transfer-receipt-scopes-v1',
   scope.terms.profileId, scope.localDeviceId]);
 
@@ -60,6 +70,14 @@ async function indexAt(tx, key) {
     position > 0 && saved[position - 1].t >= entry.t)) throw invalid();
   return saved;
 }
+
+async function artifactIndexAt(tx, key) {
+  const rows = await load(tx, artifactsSpace, key, 24 * 1024) ?? [];
+  if (!Array.isArray(rows) || rows.length > 128 || rows.some((entry, position) =>
+    !exact(entry, ['n', 'k']) || !artifactNamespaces.has(entry.n) || !id(entry.k) ||
+    position > 0 && `${rows[position - 1].n}:${rows[position - 1].k}` >= `${entry.n}:${entry.k}`)) throw invalid();
+  return rows;
+}
 const index = (tx, scope, t) => indexAt(tx, shardKey(scopeKey(scope), t[0]));
 
 async function registerAndPruneScopes(tx, scope, add) {
@@ -79,6 +97,10 @@ async function registerAndPruneScopes(tx, scope, add) {
         await tx.removeState(proofSpace, rowKeyAt(entry.k, row.t));
       }
       await tx.removeState(indexSpace, key);
+      const artifactKey = artifactShardKey(entry.k, shard);
+      for (const artifact of await artifactIndexAt(tx, artifactKey))
+        await tx.removeState(artifact.n, artifact.k);
+      await tx.removeState(artifactsSpace, artifactKey);
     }
   }
   const previous = retained.find(entry => entry.k === current);
@@ -90,6 +112,26 @@ async function registerAndPruneScopes(tx, scope, add) {
   }
   if (retained.length) await save(tx, scopesSpace, key, retained);
   else await tx.removeState(scopesSpace, key);
+}
+
+async function registerArtifact(tx, scope, namespace, key) {
+  if (!artifactNamespaces.has(namespace) || !id(key)) throw invalid();
+  await registerAndPruneScopes(tx, scope, true);
+  const shardKey = artifactShardKey(scopeKey(scope), key[0]);
+  const rows = [];
+  for (const row of await artifactIndexAt(tx, shardKey)) {
+    const existing = await tx.getState(row.n, row.k);
+    if (existing === null) continue;
+    if (!Buffer.isBuffer(existing)) throw invalid();
+    existing.fill(0);
+    rows.push(row);
+  }
+  if (rows.some(row => row.n === namespace && row.k === key)) return true;
+  if (rows.length >= 128) throw invalid();
+  rows.push({ n: namespace, k: key });
+  rows.sort((a, b) => `${a.n}:${a.k}`.localeCompare(`${b.n}:${b.k}`));
+  await save(tx, artifactsSpace, shardKey, rows);
+  return true;
 }
 
 async function updateIndex(tx, scope, t, add) {
@@ -141,6 +183,9 @@ async function recordApplied(tx, scope, t, s) {
 
 async function recordAppliedReceipt(tx, scope, t, s) {
   if (scope.role !== 'sender') throw invalid();
+  const prior = await read(tx, scope, t);
+  if (prior?.s !== undefined && prior.s !== s) throw invalid();
+  if (prior && prior.nextAtMs > scope.nowMs) return prior;
   return write(tx, scope, t, s, true, true);
 }
 
@@ -219,4 +264,5 @@ module.exports = { recordPersistentOwnTransferApplied: recordApplied,
   recordPersistentOwnTransferReceiptSent: recordSent,
   readPersistentOwnTransferReceipt: read,
   recordPersistentOwnInteractiveReceiptProof: recordInteractiveProof,
-  readPersistentOwnInteractiveReceiptProof: readInteractiveProof };
+  readPersistentOwnInteractiveReceiptProof: readInteractiveProof,
+  registerPersistentOwnTransferArtifact: registerArtifact };

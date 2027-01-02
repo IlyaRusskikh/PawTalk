@@ -11,7 +11,9 @@ const { readPersistentOwnTransferApprovalFromTransaction: readApproval,
 const { createOwnInteractiveAuthorImporter } = require('./friends-own-interactive-author-import.cjs');
 const { recordPersistentOwnTransferApplied: recordApplied,
   recordPersistentOwnTransferAck: recordAck,
-  listDuePersistentOwnTransferReceipts: due } = require('./friends-persistent-own-transfer-receipts.cjs');
+  listDuePersistentOwnTransferReceipts: due,
+  registerPersistentOwnTransferArtifact: registerArtifact } =
+  require('./friends-persistent-own-transfer-receipts.cjs');
 
 const space = 'own-device-persistent-interactive-inbox';
 const indexSpace = 'own-device-persistent-interactive-inbox-index';
@@ -24,9 +26,10 @@ const exact = (value, fields) => !!value && typeof value === 'object' && !Array.
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const outcomes = new Set(['applied', 'duplicate', 'history-conflict', 'deleted']);
 
-function keyFor(terms, localDeviceId, t) {
+function keyFor(terms, localDeviceId, approvalDigest, t) {
   return hash(['pawtalk-persistent-interactive-inbox-v1', terms.profileId, localDeviceId,
-    terms.relayId, terms.generationId, terms.peerId, terms.episodeId, terms.category, t]);
+    terms.deviceIds, terms.relayId, terms.generationId, terms.peerId,
+    terms.episodeId, terms.category, approvalDigest, t]);
 }
 
 async function load(tx, namespace, key, max) {
@@ -74,15 +77,22 @@ function receipt(row) {
 }
 
 function createPersistentOwnInteractiveInbox({ storage, localDeviceId, terms, approvalDigest,
-  requireCurrent, interactiveAuthor, clock = Date.now }) {
+  requireCurrent, interactiveAuthor, packetTTL = 0, clock = Date.now }) {
   if (!['poll', 'checklist'].includes(terms?.category) || !id(localDeviceId) ||
       !terms.deviceIds?.includes(localDeviceId) || !id(approvalDigest) ||
       typeof requireCurrent !== 'function' || typeof interactiveAuthor?.forStorage !== 'function' ||
       !interactiveAuthor.limits) throw invalid();
   const current = () => requireCurrent(terms) === true && clock() < terms.expiresAtMs;
   const scope = () => ({ storage, terms, localDeviceId, requireCurrent, nowMs: clock() });
-  const indexKey = keyFor(terms, localDeviceId, 'index');
-  const key = t => keyFor(terms, localDeviceId, t);
+  const shards = '0123456789abcdef';
+  const indexKey = t => keyFor(terms, localDeviceId, approvalDigest, `index-${t[0]}`);
+  const key = t => keyFor(terms, localDeviceId, approvalDigest, t);
+  const artifactScope = () => ({ terms, localDeviceId, approvalDigest,
+    role: 'recipient', nowMs: clock() });
+  const saveScoped = async (tx, namespace, key, value) => {
+    await registerArtifact(tx, artifactScope(), namespace, key);
+    await save(tx, namespace, key, value);
+  };
   const freshness = t => ({ profileId: terms.profileId, peerId: terms.peerId,
     episodeId: terms.episodeId, category: terms.category,
     operationId: createHash('sha256').update(JSON.stringify(['pawtalk-own-interactive-freshness-v1', t])).digest('hex'),
@@ -92,7 +102,13 @@ function createPersistentOwnInteractiveInbox({ storage, localDeviceId, terms, ap
   const receiptScope = () => ({ terms, localDeviceId, approvalDigest,
     role: 'recipient', nowMs: clock() });
 
-  async function index(tx) { return readIndex(await load(tx, indexSpace, indexKey, 16 * 1024) ?? []); }
+  async function index(tx, shard) { return readIndex(await load(tx, indexSpace,
+    indexKey(shard), 16 * 1024) ?? []); }
+  async function allIndex(tx) {
+    const result = [];
+    for (const shard of shards) result.push(...await index(tx, shard));
+    return result;
+  }
   async function head(tx, t) {
     const row = await load(tx, space, key(t), 40 * 1024);
     return row ? readHead(row) : null;
@@ -104,6 +120,7 @@ function createPersistentOwnInteractiveInbox({ storage, localDeviceId, terms, ap
   async function authorized(tx, body) {
     if (!current() || !['interactive-manifest', 'interactive-page', 'transfer-receipt'].includes(body.kind) ||
         body.payload?.d !== approvalDigest || body.expiresAtMs > terms.expiresAtMs ||
+        body.expiresAtMs <= clock() ||
         !await recipientJob(tx)) return false;
     try {
       if (body.kind === 'interactive-manifest') readManifest(body.payload);
@@ -121,26 +138,38 @@ function createPersistentOwnInteractiveInbox({ storage, localDeviceId, terms, ap
     const previous = await head(tx, payload.t);
     if (body.kind === 'transfer-receipt') {
       if (!previous?.outcome || previous.manifest.s !== payload.s) return null;
-      const saved = await recordAck(tx, receiptScope(), payload.t, payload.s);
+      const saved = await recordAck(tx, receiptScope(), payload.t, payload.s,
+        packetTTL > 0 ? Math.min(terms.expiresAtMs, clock() + packetTTL) : terms.expiresAtMs);
       if (!saved) return null;
-      if (!previous.receiptAccepted) await save(tx, space, key(payload.t),
+      if (packetTTL > 0) {
+        const currentIndex = await index(tx, payload.t[0]);
+        await saveScoped(tx, indexSpace, indexKey(payload.t), currentIndex.map(entry => entry.t === payload.t ?
+          { ...entry, e: Math.min(entry.e, clock() + packetTTL) } : entry));
+      }
+      if (!previous.receiptAccepted) await saveScoped(tx, space, key(payload.t),
         { ...previous, receiptAccepted: true });
       return current() ? 'applied' : null;
     }
     if (body.kind === 'interactive-manifest') {
       const selected = readManifest(payload);
       if (previous) return JSON.stringify(previous.manifest) === JSON.stringify(selected) ? 'duplicate' : null;
-      const retained = [];
-      for (const entry of await index(tx)) {
-        if (entry.e > clock()) { retained.push(entry); continue; }
-        await tx.removeState(space, key(entry.t));
+      let selectedShard = [];
+      for (const shard of shards) {
+        const retained = [];
+        for (const entry of await index(tx, shard)) {
+          if (entry.e > clock()) { retained.push(entry); continue; }
+          await tx.removeState(space, key(entry.t));
+        }
+        if (retained.length) await saveScoped(tx, indexSpace, indexKey(shard), retained);
+        else await tx.removeState(indexSpace, indexKey(shard));
+        if (shard === selected.t[0]) selectedShard = retained;
       }
-      if (retained.length >= maxTransfers) return null;
-      retained.push({ t: selected.t, e: terms.expiresAtMs });
-      retained.sort((a, b) => a.t.localeCompare(b.t));
-      await save(tx, space, key(selected.t), { version: 1, manifest: selected,
+      if (selectedShard.length >= maxTransfers) return null;
+      selectedShard.push({ t: selected.t, e: terms.expiresAtMs });
+      selectedShard.sort((a, b) => a.t.localeCompare(b.t));
+      await saveScoped(tx, space, key(selected.t), { version: 1, manifest: selected,
         pages: Array(selected.n).fill(null), outcome: null, receiptAccepted: false });
-      await save(tx, indexSpace, indexKey, retained);
+      await saveScoped(tx, indexSpace, indexKey(selected.t), selectedShard);
       return current() ? 'applied' : null;
     }
     const selected = readPage(payload);
@@ -156,7 +185,7 @@ function createPersistentOwnInteractiveInbox({ storage, localDeviceId, terms, ap
     const pages = [...previous.pages];
     pages[selected.i] = selected;
     if (pages.includes(null)) {
-      await save(tx, space, key(selected.t), { ...previous, pages });
+      await saveScoped(tx, space, key(selected.t), { ...previous, pages });
       return fence() && current() ? 'applied' : null;
     }
     const job = assemble({ manifest: previous.manifest, pages }, approvalDigest, selected.t);
@@ -173,14 +202,14 @@ function createPersistentOwnInteractiveInbox({ storage, localDeviceId, terms, ap
       current: () => fence() && current() });
     if (!outcomes.has(outcome) || !fence() || !current()) return null;
     await recordApplied(tx, receiptScope(), selected.t, previous.manifest.s);
-    await save(tx, space, key(selected.t), { ...previous, pages, outcome, receiptAccepted: false });
+    await saveScoped(tx, space, key(selected.t), { ...previous, pages, outcome, receiptAccepted: false });
     return fence() && current() ? 'applied' : null;
   }
 
   async function pendingTransfers(tx) {
     if (!current()) return [];
     const pending = [];
-    for (const entry of await index(tx)) {
+    for (const entry of await allIndex(tx)) {
       const row = await head(tx, entry.t);
       if (row && !row.outcome) pending.push(entry.t);
     }

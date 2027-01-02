@@ -42,8 +42,14 @@ test('applied receipt retries after broker TTL, ack stops recipient, duplicate a
   await storage.transaction(tx => receipts.recordPersistentOwnTransferAck(tx, recipient, t, s));
   assert.equal((await storage.transaction(tx => receipts.listDuePersistentOwnTransferReceipts(tx,
     { ...recipient, nowMs: 1200 }))).length, 0);
+  await storage.transaction(tx => receipts.recordPersistentOwnTransferReceiptSent(tx,
+    { ...sender, nowMs: 1200 }, t, s, 1400));
   await storage.transaction(tx => receipts.recordPersistentOwnTransferAppliedReceipt(tx, sender, t, s));
-  assert.equal((await storage.transaction(tx => receipts.listDuePersistentOwnTransferReceipts(tx, sender))).length, 1);
+  assert.equal((await storage.transaction(tx => receipts.listDuePersistentOwnTransferReceipts(tx, sender))).length, 0);
+  await storage.transaction(tx => receipts.recordPersistentOwnTransferAppliedReceipt(tx,
+    { ...sender, nowMs: 1400 }, t, s));
+  assert.equal((await storage.transaction(tx => receipts.listDuePersistentOwnTransferReceipts(tx,
+    { ...sender, nowMs: 1400 }))).length, 1);
   assert.equal((await storage.transaction(tx => receipts.readPersistentOwnTransferReceipt(tx, sender, t))).confirmed, true);
 });
 
@@ -107,4 +113,40 @@ test('one live consent accepts more than 128 sequential exact thumbnail receipts
   }
   assert.equal((await storage.transaction(tx => receipts.readPersistentOwnTransferReceipt(tx,
     scope, id('thumbnail-0').slice(0, 32)))).confirmed, true);
+});
+
+test('new exact pair and generation removes only expired protected inbox and sender artifacts', async () => {
+  const { storage, sender, recipient, states } = fixture();
+  const namespaces = ['own-device-persistent-text-inbox',
+    'own-device-persistent-preview-inbox', 'own-device-persistent-interactive-inbox',
+    'own-device-persistent-text-send-progress',
+    'own-device-persistent-preview-send-snapshot',
+    'own-device-persistent-preview-send-progress',
+    'own-device-persistent-interactive-send-progress'];
+  for (const [index, namespace] of namespaces.entries()) {
+    const scope = namespace.includes('inbox') ? recipient : sender;
+    const key = id(`artifact-${index}`);
+    await storage.transaction(async tx => {
+      await tx.putState(namespace, key, Buffer.from('protected'));
+      await receipts.registerPersistentOwnTransferArtifact(tx, scope, namespace, key);
+    });
+  }
+  assert.equal(namespaces.filter((namespace, index) =>
+    states.has(`${namespace}.${id(`artifact-${index}`)}`)).length, namespaces.length);
+  const moved = { ...sender, approvalDigest: id('new-approval'), nowMs: 2000,
+    terms: { ...sender.terms, relayId: id('new-relay'), generationId: id('new-generation'),
+      peerId: id('new-peer'), episodeId: id('new-episode'), expiresAtMs: 4000 } };
+  await storage.transaction(tx => receipts.registerPersistentOwnTransferArtifact(tx,
+    { ...moved, nowMs: 1500 }, 'own-device-persistent-text-send-progress', id('early-new-artifact')));
+  assert.equal(namespaces.filter((namespace, index) =>
+    states.has(`${namespace}.${id(`artifact-${index}`)}`)).length, namespaces.length);
+  await storage.transaction(tx => receipts.registerPersistentOwnTransferArtifact(tx,
+    moved, 'own-device-persistent-text-send-progress', id('new-artifact')));
+  assert.equal(namespaces.filter((namespace, index) =>
+    states.has(`${namespace}.${id(`artifact-${index}`)}`)).length, 3);
+  const movedRecipient = { ...moved, role: 'recipient', localDeviceId: recipient.localDeviceId };
+  await storage.transaction(tx => receipts.registerPersistentOwnTransferArtifact(tx,
+    movedRecipient, 'own-device-persistent-text-inbox', id('new-recipient-artifact')));
+  assert.equal(namespaces.filter((namespace, index) =>
+    states.has(`${namespace}.${id(`artifact-${index}`)}`)).length, 0);
 });

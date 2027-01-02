@@ -20,6 +20,8 @@ function fixture() {
   let failEnqueue = false;
   let completedEvent = null;
   const mocks = {
+    './friends-persistent-own-transfer-receipts.cjs': {
+      registerPersistentOwnTransferArtifact: () => true },
     './friends-persistent-own-device-transfer-gate.cjs': {
       readPersistentOwnTransferApprovalFromTransaction: () => allowed ? approval : null,
       listCurrentPersistentOwnTransferJobsFromTransaction: () => allowed ? [active] : [],
@@ -59,7 +61,8 @@ function fixture() {
   const readOriginals = (_tx, request) => ({ sources: originals.filter(entry => entry.index > request.after),
     cursor: 3, hasMore: false });
   const scan = () => module.exports.scanPersistentOwnInteractiveAuthors({ storage, terms, localDeviceId,
-    requireCurrent: () => allowed, readOriginals, clock: () => 1000 });
+    approvalDigest: approval.consentDigest, requireCurrent: () => allowed,
+    readOriginals, clock: () => 1000 });
   return { scan, states, jobs, setAllowed(value) { allowed = value; },
     setFailEnqueue(value) { failEnqueue = value; },
     setCompleted(value) { completedEvent = value; }, originals };

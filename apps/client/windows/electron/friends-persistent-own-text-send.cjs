@@ -12,6 +12,8 @@ const { captureFriendsHistoryTransferTextFromTransaction: captureText,
 const { splitPersistentOwnTextSegments } = require('./friends-persistent-own-text-segments.cjs');
 const { readPersistentOwnTransferReceipt: readReceipt } =
   require('./friends-persistent-own-transfer-receipts.cjs');
+const { registerPersistentOwnTransferArtifact: registerArtifact } =
+  require('./friends-persistent-own-transfer-receipts.cjs');
 
 const space = 'own-device-persistent-text-send-progress';
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -34,7 +36,9 @@ function packetAt(package_, index) {
 function count(package_) { return 1 + package_.manifest.g + package_.manifest.p; }
 function progressKey(terms, localDeviceId, transferId) {
   return hash(JSON.stringify(['pawtalk-own-text-send-v1', terms.profileId, localDeviceId,
-    terms.relayId, terms.generationId, terms.peerId, terms.episodeId, transferId]));
+    terms.deviceIds, terms.relayId, terms.generationId, terms.peerId, terms.episodeId,
+    terms.category, terms.nonce, terms.transportDigest, terms.permissionRevisions,
+    terms.rosterHead, terms.expiresAtMs, transferId]));
 }
 
 async function readProgress(tx, key, manifestDigest, total) {
@@ -109,12 +113,17 @@ async function dispatchPersistentOwnTextSend({ api, storage, sender, recipient,
   if (!prepared || !current()) return;
   const total = count(prepared);
   const key = progressKey(terms, localDeviceId, transferId);
+  const saveTrackedProgress = async (tx, row) => {
+    await registerArtifact(tx, { terms, localDeviceId, approvalDigest,
+      role: 'sender', nowMs: clock() }, space, key);
+    await saveProgress(tx, key, row);
+  };
   let state = await storage.transaction(async tx => {
     const saved = await readProgress(tx, key, prepared.manifest.h, total);
     if (saved) return saved;
     if (!await liveJob(tx)) return null;
     const fresh = initial(prepared.manifest.h, total);
-    await saveProgress(tx, key, fresh);
+    await saveTrackedProgress(tx, fresh);
     return fresh;
   });
   if (!state || !current()) return;
@@ -130,7 +139,7 @@ async function dispatchPersistentOwnTextSend({ api, storage, sender, recipient,
       const held = await readProgress(tx, key, prepared.manifest.h, total);
       if (!held || JSON.stringify(held) !== JSON.stringify(state)) return null;
       const restarted = { ...held, next: 0, attempt: held.attempt + 1, lastExpiresAtMs: 0 };
-      await saveProgress(tx, key, restarted);
+      await saveTrackedProgress(tx, restarted);
       return restarted;
     });
     if (!state) return;
@@ -160,7 +169,7 @@ async function dispatchPersistentOwnTextSend({ api, storage, sender, recipient,
         if (!held || held.next !== next || held.attempt !== state.attempt ||
             !Number.isSafeInteger(held.attempt + 1) ||
             !await engine.discardExpiredContentInTransaction(tx, operationId, clock())) return;
-        await saveProgress(tx, key, { ...held, next: 0,
+        await saveTrackedProgress(tx, { ...held, next: 0,
           attempt: held.attempt + 1, lastExpiresAtMs: 0 });
       });
       return;
@@ -182,7 +191,7 @@ async function dispatchPersistentOwnTextSend({ api, storage, sender, recipient,
       const held = await readProgress(tx, key, prepared.manifest.h, total);
       if (!held || held.next !== next || held.attempt !== state.attempt) return null;
       if (!await engine.retireAcceptedContentInTransaction(tx, operationId)) return null;
-      await saveProgress(tx, key, { ...held, next: next + 1,
+      await saveTrackedProgress(tx, { ...held, next: next + 1,
         lastExpiresAtMs: Math.max(held.lastExpiresAtMs, accepted.expiresAtMs) });
       return true;
     });

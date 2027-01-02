@@ -11,6 +11,8 @@ const { captureVerifiedOwnPreviewTransfer } = require('./friends-own-preview-tra
 const { splitPersistentOwnPreviewPages } = require('./friends-persistent-own-preview-pages.cjs');
 const { readPersistentOwnTransferReceipt: readReceipt } =
   require('./friends-persistent-own-transfer-receipts.cjs');
+const { registerPersistentOwnTransferArtifact: registerArtifact } =
+  require('./friends-persistent-own-transfer-receipts.cjs');
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const operation = value => hash(value).slice(0, 32);
@@ -19,7 +21,9 @@ const snapshotSpace = 'own-device-persistent-preview-send-snapshot';
 const progressSpace = 'own-device-persistent-preview-send-progress';
 const snapshotKey = (terms, localDeviceId, transferId) => hash(JSON.stringify([
   'pawtalk-persistent-preview-send-snapshot-v1', terms.profileId, localDeviceId,
-  terms.relayId, terms.generationId, terms.peerId, terms.episodeId, transferId]));
+  terms.deviceIds, terms.relayId, terms.generationId, terms.peerId, terms.episodeId,
+  terms.category, terms.nonce, terms.transportDigest, terms.permissionRevisions,
+  terms.rosterHead, terms.expiresAtMs, transferId]));
 
 async function readSnapshot(tx, terms, localDeviceId, transferId) {
   const raw = await tx.getState(snapshotSpace, snapshotKey(terms, localDeviceId, transferId));
@@ -76,6 +80,9 @@ async function dispatchPersistentOwnPreviewSend({ api, storage, sender, recipien
       inbound?.contentTransport !== true || sender.role !== 'sender' || recipient.role !== 'recipient' ||
       !(signal instanceof AbortSignal) || !Number.isSafeInteger(packetTTL) || packetTTL < 1) return;
   const localDeviceId = sender.deviceId;
+  const track = (tx, namespace) => registerArtifact(tx, { terms, localDeviceId,
+    approvalDigest, role: 'sender', nowMs: clock() }, namespace,
+  snapshotKey(terms, localDeviceId, transferId));
   const current = () => !signal.aborted && requireCurrent(terms) === true &&
     outbound.current() && inbound.current() && clock() < terms.expiresAtMs;
   const scope = () => ({ storage, terms, localDeviceId, requireCurrent, nowMs: clock() });
@@ -111,8 +118,11 @@ async function dispatchPersistentOwnPreviewSend({ api, storage, sender, recipien
   };
   const prepared = await storage.transaction(snapshot);
   if (!prepared || !current()) return;
-  if (!await storage.transaction(async tx => await liveJob(tx) &&
-      saveSnapshot(tx, terms, localDeviceId, transferId, prepared.snapshotDigest))) return;
+  if (!await storage.transaction(async tx => {
+    if (!await liveJob(tx)) return false;
+    await track(tx, snapshotSpace);
+    return saveSnapshot(tx, terms, localDeviceId, transferId, prepared.snapshotDigest);
+  })) return;
   if ((await storage.transaction(tx => readReceipt(tx, { terms, localDeviceId,
     approvalDigest, role: 'sender', nowMs: clock() }, transferId)))?.confirmed) return;
   const offer = { d: approvalDigest, t: transferId, s: prepared.snapshotDigest,
@@ -125,6 +135,7 @@ async function dispatchPersistentOwnPreviewSend({ api, storage, sender, recipien
     if (!await liveJob(tx)) return null;
     const fresh = { version: 1, snapshotDigest: prepared.snapshotDigest,
       total: packets.length, next: 0, attempt: 0, lastExpiresAtMs: 0 };
+    await track(tx, progressSpace);
     await saveProgress(tx, terms, localDeviceId, transferId, fresh);
     return fresh;
   });
@@ -140,6 +151,7 @@ async function dispatchPersistentOwnPreviewSend({ api, storage, sender, recipien
         prepared.snapshotDigest, packets.length);
       if (!held || JSON.stringify(held) !== JSON.stringify(state)) return null;
       const reset = { ...held, next: 0, attempt: held.attempt + 1, lastExpiresAtMs: 0 };
+      await track(tx, progressSpace);
       await saveProgress(tx, terms, localDeviceId, transferId, reset);
       return reset;
     });
@@ -173,6 +185,7 @@ async function dispatchPersistentOwnPreviewSend({ api, storage, sender, recipien
         if (!held || held.next !== index || held.attempt !== state.attempt ||
             !Number.isSafeInteger(held.attempt + 1) ||
             !await engine.discardExpiredContentInTransaction(tx, operationId, clock())) return;
+        await track(tx, progressSpace);
         await saveProgress(tx, terms, localDeviceId, transferId,
           { ...held, next: 0, attempt: held.attempt + 1, lastExpiresAtMs: 0 });
       });
@@ -196,6 +209,7 @@ async function dispatchPersistentOwnPreviewSend({ api, storage, sender, recipien
         prepared.snapshotDigest, packets.length);
       if (!held || held.next !== index || held.attempt !== state.attempt ||
           !await engine.retireAcceptedContentInTransaction(tx, operationId)) return false;
+      await track(tx, progressSpace);
       await saveProgress(tx, terms, localDeviceId, transferId, { ...held, next: index + 1,
         lastExpiresAtMs: Math.max(held.lastExpiresAtMs, accepted.expiresAtMs) });
       return true;

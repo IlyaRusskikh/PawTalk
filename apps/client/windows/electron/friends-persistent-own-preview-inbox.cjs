@@ -6,7 +6,9 @@ const { readPersistentOwnPreviewPage, assemblePersistentOwnPreviewPages,
 const { listCurrentPersistentOwnTransferJobsFromTransaction } =
   require('./friends-persistent-own-device-transfer-gate.cjs');
 const { recordPersistentOwnTransferApplied: recordApplied,
-  recordPersistentOwnTransferAck: recordAck } = require('./friends-persistent-own-transfer-receipts.cjs');
+  recordPersistentOwnTransferAck: recordAck,
+  registerPersistentOwnTransferArtifact: registerArtifact } =
+  require('./friends-persistent-own-transfer-receipts.cjs');
 
 const namespace = 'own-device-persistent-preview-inbox';
 const indexSpace = 'own-device-persistent-preview-inbox-index';
@@ -17,9 +19,10 @@ const invalid = () => new Error('Invalid protected persistent preview import');
 const digest = value => createHash('sha256').update(value).digest('hex');
 const exact = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
-const keyFor = (terms, localDeviceId, transferId) => digest(JSON.stringify([
+const keyFor = (terms, localDeviceId, approvalDigest, transferId) => digest(JSON.stringify([
   'pawtalk-persistent-preview-inbox-v1', terms.profileId, localDeviceId, terms.relayId,
-  terms.generationId, terms.peerId, terms.episodeId, terms.category, transferId]));
+  terms.generationId, terms.deviceIds, terms.peerId, terms.episodeId,
+  terms.category, approvalDigest, transferId]));
 
 function offer(value) {
   if (!exact(value, ['d', 't', 's', 'n', 'm']) || !hex(value.d) || !operation(value.t) ||
@@ -77,7 +80,17 @@ function createPersistentOwnPreviewInbox({ storage, localDeviceId, terms, approv
   if (terms?.category !== 'thumbnail' || !hex(localDeviceId) || !terms.deviceIds?.includes(localDeviceId) ||
       !hex(approvalDigest) || typeof requireCurrent !== 'function') throw invalid();
   const current = () => requireCurrent(terms) === true && clock() < terms.expiresAtMs;
-  const indexKey = t => keyFor(terms, localDeviceId, `index-${t[0]}`);
+  const indexKey = t => keyFor(terms, localDeviceId, approvalDigest, `index-${t[0]}`);
+  const artifactScope = () => ({ terms, localDeviceId, approvalDigest,
+    role: 'recipient', nowMs: clock() });
+  const saveScoped = async (tx, key, row) => {
+    await registerArtifact(tx, artifactScope(), namespace, key);
+    await save(tx, key, row);
+  };
+  const saveShard = async (tx, key, rows) => {
+    if (rows.length) await registerArtifact(tx, artifactScope(), indexSpace, key);
+    await saveIndex(tx, key, rows);
+  };
   const scope = () => ({ storage, terms, localDeviceId, requireCurrent, nowMs: clock() });
   async function authorized(tx, body) {
     if (!current() || !['transfer-offer', 'transfer-page', 'transfer-receipt'].includes(body.kind) ||
@@ -99,7 +112,7 @@ function createPersistentOwnPreviewInbox({ storage, localDeviceId, terms, approv
   async function apply(tx, body) {
     if (!await authorized(tx, body)) return null;
     const payload = body.payload;
-    const key = keyFor(terms, localDeviceId, payload.t);
+    const key = keyFor(terms, localDeviceId, approvalDigest, payload.t);
     const prior = await read(tx, key);
     if (body.kind === 'transfer-receipt') {
       if (!prior?.complete || prior.offer.s !== payload.s) return null;
@@ -108,7 +121,7 @@ function createPersistentOwnPreviewInbox({ storage, localDeviceId, terms, approv
         packetTTL > 0 ? Math.min(terms.expiresAtMs, clock() + packetTTL) : terms.expiresAtMs);
       if (saved && packetTTL > 0) {
         const index = indexKey(payload.t);
-        await saveIndex(tx, index, (await readIndex(tx, index)).map(row => row.t === payload.t ?
+        await saveShard(tx, index, (await readIndex(tx, index)).map(row => row.t === payload.t ?
           { ...row, e: Math.min(row.e, clock() + packetTTL) } : row));
       }
       return saved && current() ? 'applied' : null;
@@ -122,16 +135,16 @@ function createPersistentOwnPreviewInbox({ storage, localDeviceId, terms, approv
         const retained = [];
         for (const row of await readIndex(tx, index)) {
           if (row.e > clock()) retained.push(row);
-          else await tx.removeState(namespace, keyFor(terms, localDeviceId, row.t));
+          else await tx.removeState(namespace, keyFor(terms, localDeviceId, approvalDigest, row.t));
         }
-        await saveIndex(tx, index, retained);
+        await saveShard(tx, index, retained);
         if (shard === selected.t[0]) selectedShard = retained;
       }
       if (selectedShard.length >= 128) return null;
       selectedShard.push({ t: selected.t, e: terms.expiresAtMs });
       selectedShard.sort((a, b) => a.t.localeCompare(b.t));
-      await saveIndex(tx, indexKey(selected.t), selectedShard);
-      await save(tx, key, { version: 1, offer: selected, pages: Array(selected.n).fill(null), complete: false });
+      await saveShard(tx, indexKey(selected.t), selectedShard);
+      await saveScoped(tx, key, { version: 1, offer: selected, pages: Array(selected.n).fill(null), complete: false });
       return current() ? 'applied' : null;
     }
     const selected = readPersistentOwnPreviewPage(payload.d, payload.t, payload.i, payload.n, payload.f);
@@ -147,7 +160,7 @@ function createPersistentOwnPreviewInbox({ storage, localDeviceId, terms, approv
     const pages = [...prior.pages];
     pages[selected.i] = selected;
     if (pages.includes(null)) {
-      await save(tx, key, { ...prior, pages });
+      await saveScoped(tx, key, { ...prior, pages });
       return current() ? 'applied' : null;
     }
     const transfer = assemblePersistentOwnPreviewPages(pages, { profileId: terms.profileId,
@@ -160,7 +173,7 @@ function createPersistentOwnPreviewInbox({ storage, localDeviceId, terms, approv
       transfer, requireCurrent: current });
     await recordApplied(tx, { terms, localDeviceId, approvalDigest, role: 'recipient', nowMs: clock() },
       selected.t, prior.offer.s);
-    await save(tx, key, { ...prior, pages, complete: true });
+    await saveScoped(tx, key, { ...prior, pages, complete: true });
     return current() ? 'applied' : null;
   }
   return Object.freeze({ authorized, apply });

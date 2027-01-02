@@ -67,7 +67,8 @@ function fixture() {
   const inbox = module.exports.createPersistentOwnInteractiveInbox({ storage, localDeviceId,
     terms, approvalDigest, requireCurrent: () => allowed, interactiveAuthor, clock: () => now });
   const packet = (kind, payload) => ({ kind, payload, expiresAtMs: 1900 });
-  return { storage, inbox, transfer, packet, states, get imports() { return imports; },
+  return { storage, inbox, transfer, packet, states, job, approvalDigest,
+    get imports() { return imports; },
     setFresh(value) { fresh = value; }, setAllowed(value) { allowed = value; },
     setNow(value) { now = value; } };
 }
@@ -117,4 +118,21 @@ test('revocation and conflicting page block import without producing a receipt',
     item.inbox.apply(tx, item.packet('interactive-page', fragment))), null);
   assert.equal(item.imports, 0);
   assert.equal((await item.storage.transaction(tx => item.inbox.pendingReceipts(tx))).length, 0);
+});
+
+test('one live consent accepts a 129th sequential original-author transfer', async () => {
+  const item = fixture();
+  item.setFresh(true);
+  for (let index = 0; index < 129; index++) {
+    const t = id(`interactive-transfer-${index}`).slice(0, 32);
+    const transfer = pages.splitPersistentOwnInteractivePages(item.job, item.approvalDigest, t);
+    assert.equal(await item.storage.transaction(tx => item.inbox.apply(tx,
+      item.packet('interactive-manifest', transfer.manifest))), 'applied');
+    for (const page of transfer.pages) assert.equal(await item.storage.transaction(tx =>
+      item.inbox.apply(tx, item.packet('interactive-page', page))), 'applied');
+    assert.equal(await item.storage.transaction(tx => item.inbox.apply(tx,
+      item.packet('transfer-receipt', { d: transfer.manifest.d, t,
+        s: transfer.manifest.s, phase: 'ack' }))), 'applied');
+  }
+  assert.equal(item.imports, 129);
 });
