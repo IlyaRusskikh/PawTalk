@@ -11,6 +11,7 @@ export type FriendsDeviceRosterAccess = {
   revoke?(profileId: string, deviceId: string, rosterHead: string): Promise<FriendsDeviceRevocationResult>;
   publish?(profileId: string, rosterHead: string): Promise<FriendsRosterPublicationResult>;
   refreshRoster?(profileId: string): Promise<FriendsRosterRefreshResult>;
+  renewRoster?(profileId: string, rosterHead: string): Promise<FriendsRosterRenewResult>;
   issueTransfer?(profileId: string, deviceId: string, rosterHead: string): Promise<FriendsRosterTransferIssueResult>;
   acceptTransfer?(profileId: string, code: string): Promise<FriendsRosterTransferAcceptResult>;
   listRelays?(profileId: string, peerDeviceId: string, rosterHead: string, cursor: string | null): Promise<FriendsOwnDeviceRelayPage>;
@@ -41,7 +42,9 @@ type PendingFocus =
   | { kind: 'device-action'; action: 'revoke' | 'rename' | 'transfer'; deviceId: string }
   | { kind: 'rename-input' | 'transfer-input' | 'transfer-code' };
 
-export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, refreshRoster, issueTransfer, acceptTransfer, listRelays, applyRelay, signTransportVote, signContentVote, checkPreviewConsent, queuePreviewTransfer, checkTextConsent, queueTextTransfer, presenceReview, presenceAssignment, onClear }:
+export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, refreshRoster, renewRoster,
+  issueTransfer, acceptTransfer, listRelays, applyRelay, signTransportVote, signContentVote,
+  checkPreviewConsent, queuePreviewTransfer, checkTextConsent, queueTextTransfer, presenceReview, presenceAssignment, onClear }:
   FriendsDeviceRosterAccess & { profileId: string }) {
   const [open, setOpen] = useState(false);
   const [roster, setRoster] = useState<FriendsDeviceRosterResult>();
@@ -52,6 +55,8 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
   const [publication, setPublication] = useState<FriendsRosterPublicationResult>();
   const [checking, setChecking] = useState(false);
   const [checkResult, setCheckResult] = useState<FriendsRosterRefreshResult>();
+  const [renewing, setRenewing] = useState(false);
+  const [renewResult, setRenewResult] = useState<FriendsRosterRenewResult>();
   const [transferEntry, setTransferEntry] = useState<{ rosterHead: string; text: string }>();
   const [transferCode, setTransferCode] = useState<Extract<FriendsRosterTransferIssueResult, { status: 'issued' }> & { rosterHead: string }>();
   const [transferring, setTransferring] = useState(false);
@@ -90,6 +95,7 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
     pendingFocus.current = null;
     session.current = null;
     setRoster(undefined);
+    setRenewResult(undefined);
     setNameDraft(undefined);
     setRelayDevice(undefined);
     setRelayApplying(false);
@@ -381,6 +387,26 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
     }
   }
 
+  async function renewCurrentRoster() {
+    const scope = session.current;
+    if (!scope || savingName || publishing || checking || transferring || renewing || confirmation.current ||
+        !renewRoster || roster?.status !== 'ready' || !roster.canRenew) return;
+    setRenewing(true);
+    setRenewResult(undefined);
+    try {
+      const result = await renewRoster(profileId, roster.rosterHead);
+      if (session.current !== scope) return;
+      if (result.status === 'locked' || document.hidden || !document.hasFocus()) {
+        dismissRoster();
+        return;
+      }
+      setRenewResult(result);
+      if (result.status === 'renewed' || result.status === 'renewed-pending') setRefresh(value => value + 1);
+    } catch {
+      if (session.current === scope) setRenewResult({ status: 'unavailable' });
+    } finally { setRenewing(false); }
+  }
+
   async function checkRoster() {
     const scope = session.current;
     if (!scope || savingName || publishing || checking || confirmation.current || !refreshRoster) return;
@@ -461,6 +487,7 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
       ? { kind: 'device-action', action: 'transfer', deviceId } : { kind: 'transfer-input' };
     if (outcome.status !== 'cancelled') {
       setPublication(undefined);
+      setRenewResult(undefined);
       setCheckResult(undefined);
       setRoster(undefined);
       setRefresh(value => value + 1);
@@ -515,6 +542,7 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
       setRoster(undefined);
       setNotice(undefined);
       setPublication(undefined);
+      setRenewResult(undefined);
       setCheckResult(undefined);
       setNameDraft(undefined);
       setNameNotice(undefined);
@@ -632,6 +660,13 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
         </ul>
         {publish && roster.canRevoke && <Button type="button" variant="quiet" disabled={savingName || publishing || checking || transferring}
           onClick={() => void publishRoster()}>{t('Обновить реестр на моих Relay')}</Button>}
+        {renewRoster && roster.canRenew && <Button type="button" variant="quiet"
+          disabled={savingName || publishing || checking || transferring || renewing}
+          onClick={() => void renewCurrentRoster()}>{t('Продлить срок реестра устройств')}</Button>}
+        {(renewing || renewResult) && <p role="status">{t(renewing ? 'Продлеваем реестр устройств…'
+          : renewResult?.status === 'renewed' ? 'Реестр продлён. Проверка публикации завершена.'
+          : renewResult?.status === 'renewed-pending' ? 'Реестр продлён. Повторите публикацию на недоступных Relay.'
+          : 'Не удалось продлить реестр устройств.')}</p>}
         {roster.transfer?.fenced && !transferCode && <p role="status">{t('Передача начата. Это устройство больше не обновляет реестр.')}</p>}
         {transferCode && <div className="form-fields">
           <p>{t('Передайте код выбранному устройству и сравните код сверки.')}</p>

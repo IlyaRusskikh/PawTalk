@@ -421,8 +421,8 @@ class FriendsDeviceIdentity {
       if (root?.profileId !== profileId || root.recoveryRequired) return null;
       const startedAt = clock();
       if (!Number.isSafeInteger(startedAt) || expiresAtMs <= startedAt ||
-          expiresAtMs > startedAt + 60_000 || writerValidUntilMs < expiresAtMs ||
-          writerValidUntilMs > startedAt + 90_000) return null;
+          expiresAtMs > startedAt + 30 * 60_000 || writerValidUntilMs < expiresAtMs ||
+          writerValidUntilMs > startedAt + 40 * 60_000) return null;
       const scope = { localProfileId: profileId, pinnedRoot: root.profileKey };
       const local = publicIdentity(profileId, key);
       const prior = rosterPublicationWire(await rosters.readStoredProof({ ...scope, nowMs: startedAt }));

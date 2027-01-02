@@ -133,6 +133,7 @@ test('device roster IPC revokes only the exact current writer-approved device af
   let replace = false;
   let prompts = 0;
   let publications = 0;
+  let renewals = 0;
   function capture(value) {
     const initial = value();
     return () => assert.equal(value(), initial);
@@ -153,6 +154,13 @@ test('device roster IPC revokes only the exact current writer-approved device af
       assert.equal(selection.requireCurrent(), true);
       if (replace) document++;
       return 'updated';
+    }, renewRoster(selection) {
+      assert.equal(selection.profileId, profileId);
+      assert.equal(selection.expectedRosterHead, before.rosterHead);
+      assert.equal(selection.requireCurrent(), true);
+      renewals++;
+      if (replace) document++;
+      return { status: 'renewed-pending', rosterHead: before.rosterHead };
     }, confirmRevocation(target) {
       assert.deepEqual(target, { profileId, targetDeviceId: remote.deviceId });
       prompts++;
@@ -165,17 +173,24 @@ test('device roster IPC revokes only the exact current writer-approved device af
   const revoke = (id, head) => handlers.get('friends-device-roster-revoke')(event, profileId, id, head);
   const publish = head => handlers.get('friends-device-roster-publish')(event, profileId, head);
   const refresh = (...args) => handlers.get('friends-device-roster-refresh')(event, profileId, ...args);
+  const renew = (...args) => handlers.get('friends-device-roster-renew')(event, profileId, ...args);
   const before = await list();
   assert.equal(before.canRevoke, true);
+  assert.equal(before.canRenew, true);
+  assert.deepEqual(await renew('0'.repeat(64)), { status: 'unavailable' });
+  assert.deepEqual(await renew(before.rosterHead, 'untrusted extra input'), { status: 'unavailable' });
+  assert.deepEqual(await renew(before.rosterHead), { status: 'renewed-pending', rosterHead: before.rosterHead });
   assert.deepEqual(await publish('0'.repeat(64)), { status: 'unavailable' });
   assert.deepEqual(await refresh('untrusted extra input'), { status: 'unavailable' });
   assert.deepEqual(await refresh(), { status: 'updated' });
   assert.deepEqual(await publish(before.rosterHead), { status: 'checked', accepted: 1, pending: 2, quarantined: 3 });
   replace = true;
+  assert.deepEqual(await renew(before.rosterHead), { status: 'locked' });
   assert.deepEqual(await publish(before.rosterHead), { status: 'locked' });
   assert.deepEqual(await refresh(), { status: 'locked' });
   replace = false;
   assert.equal(publications, 2);
+  assert.equal(renewals, 2);
   assert.deepEqual(await revoke(remote.deviceId, '0'.repeat(64)), { status: 'unavailable' });
   assert.deepEqual(await revoke(before.devices.find(device => device.current).deviceId, before.rosterHead), { status: 'unavailable' });
   assert.equal(prompts, 0);

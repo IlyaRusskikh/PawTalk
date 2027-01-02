@@ -87,7 +87,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     checkPersistentOwnTextConsent, queuePersistentOwnTextTransfer,
     friendsOwnPresenceReviewAvailable, previewFriendsOwnPresenceRequest, confirmFriendsOwnPresenceRequest, cancelFriendsOwnPresenceRequest,
     friendsPresenceAssignmentAvailable, assignFriendsPresencePublisher,
-    publishFriendsOwnRoster, refreshFriendsOwnRoster, issueFriendsRosterTransfer, acceptFriendsRosterTransfer, linkFriendsDevice,
+    publishFriendsOwnRoster, refreshFriendsOwnRoster, renewFriendsOwnRoster, issueFriendsRosterTransfer, acceptFriendsRosterTransfer, linkFriendsDevice,
     showFriendsContactCard, copyShownFriendsContactCard,
     listFriendsOwnInviteRoutes, listFriendsOwnInvites, issueFriendsOwnInvite, revokeFriendsOwnInvite,
     previewFriendsFirstContact, queueFriendsFirstContact,
@@ -132,7 +132,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
         ? { preview: friendsFirstDeviceSetupPreview, apply: friendsFirstDeviceSetupApply } : undefined,
       deviceRoster: listFriendsOwnDevices && onFriendsHistoryCleared
         ? { list: listFriendsOwnDevices, rename: renameFriendsOwnDevice, revoke: revokeFriendsOwnDevice,
-          publish: publishFriendsOwnRoster, refreshRoster: refreshFriendsOwnRoster,
+          publish: publishFriendsOwnRoster, refreshRoster: refreshFriendsOwnRoster, renewRoster: renewFriendsOwnRoster,
           issueTransfer: issueFriendsRosterTransfer, acceptTransfer: acceptFriendsRosterTransfer,
           listRelays: listFriendsOwnDeviceRelays, applyRelay: applyFriendsOwnDeviceRelay,
           signTransportVote: signPersistentOwnDeviceTransportVote,

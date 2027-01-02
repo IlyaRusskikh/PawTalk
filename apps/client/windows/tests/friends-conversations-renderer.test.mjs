@@ -310,7 +310,7 @@ async function run() {
   ownFull.closest('details').querySelector('summary').click();
   check(ownFull.closest('details').open && ownFull.value === profileId,
     'Keyboard-accessible full ID disclosure did not reveal the canonical value');
-  const ownDeviceReads = [], ownDeviceRevokes = [], ownDevicePublications = [], ownDeviceChecks = [];
+  const ownDeviceReads = [], ownDeviceRevokes = [], ownDevicePublications = [], ownDeviceChecks = [], ownDeviceRenewals = [];
   const rosterTransferIssues = [], rosterTransferAccepts = [], deviceNameEdits = [];
   const ownRelayChoices = [], ownRelayActions = [];
   window.desktop.listFriendsOwnDevices = (...args) => deferred(ownDeviceReads, args);
@@ -318,6 +318,7 @@ async function run() {
   window.desktop.revokeFriendsOwnDevice = (...args) => deferred(ownDeviceRevokes, args);
   window.desktop.publishFriendsOwnRoster = (...args) => deferred(ownDevicePublications, args);
   window.desktop.refreshFriendsOwnRoster = (...args) => deferred(ownDeviceChecks, args);
+  window.desktop.renewFriendsOwnRoster = (...args) => deferred(ownDeviceRenewals, args);
   window.desktop.issueFriendsRosterTransfer = (...args) => deferred(rosterTransferIssues, args);
   window.desktop.acceptFriendsRosterTransfer = (...args) => deferred(rosterTransferAccepts, args);
   window.desktop.listFriendsOwnDeviceRelays = (...args) => deferred(ownRelayChoices, args);
@@ -577,11 +578,23 @@ async function run() {
     'Roster expiry did not restore focus to visible status after Relay confirmation');
   transferDialog().dispatchEvent(new Event('cancel', { cancelable:true }));
   await until(() => !transferDialog(), 'Expired Relay-choice roster did not close');
+  await click('Мои устройства Paw');
+  (await request(ownDeviceReads, 19, [profileId])).resolve({ ...deviceRoster, rosterHead:'9'.repeat(64), canRenew:true });
+  await click('Продлить срок реестра устройств');
+  (await request(ownDeviceRenewals, 0, [profileId, '9'.repeat(64)])).resolve({
+    status:'renewed-pending', rosterHead:'a'.repeat(64),
+  });
+  (await request(ownDeviceReads, 20, [profileId])).resolve({ ...deviceRoster, rosterHead:'a'.repeat(64), canRenew:true });
+  await until(() => shown('Реестр продлён. Повторите публикацию на недоступных Relay.') &&
+    button('Обновить реестр на моих Relay'), 'Renewed roster did not expose a publication retry');
+  transferDialog().dispatchEvent(new Event('cancel', { cancelable:true }));
+  await until(() => !transferDialog(), 'Renewed roster did not close');
   delete window.desktop.listFriendsOwnDevices;
   delete window.desktop.renameFriendsOwnDevice;
   delete window.desktop.revokeFriendsOwnDevice;
   delete window.desktop.publishFriendsOwnRoster;
   delete window.desktop.refreshFriendsOwnRoster;
+  delete window.desktop.renewFriendsOwnRoster;
   delete window.desktop.issueFriendsRosterTransfer;
   delete window.desktop.acceptFriendsRosterTransfer;
   const deviceLinks = [];

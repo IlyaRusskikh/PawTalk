@@ -65,7 +65,7 @@ test('root-owned writer renews the exact protected roster without changing devic
   const archive = { async archive({ proofs }) { assert.equal(proofs.length, 2); return 'archived'; },
     async confirm() { return true; } };
   const renewed = await fixture.identity.renewLocalRoster({ profileId, expectedRosterHead: initial.rosterHead,
-    expiresAtMs: now + 45_000, writerValidUntilMs: now + 90_000, devices: fixture.devices,
+    expiresAtMs: now + 30 * 60_000, writerValidUntilMs: now + 40 * 60_000, devices: fixture.devices,
     rosters: fixture.rosters, lifecycleArchive: archive, requireCurrent: () => true, clock: () => now });
   assert.equal(renewed?.status, 'renewed');
   assert.equal(renewed.proof.record.revision, 2);
@@ -90,6 +90,12 @@ test('roster renewal fails closed on expiry, changed checkpoint, missing archive
     writerValidUntilMs: now + 90_000, devices: fixture.devices, rosters: fixture.rosters,
     requireCurrent: () => true, clock: () => now };
   assert.equal(await fixture.identity.renewLocalRoster(base), null);
+  assert.equal(await fixture.identity.renewLocalRoster({ ...base,
+    expiresAtMs: now + 30 * 60_000 + 1, writerValidUntilMs: now + 40 * 60_000,
+    lifecycleArchive: { archive: async () => 'archived', confirm: async () => true } }), null);
+  assert.equal(await fixture.identity.renewLocalRoster({ ...base,
+    writerValidUntilMs: now + 40 * 60_000 + 1,
+    lifecycleArchive: { archive: async () => 'archived', confirm: async () => true } }), null);
   assert.equal(await fixture.identity.renewLocalRoster({ ...base, clock: () => now + 31_000 }), null);
   assert.equal(await fixture.identity.renewLocalRoster({ ...base, expectedRosterHead: 'f'.repeat(64),
     lifecycleArchive: { archive: async () => 'archived', confirm: async () => true } }), null);

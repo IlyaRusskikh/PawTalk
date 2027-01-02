@@ -1040,6 +1040,40 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
       }
       return status;
     }),
+    renewRoster: request => withRelaySelection(async scope => {
+      const { profileId, expectedRosterHead, requireCurrent: foreground } = request;
+      const requireCurrent = () => foreground() && scope.requireCurrent();
+      if (scope.profileId !== profileId || !requireCurrent()) return null;
+      const localDeviceId = scope.localDeviceId;
+      const nowMs = Date.now();
+      const policy = messaging?.readFirstDeviceRosterPolicy?.();
+      if (!Number.isSafeInteger(policy?.rosterLifetimeMs) || !Number.isSafeInteger(policy?.writerLifetimeMs) ||
+          policy.rosterLifetimeMs < 1 || policy.rosterLifetimeMs > 30 * 60_000 ||
+          policy.writerLifetimeMs < policy.rosterLifetimeMs || policy.writerLifetimeMs > 40 * 60_000) return null;
+      const lifecycleArchive = createLocalLifecycleRosterArchive({ storage: scope.storage, localProfileId: profileId });
+      const renewed = await identity.renewLocalRoster({ profileId, expectedRosterHead,
+        expiresAtMs: nowMs + policy.rosterLifetimeMs, writerValidUntilMs: nowMs + policy.writerLifetimeMs,
+        devices: relayDevice, rosters: rosterReader, lifecycleArchive, requireCurrent });
+      if (!renewed || !requireCurrent()) return null;
+      ownDeviceRelay?.wake();
+      publishFriendsActivity();
+      const admissions = new FriendsRelayAdmissions({ storage: scope.storage, profileId });
+      let cursor = null;
+      let complete = true;
+      let pending = 0;
+      let quarantined = 0;
+      do {
+        const page = await publishFriendsRosterToAdmittedRelays({ identity, devices: relayDevice, rosters: rosterReader,
+          admissions, profileId, localDeviceId, expectedRosterHead: renewed.rosterHead,
+          cursor, requireCurrent, signal: scope.signal });
+        if (!page) { complete = false; break; }
+        pending += page.pending;
+        quarantined += page.quarantined;
+        cursor = page.nextCursor;
+      } while (cursor !== null && requireCurrent());
+      return { status: complete && requireCurrent() && pending === 0 && quarantined === 0
+        ? 'renewed' : 'renewed-pending', rosterHead: renewed.rosterHead };
+    }),
     publishRoster: request => withRelaySelection(async scope => {
       const { profileId, localDeviceId, expectedRosterHead } = request;
       const requireCurrent = () => request.requireCurrent() && scope.requireCurrent();

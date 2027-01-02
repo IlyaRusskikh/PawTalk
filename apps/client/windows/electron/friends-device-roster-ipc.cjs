@@ -7,7 +7,7 @@ const { readFriendsDeviceName, loadFriendsDeviceName, saveFriendsDeviceName } = 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 
 function registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument, captureForeground,
-  identity, devices, rosters, lifecycleArchive, confirmRevocation, publishRoster, refreshRoster, writerTransfer, deviceNames, clock = Date.now }) {
+  identity, devices, rosters, lifecycleArchive, confirmRevocation, publishRoster, refreshRoster, renewRoster, writerTransfer, deviceNames, clock = Date.now }) {
   let busy = false;
   if (writerTransfer) registerFriendsRosterWriterTransferIPC({ ipcMain, authorized, captureDocument, captureForeground,
     identity, devices, rosters, lifecycleArchive, clock, ...writerTransfer,
@@ -79,6 +79,8 @@ function registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument, 
         return {
           status: 'ready', expiresAtMs: checked.expiresAtMs, rosterHead: checked.rosterHead,
           canRevoke: typeof confirmRevocation === 'function' && isWriter && !transfer?.fenced && writerApprovalCurrent,
+          ...(typeof renewRoster === 'function' && { canRenew: isWriter && !transfer?.fenced && writerApprovalCurrent &&
+            await identity.canIssueRosterWriterTransfer(profileId) }),
           ...(transfer && { transfer: { ...transfer, canIssue: transfer.canIssue && writerApprovalCurrent } }),
           devices: entries,
         };
@@ -95,6 +97,21 @@ function registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument, 
       authorized(event);
       return { status: current() ? 'unavailable' : 'locked' };
     }
+  });
+  if (typeof renewRoster === 'function') ipcMain.handle('friends-device-roster-renew', async (event, profileId, expectedRosterHead, ...extra) => {
+    authorized(event);
+    if (extra.length || busy || !isId(profileId) || !isId(expectedRosterHead)) return { status: 'unavailable' };
+    let document, foreground;
+    try { document = captureDocument(event); foreground = captureForeground(); }
+    catch { return { status: 'locked' }; }
+    const current = () => { try { document(); foreground(); return true; } catch { return false; } };
+    busy = true;
+    try {
+      const result = await renewRoster({ profileId, expectedRosterHead, requireCurrent: current });
+      authorized(event);
+      return current() ? result ?? { status: 'unavailable' } : { status: 'locked' };
+    } catch { return { status: current() ? 'unavailable' : 'locked' }; }
+    finally { busy = false; }
   });
   if (deviceNames) ipcMain.handle('friends-device-roster-rename', async (event, profileId, targetDeviceId, expectedRosterHead, input, ...extra) => {
     authorized(event);
