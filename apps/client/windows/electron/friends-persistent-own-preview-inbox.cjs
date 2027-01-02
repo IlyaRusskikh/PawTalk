@@ -9,6 +9,8 @@ const { recordPersistentOwnTransferApplied: recordApplied,
   recordPersistentOwnTransferAck: recordAck } = require('./friends-persistent-own-transfer-receipts.cjs');
 
 const namespace = 'own-device-persistent-preview-inbox';
+const indexSpace = 'own-device-persistent-preview-inbox-index';
+const shards = '0123456789abcdef';
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const operation = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
 const invalid = () => new Error('Invalid protected persistent preview import');
@@ -50,15 +52,37 @@ async function save(tx, key, row) {
   try { await tx.putState(namespace, key, bytes); } finally { bytes.fill(0); }
 }
 
+async function readIndex(tx, key) {
+  const raw = await tx.getState(indexSpace, key);
+  if (raw === null) return [];
+  try {
+    if (!Buffer.isBuffer(raw) || !raw.length || raw.length > 16 * 1024) throw invalid();
+    const rows = JSON.parse(raw.toString('utf8'));
+    if (!Array.isArray(rows) || rows.length > 128 || rows.some((row, i) =>
+      !exact(row, ['t', 'e']) || !operation(row.t) || !Number.isSafeInteger(row.e) ||
+      row.e <= 0 || i > 0 && rows[i - 1].t >= row.t) ||
+      JSON.stringify(rows) !== raw.toString('utf8')) throw invalid();
+    return rows;
+  } finally { raw.fill(0); }
+}
+
+async function saveIndex(tx, key, rows) {
+  if (!rows.length) return tx.removeState(indexSpace, key);
+  const bytes = Buffer.from(JSON.stringify(rows));
+  try { await tx.putState(indexSpace, key, bytes); } finally { bytes.fill(0); }
+}
+
 function createPersistentOwnPreviewInbox({ storage, localDeviceId, terms, approvalDigest,
-  requireCurrent, clock = Date.now }) {
+  requireCurrent, packetTTL = 0, clock = Date.now }) {
   if (terms?.category !== 'thumbnail' || !hex(localDeviceId) || !terms.deviceIds?.includes(localDeviceId) ||
       !hex(approvalDigest) || typeof requireCurrent !== 'function') throw invalid();
   const current = () => requireCurrent(terms) === true && clock() < terms.expiresAtMs;
+  const indexKey = t => keyFor(terms, localDeviceId, `index-${t[0]}`);
   const scope = () => ({ storage, terms, localDeviceId, requireCurrent, nowMs: clock() });
   async function authorized(tx, body) {
     if (!current() || !['transfer-offer', 'transfer-page', 'transfer-receipt'].includes(body.kind) ||
-        body.payload?.d !== approvalDigest || body.expiresAtMs > terms.expiresAtMs) return false;
+        body.payload?.d !== approvalDigest || body.expiresAtMs > terms.expiresAtMs ||
+        body.expiresAtMs <= clock()) return false;
     const jobs = await listCurrentPersistentOwnTransferJobsFromTransaction(tx, scope());
     if (!jobs.some(job => job.role === 'recipient' && job.peerId === terms.peerId &&
         job.episodeId === terms.episodeId &&
@@ -80,12 +104,33 @@ function createPersistentOwnPreviewInbox({ storage, localDeviceId, terms, approv
     if (body.kind === 'transfer-receipt') {
       if (!prior?.complete || prior.offer.s !== payload.s) return null;
       const saved = await recordAck(tx, { terms, localDeviceId, approvalDigest,
-        role: 'recipient', nowMs: clock() }, payload.t, payload.s);
+        role: 'recipient', nowMs: clock() }, payload.t, payload.s,
+        packetTTL > 0 ? Math.min(terms.expiresAtMs, clock() + packetTTL) : terms.expiresAtMs);
+      if (saved && packetTTL > 0) {
+        const index = indexKey(payload.t);
+        await saveIndex(tx, index, (await readIndex(tx, index)).map(row => row.t === payload.t ?
+          { ...row, e: Math.min(row.e, clock() + packetTTL) } : row));
+      }
       return saved && current() ? 'applied' : null;
     }
     if (body.kind === 'transfer-offer') {
       const selected = offer(payload);
       if (prior) return JSON.stringify(prior.offer) === JSON.stringify(selected) ? 'duplicate' : null;
+      let selectedShard = [];
+      for (const shard of shards) {
+        const index = indexKey(shard);
+        const retained = [];
+        for (const row of await readIndex(tx, index)) {
+          if (row.e > clock()) retained.push(row);
+          else await tx.removeState(namespace, keyFor(terms, localDeviceId, row.t));
+        }
+        await saveIndex(tx, index, retained);
+        if (shard === selected.t[0]) selectedShard = retained;
+      }
+      if (selectedShard.length >= 128) return null;
+      selectedShard.push({ t: selected.t, e: terms.expiresAtMs });
+      selectedShard.sort((a, b) => a.t.localeCompare(b.t));
+      await saveIndex(tx, indexKey(selected.t), selectedShard);
       await save(tx, key, { version: 1, offer: selected, pages: Array(selected.n).fill(null), complete: false });
       return current() ? 'applied' : null;
     }

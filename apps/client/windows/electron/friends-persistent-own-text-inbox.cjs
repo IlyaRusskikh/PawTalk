@@ -87,18 +87,20 @@ async function saveIndex(tx, key, entries) {
 }
 
 function createPersistentOwnTextInbox({ storage, localDeviceId, terms, approvalDigest,
-  requireCurrent, clock = Date.now }) {
+  requireCurrent, packetTTL = 0, clock = Date.now }) {
   if (terms?.category !== 'text-history' || !id(localDeviceId) || !id(approvalDigest) ||
       !terms.deviceIds?.includes(localDeviceId) || typeof requireCurrent !== 'function') throw invalid();
   const current = () => requireCurrent(terms) === true && clock() < terms.expiresAtMs;
   const scope = () => ({ storage, terms, localDeviceId, requireCurrent, nowMs: clock() });
   const headKey = t => keyFor(terms, localDeviceId, t, 'manifest');
   const segmentKey = (t, s) => keyFor(terms, localDeviceId, t, s);
-  const indexKey = keyFor(terms, localDeviceId, 'index', 'index');
+  const indexKey = t => keyFor(terms, localDeviceId, `index-${t[0]}`, 'index');
+  const shards = '0123456789abcdef';
 
   async function authorized(tx, body) {
     if (!current() || !['text-manifest', 'text-segment', 'text-page', 'transfer-receipt'].includes(body.kind) ||
-        body.payload?.d !== approvalDigest || body.expiresAtMs > terms.expiresAtMs) return false;
+        body.payload?.d !== approvalDigest || body.expiresAtMs > terms.expiresAtMs ||
+        body.expiresAtMs <= clock()) return false;
     if (!(await listJobs(tx, scope())).some(job => job.role === 'recipient' &&
         job.peerId === terms.peerId && job.episodeId === terms.episodeId)) return false;
     try {
@@ -120,23 +122,38 @@ function createPersistentOwnTextInbox({ storage, localDeviceId, terms, approvalD
     if (body.kind === 'transfer-receipt') {
       if (!head?.complete || head.manifest.h !== payload.s) return null;
       const scoped = { terms, localDeviceId, approvalDigest, role: 'recipient', nowMs: clock() };
-      const previous = await recordAck(tx, scoped, payload.t, payload.s);
+      const previous = await recordAck(tx, scoped, payload.t, payload.s,
+        packetTTL > 0 ? Math.min(terms.expiresAtMs, clock() + packetTTL) : terms.expiresAtMs);
+      if (previous && packetTTL > 0) {
+        const key = indexKey(payload.t);
+        const rows = await readIndex(tx, key);
+        const updated = rows.map(row => row.t === payload.t ? { ...row,
+          e: Math.min(row.e, clock() + packetTTL) } : row);
+        await saveIndex(tx, key, updated);
+      }
       return previous ? 'applied' : null;
     }
     if (body.kind === 'text-manifest') {
       const selected = readManifest(payload);
       if (head) return JSON.stringify(head.manifest) === JSON.stringify(selected) ? 'duplicate' : null;
-      const retained = [];
-      for (const entry of await readIndex(tx, indexKey)) {
-        if (entry.e > clock()) { retained.push(entry); continue; }
-        await tx.removeState(space, headKey(entry.t));
-        for (let s = 0; s < entry.g; s++) await tx.removeState(space, segmentKey(entry.t, s));
+      let selectedShard = [];
+      for (const shard of shards) {
+        const shardKey = indexKey(shard);
+        const retained = [];
+        for (const entry of await readIndex(tx, shardKey)) {
+          if (entry.e > clock()) { retained.push(entry); continue; }
+          await tx.removeState(space, headKey(entry.t));
+          for (let s = 0; s < entry.g; s++) await tx.removeState(space, segmentKey(entry.t, s));
+        }
+        if (retained.length) await saveIndex(tx, shardKey, retained);
+        else await tx.removeState(indexSpace, shardKey);
+        if (shard === selected.t[0]) selectedShard = retained;
       }
-      if (retained.length >= maxTransfers) return null;
-      retained.push({ t: selected.t, e: terms.expiresAtMs, g: selected.g });
-      retained.sort((a, b) => a.t.localeCompare(b.t));
+      if (selectedShard.length >= maxTransfers) return null;
+      selectedShard.push({ t: selected.t, e: terms.expiresAtMs, g: selected.g });
+      selectedShard.sort((a, b) => a.t.localeCompare(b.t));
       await save(tx, key, { version: 1, manifest: selected, complete: false });
-      await saveIndex(tx, indexKey, retained);
+      await saveIndex(tx, indexKey(selected.t), selectedShard);
       return current() ? 'applied' : null;
     }
     if (!head || payload.s >= head.manifest.g) return null;

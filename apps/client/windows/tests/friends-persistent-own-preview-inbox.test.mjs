@@ -20,6 +20,7 @@ test('imported JPEG preview records application receipt and stops after authenti
   const offer = { d: approvalDigest, t, s: id('snapshot'), n: 1, m: id('message') };
   const page = { d: approvalDigest, t, i: 0, n: 1, f: 'YQ==' };
   let imported = 0;
+  let now = 1000;
   const mocks = {
     './friends-persistent-own-preview-pages.cjs': {
       maxPersistentOwnPreviewPages: 32,
@@ -48,9 +49,9 @@ test('imported JPEG preview records application receipt and stops after authenti
     return result;
   } };
   const inbox = module.exports.createPersistentOwnPreviewInbox({ storage, localDeviceId,
-    terms, approvalDigest, requireCurrent: () => true, clock: () => 1000 });
+    terms, approvalDigest, requireCurrent: () => true, packetTTL: 100, clock: () => now });
   const apply = (kind, payload) => storage.transaction(tx => inbox.apply(tx,
-    { kind, payload, expiresAtMs: 1900 }));
+    { kind, payload, expiresAtMs: now + 100 }));
   assert.equal(await apply('transfer-offer', offer), 'applied');
   assert.equal(await apply('transfer-page', page), 'applied');
   assert.equal(imported, 1);
@@ -59,4 +60,21 @@ test('imported JPEG preview records application receipt and stops after authenti
   assert.equal((await storage.transaction(tx => receipts.listDuePersistentOwnTransferReceipts(tx, scope))).length, 1);
   assert.equal(await apply('transfer-receipt', { d: approvalDigest, t, s: offer.s, phase: 'ack' }), 'applied');
   assert.equal((await storage.transaction(tx => receipts.listDuePersistentOwnTransferReceipts(tx, scope))).length, 0);
+  for (let index = 0; index < 129; index++) {
+    const next = id(`sequential-preview-${index}`).slice(0, 32);
+    const selected = { ...offer, t: next, s: id(`snapshot-${index}`) };
+    assert.equal(await apply('transfer-offer', selected), 'applied');
+    assert.equal(await apply('transfer-page', { ...page, t: next }), 'applied');
+    assert.equal(await apply('transfer-receipt', { d: approvalDigest, t: next,
+      s: selected.s, phase: 'ack' }), 'applied');
+  }
+  assert.equal(imported, 130);
+  assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-preview-inbox.')).length, 130);
+  now = 1101;
+  assert.equal(await apply('transfer-offer', { ...offer, t: id('after-expiry').slice(0, 32),
+    s: id('after-expiry-snapshot') }), 'applied');
+  assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-preview-inbox.')).length, 1);
+  await storage.transaction(tx => receipts.listDuePersistentOwnTransferReceipts(tx,
+    { ...scope, nowMs: 1101 }));
+  assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-transfer-receipt.')).length, 0);
 });

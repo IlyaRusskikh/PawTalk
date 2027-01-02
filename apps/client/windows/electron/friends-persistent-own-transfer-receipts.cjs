@@ -3,10 +3,12 @@
 const { createHash } = require('node:crypto');
 
 const rowSpace = 'own-device-persistent-transfer-receipt';
+const proofSpace = 'own-device-persistent-transfer-proof';
 const indexSpace = 'own-device-persistent-transfer-receipt-index';
 const scopesSpace = 'own-device-persistent-transfer-receipt-scopes';
 const maxRows = 128;
 const maxScopes = 128;
+const shards = '0123456789abcdef';
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const transferId = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
 const exact = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
@@ -30,6 +32,7 @@ function rowKey(scope, t) {
   return rowKeyAt(scopeKey(scope), t);
 }
 const rowKeyAt = (key, t) => hash(['pawtalk-own-transfer-receipt-row-v1', key, t]);
+const shardKey = (key, shard) => hash(['pawtalk-own-transfer-receipt-index-shard-v2', key, shard]);
 const scopesKey = scope => hash(['pawtalk-own-transfer-receipt-scopes-v1',
   scope.terms.profileId, scope.localDeviceId]);
 
@@ -57,7 +60,7 @@ async function indexAt(tx, key) {
     position > 0 && saved[position - 1].t >= entry.t)) throw invalid();
   return saved;
 }
-const index = (tx, scope) => indexAt(tx, scopeKey(scope));
+const index = (tx, scope, t) => indexAt(tx, shardKey(scopeKey(scope), t[0]));
 
 async function registerAndPruneScopes(tx, scope, add) {
   const key = scopesKey(scope);
@@ -69,8 +72,14 @@ async function registerAndPruneScopes(tx, scope, add) {
   const retained = [];
   for (const entry of saved) {
     if (entry.e > scope.nowMs) { retained.push(entry); continue; }
-    for (const row of await indexAt(tx, entry.k)) await tx.removeState(rowSpace, rowKeyAt(entry.k, row.t));
-    await tx.removeState(indexSpace, entry.k);
+    for (const shard of shards) {
+      const key = shardKey(entry.k, shard);
+      for (const row of await indexAt(tx, key)) {
+        await tx.removeState(rowSpace, rowKeyAt(entry.k, row.t));
+        await tx.removeState(proofSpace, rowKeyAt(entry.k, row.t));
+      }
+      await tx.removeState(indexSpace, key);
+    }
   }
   const previous = retained.find(entry => entry.k === current);
   if (previous && previous.e !== scope.terms.expiresAtMs) throw invalid();
@@ -85,8 +94,10 @@ async function registerAndPruneScopes(tx, scope, add) {
 
 async function updateIndex(tx, scope, t, add) {
   await registerAndPruneScopes(tx, scope, add);
+  if (!transferId(t)) throw invalid();
+  const key = shardKey(scopeKey(scope), t[0]);
   const kept = [];
-  for (const entry of await index(tx, scope)) {
+  for (const entry of await indexAt(tx, key)) {
     if (entry.t === t && add) continue;
     if (entry.e > scope.nowMs) kept.push(entry);
     else await tx.removeState(rowSpace, rowKey(scope, entry.t));
@@ -96,8 +107,8 @@ async function updateIndex(tx, scope, t, add) {
     kept.push({ t, e: scope.terms.expiresAtMs });
     kept.sort((left, right) => left.t.localeCompare(right.t));
   }
-  if (kept.length) await save(tx, indexSpace, scopeKey(scope), kept);
-  else await tx.removeState(indexSpace, scopeKey(scope));
+  if (kept.length) await save(tx, indexSpace, key, kept);
+  else await tx.removeState(indexSpace, key);
 }
 
 async function read(tx, scope, t) {
@@ -133,11 +144,36 @@ async function recordAppliedReceipt(tx, scope, t, s) {
   return write(tx, scope, t, s, true, true);
 }
 
-async function recordAck(tx, scope, t, s) {
+async function recordInteractiveProof(tx, scope, proof) {
+  if (scope.role !== 'sender' || !['poll', 'checklist'].includes(scope.terms.category) ||
+      !exact(proof, ['t', 's', 'e', 'o']) || !transferId(proof.t) ||
+      !id(proof.s) || !id(proof.e) || !['applied', 'duplicate', 'history-conflict', 'deleted'].includes(proof.o)) throw invalid();
+  const key = rowKey(scope, proof.t);
+  const old = await load(tx, proofSpace, key, 384);
+  if (old) return JSON.stringify(old) === JSON.stringify(proof) ? old : null;
+  await updateIndex(tx, scope, proof.t, true);
+  await save(tx, proofSpace, key, proof);
+  return proof;
+}
+
+async function readInteractiveProof(tx, scope, t) {
+  const proof = await load(tx, proofSpace, rowKey(scope, t), 384);
+  if (proof === null) return null;
+  if (!exact(proof, ['t', 's', 'e', 'o']) || proof.t !== t || !id(proof.s) || !id(proof.e) ||
+      !['applied', 'duplicate', 'history-conflict', 'deleted'].includes(proof.o)) throw invalid();
+  return proof;
+}
+
+async function recordAck(tx, scope, t, s, replayUntilMs = scope.terms.expiresAtMs) {
   if (scope.role !== 'recipient') throw invalid();
+  if (!Number.isSafeInteger(replayUntilMs) || replayUntilMs < scope.nowMs) throw invalid();
   const prior = await read(tx, scope, t);
   if (prior?.s !== s) return null;
   const saved = await write(tx, scope, t, s, true);
+  const key = shardKey(scopeKey(scope), t[0]);
+  const entries = await indexAt(tx, key);
+  await save(tx, indexSpace, key, entries.map(entry => entry.t === t ?
+    { ...entry, e: Math.min(entry.e, replayUntilMs) } : entry));
   return saved;
 }
 
@@ -145,11 +181,22 @@ async function due(tx, scope) {
   const result = [];
   await registerAndPruneScopes(tx, scope, false);
   if (scope.terms.expiresAtMs <= scope.nowMs) return result;
-  await updateIndex(tx, scope, null, false);
-  for (const entry of await index(tx, scope)) {
-    const row = await read(tx, scope, entry.t);
-    if (row && row.nextAtMs <= scope.nowMs &&
-        (scope.role === 'recipient' ? !row.confirmed : row.confirmed && row.attempt < 2)) result.push(row);
+  for (const shard of shards) {
+    const key = shardKey(scopeKey(scope), shard);
+    const retained = [];
+    for (const entry of await indexAt(tx, key)) {
+      if (entry.e <= scope.nowMs) {
+        await tx.removeState(rowSpace, rowKey(scope, entry.t));
+        await tx.removeState(proofSpace, rowKey(scope, entry.t));
+        continue;
+      }
+      retained.push(entry);
+      const row = await read(tx, scope, entry.t);
+      if (row && row.nextAtMs <= scope.nowMs &&
+          (scope.role === 'recipient' ? !row.confirmed : row.confirmed && row.attempt < 2)) result.push(row);
+    }
+    if (retained.length) await save(tx, indexSpace, key, retained);
+    else await tx.removeState(indexSpace, key);
   }
   return result;
 }
@@ -170,4 +217,6 @@ module.exports = { recordPersistentOwnTransferApplied: recordApplied,
   recordPersistentOwnTransferAck: recordAck,
   listDuePersistentOwnTransferReceipts: due,
   recordPersistentOwnTransferReceiptSent: recordSent,
-  readPersistentOwnTransferReceipt: read };
+  readPersistentOwnTransferReceipt: read,
+  recordPersistentOwnInteractiveReceiptProof: recordInteractiveProof,
+  readPersistentOwnInteractiveReceiptProof: readInteractiveProof };

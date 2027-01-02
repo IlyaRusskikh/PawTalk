@@ -9,7 +9,9 @@ const { listOwnInteractiveAuthorJobsFromTransaction: listAuthors,
 const { splitPersistentOwnInteractivePages: split } =
   require('./friends-persistent-own-interactive-pages.cjs');
 const { recordPersistentOwnTransferAppliedReceipt: recordApplied,
-  readPersistentOwnTransferReceipt: readReceipt } =
+  readPersistentOwnTransferReceipt: readReceipt,
+  recordPersistentOwnInteractiveReceiptProof: recordProof,
+  readPersistentOwnInteractiveReceiptProof: readProof } =
   require('./friends-persistent-own-transfer-receipts.cjs');
 
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -40,8 +42,13 @@ function createPersistentOwnInteractiveReceipt({ storage, localDeviceId, terms, 
     const payload = body.payload;
     const receiptScope = { terms, localDeviceId, approvalDigest,
       role: 'sender', nowMs: clock() };
+    const proofValue = { t: payload.t, s: payload.s, e: payload.e, o: payload.o };
     const previous = await readReceipt(tx, receiptScope, payload.t);
-    if (previous) return previous.s === payload.s ? 'duplicate' : null;
+    if (previous) {
+      const proof = await readProof(tx, receiptScope, payload.t);
+      return previous.s === payload.s && JSON.stringify(proof) === JSON.stringify(proofValue)
+        ? 'duplicate' : null;
+    }
     const jobs = await listAuthors(tx, { profileId: terms.profileId,
       deviceId: localDeviceId, nowMs: clock() });
     const job = jobs.find(candidate => candidate.approval.consentDigest === approvalDigest &&
@@ -53,6 +60,7 @@ function createPersistentOwnInteractiveReceipt({ storage, localDeviceId, terms, 
     if (t !== payload.t || job.body.event.id !== payload.e) return null;
     const serialized = split(job, approvalDigest, t);
     if (serialized.manifest.s !== payload.s || !current()) return null;
+    if (!await recordProof(tx, receiptScope, proofValue)) return null;
     await recordApplied(tx, receiptScope, payload.t, payload.s);
     await complete(tx, job);
     return current() ? 'applied' : null;

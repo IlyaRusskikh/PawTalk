@@ -58,7 +58,11 @@ test('only an exact protected device receipt retires the original-author job', a
   assert.equal(completed, 0);
   assert.equal(await item.apply(tx, packet(good)), 'applied');
   assert.equal(completed, 1);
-  assert.equal(await item.apply(tx, packet(good)), 'duplicate');
+  const restarted = module.exports.createPersistentOwnInteractiveReceipt({ storage: {}, localDeviceId,
+    terms, approvalDigest, requireCurrent: () => active, clock: () => 1000 });
+  assert.equal(await restarted.apply(tx, packet(good)), 'duplicate');
+  assert.equal(await restarted.apply(tx, packet({ ...good, o: 'deleted' })), null);
+  assert.equal(completed, 1);
   active = false;
   assert.equal(await item.apply(tx, packet(good)), null);
 });

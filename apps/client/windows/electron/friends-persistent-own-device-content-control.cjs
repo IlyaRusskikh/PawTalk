@@ -63,10 +63,10 @@ async function dispatchPersistentOwnDeviceContentControl({ api, storage, sender,
   if (!termsByDigest.size) return;
   const previewInboxes = new Map([...termsByDigest].filter(([, terms]) => terms.category === 'thumbnail')
     .map(([approvalDigest, terms]) => [approvalDigest, createPersistentOwnPreviewInbox({
-      storage, localDeviceId, terms, approvalDigest, requireCurrent: live, clock })]));
+      storage, localDeviceId, terms, approvalDigest, requireCurrent: live, packetTTL, clock })]));
   const textInboxes = new Map([...termsByDigest].filter(([, terms]) => terms.category === 'text-history')
     .map(([approvalDigest, terms]) => [approvalDigest, createPersistentOwnTextInbox({
-      storage, localDeviceId, terms, approvalDigest, requireCurrent: live, clock })]));
+      storage, localDeviceId, terms, approvalDigest, requireCurrent: live, packetTTL, clock })]));
   const appliedReceipts = new Map([...termsByDigest].filter(([, terms]) =>
     ['text-history', 'thumbnail'].includes(terms.category)).map(([approvalDigest, terms]) =>
     [approvalDigest, (terms.category === 'text-history' ? createPersistentOwnTextReceipt :

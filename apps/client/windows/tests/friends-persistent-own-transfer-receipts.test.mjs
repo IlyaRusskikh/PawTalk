@@ -94,3 +94,17 @@ test('new consent prunes tombstones from many expired scopes without ending live
   assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-transfer-receipt.')).length, 1);
   assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-transfer-receipt-index.')).length, 1);
 });
+
+test('one live consent accepts more than 128 sequential exact thumbnail receipts', async () => {
+  const { storage, recipient, s } = fixture();
+  const scope = { ...recipient, terms: { ...recipient.terms, category: 'thumbnail' } };
+  for (let index = 0; index < 129; index++) {
+    const t = id(`thumbnail-${index}`).slice(0, 32);
+    await storage.transaction(async tx => {
+      await receipts.recordPersistentOwnTransferApplied(tx, scope, t, s);
+      await receipts.recordPersistentOwnTransferAck(tx, scope, t, s);
+    });
+  }
+  assert.equal((await storage.transaction(tx => receipts.readPersistentOwnTransferReceipt(tx,
+    scope, id('thumbnail-0').slice(0, 32)))).confirmed, true);
+});
