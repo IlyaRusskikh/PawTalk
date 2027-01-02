@@ -45,13 +45,39 @@ const linuxRelayBootstrapFiles = {
     'relay_capacity_store'].map(name =>
     ['manager/pawtalk_manager/' + name + '.py', 'apps/manager/linux/pawtalk_manager/' + name + '.py'])),
 };
+// Staged B38 sources must match the signed Linux bundle's complete allowlist.
+// Keep this layout separate from the legacy protocol 1 Manager archive.
+const linuxRelayB38Modules = [
+  ...sharedRelayModules, 'relay_checkpoint_operator', 'relay_status',
+  'relay_deny_policy', 'relay_deny_policy_reset', 'relay_deny_policy_commit',
+  'relay_deny_policy_bootstrap', 'relay_authority_lineage',
+  'relay_capacity_anchor', 'relay_capacity_command_journal',
+  'relay_capacity_coordinator', 'relay_capacity_identity',
+  'relay_capacity_installed_identity', 'relay_capacity_installed_observer',
+  'relay_capacity_live_f', 'relay_capacity_observation',
+  'relay_capacity_proof', 'relay_capacity_records',
+  'relay_capacity_schema_journal', 'relay_capacity_store',
+  'relay_capacity_wire', 'relay_capacity_operator_plan',
+  'relay_operator_launch_plan',
+  'relay_community_disclosure_authority',
+  'relay_community_disclosure_attestation',
+  'relay_community_disclosure_runtime',
+  'relay_community_disclosure_verify',
+  'relay_community_disclosure_guard_live',
+];
+const linuxRelayB38Files = {
+  ...managerSourceFiles,
+  ...Object.fromEntries(linuxRelayB38Modules.map(name =>
+    ['manager/pawtalk_manager/' + name + '.py', 'apps/manager/linux/pawtalk_manager/' + name + '.py'])),
+};
 
 export async function stageManagerSource(root, destination, { windowsBootstrap = false, linuxRelayBundle = false,
-  linuxRelayBootstrap = false } = {}) {
-  if ([windowsBootstrap, linuxRelayBundle, linuxRelayBootstrap].filter(Boolean).length > 1) {
+  linuxRelayBootstrap = false, linuxRelayB38 = false } = {}) {
+  if ([windowsBootstrap, linuxRelayBundle, linuxRelayBootstrap, linuxRelayB38].filter(Boolean).length > 1) {
     throw new Error('Choose one Manager source layout');
   }
-  const files = windowsBootstrap ? windowsBootstrapFiles : linuxRelayBootstrap ? linuxRelayBootstrapFiles :
+  const files = windowsBootstrap ? windowsBootstrapFiles : linuxRelayB38 ? linuxRelayB38Files :
+    linuxRelayBootstrap ? linuxRelayBootstrapFiles :
     linuxRelayBundle ? linuxRelayBundleFiles : managerSourceFiles;
   for (const [installed, source] of Object.entries(files)) {
     const output = path.join(destination, installed);
