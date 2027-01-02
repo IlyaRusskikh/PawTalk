@@ -296,7 +296,7 @@ func TestOwnDeviceContentPurposeDoesNotReplaceSharedUnpin(t *testing.T) {
 			fresh, err := readRelayOwnDevicePermissionForPurpose(ctx, tx, fixture.scope,
 				key.profile, device, key.devices[1-i], true)
 			if err != nil || !fresh.Content || fresh.Revision != relayOwnDeviceContentRevisionFloor+1 ||
-				requireRelayPermanentOwnDeviceContentPair(ctx, tx, fixture.scope, fresh) != nil ||
+				requireRelayPermanentOwnDeviceContentPair(ctx, tx, fixture.scope, fresh, fixture.clock) != nil ||
 				requireRelayPermanentOwnDevicePair(ctx, tx, fixture.scope, fresh) == nil {
 				t.Fatalf("content direction crossed purpose: %+v %v", fresh, err)
 			}
@@ -322,8 +322,119 @@ func TestOwnDeviceContentPurposeDoesNotReplaceSharedUnpin(t *testing.T) {
 		fresh, err := readRelayOwnDevicePermissionForPurpose(ctx, tx, fixture.scope,
 			key.profile, key.devices[0], key.devices[1], true)
 		if err != nil || !fresh.Revoked || !errors.Is(requireRelayPermanentOwnDeviceContentPair(ctx, tx,
-			fixture.scope, fresh), errRelayDirectRouteDenied) {
+			fixture.scope, fresh, fixture.clock), errRelayDirectRouteDenied) {
 			t.Fatalf("content revoke did not close the lane: %+v %v", fresh, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOwnDeviceContentV2RequiresTwoRedeemedDeviceInvitations(t *testing.T) {
+	ctx := t.Context()
+	fixture := newOwnDeviceRelayFixture(t, ctx, 8, false)
+	gate, permission := fixture.base.gate, fixture.permission
+	gate.runtime.ownDeviceSync, gate.runtime.ownDeviceContent = true, true
+	key := relayPermanentOwnDevicePairKey{profile: permission.ProfileID,
+		devices: [2]string{permission.SenderDevice, permission.RecipientDevice}}
+	signers := [2]ed25519.PrivateKey{fixture.writer, fixture.replica}
+	if key.devices[0] > key.devices[1] {
+		key.devices[0], key.devices[1] = key.devices[1], key.devices[0]
+		signers[0], signers[1] = signers[1], signers[0]
+	}
+	grants := [2]string{strings.Repeat("a", 64), strings.Repeat("c", 64)}
+	policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4})
+	if _, err := gate.change(ctx, strings.Repeat("7", 64), func(ctx context.Context, tx *sql.Tx) error {
+		if err := ensureRelayInvitations(ctx, tx); err != nil {
+			return err
+		}
+		for i, device := range key.devices {
+			record := relayInvitationRecord{relayInvitation: relayInvitation{ID: grants[i], ProfileID: key.profile,
+				ExpiresMS:      fixture.base.now.Add(time.Minute).UnixMilli(),
+				GrantExpiresMS: fixture.base.now.Add(5 * time.Minute).UnixMilli()},
+				digest: strings.Repeat(string(rune('d'+i)), 64),
+				issuer: relaypolicy.RelayOperatorBinding{Room: fixture.base.scope,
+					EffectiveProfileID: key.profile, DeviceID: permission.SenderDevice}, issuerRevision: 1}
+			if err := createRelayInvitation(ctx, tx, relayInvitationPolicy{
+				maxStored: 16, maxOutstandingPerIssuer: 16}, record, fixture.base.now.UnixMilli()); err != nil {
+				return err
+			}
+			if err := relaypolicy.IssueGrant(ctx, tx, fixture.base.now, policy, relaypolicy.GrantRequest{
+				ID: grants[i], ProfileID: key.profile, Source: relaypolicy.OperatorGrant,
+				ExpiresAt: fixture.base.now.Add(5 * time.Minute)}); err != nil {
+				return err
+			}
+			if err := finishRelayInvitation(ctx, tx, fixture.base.scope, grants[i], relayInvitationRedeemed, device); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	terms := relayPermanentOwnDeviceTerms{pair: key, category: relayOwnDeviceContentPurposeV2,
+		rosterHead: permission.RosterHead, grants: grants, nonce: strings.Repeat("e", 64),
+		revisions: [2]int64{relayOwnDeviceContentRevisionFloor, relayOwnDeviceContentRevisionFloor},
+		expiresMS: permission.ExpiresMS, confirmUntilMS: fixture.base.now.Add(30 * time.Second).UnixMilli()}
+	digest, err := terms.digest(fixture.base.scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var votes [2]string
+	for i, device := range key.devices {
+		frame, err := relayOwnDeviceContentConfirmationFrameVersion(digest, device, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		votes[i] = b64.EncodeToString(ed25519.Sign(signers[i], frame))
+	}
+	if err := gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := issueRelayOwnDeviceContentPair(ctx, tx, fixture.base.scope, fixture.base.now,
+			terms, [2]string{votes[0], ""}, strings.Repeat("f", 64))
+		return err
+	}); err == nil {
+		t.Fatal("one confirmation opened the v2 content pair")
+	}
+	if _, err := gate.change(ctx, strings.Repeat("8", 64), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := issueRelayOwnDeviceContentPair(ctx, tx, fixture.base.scope, fixture.base.now,
+			terms, votes, strings.Repeat("8", 64))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		pair, err := readRelayOwnDeviceContentPair(ctx, tx, fixture.base.scope, key)
+		if err != nil || pair.permissions[0].GrantID != grants[0] || pair.permissions[1].GrantID != grants[1] {
+			t.Fatalf("v2 changed directional grants: %+v %v", pair, err)
+		}
+		for i, direction := range pair.permissions {
+			if err := requireRelayPermanentOwnDeviceContentPair(ctx, tx, fixture.base.scope,
+				direction, fixture.base.now); err != nil {
+				t.Fatalf("direction %d unavailable: %v", i, err)
+			}
+			if relayOwnDeviceContentInvitationBound(ctx, tx, fixture.base.scope, key, i, grants[1-i]) == nil {
+				t.Fatal("foreign device invitation accepted")
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gate.change(ctx, strings.Repeat("9", 64), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := relaypolicy.RevokeGrantLineage(ctx, tx, fixture.base.now, grants[1])
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		for i, device := range key.devices {
+			permission, err := readRelayOwnDevicePermissionForPurpose(ctx, tx, fixture.base.scope,
+				key.profile, device, key.devices[1-i], true)
+			if err != nil || requireRelayPermanentOwnDeviceContentPair(ctx, tx, fixture.base.scope,
+				permission, fixture.base.now) == nil {
+				t.Fatalf("revoked second grant left direction %d open: %v", i, err)
+			}
 		}
 		return nil
 	}); err != nil {

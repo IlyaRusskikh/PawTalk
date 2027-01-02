@@ -127,7 +127,7 @@ async function applyReviewed({ scope, peerDeviceId, reviewedDigest, receipt, ide
     observedAt = now;
     return true;
   }
-  if (pinned?.purpose !== 'content-transfer' || ![profileId, deviceId, peerDeviceId, reviewedDigest].every(id) ||
+  if (pinned?.purpose !== 'content-transfer-v2' || ![profileId, deviceId, peerDeviceId, reviewedDigest].every(id) ||
       !current() || peerDeviceId === deviceId || pinned.profileId !== profileId ||
       receipt.approvalDigest !== reviewedDigest || !pinned.deviceIds.includes(deviceId) ||
       !pinned.deviceIds.includes(peerDeviceId) ||
@@ -138,7 +138,7 @@ async function applyReviewed({ scope, peerDeviceId, reviewedDigest, receipt, ide
   const admission = roster && await acquireOwnDeviceRelayAdmission(scope, choice.route, clock);
   if (!admission || !current() || (!receipt.revoked && (roster.rosterHead !== pinned.rosterHead ||
       roster.expiresAtMs < receipt.expiresAtMs || admission.expiresAtMs < receipt.expiresAtMs ||
-      admission.grant.grantId !== pinned.grantId))) return false;
+      admission.grant.grantId !== pinned.grantIds[pinned.deviceIds.indexOf(deviceId)]))) return false;
   const live = () => current() && (receipt.revoked ||
     (observedAt < pinned.confirmUntilMs && observedAt < receipt.expiresAtMs));
   return (await retainOwnDeviceRelayChoice(scope, peerDeviceId, choice, () => admission.lease.withCurrentGrant(admission.grant,

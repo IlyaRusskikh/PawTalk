@@ -113,7 +113,7 @@ func (runtime *relaySessionRuntime) ownDeviceRoster(ctx context.Context, tx memb
 		return relayTemporaryOwnDeviceRoster(ctx, transaction, runtime.store, scope, permission, now)
 	}
 	if permission.Content {
-		if err := requireRelayPermanentOwnDeviceContentPair(ctx, tx, scope, permission); err != nil {
+		if err := requireRelayPermanentOwnDeviceContentPair(ctx, tx, scope, permission, now); err != nil {
 			return relayRosterProof{}, err
 		}
 	} else if err := requireRelayPermanentOwnDevicePair(ctx, tx, scope, permission); err != nil {
@@ -229,13 +229,23 @@ func (runtime *relaySessionRuntime) authorizeOwnDeviceSession(ctx context.Contex
 		if err != nil {
 			continue
 		}
+		localGrant := permission.GrantID
+		if required == relayOwnDeviceContentReceive {
+			reverse, reverseErr := readRelayOwnDevicePermissionForPurpose(ctx, tx, scope,
+				permission.ProfileID, permission.RecipientDevice, permission.SenderDevice, true)
+			if reverseErr != nil || reverse.RosterHead != permission.RosterHead || reverse.Revoked ||
+				reverse.ExpiresMS != permission.ExpiresMS || reverse.Revision < relayOwnDeviceContentRevisionFloor {
+				continue
+			}
+			localGrant = reverse.GrantID
+		}
 		for _, device := range proof.Record.Devices {
 			if device.DeviceID == claim.DeviceID {
 				key, err := decodeFixed(device.DeviceKey, ed25519.PublicKeySize)
 				if err != nil {
 					return relaySessionAuthority{}, errRelaySessionDenied
 				}
-				return relaySessionAuthority{Scope: scope, GrantID: permission.GrantID,
+				return relaySessionAuthority{Scope: scope, GrantID: localGrant,
 					DeviceKey: [ed25519.PublicKeySize]byte(key), Allowed: required, ExpiresMS: permission.ExpiresMS}, nil
 			}
 		}
@@ -267,6 +277,16 @@ func (mailbox relayDeviceMailbox) ownDeviceRoute(ctx context.Context, tx members
 	if _, err := mailbox.gate.runtime.ownDeviceRoster(ctx, tx, scope, permission, now); err != nil {
 		return relayDirectRouteWindow{}, err
 	}
-	return relayDirectRouteWindow{SenderGrantID: permission.GrantID, RecipientGrantID: permission.GrantID,
+	recipientGrant := permission.GrantID
+	if mailbox.ownDeviceContent {
+		reverse, err := readRelayOwnDevicePermissionForPurpose(ctx, tx, scope, permission.ProfileID,
+			permission.RecipientDevice, permission.SenderDevice, true)
+		if err != nil || reverse.Revoked || reverse.RosterHead != permission.RosterHead ||
+			reverse.ExpiresMS != permission.ExpiresMS {
+			return relayDirectRouteWindow{}, errRelayDirectRouteDenied
+		}
+		recipientGrant = reverse.GrantID
+	}
+	return relayDirectRouteWindow{SenderGrantID: permission.GrantID, RecipientGrantID: recipientGrant,
 		ExpiresAt: time.UnixMilli(permission.ExpiresMS), Revision: permission.Revision}, nil
 }

@@ -83,7 +83,19 @@ func (mailbox relayDeviceMailbox) handleOwnDeviceSyncAuthorityHTTP(ctx context.C
 		scope := gate.authority.scope
 		permission, err := readRelayOwnDevicePermissionForPurpose(ctx, tx, scope, session.Claim.ProfileID,
 			request.senderDeviceID, request.recipientDeviceID, content)
-		if err != nil || permission.GrantID != session.GrantID || permission.RosterHead != session.Claim.RosterHead {
+		if err != nil || permission.RosterHead != session.Claim.RosterHead {
+			return errRelaySessionDenied
+		}
+		localGrant := permission.GrantID
+		if content && request.scopes == relayOwnDeviceContentReceive {
+			reverse, reverseErr := readRelayOwnDevicePermissionForPurpose(ctx, tx, scope,
+				permission.ProfileID, permission.RecipientDevice, permission.SenderDevice, true)
+			if reverseErr != nil || reverse.Revoked || reverse.RosterHead != permission.RosterHead {
+				return errRelaySessionDenied
+			}
+			localGrant = reverse.GrantID
+		}
+		if localGrant != session.GrantID {
 			return errRelaySessionDenied
 		}
 		if _, err := gate.runtime.ownDeviceRoster(ctx, tx, scope, permission, gate.clock()); err != nil {

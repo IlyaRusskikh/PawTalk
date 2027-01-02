@@ -39,3 +39,32 @@ test('content transport has a distinct domain, operator path and high revision r
   assert.equal(revoke?.path, 'own-device-content-pairs/revoke');
   assert.notEqual(issue.frame.toString(), revoke.frame.toString());
 });
+
+test('v2 content transport binds two different grants to their exact signing devices', () => {
+  const grants = ['a'.repeat(64), 'b'.repeat(64)];
+  const v2 = { ...terms, category: 'content-transfer-v2', grantIds: grants };
+  delete v2.grantId;
+  const v2Digest = pair.permanentOwnDevicePairDigest(v2);
+  assert.match(v2Digest, /^[a-f0-9]{64}$/);
+  assert.notEqual(v2Digest, digest);
+  assert.equal(pair.permanentOwnDevicePairDigest({ ...v2, grantId: terms.grantId }), null);
+  assert.equal(pair.permanentOwnDevicePairDigest({ ...v2, grantIds: [grants[0], grants[0]] }), null);
+  const confirmations = v2.deviceIds.map((deviceId, index) => {
+    const expected = { relayId: v2.relayId, generationId: v2.generationId, profileId: v2.profileId,
+      rosterHead: v2.rosterHead, grantId: grants[index], permissionRevisions: v2.permissionRevisions,
+      expiresAtMs: v2.expiresAtMs, deviceId, peerDeviceId: v2.deviceIds[1 - index] };
+    const prepared = pair.preparePermanentOwnDeviceConfirmation(v2,
+      { expected, reviewedDigest: v2Digest, nowMs: golden.nowMs });
+    assert.ok(prepared);
+    assert.equal(pair.preparePermanentOwnDeviceConfirmation(v2,
+      { expected: { ...expected, grantId: grants[1 - index] }, reviewedDigest: v2Digest, nowMs: golden.nowMs }), null);
+    return { deviceId, digest: v2Digest, signature: sign(null, prepared.frame, key(65 + index)).toString('base64url') };
+  });
+  const issue = pair.preparePermanentOwnDevicePairOperatorAction(golden.access,
+    { kind: 'issue', openedAtMs: golden.nowMs, validUntilMs: golden.issue.validUntilMs,
+      terms: v2, reviewedDigest: v2Digest, confirmations }, golden.issue.operationId, golden.nowMs);
+  assert.equal(issue.path, 'own-device-content-pairs/issue');
+  assert.equal(issue.body.firstGrantId, grants[0]);
+  assert.equal(issue.body.secondGrantId, grants[1]);
+  assert.ok(!Object.hasOwn(issue.body, 'grantId'));
+});

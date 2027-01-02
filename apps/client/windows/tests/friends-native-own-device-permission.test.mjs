@@ -93,7 +93,7 @@ async function fixture(t, createStorage = fixtureAdmissionStorage) {
   const route = { origin: 'https://relay.pawtalk.net', relayId: '1'.repeat(64),
     generationId: '2'.repeat(64), tlsFingerprint: '3'.repeat(64) };
   const admission = { origin: route.origin, relayId: route.relayId, generationId: route.generationId,
-    fingerprint: route.tlsFingerprint, grantId: 'approved-own-device-grant', profileId, deviceId: local.deviceId,
+    fingerprint: route.tlsFingerprint, grantId: 'a'.repeat(64), profileId, deviceId: local.deviceId,
     expiresAtMs: now + 20_000 };
   const requireCurrent = () => true;
   assert.equal((await admissions.save({ result: admission, expectedRevision: 0, requireCurrent })).status, 'saved');
@@ -179,14 +179,16 @@ test('pinned operator content receipt creates separate protected exact transport
     peerDeviceId: peer.deviceId, route, expected: { revision: 0, route: null },
     expectedAdmissionRevision: 1 }), { status: 'selected' });
   const deviceIds = [local.deviceId, peer.deviceId].sort();
+  const grantIds = deviceIds.map(deviceId => deviceId === local.deviceId ? admission.grantId : 'b'.repeat(64));
   const terms = { relayId: route.relayId, generationId: route.generationId,
-    profileId, deviceIds, category: 'content-transfer', rosterHead: response.rosterHead,
-    grantId: admission.grantId, nonce: 'a'.repeat(64),
+    profileId, deviceIds, category: 'content-transfer-v2', rosterHead: response.rosterHead,
+    grantIds, nonce: 'a'.repeat(64),
     permissionRevisions: [2 ** 50, 2 ** 50], expiresAtMs: response.expiresAtMs,
     confirmUntilMs: clock() + 5000 };
   const reviewedDigest = permanentOwnDevicePairDigest(terms);
   const confirmations = deviceIds.map(deviceId => {
     const confirmation = preparePermanentOwnDeviceConfirmation(terms, { expected: { ...terms,
+      grantId: grantIds[deviceIds.indexOf(deviceId)],
       deviceId, peerDeviceId: deviceIds.find(candidate => candidate !== deviceId) },
     reviewedDigest, nowMs: clock() });
     return { deviceId, digest: reviewedDigest, signature: sign(null, confirmation.frame,
@@ -221,7 +223,7 @@ test('pinned operator content receipt creates separate protected exact transport
   const revoke = preparePermanentOwnDevicePairOperatorAction({ ...access, head: issued.head },
     { kind: 'revoke', openedAtMs: clock(), validUntilMs: clock() + 1000,
       profileId, deviceIds, permissionRevisions: issued.revisions,
-      approvalDigest: reviewedDigest, expiresAtMs: terms.expiresAtMs, purpose: 'content-transfer' },
+      approvalDigest: reviewedDigest, expiresAtMs: terms.expiresAtMs, purpose: 'content-transfer-v2' },
   'd'.repeat(64), clock());
   const retired = readPermanentOwnDevicePairOperatorReceipt({ ...issued,
     head: { revision: 9, operation: 'd'.repeat(64), digest: 'e'.repeat(64) },
@@ -956,8 +958,9 @@ test('persistent content transport vote is signed only for the selected admitted
     peerDeviceId: peer.deviceId, expected: { revision: 0, route: null }, route: input.route,
     expectedAdmissionRevision: 1 }), { status: 'selected' });
   const terms = { relayId: input.route.relayId, generationId: input.route.generationId,
-    profileId: input.profileId, deviceIds: [local.deviceId, peer.deviceId].sort(), category: 'content-transfer',
-    rosterHead: response.rosterHead, grantId: admission.grantId, nonce: 'a'.repeat(64),
+    profileId: input.profileId, deviceIds: [local.deviceId, peer.deviceId].sort(), category: 'content-transfer-v2',
+    rosterHead: response.rosterHead, grantIds: [local.deviceId, peer.deviceId].sort().map(deviceId =>
+      deviceId === local.deviceId ? admission.grantId : 'b'.repeat(64)), nonce: 'a'.repeat(64),
     permissionRevisions: [2 ** 50, 2 ** 50], expiresAtMs: input.clock() + 15_000,
     confirmUntilMs: input.clock() + 5_000 };
   const review = JSON.stringify(terms);
@@ -994,9 +997,9 @@ test('persistent content transport vote is signed only for the selected admitted
   assert.equal(reviewed, 1, 'trusted review was not reached');
   assert.equal(result.status, 'signed');
   const exported = JSON.parse(result.code);
-  assert.equal(exported.terms.category, 'content-transfer');
+  assert.equal(exported.terms.category, 'content-transfer-v2');
   assert.equal(exported.vote.digest, permanentOwnDevicePairDigest(terms));
-  const checked = preparePermanentOwnDeviceConfirmation(terms, { expected: { ...terms,
+  const checked = preparePermanentOwnDeviceConfirmation(terms, { expected: { ...terms, grantId: admission.grantId,
     deviceId: local.deviceId, peerDeviceId: peer.deviceId }, reviewedDigest: exported.vote.digest,
   nowMs: input.clock() });
   assert.equal(verify(null, checked.frame, local.privateKey, Buffer.from(exported.vote.signature, 'base64url')), true);

@@ -39,13 +39,14 @@ func (key relayPermanentOwnDevicePairKey) valid() bool {
 type relayPermanentOwnDeviceTerms struct {
 	pair                        relayPermanentOwnDevicePairKey
 	category, rosterHead, grant string
+	grants                      [2]string // exact device grants for content-transfer-v2
 	revisions                   [2]int64
 	nonce                       string
 	expiresMS, confirmUntilMS   int64
 }
 
 func (terms relayPermanentOwnDeviceTerms) digest(scope relaypolicy.FriendCodeScope) (string, error) {
-	if terms.category == relayOwnDeviceContentPurpose {
+	if terms.category == relayOwnDeviceContentPurpose || terms.category == relayOwnDeviceContentPurposeV2 {
 		return relayOwnDeviceContentDigest(terms, scope)
 	}
 	if !terms.pair.valid() || terms.category != relayPermanentOwnDevicePairCategory ||
@@ -79,6 +80,7 @@ type relayPermanentOwnDeviceApproval struct {
 	digest, issueOperation, revokeOperation string
 	revisions                               [2]int64
 	rosterHead, grant                       string
+	grants                                  [2]string
 	expiresMS                               int64
 }
 
@@ -125,8 +127,12 @@ func writeRelayPermanentOwnDeviceApproval(ctx context.Context, tx *sql.Tx, scope
 }
 
 func (approval relayPermanentOwnDeviceApproval) permission(key relayPermanentOwnDevicePairKey, direction int) relayOwnDevicePermission {
+	grant := approval.grant
+	if approval.grants != [2]string{} {
+		grant = approval.grants[direction]
+	}
 	return relayOwnDevicePermission{ProfileID: key.profile, SenderDevice: key.devices[direction], RecipientDevice: key.devices[1-direction],
-		RosterHead: approval.rosterHead, GrantID: approval.grant, Revision: approval.revisions[direction],
+		RosterHead: approval.rosterHead, GrantID: grant, Revision: approval.revisions[direction],
 		ExpiresMS: approval.expiresMS, Revoked: approval.revokeOperation != ""}
 }
 

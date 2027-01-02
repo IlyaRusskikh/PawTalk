@@ -15,7 +15,7 @@ function parseReview(text) {
   try { value = JSON.parse(text); } catch { return null; }
   // Canonical input also rejects duplicate JSON keys and hidden appended data.
   if (JSON.stringify(value) !== text || !permanentOwnDevicePairDigest(value) ||
-      value.category !== 'content-transfer' || value.permissionRevisions?.[0] !== revisionFloor ||
+      value.category !== 'content-transfer-v2' || value.permissionRevisions?.[0] !== revisionFloor ||
       value.permissionRevisions?.[1] !== revisionFloor) return null;
   return value;
 }
@@ -33,7 +33,8 @@ async function reviewCurrentPair({ scope, peerDeviceId, rosterHead, terms, ident
   const admission = await acquireOwnDeviceRelayAdmission(scope, route, clock);
   if (!admission) return null;
   const expiresAtMs = Math.min(roster.expiresAtMs, admission.expiresAtMs);
-  if (admission.grant.grantId !== terms.grantId || terms.expiresAtMs > expiresAtMs ||
+  if (admission.grant.grantId !== terms.grantIds[terms.deviceIds.indexOf(scope.localDeviceId)] ||
+      terms.expiresAtMs > expiresAtMs ||
       terms.confirmUntilMs <= clock()) return null;
   return admission.lease.withCurrentGrant(admission.grant, isGrantCurrent =>
     retainOwnDeviceRelayChoice(scope, peerDeviceId, selected, () =>

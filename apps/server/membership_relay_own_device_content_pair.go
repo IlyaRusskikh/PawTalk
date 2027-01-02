@@ -12,6 +12,7 @@ import (
 )
 
 const relayOwnDeviceContentPurpose = "content-transfer"
+const relayOwnDeviceContentPurposeV2 = "content-transfer-v2"
 
 // The existing mailbox journal stores one own-device namespace. Disjoint
 // route revisions fence old and new transport scopes even while a recipient
@@ -21,15 +22,25 @@ const relayOwnDeviceContentRevisionFloor = relaypolicy.OwnDeviceContentRevisionF
 var errRelayOwnDeviceContentPairChanged = errors.New("Relay own-device content pair changed")
 
 func relayOwnDeviceContentDigest(terms relayPermanentOwnDeviceTerms, scope relaypolicy.FriendCodeScope) (string, error) {
-	if terms.category != relayOwnDeviceContentPurpose || !terms.pair.valid() ||
+	v2 := terms.category == relayOwnDeviceContentPurposeV2
+	if terms.category != relayOwnDeviceContentPurpose && !v2 || !terms.pair.valid() ||
 		!validHexID(scope.RelayID, 64) || !validHexID(scope.GenerationID, 64) ||
 		!validHexID(terms.rosterHead, 64) || !validHexID(terms.nonce, 64) ||
-		len(terms.grant) == 0 || len(terms.grant) > 128 ||
+		(!v2 && (len(terms.grant) == 0 || len(terms.grant) > 128)) ||
+		(v2 && (!validHexID(terms.grants[0], 64) || !validHexID(terms.grants[1], 64) ||
+			terms.grants[0] == terms.grants[1] || terms.grant != "")) ||
 		terms.confirmUntilMS <= 0 || terms.confirmUntilMS > terms.expiresMS ||
 		terms.expiresMS > relayHostSafeInteger || !validPermanentOwnDeviceRevisions(terms.revisions) ||
 		terms.revisions[0] < relayOwnDeviceContentRevisionFloor ||
 		terms.revisions[1] < relayOwnDeviceContentRevisionFloor {
 		return "", errRelayDirectRouteDenied
+	}
+	if v2 {
+		return relayDirectConsentDigest("pawtalk-permanent-own-device-content-transfer-v2", scope.RelayID,
+			scope.GenerationID, terms.pair.profile, terms.pair.devices[0], terms.pair.devices[1], terms.category,
+			terms.rosterHead, terms.grants[0], terms.grants[1], terms.nonce,
+			strconv.FormatInt(terms.revisions[0], 10), strconv.FormatInt(terms.revisions[1], 10),
+			strconv.FormatInt(terms.expiresMS, 10), strconv.FormatInt(terms.confirmUntilMS, 10))
 	}
 	return relayDirectConsentDigest("pawtalk-permanent-own-device-content-transfer-v1", scope.RelayID,
 		scope.GenerationID, terms.pair.profile, terms.pair.devices[0], terms.pair.devices[1], terms.category,
@@ -39,10 +50,18 @@ func relayOwnDeviceContentDigest(terms relayPermanentOwnDeviceTerms, scope relay
 }
 
 func relayOwnDeviceContentConfirmationFrame(digest, device string) ([]byte, error) {
+	return relayOwnDeviceContentConfirmationFrameVersion(digest, device, false)
+}
+
+func relayOwnDeviceContentConfirmationFrameVersion(digest, device string, v2 bool) ([]byte, error) {
 	if !validHexID(digest, 64) || !validHexID(device, 64) {
 		return nil, errRelayDirectRouteDenied
 	}
-	return signatureFrame("pawtalk-permanent-own-device-content-confirm-v1", digest, device)
+	domain := "pawtalk-permanent-own-device-content-confirm-v1"
+	if v2 {
+		domain = "pawtalk-permanent-own-device-content-confirm-v2"
+	}
+	return signatureFrame(domain, digest, device)
 }
 
 type relayOwnDeviceContentPair struct {
@@ -79,7 +98,7 @@ func readRelayOwnDeviceContentPair(ctx context.Context, tx membershipIdentityQue
 		if direction == 0 {
 			result.digest, result.issueOperation, result.revokeOperation = digest, issue, revoke
 		} else if result.digest != digest || result.issueOperation != issue || result.revokeOperation != revoke ||
-			result.permissions[0].RosterHead != permission.RosterHead || result.permissions[0].GrantID != permission.GrantID ||
+			result.permissions[0].RosterHead != permission.RosterHead ||
 			result.permissions[0].ExpiresMS != permission.ExpiresMS {
 			return relayOwnDeviceContentPair{}, errRelayDirectRouteDenied
 		}
@@ -89,7 +108,7 @@ func readRelayOwnDeviceContentPair(ctx context.Context, tx membershipIdentityQue
 }
 
 func requireRelayPermanentOwnDeviceContentPair(ctx context.Context, tx membershipIdentityQuery,
-	scope relaypolicy.FriendCodeScope, permission relayOwnDevicePermission) error {
+	scope relaypolicy.FriendCodeScope, permission relayOwnDevicePermission, now time.Time) error {
 	if !permission.Content || permission.Revision <= relayOwnDeviceContentRevisionFloor {
 		return errRelayDirectRouteDenied
 	}
@@ -105,6 +124,31 @@ func requireRelayPermanentOwnDeviceContentPair(ctx context.Context, tx membershi
 	pair, err := readRelayOwnDeviceContentPair(ctx, tx, scope, key)
 	if errors.Is(err, sql.ErrNoRows) || err != nil || pair.revokeOperation != "" ||
 		(pair.permissions[0] != permission && pair.permissions[1] != permission) {
+		return errRelayDirectRouteDenied
+	}
+	for i, direction := range pair.permissions {
+		if _, err := relayOwnDeviceRoster(ctx, tx, scope, direction, now); err != nil {
+			return errRelayDirectRouteDenied
+		}
+		if pair.permissions[0].GrantID != pair.permissions[1].GrantID &&
+			relayOwnDeviceContentInvitationBound(ctx, tx, scope, key, i, direction.GrantID) != nil {
+			return errRelayDirectRouteDenied
+		}
+	}
+	return nil
+}
+
+func relayOwnDeviceContentInvitationBound(ctx context.Context, tx membershipIdentityQuery,
+	scope relaypolicy.FriendCodeScope, key relayPermanentOwnDevicePairKey, direction int, grant string) error {
+	if !validHexID(grant, 64) {
+		return errRelayDirectRouteDenied
+	}
+	var profile, device string
+	var state int
+	if err := tx.QueryRowContext(ctx, `SELECT profile_id,redeemed_device,state FROM main.relay_admission_invitations
+		WHERE relay_id=? AND generation_id=? AND invite_id=?`, scope.RelayID, scope.GenerationID, grant).
+		Scan(&profile, &device, &state); err != nil || profile != key.profile || device != key.devices[direction] ||
+		state != int(relayInvitationRedeemed) {
 		return errRelayDirectRouteDenied
 	}
 	return nil
@@ -179,13 +223,18 @@ func issueRelayOwnDeviceContentPair(ctx context.Context, tx *sql.Tx, scope relay
 		return relayPermanentOwnDeviceApproval{}, err
 	}
 	approval := relayPermanentOwnDeviceApproval{digest: digest, issueOperation: operation, rosterHead: terms.rosterHead,
-		grant: terms.grant, expiresMS: terms.expiresMS,
+		grant: terms.grant, grants: terms.grants, expiresMS: terms.expiresMS,
 		revisions: [2]int64{terms.revisions[0] + 1, terms.revisions[1] + 1}}
 	permissions := [2]relayOwnDevicePermission{}
 	for i, device := range terms.pair.devices {
 		permissions[i] = approval.permission(terms.pair, i)
 		permissions[i].Content = true
-		frame, frameErr := relayOwnDeviceContentConfirmationFrame(digest, device)
+		if terms.category == relayOwnDeviceContentPurposeV2 &&
+			relayOwnDeviceContentInvitationBound(ctx, tx, scope, terms.pair, i, terms.grants[i]) != nil {
+			return relayPermanentOwnDeviceApproval{}, errRelayDirectRouteDenied
+		}
+		frame, frameErr := relayOwnDeviceContentConfirmationFrameVersion(digest, device,
+			terms.category == relayOwnDeviceContentPurposeV2)
 		roster, rosterErr := relayOwnDeviceRoster(ctx, tx, scope, permissions[i], now)
 		var deviceKey string
 		if rosterErr == nil {
@@ -228,5 +277,6 @@ func revokeRelayOwnDeviceContentPair(ctx context.Context, tx *sql.Tx, scope rela
 	return relayPermanentOwnDeviceApproval{digest: pair.digest, issueOperation: pair.issueOperation,
 		revokeOperation: operation, revisions: [2]int64{previous[0] + 1, previous[1] + 1},
 		rosterHead: pair.permissions[0].RosterHead, grant: pair.permissions[0].GrantID,
+		grants:    [2]string{pair.permissions[0].GrantID, pair.permissions[1].GrantID},
 		expiresMS: pair.permissions[0].ExpiresMS}, nil
 }

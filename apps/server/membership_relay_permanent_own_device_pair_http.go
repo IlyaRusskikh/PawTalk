@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 
@@ -79,6 +82,23 @@ func (gate *relayAuthorityGate) permanentOwnDevicePairAvailable() bool {
 func (handler *protectedRelayOperatorHTTP) mutatePermanentOwnDevicePair(r *http.Request, revoke, content bool) (relayPermanentOwnDevicePairReply, error) {
 	request := relayPermanentOwnDevicePairRequest{revoke: revoke, content: content}
 	terms, actor := &request.terms, &request.actor
+	var body io.Reader = r.Body
+	if content && !revoke {
+		// Discriminate the v2 field set, then let the strict decoder reject
+		// duplicates, absent fields and every unknown field.
+		encoded, err := io.ReadAll(io.LimitReader(r.Body, 2049))
+		if err != nil || len(encoded) > 2048 {
+			return relayPermanentOwnDevicePairReply{}, memberError(http.StatusBadRequest, "INVALID_JSON")
+		}
+		var discriminator struct {
+			Category string `json:"category"`
+		}
+		if json.Unmarshal(encoded, &discriminator) != nil {
+			return relayPermanentOwnDevicePairReply{}, memberError(http.StatusBadRequest, "INVALID_JSON")
+		}
+		terms.category = discriminator.Category
+		body = bytes.NewReader(encoded)
+	}
 	var revisions [2]*int64
 	fields := map[string]any{
 		"serverId": &request.serverID, "cutoverDigest": &actor.CutoverDigest,
@@ -92,19 +112,25 @@ func (handler *protectedRelayOperatorHTTP) mutatePermanentOwnDevicePair(r *http.
 	if revoke {
 		fields["approvalDigest"] = &request.approvalDigest
 	} else {
-		fields["category"], fields["rosterHead"], fields["grantId"], fields["nonce"] =
-			&terms.category, &terms.rosterHead, &terms.grant, &terms.nonce
+		fields["category"], fields["rosterHead"], fields["nonce"] =
+			&terms.category, &terms.rosterHead, &terms.nonce
+		if content && terms.category == relayOwnDeviceContentPurposeV2 {
+			fields["firstGrantId"], fields["secondGrantId"] = &terms.grants[0], &terms.grants[1]
+		} else {
+			fields["grantId"] = &terms.grant
+		}
 		fields["expiresAtMs"], fields["confirmUntilMs"] = &terms.expiresMS, &terms.confirmUntilMS
 		fields["firstConfirmation"], fields["secondConfirmation"] = &request.confirmations[0], &request.confirmations[1]
 	}
-	if err := decodeRelayEnrollmentObject(r.Body, fields); err != nil {
+	if err := decodeRelayEnrollmentObject(body, fields); err != nil {
 		return relayPermanentOwnDevicePairReply{}, err
 	}
 	if revisions[0] == nil || revisions[1] == nil {
 		return relayPermanentOwnDevicePairReply{}, memberError(http.StatusBadRequest, "INVALID_JSON")
 	}
 	terms.revisions = [2]int64{*revisions[0], *revisions[1]}
-	if !revoke && (content != (terms.category == relayOwnDeviceContentPurpose) ||
+	if !revoke && (content != (terms.category == relayOwnDeviceContentPurpose ||
+		terms.category == relayOwnDeviceContentPurposeV2) ||
 		!content && terms.category != relayPermanentOwnDevicePairCategory) {
 		return relayPermanentOwnDevicePairReply{}, errRelayDirectRouteDenied
 	}
@@ -208,6 +234,7 @@ func (gate *relayAuthorityGate) changeRelayPermanentOwnDevicePair(ctx context.Co
 					revokeOperation: contentPair.revokeOperation,
 					revisions:       [2]int64{contentPair.permissions[0].Revision, contentPair.permissions[1].Revision},
 					rosterHead:      contentPair.permissions[0].RosterHead, grant: contentPair.permissions[0].GrantID,
+					grants:    [2]string{contentPair.permissions[0].GrantID, contentPair.permissions[1].GrantID},
 					expiresMS: contentPair.permissions[0].ExpiresMS}
 			}
 		} else {
