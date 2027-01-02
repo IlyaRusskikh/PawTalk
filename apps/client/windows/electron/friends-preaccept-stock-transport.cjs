@@ -41,29 +41,34 @@ async function handoff({ withCurrent, requireCurrent, storage, check, now, expir
 // Never seals again after an uncertain HTTP result. The protected writer has
 // already advanced every Signal session and committed every exact wire packet.
 async function sendStagedPreacceptEvent({ mailbox, storage, scope, logicalId, requireCurrent,
-  withCurrent, expectedRecipientDeviceId, signal, now = Date.now }) {
+  withCurrent, expectedRecipientDeviceId, requireAudience, signal, now = Date.now }) {
   if (!mailbox?.supportsPreacceptEvents || typeof mailbox.submitOpaqueFriendEvent !== 'function' ||
       typeof storage?.transaction !== 'function' || typeof requireCurrent !== 'function' ||
-      typeof withCurrent !== 'function' || !hex(logicalId) || !requireCurrent()) {
+      typeof withCurrent !== 'function' || typeof requireAudience !== 'function' ||
+      !hex(logicalId) || !requireCurrent()) {
     return { status: 'unavailable' };
   }
   const staged = await listStagedPreacceptEvents({ storage, scope, requireCurrent, now });
   const row = staged.find(item => item.logicalId === logicalId);
-  if (!row || expectedRecipientDeviceId &&
-      (row.packets.length !== 1 || row.packets[0].recipientDeviceId !== expectedRecipientDeviceId)) {
+  const audience = row?.packets.map(packet => packet.recipientDeviceId);
+  if (!row || (expectedRecipientDeviceId && !audience.includes(expectedRecipientDeviceId)) ||
+      (audience.length > 1 && !hex(expectedRecipientDeviceId)) ||
+      !await requireAudience({ scope, logicalId, deviceIds: audience })) {
     for (const item of staged) for (const packet of item.packets) packet.ciphertext.fill(0);
     return { status: 'unavailable' };
   }
   let sent = 0;
   try {
     for (const packet of row.packets) {
+      if (expectedRecipientDeviceId && packet.recipientDeviceId !== expectedRecipientDeviceId) continue;
       await mailbox.submitOpaqueFriendEvent(packet, { signal,
         withSend: start => handoff({ withCurrent, requireCurrent, storage, now,
           expiresAtMs: packet.expiresAtMs,
           check: async tx => {
             const saved = await readStagedPreacceptEventFromTransaction(tx, scope, logicalId);
             const found = saved?.packets.find(item => item.envelopeId === packet.envelopeId);
-            return await currentProtectedAudience(tx, storage, scope, saved) && found &&
+            return await currentProtectedAudience(tx, storage, scope, saved) &&
+              await requireAudience({ scope, logicalId, deviceIds: audience }) && found &&
               found.recipientId === packet.recipientId &&
               found.recipientDeviceId === packet.recipientDeviceId && found.requestId === packet.requestId &&
               found.opaqueBearer === packet.opaqueBearer && found.expiresAtMs === packet.expiresAtMs &&
@@ -71,6 +76,46 @@ async function sendStagedPreacceptEvent({ mailbox, storage, scope, logicalId, re
           } }, start),
       });
       sent++;
+    }
+    return { status: 'submitted', count: sent };
+  } finally {
+    for (const item of staged) for (const packet of item.packets) packet.ciphertext.fill(0);
+  }
+}
+
+// Every historical holder needs its own current route lease. An existing
+// first-contact return locator authorizes one device only; it cannot be
+// reused to submit a packet addressed to a former or successor holder.
+async function sendStagedPreacceptFanout({ storage, scope, logicalId, requireCurrent,
+  requireAudience, acquireRecipient, now = Date.now }) {
+  if (!hex(logicalId) || typeof requireAudience !== 'function' ||
+      typeof acquireRecipient !== 'function' || typeof requireCurrent !== 'function' ||
+      !requireCurrent()) return { status: 'unavailable' };
+  const staged = await listStagedPreacceptEvents({ storage, scope, requireCurrent, now });
+  const row = staged.find(item => item.logicalId === logicalId);
+  try {
+    if (!row || !await requireAudience({ scope, logicalId,
+      deviceIds: row.packets.map(packet => packet.recipientDeviceId) })) return { status: 'unavailable' };
+    let sent = 0;
+    for (const packet of row.packets) {
+      if (!requireCurrent()) return { status: 'unavailable', count: sent };
+      const lease = await acquireRecipient({ scope, logicalId,
+        deviceId: packet.recipientDeviceId, opaqueBearer: packet.opaqueBearer });
+      if (!lease || lease.deviceId !== packet.recipientDeviceId ||
+          lease.route?.relayId !== scope.relayId ||
+          lease.route?.generationId !== scope.generationId ||
+          typeof lease.requireCurrent !== 'function' || typeof lease.withCurrent !== 'function') {
+        lease?.release?.();
+        return { status: 'unavailable', count: sent };
+      }
+      try {
+        const result = await sendStagedPreacceptEvent({ mailbox: lease.mailbox, storage, scope,
+          logicalId, requireCurrent: () => requireCurrent() && lease.requireCurrent(),
+          withCurrent: lease.withCurrent, expectedRecipientDeviceId: packet.recipientDeviceId,
+          requireAudience, signal: lease.signal, now });
+        if (result.status !== 'submitted' || result.count !== 1) return { status: 'unavailable', count: sent };
+        sent++;
+      } finally { lease.release?.(); }
     }
     return { status: 'submitted', count: sent };
   } finally {
@@ -125,4 +170,4 @@ async function receiveExactPreacceptReceipt({ mailbox, pending, storage, scope, 
   } finally { ciphertext.fill(0); }
 }
 
-module.exports = { sendStagedPreacceptEvent, receiveExactPreacceptReceipt };
+module.exports = { sendStagedPreacceptEvent, sendStagedPreacceptFanout, receiveExactPreacceptReceipt };

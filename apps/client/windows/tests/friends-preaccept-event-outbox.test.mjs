@@ -32,7 +32,8 @@ const { planPrivateFriendProof } = proofService;
 const { DMTransactionalState } = transactional;
 const { commitPreacceptApplicationReceipt } = outcomes;
 const { preparePreacceptReceipt } = receiptProofs;
-const { sendStagedPreacceptEvent, receiveExactPreacceptReceipt } = stockTransport;
+const { sendStagedPreacceptEvent, sendStagedPreacceptFanout,
+  receiveExactPreacceptReceipt } = stockTransport;
 const { pollPreacceptPage } = stockPoll;
 const id = character => character.repeat(64);
 const at = 1_800_000_000_000;
@@ -366,6 +367,8 @@ test('stock preaccept transport retries protected bytes and checks the lease for
   assert.equal(staged.status, 'staged');
   let current = true;
   let lost = true;
+  let audienceCurrent = true;
+  const leases = [];
   const observed = [];
   const mailbox = { supportsPreacceptEvents: true,
     async submitOpaqueFriendEvent(packet, guard) {
@@ -373,10 +376,19 @@ test('stock preaccept transport retries protected bytes and checks the lease for
       if (lost) { lost = false; throw new Error('response lost'); }
       return '1';
     } };
-  const run = () => sendStagedPreacceptEvent({ mailbox, storage: f.db, scope: f.scope, logicalId,
-    requireCurrent: () => current, withCurrent: work => work(() => current), now: () => at + 1 });
+  const run = () => sendStagedPreacceptFanout({ storage: f.db, scope: f.scope, logicalId,
+    requireCurrent: () => current, requireAudience: ({ deviceIds }) =>
+      audienceCurrent && JSON.stringify(deviceIds) === JSON.stringify(f.recipients.map(item => item.deviceId).sort()),
+    acquireRecipient: async ({ deviceId }) => {
+      leases.push(deviceId);
+      return { deviceId, route: { relayId: f.scope.relayId,
+        generationId: f.scope.generationId }, mailbox, requireCurrent: () => current,
+        withCurrent: work => work(() => current), release() {} };
+    }, now: () => at + 1 });
   await assert.rejects(run(), /response lost/);
   assert.deepEqual(await run(), { status: 'submitted', count: 2 });
+  assert.deepEqual(leases, [f.recipients[0].deviceId,
+    f.recipients[0].deviceId, f.recipients[1].deviceId]);
   assert.deepEqual(observed[0], observed[1]);
   assert.deepEqual(observed[2].ciphertext, observed[1].ciphertext);
   assert.deepEqual(await sendStagedPreacceptEvent({ mailbox, storage: f.db, scope: f.scope,
@@ -384,9 +396,45 @@ test('stock preaccept transport retries protected bytes and checks the lease for
     requireCurrent: () => true, withCurrent: work => work(() => true), now: () => at + 1 }),
   { status: 'unavailable' });
   assert.equal(observed.length, 3);
+  assert.deepEqual(await sendStagedPreacceptFanout({ storage: f.db, scope: f.scope,
+    logicalId, requireCurrent: () => true, requireAudience: () => true,
+    acquireRecipient: async ({ deviceId }) => ({ deviceId, mailbox,
+      route: { relayId: id('9'), generationId: f.scope.generationId },
+      requireCurrent: () => true, withCurrent: work => work(() => true) }),
+    now: () => at + 1 }), { status: 'unavailable', count: 0 });
+  assert.equal(observed.length, 3);
+  audienceCurrent = false;
+  assert.deepEqual(await run(), { status: 'unavailable' });
+  assert.equal(observed.length, 3);
+  audienceCurrent = true;
   current = false;
   assert.deepEqual(await run(), { status: 'unavailable' });
   assert.equal(observed.length, 3);
+});
+
+test('multi-holder send stops before the next route after audience authority is revoked', async () => {
+  const f = await fixture();
+  const logicalId = id('7');
+  assert.equal((await stagePreacceptEvent({ storage: f.db, scope: f.scope, logicalId,
+    kind: 'shorten', proof: f.shorten, requestProof: f.requestProof, recipients: f.recipients,
+    sealPacket: async () => Buffer.alloc(2101, 2), requireCurrent: () => true,
+    now: () => at })).status, 'staged');
+  let audienceCurrent = true;
+  const attempted = [];
+  const result = await sendStagedPreacceptFanout({ storage: f.db, scope: f.scope,
+    logicalId, requireCurrent: () => true,
+    requireAudience: () => audienceCurrent,
+    acquireRecipient: async ({ deviceId }) => ({ deviceId,
+      route: { relayId: f.scope.relayId, generationId: f.scope.generationId },
+      mailbox: { supportsPreacceptEvents: true,
+        async submitOpaqueFriendEvent(packet, guard) {
+          await guard.withSend(() => { attempted.push(packet.recipientDeviceId); });
+          audienceCurrent = false;
+        } },
+      requireCurrent: () => true, withCurrent: work => work(() => true) }),
+    now: () => at + 1 });
+  assert.deepEqual(result, { status: 'unavailable', count: 1 });
+  assert.deepEqual(attempted, [f.recipients[0].deviceId]);
 });
 
 test('stock reverse receipt checks protected audience before fetch and ACK', async () => {
@@ -466,7 +514,8 @@ test('stock preaccept send rejects a block installed after recovery and before H
       await guard.withSend(() => { handedOff = true; });
     } };
   await assert.rejects(sendStagedPreacceptEvent({ mailbox, storage: f.db, scope: f.scope,
-    logicalId, requireCurrent: () => true, withCurrent: work => work(() => true), now: () => at + 1 }),
+    logicalId, requireCurrent: () => true, requireAudience: () => true,
+    withCurrent: work => work(() => true), now: () => at + 1 }),
   /authority changed/);
   assert.equal(handedOff, false);
 });
