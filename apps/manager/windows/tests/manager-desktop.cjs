@@ -35,7 +35,7 @@ app.whenReady().then(async()=>{
    const geometry=await run(`(()=>{const group=document.querySelector('.form-fields');const fields=Array.from(group.children);return {gap:fields[1].getBoundingClientRect().top-fields[0].getBoundingClientRect().bottom,inside:fields[1].closest('.form-fields')===group};})()`);
    assert.ok(geometry.inside&&Math.abs(geometry.gap-20)<1,'network inputs share the 20px field container');
    const relayText=key=>`document.querySelector('.relay-overview')?.textContent.includes(${JSON.stringify(t(key))})`;
-   const guideIs=key=>`document.querySelector('#relay-guidance-heading + p')?.textContent===${JSON.stringify(t(key))}`;
+   const guideIs=key=>`document.querySelector('#relay-guidance-heading + dl [role="status"]')?.textContent===${JSON.stringify(t(key))}`;
    const capacityWarnings=()=>run(`Array.from(document.querySelectorAll('.relay-capacity-warning'),el=>
      [el.closest('dd').previousElementSibling.textContent,el.dataset.capacityState,el.textContent.trim()])`);
    const currentId='a'.repeat(64),historicId='b'.repeat(64);
