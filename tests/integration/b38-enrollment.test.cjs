@@ -6,7 +6,7 @@ const { mkdtempSync, readFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { credentialsAt, retryExplicitEnrollmentUnavailable, withTemporaryRelayAddress,
-  friendsDevice, prepare, main } = require('./b38-enrollment.cjs');
+  qaRosterWindow, friendsDevice, prepare, main } = require('./b38-enrollment.cjs');
 const { FriendsIdentity } = require('../../apps/client/windows/electron/friends-identity.cjs');
 const { DMRosterReader } = require('../../apps/client/windows/electron/dm-roster-reader.cjs');
 const { DMRosterCheckpointStore } = require('../../apps/client/windows/electron/dm-roster-checkpoint-store.cjs');
@@ -41,6 +41,25 @@ test('real Friends root, device, and signed roster persist without changing IDs 
   assert.ok(roster.record.expiresAtMs > started + 30_000);
   assert.ok(roster.record.expiresAtMs < started + 60_000,
     'fixture roster must fit the exact one-minute Host capacity publication window');
+});
+
+test('stock QA roster uses the exact production 30/40-minute lifetime and rejects arbitrary windows', async () => {
+  assert.deepEqual(qaRosterWindow(), { rosterLifetimeMs: 59_000, writerLifetimeMs: 90_000 });
+  assert.deepEqual(qaRosterWindow({ rosterWindow: 'stock' }),
+    { rosterLifetimeMs: 30 * 60_000, writerLifetimeMs: 40 * 60_000 });
+  assert.throws(() => qaRosterWindow({ rosterWindow: 'longer' }));
+  const file = join(mkdtempSync(join(tmpdir(), 'pawtalk-b38-stock-')), 'client.json');
+  const started = Date.now();
+  const device = await friendsDevice(credentialsAt(file), { rosterWindow: 'stock' });
+  const credentials = credentialsAt(file);
+  const root = await new FriendsIdentity(credentials).get();
+  const roster = await new DMRosterReader(new DMRosterCheckpointStore(credentials)).readStoredProof({
+    localProfileId: device.friendsProfileId, pinnedRoot: root.profileKey,
+    deviceId: device.friendsDeviceId, nowMs: Date.now(),
+  });
+  assert.ok(roster.record.expiresAtMs > started + 30 * 60_000 - 1000);
+  assert.ok(roster.record.expiresAtMs <= Date.now() + 30 * 60_000);
+  assert.ok(roster.approval.validUntilMs > started + 40 * 60_000 - 1000);
 });
 
 test('prepare uses protected invite, preserves separate exact Community devices, and is idempotent', async () => {

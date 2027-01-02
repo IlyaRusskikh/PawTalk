@@ -18,6 +18,7 @@ const { fetchCheckedFriendsRelayEnrollment } = require('../../apps/client/window
 const { enrollCurrentFriendsDevice } = require('../../apps/client/windows/electron/friends-native-enrollment.cjs');
 const { publishCurrentFriendsRoster } = require('../../apps/client/windows/electron/friends-native-roster-publication.cjs');
 const { fixtureAdmissionStorage, fixtureTLS } = require('../../apps/client/windows/tests/dm-relay-roster-publication-client.cjs');
+const stockRosterPolicy = require('../../apps/client/windows/scripts/friends-stock-production-policy.cjs');
 
 function credentialsAt(file, { mustExist = false } = {}) {
   const path = resolve(file);
@@ -90,15 +91,24 @@ function makeClient(file, input, { mustExist = false } = {}) {
   return { client, fingerprint, approvedOrigin, openTLS };
 }
 
-async function friendsDevice(credentials) {
+function qaRosterWindow(input = {}) {
+  assert.ok(input.rosterWindow === undefined || input.rosterWindow === 'stock');
+  return input.rosterWindow === 'stock'
+    ? { rosterLifetimeMs: stockRosterPolicy.rosterLifetimeMs, writerLifetimeMs: stockRosterPolicy.writerLifetimeMs }
+    : { rosterLifetimeMs: 59_000, writerLifetimeMs: 90_000 };
+}
+
+async function friendsDevice(credentials, input = {}) {
   const identity = new FriendsIdentity(credentials);
   const devices = new FriendsDeviceIdentity({ credentials, friendsIdentity: identity });
   const rosters = new DMRosterReader(new DMRosterCheckpointStore(credentials));
   const root = await identity.create();
+  const { rosterLifetimeMs, writerLifetimeMs } = qaRosterWindow(input);
+  const nowMs = Date.now();
   const current = await identity.initializeLocalRoster({ expectedProfileId: root.profileId, devices, rosters,
-    // The exact installed Host choice permits only a one-minute publication
-    // window. Create this genesis immediately before enrollment, after boot.
-    expiresAtMs: Date.now() + 59_000, writerValidUntilMs: Date.now() + 90_000,
+    // Both choices create genesis immediately before enrollment. The stock
+    // choice also requires the matching signed Host operator window.
+    expiresAtMs: nowMs + rosterLifetimeMs, writerValidUntilMs: nowMs + writerLifetimeMs,
     requireCurrent: () => true });
   assert.equal(current.status, 'ready');
   const device = await devices.get(root.profileId);
@@ -174,10 +184,8 @@ async function enroll(input, factory = makeClient) {
     const policy = await membership.readFriendsRelayEnrollmentPolicy({ connection, route, requireCurrent,
       withSend: withCurrentCommunity });
     assert.ok(policy, 'installed Relay enrollment policy required');
-    // The Server's signed one-minute roster window cannot begin during the
-    // several-minute stopped Host bootstrap. Generate each real device and
-    // initial signed roster only once its live Relay is ready.
-    const friends = await friendsDevice(credentials);
+    // Generate each signed roster only once its live Relay is ready.
+    const friends = await friendsDevice(credentials, input);
     const root = await identity.get();
     assert.ok(root, 'current Friends root required');
     const local = await devices.get(root.profileId);
@@ -241,4 +249,4 @@ if (require.main === module) {
 }
 
 module.exports = { credentialsAt, retryExplicitEnrollmentUnavailable, withTemporaryRelayAddress,
-  makeClient, friendsDevice, prepare, enroll, main };
+  makeClient, qaRosterWindow, friendsDevice, prepare, enroll, main };

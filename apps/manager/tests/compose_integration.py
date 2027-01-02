@@ -17,6 +17,8 @@ Pass --ear24-v2-open to verify first and second exact OPEN through retained
 Host P v2 and retired-runtime F renewal (test-scoped image admission).
 Pass --b38-qa-compose-base to run that installed Host/Relay baseline with the
 unpublished B38 QA-tag Server. This does not qualify disclosure by itself.
+Pass --b38-qa-compose-stock-roster for the separate 30-minute stock Client
+roster window and matching signed Host plan. The 60-second baseline remains.
 Pass --b38-qa-compose-full for the separate route-level consent and disclosure
 checks. Native Signal/SQLCipher friendship acceptance remains separate.
 --ear24-v2-reopen is an alias for the same acceptance path.
@@ -334,6 +336,20 @@ def qa_initial_capacity_choice(sample_limits, sample_budgets, device_max_bytes=N
     return limits, budgets
 
 
+def qa_roster_operator_choice(sample_plan, stock_roster=False):
+    plan = json.loads(json.dumps(sample_plan))
+    if stock_roster:
+        plan['rosterPublication']['maxWindowMs'] = str(30 * 60_000)
+    return plan
+
+
+def qa_require_roster_window(plan, stock_roster=False):
+    requested = 30 * 60_000 if stock_roster else 59_000
+    approved = int(plan['rosterPublication']['maxWindowMs'])
+    if approved < requested:
+        raise ValueError('Signed Host roster window is shorter than the selected QA roster')
+
+
 def qa_successor_router_ready(confirmed_successor, assert_relay_http):
     try:
         assert_relay_http(200)
@@ -349,7 +365,8 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                     reconcile_v2=False, kill_f_v2=False, kill_after_f_v2=False,
                     kill_after_closed_v2=False, kill_twice_v2=False,
                     changed_epoch_v2=False, foreign_f_v2=False, b38_qa=False,
-                    b38_full=False, initial_device_max_bytes=None, after_verified_b38=None):
+                    b38_full=False, b38_stock_roster=False,
+                    initial_device_max_bytes=None, after_verified_b38=None):
     """Use the ordinary Supervisor path and a real sibling Compose Server.
 
     This is a Linux test: Docker must see the same runtime mount source as
@@ -375,6 +392,7 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                 'certPem': certificate, 'serverId': client.server_id,
                 'cutoverDigest': cutover_digest, 'relayId': relay_id,
                 'generationId': generation,
+                **({'rosterWindow': 'stock'} if b38_stock_roster else {}),
                 'project': installed['project'],
                 **({'hostPublicKey': b38_issuer['publicKey']} if b38_issuer else {}),
                 'participant': participant, 'operation': operation}
@@ -593,11 +611,14 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                     observe_relay_checkpoint_operator, request_relay_capacity_first_policy)
                 if initial_device_max_bytes is not None and not b38_qa:
                     raise ValueError('Test-only initial budget requires B38 QA fixture')
+                if b38_stock_roster and not b38_qa:
+                    raise ValueError('Stock roster choice requires B38 QA fixture')
                 limits, budgets = qa_initial_capacity_choice(SAMPLE_LIMITS, SAMPLE_BUDGETS,
                     initial_device_max_bytes)
                 budgets['device']['streamID'] = 'PAWTALK_MAILBOX_' + hashlib.sha256(
                     ('pawtalk-mailbox-stream\x00' + relay_id + '\x00' + generation).encode('ascii')).hexdigest()
-                operator_plan = sample_plan(budgets)
+                operator_plan = qa_roster_operator_choice(sample_plan(budgets), b38_stock_roster)
+                qa_require_roster_window(operator_plan, b38_stock_roster)
                 operator_plan['checkpoint']['maxBrokerBytes'] = limits['maxQueuedBytes']
                 selection = {'schemaVersion': '2', 'relayID': relay_id,
                     'relayGeneration': generation, 'limits': limits,
@@ -799,6 +820,8 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                                         wait_current_f(old_command)
                                 assert enrolled_parties['first']['friendsProfileId'] != enrolled_parties['second']['friendsProfileId']
                                 print('PASS B38 installed bilateral Community-backed Relay grants and rosters')
+                                if b38_stock_roster:
+                                    print('PASS B38 installed stock 30-minute roster under signed Host window')
                                 print('PASS B38 installed automatic live F refresh and exact successor OPEN')
                                 if b38_full:
                                     before_consent_head = authority._read()
@@ -1109,13 +1132,16 @@ def main():
     changed_epoch_v2 = '--ear24-v2-changed-epoch' in sys.argv[1:]
     foreign_f_v2 = '--ear24-v2-foreign-f' in sys.argv[1:]
     b38_qa_full = '--b38-qa-compose-full' in sys.argv[1:]
+    b38_stock_roster = '--b38-qa-compose-stock-roster' in sys.argv[1:]
     f8_qa = '--f8-qa-compose' in sys.argv[1:]
+    if (b38_stock_roster and (f8_qa or b38_qa_full)):
+        raise SystemExit('Stock roster QA is a separate B38 baseline')
     if f8_qa and (b38_qa_full or reconcile_v2 or kill_f_v2 or kill_after_f_v2 or
                   kill_after_closed_v2 or kill_twice_v2 or changed_epoch_v2 or foreign_f_v2):
         raise SystemExit('F8 QA requires the standard B38 baseline')
     if f8_qa:
         from f8_installed_qa import after_verified_b38
-    b38_qa_base = '--b38-qa-compose-base' in sys.argv[1:] or b38_qa_full or f8_qa
+    b38_qa_base = '--b38-qa-compose-base' in sys.argv[1:] or b38_qa_full or b38_stock_roster or f8_qa
     ear24_open = ('--ear24-v2-open' in sys.argv[1:] or
                   '--ear24-v2-reopen' in sys.argv[1:] or b38_qa_base or reconcile_v2 or kill_f_v2 or
                   kill_after_f_v2 or kill_after_closed_v2 or kill_twice_v2 or
@@ -1288,7 +1314,7 @@ def main():
                                         kill_twice_v2=kill_twice_v2,
                                         changed_epoch_v2=changed_epoch_v2,
                                         foreign_f_v2=foreign_f_v2, b38_qa=b38_qa_base,
-                                        b38_full=b38_qa_full,
+                                        b38_full=b38_qa_full, b38_stock_roster=b38_stock_roster,
                                         initial_device_max_bytes=119650000 if f8_qa else None,
                                         after_verified_b38=after_verified_b38 if f8_qa else None)
                 else:

@@ -65,6 +65,18 @@ func TestRelayCapacityOperatorPlanRejectsIncompleteOrUnboundedChoices(t *testing
 	}
 }
 
+func TestRelayCapacityOperatorPlanAcceptsStockRosterWindow(t *testing.T) {
+	plan, limits := testRelayCapacityOperatorPlan()
+	plan["rosterPublication"].(map[string]any)["maxWindowMs"] = "60000"
+	if err := validateRelayCapacityOperatorPlan(plan, limits); err != nil {
+		t.Fatalf("existing one-minute Host roster choice rejected: %v", err)
+	}
+	plan["rosterPublication"].(map[string]any)["maxWindowMs"] = "1800000"
+	if err := validateRelayCapacityOperatorPlan(plan, limits); err != nil {
+		t.Fatalf("stock 30-minute Host roster choice rejected: %v", err)
+	}
+}
+
 func TestRelayCapacityTypingPlanRequiresSeparateDigestAndBudget(t *testing.T) {
 	plan, limits := testRelayCapacityOperatorPlan()
 	if relayCapacityOperatorPlanDomain(plan) != "pawtalk/relay-capacity/operator-plan/v1" {

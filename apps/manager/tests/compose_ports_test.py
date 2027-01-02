@@ -4,10 +4,23 @@ import socket
 import unittest
 from unittest.mock import patch
 import compose_integration as fixture
-from manager_relay_capacity_operator_plan_test import LIMITS, BUDGETS
+from manager_relay_capacity_operator_plan_test import LIMITS, BUDGETS, plan
+from pawtalk_manager.relay_capacity_operator_plan import validate_operator_plan
 
 
 class ComposePortTests(unittest.TestCase):
+    def test_stock_roster_window_is_a_distinct_valid_host_operator_choice(self):
+        short = plan()
+        stock = fixture.qa_roster_operator_choice(short, True)
+        self.assertEqual(short['rosterPublication']['maxWindowMs'], '60000')
+        self.assertEqual(stock['rosterPublication']['maxWindowMs'], '1800000')
+        self.assertEqual(fixture.qa_roster_operator_choice(short), short)
+        self.assertEqual(validate_operator_plan(stock, LIMITS), stock)
+        fixture.qa_require_roster_window(short)
+        fixture.qa_require_roster_window(stock, True)
+        with self.assertRaises(ValueError):
+            fixture.qa_require_roster_window(short, True)
+
     def test_confirmed_host_waits_for_server_router_without_masking_other_status(self):
         def closed(_expected):
             raise AssertionError(503)
