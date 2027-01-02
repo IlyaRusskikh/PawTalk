@@ -1,0 +1,193 @@
+'use strict';
+
+// Installed B38 QA only. Membership is created through the same protected
+// invitation endpoints as the Windows client; no Server storage is edited.
+const assert = require('node:assert/strict');
+const { X509Certificate } = require('node:crypto');
+const { readFileSync, writeFileSync, mkdirSync, existsSync } = require('node:fs');
+const { dirname, resolve } = require('node:path');
+const { MembershipClient } = require('../../apps/client/windows/electron/membership-client.cjs');
+const { createPinnedFixtureFetch } = require('../../apps/client/windows/scripts/protected-fixture-fetch.cjs');
+const { FriendsIdentity } = require('../../apps/client/windows/electron/friends-identity.cjs');
+const { FriendsDeviceIdentity } = require('../../apps/client/windows/electron/friends-device-identity.cjs');
+const { DMRosterCheckpointStore } = require('../../apps/client/windows/electron/dm-roster-checkpoint-store.cjs');
+const { DMRosterReader } = require('../../apps/client/windows/electron/dm-roster-reader.cjs');
+const { FriendsRelayAdmissions } = require('../../apps/client/windows/electron/friends-relay-admissions.cjs');
+const { fetchCheckedFriendsRelayEnrollment } = require('../../apps/client/windows/electron/friends-relay-enrollment-fetch.cjs');
+const { enrollCurrentFriendsDevice } = require('../../apps/client/windows/electron/friends-native-enrollment.cjs');
+const { publishCurrentFriendsRoster } = require('../../apps/client/windows/electron/friends-native-roster-publication.cjs');
+const { fixtureAdmissionStorage, fixtureTLS } = require('../../apps/client/windows/tests/dm-relay-roster-publication-client.cjs');
+
+function credentialsAt(file, { mustExist = false } = {}) {
+  const path = resolve(file);
+  if (mustExist) assert.ok(existsSync(path), `missing credential file: ${path}`);
+  mkdirSync(dirname(path), { recursive: true });
+  const entries = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
+  assert.ok(entries && typeof entries === 'object' && !Array.isArray(entries));
+  return {
+    async load(key) { return entries[key] ?? null; },
+    async save(key, value) {
+      entries[key] = value;
+      writeFileSync(path, JSON.stringify(entries), { mode: 0o600, flag: 'w' });
+    },
+  };
+}
+
+function makeClient(file, input, { mustExist = false } = {}) {
+  const fingerprint = new X509Certificate(input.certPem).fingerprint256.replaceAll(':', '').toLowerCase();
+  const origin = new URL(input.origin).origin;
+  assert.equal(origin, input.origin);
+  assert.match(fingerprint, /^[a-f0-9]{64}$/);
+  const credentials = credentialsAt(file, { mustExist });
+  const pinnedFetch = createPinnedFixtureFetch(origin, input.certPem);
+  const approvedOrigin = input.phase === 'enroll' ? `https://relay.pawtalk.net${new URL(origin).port ? ':' + new URL(origin).port : ''}` : null;
+  const openTLS = approvedOrigin && fixtureTLS(input, approvedOrigin, fingerprint,
+    { pinOnly: true, allowNoALPN: true });
+  const client = new MembershipClient({ credentials,
+    fetcher(url, options) {
+      const requested = new URL(url);
+      if (requested.origin !== origin && requested.origin !== approvedOrigin) throw new Error('unapproved QA origin');
+      return pinnedFetch(origin + requested.pathname + requested.search, options);
+    },
+    async verify(address) {
+      const url = new URL(address);
+      assert.equal(url.protocol, 'pawtalk:');
+      assert.ok([origin, approvedOrigin].includes(new URL('https:' + address.slice('pawtalk:'.length)).origin));
+      assert.equal(url.pathname.slice(1).split('/')[0], fingerprint);
+      return fingerprint;
+    },
+    async trust() {}, protectedOnly: true,
+    ...(openTLS && { relayEnrollmentFetcher(url, options, guard) {
+      assert.equal(new URL(url).origin, approvedOrigin);
+      return fetchCheckedFriendsRelayEnrollment(url, options, guard, openTLS);
+    } }),
+  });
+  return { client, fingerprint, approvedOrigin, openTLS };
+}
+
+async function friendsDevice(credentials) {
+  const identity = new FriendsIdentity(credentials);
+  const devices = new FriendsDeviceIdentity({ credentials, friendsIdentity: identity });
+  const rosters = new DMRosterReader(new DMRosterCheckpointStore(credentials));
+  const root = await identity.create();
+  const current = await identity.initializeLocalRoster({ expectedProfileId: root.profileId, devices, rosters,
+    // The installed capacity plan permits at most 32 minutes from publication.
+    // Leave room for the stopped Host bootstrap between preparation and publish.
+    expiresAtMs: Date.now() + 15 * 60_000, writerValidUntilMs: Date.now() + 30 * 60_000,
+    requireCurrent: () => true });
+  assert.equal(current.status, 'ready');
+  const device = await devices.get(root.profileId);
+  assert.equal(current.deviceId, device.deviceId);
+  return { friendsProfileId: root.profileId, friendsDeviceId: device.deviceId, friendsRosterHead: current.rosterHead };
+}
+
+async function prepare(input, factory = makeClient) {
+  const { ownerFile, guestFile, serverId } = input;
+  assert.match(serverId, /^[a-f0-9]{32}$/);
+  assert.notEqual(resolve(ownerFile), resolve(guestFile));
+  const ownerSet = factory(ownerFile, input, { mustExist: true });
+  const guestSet = factory(guestFile, input);
+  const owner = ownerSet.client;
+  const guest = guestSet.client;
+  const ownerIdentity = await owner.identity();
+  const ownerConnection = await owner.openStoredProtectedRuntime(serverId);
+  assert.equal(ownerConnection.serverId, serverId);
+  assert.equal(ownerConnection.profileId, ownerIdentity.profileId);
+  const existing = (await guest.registry()).find(record => record.serverId === serverId);
+  let joined;
+  if (existing) {
+    const session = await guest.openStoredProtectedRuntime(serverId);
+    const identity = await guest.identity();
+    assert.equal(session.profileId, identity.profileId);
+    joined = { profileId: identity.profileId, deviceId: identity.deviceId };
+  } else {
+    const invitation = await owner.createProtectedInvite(ownerConnection, { maxUses: 1 });
+    joined = await guest.redeemProtectedInvite(invitation.link, 'B38 Installed Guest');
+  }
+  const guestIdentity = await guest.identity();
+  assert.equal(joined.profileId, guestIdentity.profileId);
+  assert.equal(joined.deviceId, guestIdentity.deviceId);
+  assert.notEqual(ownerIdentity.profileId, guestIdentity.profileId);
+  const firstFriends = ownerSet.client.credentials ? await friendsDevice(ownerSet.client.credentials) : {};
+  const secondFriends = guestSet.client.credentials ? await friendsDevice(guestSet.client.credentials) : {};
+  return { first: { communityProfileId: ownerIdentity.profileId, communityDeviceId: ownerIdentity.deviceId,
+      ...firstFriends },
+    second: { communityProfileId: guestIdentity.profileId, communityDeviceId: guestIdentity.deviceId,
+      ...secondFriends } };
+}
+
+async function enroll(input, factory = makeClient) {
+  const { serverId, relayId, generationId } = input;
+  assert.match(serverId, /^[a-f0-9]{32}$/);
+  for (const value of [relayId, generationId]) assert.match(value, /^[a-f0-9]{64}$/);
+  const parties = [];
+  for (const file of [input.ownerFile, input.guestFile]) {
+    const { client: membership, fingerprint, approvedOrigin, openTLS } = factory(file, input, { mustExist: true });
+    assert.ok(approvedOrigin && openTLS);
+    const record = (await membership.registry()).find(item => item.serverId === serverId);
+    assert.ok(record, 'Community participant must first join through prepare');
+    const oldSession = await membership.openStoredProtectedRuntime(serverId);
+    assert.equal(oldSession.serverId, serverId);
+    // The QA-only DNS alias maps to the installed loopback listener. It changes
+    // no trust key and cannot bypass the certificate pin or API3 session proof.
+    await membership.remember({ config: { serverId, name: record.name }, address: approvedOrigin });
+    const route = { origin: approvedOrigin, relayId, generationId, tlsFingerprint: fingerprint };
+    const requireCurrent = () => true;
+    const withCurrentCommunity = work => membership.withCurrentFriendsRelayCommunity({ route, serverId,
+      cutoverDigest: input.cutoverDigest, anchorDigest: oldSession.policyTrust.anchorDigest }, work);
+    const connection = await membership.openFriendsRelayCommunity({ route, serverId, requireCurrent,
+      withSend: withCurrentCommunity });
+    assert.ok(connection, 'current protected Relay enrollment session required');
+    const credentials = membership.credentials;
+    const identity = new FriendsIdentity(credentials);
+    const devices = new FriendsDeviceIdentity({ credentials, friendsIdentity: identity });
+    const rosters = new DMRosterReader(new DMRosterCheckpointStore(credentials));
+    const root = await identity.get();
+    assert.ok(root, 'Friends root must exist from prepare');
+    const local = await devices.get(root.profileId);
+    assert.ok(local, 'Friends device must exist from prepare');
+    const admissions = new FriendsRelayAdmissions({ storage: fixtureAdmissionStorage(credentials),
+      profileId: root.profileId, clock: Date.now });
+    const policy = await membership.readFriendsRelayEnrollmentPolicy({ connection, route, requireCurrent,
+      withSend: withCurrentCommunity });
+    assert.ok(policy, 'installed Relay enrollment policy required');
+    const common = { membership, connection, identity, devices, rosters, admissions, profileId: root.profileId,
+      route, requireCurrent, withCurrentCommunity };
+    let grant;
+    try {
+      grant = await enrollCurrentFriendsDevice({ ...common, ...policy });
+    } catch (error) {
+      throw new Error(`B38 public grant enrollment failed: ${error?.message ?? String(error)}`);
+    }
+    assert.ok(grant, 'current Community-backed Relay grant required');
+    let publication;
+    try {
+      publication = await publishCurrentFriendsRoster({ ...common, openTLS });
+    } catch (error) {
+      throw new Error(`B38 signed roster publication failed: ${error?.message ?? String(error)}`);
+    }
+    assert.ok(['accepted', 'unchanged'].includes(publication?.decision));
+    parties.push({ communityProfileId: oldSession.profileId, communityDeviceId: oldSession.deviceId,
+      friendsProfileId: root.profileId, friendsDeviceId: local.deviceId,
+      friendsRosterHead: publication.rosterHead, grantId: grant.grantId });
+  }
+  assert.notEqual(parties[0].friendsProfileId, parties[1].friendsProfileId);
+  return { first: parties[0], second: parties[1] };
+}
+
+async function main(input) {
+  assert.ok(input && typeof input === 'object' && !Array.isArray(input));
+  if (input.phase === 'prepare') return prepare(input);
+  if (input.phase === 'enroll') return enroll(input);
+  throw new Error(`unsupported B38 phase: ${input.phase}`);
+}
+
+if (require.main === module) {
+  Promise.resolve().then(() => main(JSON.parse(readFileSync(0, 'utf8'))))
+    .then(result => process.stdout.write(JSON.stringify(result) + '\n'), error => {
+      console.error(error.stack ?? error);
+      process.exitCode = 1;
+    });
+}
+
+module.exports = { credentialsAt, makeClient, friendsDevice, prepare, enroll, main };
