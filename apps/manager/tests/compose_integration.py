@@ -19,6 +19,8 @@ Pass --b38-qa-compose-base to run that installed Host/Relay baseline with the
 unpublished B38 QA-tag Server. This does not qualify disclosure by itself.
 Pass --b38-qa-compose-stock-roster for the separate 30-minute stock Client
 roster window and matching signed Host plan. The 60-second baseline remains.
+Pass --b38-qa-compose-full-stock for the route-only bilateral proof and negative
+checks under that same stock window. This does not qualify native friendship.
 Pass --b38-qa-compose-full for the separate route-level consent and disclosure
 checks. Native Signal/SQLCipher friendship acceptance remains separate.
 --ear24-v2-reopen is an alias for the same acceptance path.
@@ -420,7 +422,13 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
         return result
     def b38_friendship_proof(phase):
         assert b38_full and enrolled_parties is not None
-        request = {**b38_input(phase), **enrolled_parties}
+        confirmed = CapacityCommandJournal(c.directory, installed['project'],
+            InstalledCapacityHostIdentity(c.directory)).read()[-1]
+        assert confirmed['phase'] == 'OPEN_CONFIRMED'
+        request = {**b38_input(phase), **enrolled_parties,
+                   'hostDirectory': str(c.directory),
+                   'hostCommandRevision': int(confirmed['command']['commandRevision']),
+                   'hostContainerID': confirmed['containerID']}
         run = subprocess.run(['node', str(source/'tests/integration/b38-friendship-proof.cjs')],
                              input=json.dumps(request), capture_output=True, text=True, timeout=240)
         if run.returncode:
@@ -1134,10 +1142,14 @@ def main():
     kill_twice_v2 = '--ear24-v2-host-kill-twice' in sys.argv[1:]
     changed_epoch_v2 = '--ear24-v2-changed-epoch' in sys.argv[1:]
     foreign_f_v2 = '--ear24-v2-foreign-f' in sys.argv[1:]
-    b38_qa_full = '--b38-qa-compose-full' in sys.argv[1:]
-    b38_stock_roster = '--b38-qa-compose-stock-roster' in sys.argv[1:]
+    b38_full_stock = '--b38-qa-compose-full-stock' in sys.argv[1:]
+    b38_qa_full = '--b38-qa-compose-full' in sys.argv[1:] or b38_full_stock
+    b38_stock_roster = '--b38-qa-compose-stock-roster' in sys.argv[1:] or b38_full_stock
     f8_qa = '--f8-qa-compose' in sys.argv[1:]
-    if b38_stock_roster and b38_qa_full:
+    if b38_full_stock and ('--b38-qa-compose-full' in sys.argv[1:] or
+                           '--b38-qa-compose-stock-roster' in sys.argv[1:]):
+        raise SystemExit('Choose exactly one B38 QA scenario')
+    if '--b38-qa-compose-stock-roster' in sys.argv[1:] and b38_qa_full:
         raise SystemExit('Stock roster QA is a separate B38 baseline')
     if f8_qa and (b38_qa_full or reconcile_v2 or kill_f_v2 or kill_after_f_v2 or
                   kill_after_closed_v2 or kill_twice_v2 or changed_epoch_v2 or foreign_f_v2):

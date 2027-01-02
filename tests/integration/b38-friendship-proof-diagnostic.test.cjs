@@ -3,7 +3,27 @@ const { EventEmitter } = require('node:events');
 const https = require('node:https');
 const { PassThrough } = require('node:stream');
 const { test } = require('node:test');
-const { inspectIssuedCodeResponse } = require('./b38-friendship-proof.cjs');
+const { inspectIssuedCodeResponse, hostPaused, waitForHostSuccessor } = require('./b38-friendship-proof.cjs');
+
+test('route retry waits for a new exact Host successor and rejects invalid or unchanged proof', async () => {
+  assert.equal(hostPaused({ code: 'DM_RELAY_MAILBOX_BUSY' }), true);
+  assert.equal(hostPaused({ code: 'DM_RELAY_MAILBOX_UNAVAILABLE' }), true);
+  assert.equal(hostPaused({ code: 'DM_RELAY_MAILBOX_PROTOCOL' }), false);
+  const seen = [];
+  let step = 0;
+  const observe = (_input, afterRevision) => {
+    seen.push(afterRevision);
+    return ++step === 3 ? { status: 'ready', revision: 8 } : { status: 'pending' };
+  };
+  assert.equal(await waitForHostSuccessor({}, 7, 100, observe, async ms => {
+    assert.equal(ms, 250);
+  }, () => 0), 8);
+  assert.deepEqual(seen, [7, 7, 7]);
+  await assert.rejects(waitForHostSuccessor({}, 7, 100,
+    () => ({ status: 'invalid' }), async () => {}, () => 0), /untrusted/);
+  await assert.rejects(waitForHostSuccessor({}, 7, 100,
+    () => ({ status: 'pending' }), async () => {}, () => 100), /did not qualify/);
+});
 
 test('issue-code diagnostic reports only safe response metadata', async () => {
   const original = https.request;

@@ -4,7 +4,9 @@
 const assert = require('node:assert/strict');
 const { createHash, createPrivateKey, randomBytes } = require('node:crypto');
 const https = require('node:https');
+const { spawnSync } = require('node:child_process');
 const { readFileSync, writeFileSync, renameSync } = require('node:fs');
+const { join } = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { makeClient, credentialsAt, withTemporaryRelayAddress } = require('./b38-enrollment.cjs');
 const { FriendsIdentity } = require('../../apps/client/windows/electron/friends-identity.cjs');
@@ -20,6 +22,37 @@ const id = () => randomBytes(32).toString('hex');
 const digest = value => createHash('sha256').update(value).digest('hex');
 const guard = { withSend: start => start() };
 const statePath = input => input.ownerFile + '.b38-route-state.json';
+const confirmedHostRevision = new WeakMap();
+const hostPaused = error => ['DM_RELAY_MAILBOX_BUSY', 'DM_RELAY_MAILBOX_UNAVAILABLE'].includes(error?.code);
+
+function observeHostSuccessor(input, afterRevision) {
+  const request = { hostDirectory: input.hostDirectory, hostCommandRevision: afterRevision,
+    hostContainerID: input.hostContainerID, project: input.project,
+    relayId: input.relayId, generationId: input.generationId };
+  const result = spawnSync('python3', [join(__dirname, 'b38-host-successor.py')], {
+    input: JSON.stringify(request), encoding: 'utf8', timeout: 3000, maxBuffer: 4096,
+  });
+  if (result.status !== 0 || result.error) throw new Error('B38 Host successor observation failed');
+  let observed;
+  try { observed = JSON.parse(result.stdout); } catch { throw new Error('B38 Host successor response invalid'); }
+  if (observed?.status === 'invalid' || !['pending', 'ready'].includes(observed?.status)) {
+    throw new Error('B38 Host successor is untrusted');
+  }
+  if (observed.status === 'ready' && (!Number.isSafeInteger(observed.revision) ||
+      observed.revision <= afterRevision)) throw new Error('B38 Host successor revision invalid');
+  return observed;
+}
+
+async function waitForHostSuccessor(input, afterRevision, deadline, observe = observeHostSuccessor,
+  pause = delay, clock = Date.now) {
+  while (clock() < deadline) {
+    const observed = observe(input, afterRevision);
+    if (observed.status === 'ready') return observed.revision;
+    if (observed.status !== 'pending') throw new Error('B38 Host successor is untrusted');
+    await pause(250);
+  }
+  throw new Error('B38 Host successor did not qualify before route retry');
+}
 
 // Diagnostic is deliberately limited to response shape. A real friend code,
 // credential, URL or response body must never enter the installed QA log.
@@ -146,6 +179,8 @@ async function mailboxAction(input, party, work, { denied = false, allowClosed =
     profileId: party.info.friendsProfileId, deviceId: party.info.friendsDeviceId,
     rosterHead: party.info.friendsRosterHead, scopes: 15, fingerprint: party.fingerprint };
   const deadline = Date.now() + 55_000;
+  let baseline = confirmedHostRevision.get(input) ?? input.hostCommandRevision;
+  if (!Number.isSafeInteger(baseline) || baseline < 1) throw new Error('B38 Host command revision required');
   while (Date.now() < deadline) {
     const signal = AbortSignal.timeout(12_000);
     let mailbox;
@@ -155,11 +190,17 @@ async function mailboxAction(input, party, work, { denied = false, allowClosed =
         signChallenge: fields => party.devices.signRelayChallenge({ ...fields, clock: Date.now }) });
       const result = await work(mailbox, { ...guard, signal });
       if (denied) throw new Error('B38 route unexpectedly accepted a denied proof');
+      const observed = observeHostSuccessor(input, baseline);
+      if (observed.status === 'ready') baseline = observed.revision;
+      confirmedHostRevision.set(input, baseline);
       return result;
     } catch (error) {
       if (denied && error?.code === 'DM_RELAY_MAILBOX_DENIED') return null;
-      if (allowClosed && error?.code === 'DM_RELAY_MAILBOX_BUSY') return null;
-      if (error?.code !== 'DM_RELAY_MAILBOX_BUSY') throw error;
+      if (allowClosed && hostPaused(error)) return null;
+      if (!hostPaused(error)) throw error;
+      // Only a new, independently checked Host OPEN for this exact Server
+      // process can authorize a bounded retry of the same saved action.
+      await waitForHostSuccessor(input, baseline, deadline);
       await delay(250);
     } finally { mailbox?.close(); }
   }
@@ -282,19 +323,17 @@ async function prove(input, first, second, state, denied = false, allowClosed = 
   assert.ok(policy);
   const parties = [first, second].sort((a, b) => a.info.friendsProfileId.localeCompare(b.info.friendsProfileId));
   const named = party => ({ ...party.info, signature: '' });
-  let storedRequest;
-  const reply = await mailboxAction(input, first, (box, send) => {
-    const request = { serverId: input.serverId, cutoverDigest: input.cutoverDigest,
+  const request = { serverId: input.serverId, cutoverDigest: input.cutoverDigest,
       relayId: input.relayId, generationId: input.generationId,
       policyRevision: policy.revision, policyDigest: policy.digest,
       nonce: id(), expiresAtMs: Date.now() + 4_000,
       first: named(parties[0]), second: named(parties[1]) };
-    storedRequest = { version: 3, request,
+  const storedRequest = { version: 3, request,
       firstRevision: state[parties[0] === first ? 'firstRevision' : 'secondRevision'],
       secondRevision: state[parties[1] === first ? 'firstRevision' : 'secondRevision'] };
-    assert.ok(storedRequest.firstRevision && storedRequest.secondRevision);
-    return box.proveCommonCommunityV3(storedRequest, send);
-  }, { denied, allowClosed });
+  assert.ok(storedRequest.firstRevision && storedRequest.secondRevision);
+  const reply = await mailboxAction(input, first,
+    (box, send) => box.proveCommonCommunityV3(storedRequest, send), { denied, allowClosed });
   if (denied) return;
   assert.equal(verifyCommonCommunityStoredReply({ storedRequest,
     proof: reply.proof, hostAttestation: reply.hostAttestation,
@@ -344,4 +383,5 @@ if (require.main === module) {
     });
 }
 
-module.exports = { inspectIssuedCodeResponse, loadState, saveState, run };
+module.exports = { inspectIssuedCodeResponse, hostPaused, observeHostSuccessor, waitForHostSuccessor,
+  loadState, saveState, run };
