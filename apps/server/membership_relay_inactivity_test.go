@@ -340,6 +340,16 @@ func TestManagedDrainFlushesActivityWithoutClaimingCleanShutdown(t *testing.T) {
 	if pending != 0 {
 		t.Fatalf("managed drain discarded %d unflushed observations", pending)
 	}
+	// A second exact owner on this process must inherit dirty coverage. A
+	// no-op managed drain cannot publish a hidden F successor that invalidates
+	// the Host capacity OPEN currently being prepared.
+	beforePause := fixture.transitions
+	if err := gate.pauseGrantInactivity(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.transitions != beforePause || gate.grantInactivity.coverage.clean {
+		t.Fatal("managed owner drain cleaned coverage or advanced F without activity")
+	}
 }
 
 func TestManagedActivityRecoveryRetainsPendingPrefixUntilFreshHostProof(t *testing.T) {

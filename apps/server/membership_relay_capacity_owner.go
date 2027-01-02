@@ -60,15 +60,26 @@ func newRelayCapacityQualifiedOwnerFactory(store *membershipStore, binding relay
 	// Freeze the trusted launch policy before the Host may deliver a later
 	// snapshot. Its physical broker budget remains pinned across revisions.
 	base = copyRelayCapacityOwnerPolicy(base)
+	inactivityRecovery := &relayManagedInactivityRecovery{}
 	return func(snapshot relayCapacitySnapshot) (standaloneRelayOwner, error) {
 		if snapshot.relayID != binding.RelayID || snapshot.generation != binding.Generation ||
 			!snapshot.allowsConnection(0, 0) {
 			return nil, errRelayCapacityApplication
 		}
+		// A prior managed owner may retain already accepted activity after a
+		// failed pause. Reconcile only under fresh Host proof before preparing
+		// another owner; replay can advance F and requires another command.
+		recoveryCtx, finish := context.WithTimeout(context.Background(), relayMaintenanceTimeout)
+		recoveryErr := inactivityRecovery.reconcile(recoveryCtx)
+		finish()
+		if recoveryErr != nil {
+			return nil, recoveryErr
+		}
 		policy, err := base.withQualifiedCapacity(snapshot)
 		if err != nil {
 			return nil, err
 		}
+		policy.managedInactivityRecovery = inactivityRecovery
 		return func(ctx context.Context, writer *membershipStore, _ string) (*relayMailboxHTTPHandler, func(), error) {
 			if writer != store {
 				return nil, nil, errRelayCapacityApplication
