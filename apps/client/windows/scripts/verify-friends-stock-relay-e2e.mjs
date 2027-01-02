@@ -188,10 +188,10 @@ $approve = @($buttons | Where-Object { $_.Current.Name -notin @('Отмена', 
 $pairRole = '${pairRole}'
 $pairFingerprint = '${pairFingerprint}'
 $title = [PawInstalledDialog]::Title($dialog)
-$pairTitle = if ($pairRole -eq 'writer') { @('Добавить устройство Paw', 'Add Paw device') }
-  elseif ($pairRole -eq 'joining') { @('Подключить профиль Paw', 'Connect Paw profile') }
-  elseif ($pairRole -eq 'route') { @('Выбрать Relay для устройства', 'Select Relay for device') } else { @() }
-$approveNames = if ($pairRole -eq 'route') { @('Выбрать Relay', 'Select Relay') } else { @('Код совпадает', 'Code matches') }
+$pairTitle = if ($pairRole -eq 'writer') { @('Добавить устройство Paw', 'Add a Paw device') }
+  elseif ($pairRole -eq 'joining') { @('Подключить профиль Paw', 'Link a Paw profile') }
+  elseif ($pairRole -eq 'route') { @('Выбрать Relay для устройства', 'Choose a Relay for this device') } else { @() }
+$approveNames = if ($pairRole -eq 'route') { @('Выбрать Relay', 'Choose Relay') } else { @('Код совпадает', 'The code matches') }
 $detail = ($found | ForEach-Object { $_.Current.Name }) -join ' '
 $pairValid = $pairRole -and $title -in $pairTitle -and
   $approve.Count -eq 1 -and $approve[0].Current.Name -in $approveNames -and
