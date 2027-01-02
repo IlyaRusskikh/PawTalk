@@ -98,7 +98,7 @@ async function friendsDevice(credentials) {
   const current = await identity.initializeLocalRoster({ expectedProfileId: root.profileId, devices, rosters,
     // The exact installed Host choice permits only a one-minute publication
     // window. Create this genesis immediately before enrollment, after boot.
-    expiresAtMs: Date.now() + 45_000, writerValidUntilMs: Date.now() + 90_000,
+    expiresAtMs: Date.now() + 59_000, writerValidUntilMs: Date.now() + 90_000,
     requireCurrent: () => true });
   assert.equal(current.status, 'ready');
   const device = await devices.get(root.profileId);
