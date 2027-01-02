@@ -38,7 +38,7 @@ function consentIssueWindow(offer, requestExpiresAtMs, nowMs = Date.now()) {
 
 function observeHostSuccessor(input, afterRevision) {
   const request = { hostDirectory: input.hostDirectory, hostCommandRevision: afterRevision,
-    hostImage: input.hostImage,
+    hostImage: input.hostImage, hostProtocol: input.hostProtocol,
     hostContainerID: input.hostContainerID, project: input.project,
     relayId: input.relayId, generationId: input.generationId };
   const result = spawnSync('python3', [join(__dirname, 'b38-host-successor.py')], {

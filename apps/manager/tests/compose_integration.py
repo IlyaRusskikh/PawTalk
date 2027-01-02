@@ -426,6 +426,7 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
         request = {**b38_input(phase), **enrolled_parties,
                    'hostDirectory': str(c.directory),
                    'hostImage': installed['image'],
+                   'hostProtocol': 8 if phase == 'f8_live' else 3,
                    'hostCommandRevision': int(confirmed['command']['commandRevision']),
                    'hostContainerID': confirmed['containerID']}
         run = subprocess.run(['node', str(source/'tests/integration/b38-friendship-proof.cjs')],

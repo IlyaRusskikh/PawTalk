@@ -606,6 +606,16 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 	}, nil
 }
 
+// The Linux launcher uses the same fail-closed selector tested on every build.
+func selectedF8LiveBrokerExchange(protocol int, limits *relaypolicy.OpaqueFriendLimits,
+	exchange exchangeRelayV2BrokerStatus) exchangeRelayV2BrokerStatus {
+	if protocol != 8 || limits == nil || exchange == nil ||
+		!relayF8IssuerQAQualified || !relayStockCommonCommunityNativeQualified {
+		return nil
+	}
+	return exchange
+}
+
 // The signed P ceilings already cover this QA holder path. Its local
 // per-request bound is derived only after proving room for the largest
 // 17-holder lease; older signed P formats and ordinary builds stay closed.

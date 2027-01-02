@@ -40,11 +40,12 @@ def classify_successor(record, floor, scope, request):
 
 def observe(request):
     fields = {'hostDirectory', 'hostCommandRevision', 'hostContainerID',
-              'project', 'relayId', 'generationId', 'hostImage'}
+              'project', 'relayId', 'generationId', 'hostImage', 'hostProtocol'}
     if (type(request) is not dict or request.keys() != fields or
             type(request['hostDirectory']) is not str or
             type(request['hostCommandRevision']) is not int or request['hostCommandRevision'] < 1 or
-            any(type(request[name]) is not str for name in fields - {'hostDirectory', 'hostCommandRevision'})):
+            type(request['hostProtocol']) is not int or request['hostProtocol'] not in (3, 8) or
+            any(type(request[name]) is not str for name in fields - {'hostDirectory', 'hostCommandRevision', 'hostProtocol'})):
         return {'status': 'invalid'}
     stage = 'identity'
     try:
@@ -66,13 +67,15 @@ def observe(request):
             stage = 'snapshot'
             records = journal._records_locked()
             floor = release.read_relay_recovery_floor(root)
+            if not floor or floor['minimumProtocol'] != request['hostProtocol']:
+                return {'status': 'invalid'}
             last = records[-1] if records else None
             if not last or last['phase'] != 'OPEN_CONFIRMED' or floor['authority']['pending'] is not None:
                 return {'status': 'pending'}
             # The Compose fixture qualifies only its exact installed image in this subprocess.
             stage = 'scope'
             with patch.multiple(release, IMAGE=repository,
-                                RELAY_RECOVERY_ARTIFACTS={'compose': {digest: 3}, 'windows': {}}):
+                                RELAY_RECOVERY_ARTIFACTS={'compose': {digest: request['hostProtocol']}, 'windows': {}}):
                 scope = identity.current_scope()
             stage = 'successor'
             return classify_successor(last, floor, scope, request)
