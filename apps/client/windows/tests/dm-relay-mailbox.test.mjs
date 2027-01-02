@@ -2203,6 +2203,31 @@ test('qualified decision-head Relay requires and sends the exact request commitm
   await assert.rejects(legacy.submitDeviceFriendRequest({ ...submission, requestCommitment: commitment }), invalid);
 });
 
+test('F8 submit Host observation cannot open recipient operations', async t => {
+  const capabilities = { scopes: 1, relayStorageHeader: 'persistent',
+    decisionHostHeader: '1', decisionV7HolderLeaseHeader: '1' };
+  const artifact = { schema: 4, scope: {}, head: {}, decision: {
+    requesterId: hexId('3'), requestId: hexId('a'), friendRequestDigest: hexId('b') },
+  clientNonce: hexId('c'), expiresAtMs: 2000, issuerKeyId: hexId('d'), signature: 'unverified',
+  lineage: { predecessorHead: { revision: 1, operation: hexId('1'), digest: hexId('2') },
+    transitionHead: { revision: 2, operation: hexId('3'), digest: hexId('4') },
+    approvalDigest: hexId('5') } };
+  const relay = await fixture(t, (sent, response, reply) => {
+    if (sent.op !== 'observeFriendDecisionHost') return false;
+    reply(response, 200, { hostAttestation: artifact });
+    return true;
+  }, undefined, capabilities);
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsDecisionV8SubmitObservation, true);
+  const input = { requesterId: relay.expected.profileId, requestId: artifact.decision.requestId,
+    digest: artifact.decision.friendRequestDigest, clientNonce: artifact.clientNonce };
+  artifact.decision.requesterId = input.requesterId;
+  assert.deepEqual(await mailbox.observeFriendDecisionHostSubmitV8(input), artifact);
+  await assert.rejects(mailbox.observeFriendDecisionHost(input), denied);
+  await assert.rejects(mailbox.observeFriendDecisionHostSubmitV8({ ...input,
+    requesterId: hexId('f') }), invalid);
+});
+
 test('decision Host observation is gated and returns an untrusted exact artifact', async t => {
   const input = { requesterId: friendReference.senderId, requestId: friendReference.requestId,
     digest: hexId('a'), clientNonce: hexId('b') };

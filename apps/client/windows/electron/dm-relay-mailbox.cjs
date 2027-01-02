@@ -755,6 +755,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsDecisionHost = false;
   let supportsDecisionV7Transfer = false;
   let supportsDecisionV7HolderLease = false;
+  let supportsDecisionV8SubmitObservation = false;
   let supportsDirectConsent = false;
   let supportsDirectConsentTTL = false;
   let supportsClosureControl = false;
@@ -867,6 +868,9 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsDecisionV7HolderLease = storageClass === 'persistent' &&
               response.headersDistinct['pawtalk-friend-decision-v7-holder-lease']?.length === 1 &&
               response.headersDistinct['pawtalk-friend-decision-v7-holder-lease'][0] === '1';
+            supportsDecisionV8SubmitObservation = supportsDecisionV7HolderLease &&
+              response.headersDistinct['pawtalk-friend-decision-host-observe']?.length === 1 &&
+              response.headersDistinct['pawtalk-friend-decision-host-observe'][0] === '1';
             const consent = response.headersDistinct['pawtalk-direct-consent'];
             supportsDirectConsent = consent?.length === 1 && consent[0] === '1';
             const consentTTL = response.headersDistinct['pawtalk-direct-consent-ttl'];
@@ -1364,6 +1368,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsDecisionHost() { return !lifetime.signal.aborted && supportsDecisionHost; },
     get supportsDecisionV7Transfer() { return !lifetime.signal.aborted && supportsDecisionV7Transfer; },
     get supportsDecisionV7HolderLease() { return !lifetime.signal.aborted && supportsDecisionV7HolderLease; },
+    get supportsDecisionV8SubmitObservation() { return !lifetime.signal.aborted && supportsDecisionV8SubmitObservation; },
     get supportsDirectConsent() { return supportsDirectConsent; },
     get supportsDirectConsentTTL() { return supportsDirectConsentTTL; },
     get supportsClosureControl() { return supportsClosureControl; },
@@ -1713,6 +1718,29 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         // installed key, the signed holder chain and the protected checkpoint.
         return reply.hostAttestation;
       }, 4096, beforeSend, operationSignal, withSend);
+    },
+    // F8 observation is scoped to the requester submit session. The receive
+    // operation above and every recipient mutation keep their existing gate.
+    async observeFriendDecisionHostSubmitV8(input, guard) {
+      if (!supportsDecisionV8SubmitObservation ||
+          !(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
+      if (!isShape(input, ['requesterId', 'requestId', 'digest', 'clientNonce']) ||
+          input.requesterId !== selected.profileId || !hex(input.requestId) ||
+          !hex(input.digest) || !hex(input.clientNonce)) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'observeFriendDecisionHost', ...input }), reply => {
+        const artifact = reply?.hostAttestation;
+        if (!isShape(reply, ['hostAttestation']) || !isShape(artifact,
+          ['schema', 'scope', 'head', 'decision', 'clientNonce', 'expiresAtMs',
+            'issuerKeyId', 'signature', 'lineage']) || artifact.schema !== 4 ||
+            !isShape(artifact.lineage, ['predecessorHead', 'transitionHead', 'approvalDigest']) ||
+            !isShape(artifact.lineage.predecessorHead, ['revision', 'operation', 'digest']) ||
+            !isShape(artifact.lineage.transitionHead, ['revision', 'operation', 'digest']) ||
+            artifact.clientNonce !== input.clientNonce ||
+            artifact.decision?.requesterId !== input.requesterId ||
+            artifact.decision?.requestId !== input.requestId ||
+            artifact.decision?.friendRequestDigest !== input.digest) throw mailboxError('PROTOCOL');
+        return artifact;
+      }, 4096, ...sendGuard(guard));
     },
     async beginFriendDecisionTransfer(input, { signal: operationSignal, beforeSend, withSend } = {}) {
       if (!supportsDecisionHead || !(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');

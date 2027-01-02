@@ -62,9 +62,9 @@ function validDecision(decision) {
 function verifyFriendDecisionHostProof({ artifact, pinnedPublicKey, expectedScope,
   expectedRequesterId, expectedRequestId, expectedRequestDigest, expectedClientNonce, nowMs,
   expectedSchema = 1, expectedLineage }) {
-  const lineageRequired = expectedSchema === 3;
+  const lineageRequired = expectedSchema >= 3;
   const expectedFields = lineageRequired ? [...artifactFields, 'lineage'] : artifactFields;
-  if (![1, 2, 3].includes(expectedSchema) || !exact(artifact, expectedFields) || artifact.schema !== expectedSchema ||
+  if (![1, 2, 3, 4].includes(expectedSchema) || !exact(artifact, expectedFields) || artifact.schema !== expectedSchema ||
     !validScope(artifact.scope) || !validScope(expectedScope) ||
     !scopeFields.every(field => artifact.scope[field] === expectedScope[field]) ||
     !validHead(artifact.head) || !validDecision(artifact.decision) ||

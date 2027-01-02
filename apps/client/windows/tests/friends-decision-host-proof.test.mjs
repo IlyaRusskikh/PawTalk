@@ -56,6 +56,20 @@ test('decision Host proof binds the pinned issuer, exact request, nonce and full
       artifact.clientNonce, '2000', artifact.issuerKeyId), privateKey).toString('base64url') };
   assert.equal(verifyFriendDecisionHostProof({ ...input, artifact: v7,
     expectedSchema: 3, expectedLineage: lineage }), true);
+  const v8 = { ...v7, schema: 4, signature: sign(null,
+    signatureFrame('pawtalk-friend-decision-host-attestation-v4',
+      scope.project, scope.serverId, scope.cutoverDigest, scope.relayId, scope.generationId,
+      '12', artifact.head.operation, artifact.head.digest,
+      '9', lineage.predecessorHead.operation, lineage.predecessorHead.digest,
+      '10', lineage.transitionHead.operation, lineage.transitionHead.digest,
+      lineage.approvalDigest, decision.requesterId, decision.requestId,
+      decision.friendRequestDigest, decision.recipientId, decision.currentDeviceId, '2',
+      decision.headDigest, decision.phase, decision.pendingDigest, decision.ackDigest, '0',
+      artifact.clientNonce, '2000', artifact.issuerKeyId), privateKey).toString('base64url') };
+  assert.equal(verifyFriendDecisionHostProof({ ...input, artifact: v8,
+    expectedSchema: 4, expectedLineage: lineage }), true);
+  assert.equal(verifyFriendDecisionHostProof({ ...input, artifact: v8,
+    expectedSchema: 3, expectedLineage: lineage }), false);
   assert.equal(verifyFriendDecisionHostProof({ ...input, artifact: v7, expectedSchema: 3 }), false);
   assert.equal(verifyFriendDecisionHostProof({ ...input, artifact: v7,
     expectedSchema: 3, expectedLineage: { ...lineage, approvalDigest: repeat('0') } }), false);

@@ -14,6 +14,7 @@ const { stageF7PreacceptFanout, readStagedF7Fanout, listStagedF7Fanout,
   markF7RelayAcknowledged } = require('../electron/friends-preaccept-f7-fanout-planner.cjs');
 const { stageQualifiedF7PreacceptFanout, protectedLeaseIntent } =
   require('../electron/friends-preaccept-f7-qualified-stage.cjs');
+const { observeF8SubmitBasis } = require('../electron/friends-decision-host-f8-submit.cjs');
 const id = value => String(value).padStart(64, '0');
 const at = 1_800_000_000_000;
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -97,6 +98,48 @@ function tx() {
       return result;
     } };
 }
+
+test('F8 submit observation binds signed F7 chain to an independent checkpoint', async () => {
+  const { request, transferred, second, route } = fixture();
+  const host = generateKeyPairSync('ed25519');
+  const pinnedPublicKey = host.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32);
+  const scope = { project: 'pawtalk-012345abcdef', serverId: id(1).slice(0, 32),
+    cutoverDigest: id(2), relayId: route.relayId, generationId: route.generationId };
+  const head = { revision: 7, operation: id(3), digest: id(4) };
+  const lineage = { predecessorHead: { revision: 5, operation: id(5), digest: id(6) },
+    transitionHead: { revision: 6, operation: id(7), digest: id(8) }, approvalDigest: id(9) };
+  const decision = { requesterId: request.senderProfileId, requestId: request.requestId,
+    friendRequestDigest: request.requestDigest, recipientId: request.recipientProfileId,
+    currentDeviceId: second.deviceId, epoch: 2,
+    headDigest: digest(transferred.transfers[0].confirmation), phase: 'ACTIVE',
+    pendingDigest: '', ackDigest: '', closedAtMs: 0 };
+  const mailbox = { supportsDecisionV8SubmitObservation: true,
+    async observeFriendDecisionHostSubmitV8(input) {
+      const artifact = { schema: 4, scope, head, lineage, decision,
+        clientNonce: input.clientNonce, expiresAtMs: at + 4000,
+        issuerKeyId: createHash('sha256').update(pinnedPublicKey).digest('hex'), signature: '' };
+      const values = ['pawtalk-friend-decision-host-attestation-v4',
+        ...Object.values(scope), String(head.revision), head.operation, head.digest,
+        ...[lineage.predecessorHead, lineage.transitionHead].flatMap(item =>
+          [String(item.revision), item.operation, item.digest]), lineage.approvalDigest,
+        ...Object.values(decision).map(String), artifact.clientNonce,
+        String(artifact.expiresAtMs), artifact.issuerKeyId];
+      artifact.signature = sign(null, signatureFrame(...values), host.privateKey).toString('base64url');
+      return artifact;
+    } };
+  const checkpoint = { async observe() { return { decision: 'observed', epoch: 2,
+    phase: 'active', head: decision.headDigest, authoritative: false }; } };
+  const args = { mailbox, request, record: transferred, pinnedPublicKey,
+    expectedScope: scope, expectedLineage: lineage, checkpoint,
+    requireCurrent: () => true, now: () => at + 300 };
+  assert.equal((await observeF8SubmitBasis(args)).status, 'verified');
+  assert.equal(await observeF8SubmitBasis({ ...args,
+    checkpoint: { observe: async () => ({ decision: 'stale' }) } }), null);
+  assert.equal(await observeF8SubmitBasis({ ...args,
+    expectedLineage: { ...lineage, approvalDigest: id(99) } }), null);
+  assert.equal(await observeF8SubmitBasis({ ...args,
+    pinnedPublicKey: Buffer.alloc(32) }), null);
+});
 
 test('F7 protected intent holds 17 exact holders and original Host head within bound', async () => {
   const storage = tx();
