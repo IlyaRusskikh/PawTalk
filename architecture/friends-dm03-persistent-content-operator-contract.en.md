@@ -23,3 +23,11 @@ The future Manager issuer must accept two codes and check identical original `te
 Manager must reject a vote for shared-unpin, another pair or Relay, or a stale revision. Issued transport alone opens no data transfer: both devices must separately approve the exact category, contact and friendship episode. The Client protected store already has separate consent records; production vote exchange and the transfer worker still need wiring.
 
 Current evidence: targeted Node and Go tests pass. Installed two-device transfer, Manager issuer, and text, thumbnail, poll and checklist transfer are not accepted; production activation remains off.
+
+## Next block contract: one E2EE receive dispatcher
+
+After the 64/128 pair is issued, the Client can establish a separate Signal session for content transfer. The current `createDMOwnDeviceSync.receive` expects one operation binding. The content transport queue is shared by several consents and later text/file packets. The receiver cannot select a consent from the outer `envelopeId` or try operation-specific handlers before decryption: a mismatched binding rolls back the transaction and can starve other packets.
+
+Production activation needs one protected content receiver: decrypt exactly once in the current Signal session; check version, kind and digest inside E2EE; find the exact local consent; apply or reject the operation together with ratchet state, deduplication and application receipt in one protected transaction. Unknown or revoked packets must not open transfer, change another consent or block subsequent valid packets. The sender must retain exact bytes and recheck authority on every retry.
+
+Required focused cases: two simultaneous digests for distinct conversations/categories; control/data interleaving; lost reply after commit; retry after restart; Relay, roster, grant and revision changes; revocation before send and import. The path remains disabled until two independent SQLCipher profiles and a pinned Go Relay pass native verification.
