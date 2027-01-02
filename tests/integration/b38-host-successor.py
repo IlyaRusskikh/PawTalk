@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'apps/manager/linux'))
 
 from pawtalk_manager import release
+from pawtalk_manager.config import lock
 from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal
 from pawtalk_manager.relay_capacity_installed_identity import InstalledCapacityHostIdentity
 
@@ -27,9 +28,12 @@ def classify_successor(record, floor, scope, request):
         return {'status': 'pending'}
     if (scope.get('relayID') != request['relayId'] or
             scope.get('relayGeneration') != request['generationId'] or
-            record.get('containerID') != request['hostContainerID'] or
-            command.get('hostAuthorityHead') != authority.get('committed', {}).get('digest')):
+            record.get('containerID') != request['hostContainerID']):
         return {'status': 'invalid'}
+    # F can commit before the watcher writes its successor command. An older
+    # OPEN cannot authorize a retry during this interval.
+    if command.get('hostAuthorityHead') != authority.get('committed', {}).get('digest'):
+        return {'status': 'pending'}
     return {'status': 'ready', 'revision': revision}
 
 
@@ -41,27 +45,35 @@ def observe(request):
             type(request['hostCommandRevision']) is not int or request['hostCommandRevision'] < 1 or
             any(type(request[name]) is not str for name in fields - {'hostDirectory', 'hostCommandRevision'})):
         return {'status': 'invalid'}
+    stage = 'identity'
     try:
         root = Path(request['hostDirectory']).resolve(strict=True)
         digest = request['hostImageDigest']
-        state = release.read_relay_installation(root)
-        if (not release.DIGEST.fullmatch(digest) or not state or
-                state['image'] != release.IMAGE + '@' + digest or state['project'] != request['project']):
-            return {'status': 'invalid'}
         identity = InstalledCapacityHostIdentity(root)
         if identity.record['project'] != request['project']:
             return {'status': 'invalid'}
-        journal = CapacityCommandJournal(root, request['project'], identity).read()
-        floor = release.read_relay_recovery_floor(root)
-        last = journal[-1] if journal else None
-        if not last or last['phase'] != 'OPEN_CONFIRMED' or floor['authority']['pending'] is not None:
-            return {'status': 'pending'}
-        # The Compose fixture qualifies only its exact installed image in this subprocess.
-        with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {digest: 3}, 'windows': {}}):
-            scope = identity.current_scope()
-        return classify_successor(last, floor, scope, request)
+        stage = 'journal'
+        journal = CapacityCommandJournal(root, request['project'], identity)
+        with lock(root / 'operation.lock', timeout=2):
+            stage = 'image'
+            state = release.read_relay_installation(root)
+            if (not release.DIGEST.fullmatch(digest) or not state or
+                    state['image'] != release.IMAGE + '@' + digest or state['project'] != request['project']):
+                return {'status': 'invalid'}
+            stage = 'snapshot'
+            records = journal._records_locked()
+            floor = release.read_relay_recovery_floor(root)
+            last = records[-1] if records else None
+            if not last or last['phase'] != 'OPEN_CONFIRMED' or floor['authority']['pending'] is not None:
+                return {'status': 'pending'}
+            # The Compose fixture qualifies only its exact installed image in this subprocess.
+            stage = 'scope'
+            with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {digest: 3}, 'windows': {}}):
+                scope = identity.current_scope()
+            stage = 'successor'
+            return classify_successor(last, floor, scope, request)
     except (OSError, KeyError, TypeError, ValueError):
-        return {'status': 'invalid'}
+        return {'status': 'invalid', 'stage': stage}
 
 
 if __name__ == '__main__':

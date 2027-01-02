@@ -37,7 +37,9 @@ function observeHostSuccessor(input, afterRevision) {
   let observed;
   try { observed = JSON.parse(result.stdout); } catch { throw new Error('B38 Host successor response invalid'); }
   if (observed?.status === 'invalid' || !['pending', 'ready'].includes(observed?.status)) {
-    throw new Error('B38 Host successor is untrusted');
+    const stage = ['identity', 'journal', 'image', 'snapshot', 'scope', 'successor'].includes(observed?.stage)
+      ? observed.stage : 'binding';
+    throw new Error('B38 Host successor is untrusted (' + stage + ')');
   }
   if (observed.status === 'ready' && (!Number.isSafeInteger(observed.revision) ||
       observed.revision <= afterRevision)) throw new Error('B38 Host successor revision invalid');

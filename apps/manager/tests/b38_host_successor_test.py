@@ -19,9 +19,11 @@ class B38HostSuccessorTests(unittest.TestCase):
                    'hostImageDigest': 'sha256:' + 'd' * 64}
         installed = {'image': module.release.IMAGE + '@sha256:' + 'e' * 64, 'project': 'qa'}
         with patch.object(module.release, 'read_relay_installation', return_value=installed), \
+                patch.object(module, 'lock'), patch.object(module, 'CapacityCommandJournal'), \
                 patch.object(module, 'InstalledCapacityHostIdentity') as identity:
+            identity.return_value.record = {'project': 'qa'}
             self.assertEqual(module.observe(request), {'status': 'invalid'})
-            identity.assert_not_called()
+            identity.return_value.current_scope.assert_not_called()
 
     def test_exact_newer_open_requires_same_process_and_current_f(self):
         request = {'hostCommandRevision': 7, 'relayId': 'a' * 64,
@@ -40,9 +42,10 @@ class B38HostSuccessorTests(unittest.TestCase):
         self.assertEqual(module.classify_successor(record,
             {'authority': {'pending': {}, 'committed': {'digest': 'd' * 64}}}, scope, request),
             {'status': 'pending'})
-        for wrong in ({**record, 'containerID': 'e' * 64},
-                      {**record, 'command': {**record['command'], 'hostAuthorityHead': 'e' * 64}}):
-            self.assertEqual(module.classify_successor(wrong, floor, scope, request), {'status': 'invalid'})
+        wrong = {**record, 'containerID': 'e' * 64}
+        self.assertEqual(module.classify_successor(wrong, floor, scope, request), {'status': 'invalid'})
+        stale = {**record, 'command': {**record['command'], 'hostAuthorityHead': 'e' * 64}}
+        self.assertEqual(module.classify_successor(stale, floor, scope, request), {'status': 'pending'})
         self.assertEqual(module.classify_successor(record, floor,
             {**scope, 'relayGeneration': 'e' * 64}, request), {'status': 'invalid'})
 
