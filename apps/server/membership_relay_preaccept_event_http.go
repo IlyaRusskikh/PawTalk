@@ -183,6 +183,13 @@ func (mailbox relayDeviceMailbox) submitOpaqueFriendEvent(ctx context.Context, b
 			RecipientID: input.RecipientID, RecipientDeviceID: input.RecipientDeviceID,
 			RequestID: input.RequestID, EventID: input.EventID, Capability: input.Capability,
 			ExpiresAt: input.ExpiresAt, Ciphertext: input.Ciphertext}
+		// A protocol-8 F7 bearer must be submitted only through the separate
+		// current decision/holder path. This generic lane cannot verify its
+		// signed lineage and must not become a bypass if enabled later.
+		if err := genericOpaqueFriendBearerAllowed(ctx, tx, gate.authority.scope,
+			gate.authority.protocol, input.Capability); err != nil {
+			return err
+		}
 		if _, duplicate, err := relaypolicy.ReserveOpaqueFriendPrototypeEvent(ctx, tx, gate.authority.scope,
 			now, *mailbox.opaqueFriendLimits, envelope); err != nil {
 			return err
@@ -205,6 +212,25 @@ func (mailbox relayDeviceMailbox) submitOpaqueFriendEvent(ctx context.Context, b
 	defer cancel()
 	return relaypolicy.PublishOpaqueFriendPrototypeEvent(publish, gate.authority.db, mailbox.broker,
 		gate.authority.scope, gate.clock, envelope.EventID, envelope.Ciphertext)
+}
+
+func genericOpaqueFriendBearerAllowed(ctx context.Context, tx *sql.Tx,
+	scope relaypolicy.FriendCodeScope, protocol int, bearer string) error {
+	if ctx == nil || ctx.Err() != nil || tx == nil {
+		return relaypolicy.ErrOpaqueFriendDenied
+	}
+	if protocol < 8 {
+		return nil
+	}
+	digest, err := opaqueFriendBearerDigest(bearer)
+	if err != nil {
+		return relaypolicy.ErrOpaqueFriendDenied
+	}
+	marked, err := relaypolicy.FriendDecisionV7LeaseMarkerPresent(ctx, tx, scope, digest)
+	if err != nil || marked {
+		return relaypolicy.ErrOpaqueFriendDenied
+	}
+	return nil
 }
 
 func (mailbox relayDeviceMailbox) discoverOpaqueFriendEvents(ctx context.Context, binding [32]byte,

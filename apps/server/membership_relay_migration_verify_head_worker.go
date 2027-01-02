@@ -24,6 +24,8 @@ const relaySuccessorPreKeyVerifyHeadRequestDomain = "pawtalk-relay-successor-pre
 const relaySuccessorPreKeyVerifyHeadResponseDomain = "pawtalk-relay-successor-prekey-verify-head-response-v1"
 const relayV2BudgetVerifyHeadRequestDomain = "pawtalk-relay-v2-budget-verify-head-request-v1"
 const relayV2BudgetVerifyHeadResponseDomain = "pawtalk-relay-v2-budget-verify-head-response-v1"
+const relayF7LeaseMarkerVerifyHeadRequestDomain = "pawtalk-relay-f7-lease-marker-verify-head-request-v1"
+const relayF7LeaseMarkerVerifyHeadResponseDomain = "pawtalk-relay-f7-lease-marker-verify-head-response-v1"
 
 func runStandaloneRelayV2BudgetVerifyHeadWorker() error {
 	ctx, stop := standaloneOneShotWorkerContext()
@@ -31,6 +33,14 @@ func runStandaloneRelayV2BudgetVerifyHeadWorker() error {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	return runRelayMigrationVerifyHeadWorker(ctx, stateDir(), os.Stdin, os.Stdout, 7)
+}
+
+func runStandaloneRelayF7LeaseMarkerVerifyHeadWorker() error {
+	ctx, stop := standaloneOneShotWorkerContext()
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	return runRelayMigrationVerifyHeadWorker(ctx, stateDir(), os.Stdin, os.Stdout, 8)
 }
 
 func runStandaloneRelayPreacceptVerifyHeadWorker() error {
@@ -61,7 +71,7 @@ func runStandaloneRelaySuccessorPreKeyVerifyHeadWorker() error {
 // never replay a commit against an older volume to make a rollback look current.
 func runRelayMigrationVerifyHeadWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer,
 	protocol int) error {
-	if protocol != 4 && protocol != 5 && protocol != 6 && protocol != 7 {
+	if protocol != 4 && protocol != 5 && protocol != 6 && protocol != 7 && protocol != 8 {
 		return errRelayServerAuthorityMismatch
 	}
 	reader := bufio.NewReaderSize(input, relayPreacceptPlanFrameLimit+1)
@@ -110,6 +120,8 @@ func runRelayMigrationVerifyHeadWorker(ctx context.Context, dataDir string, inpu
 		requestDomain, responseDomain = relaySuccessorPreKeyVerifyHeadRequestDomain, relaySuccessorPreKeyVerifyHeadResponseDomain
 	} else if protocol == 7 {
 		requestDomain, responseDomain = relayV2BudgetVerifyHeadRequestDomain, relayV2BudgetVerifyHeadResponseDomain
+	} else if protocol == 8 {
+		requestDomain, responseDomain = relayF7LeaseMarkerVerifyHeadRequestDomain, relayF7LeaseMarkerVerifyHeadResponseDomain
 	}
 	want, err := relayHostMAC(secret, append([]string{requestDomain}, relayPreacceptPlanFields(request)...)...)
 	proof, decodeErr := hex.DecodeString(request.MAC)

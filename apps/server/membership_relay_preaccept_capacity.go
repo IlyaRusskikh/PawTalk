@@ -11,8 +11,17 @@ import (
 // limits alone. Its generation and queue budget must come from the verified
 // Host capacity proof for the same running Relay authority.
 func (mailbox relayDeviceMailbox) qualifiedOpaqueFriendCapacity() bool {
-	if mailbox.opaqueFriendLimits == nil || mailbox.qualifiedCapacity == nil || mailbox.gate == nil ||
-		!relayPreacceptAuthorityProtocol(mailbox.gate.authority.protocol) {
+	if mailbox.gate == nil || !relayPreacceptAuthorityProtocol(mailbox.gate.authority.protocol) {
+		return false
+	}
+	return mailbox.qualifiedOpaqueFriendCapacityBase()
+}
+
+// Protocol 8 keeps the generic pre-accept lane closed. Only the exact F7
+// issuer may use this Host-qualified capacity basis, with a signed budget
+// and a marked capability in the same authority transaction.
+func (mailbox relayDeviceMailbox) qualifiedOpaqueFriendCapacityBase() bool {
+	if mailbox.opaqueFriendLimits == nil || mailbox.qualifiedCapacity == nil || mailbox.gate == nil {
 		return false
 	}
 	scope := mailbox.gate.authority.scope

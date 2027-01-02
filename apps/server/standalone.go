@@ -271,6 +271,15 @@ func standaloneWithRelayOwner(args []string, relayOwner standaloneRelayOwner) er
 	if len(args) == 1 && args[0] == "relay-v2-budget-verify-head-worker" {
 		return runStandaloneRelayV2BudgetVerifyHeadWorker()
 	}
+	if len(args) == 1 && args[0] == "relay-f7-lease-marker-plan-worker" {
+		return runStandaloneRelayF7LeaseMarkerPlanWorker()
+	}
+	if len(args) == 1 && args[0] == "relay-f7-lease-marker-commit-worker" {
+		return runStandaloneRelayF7LeaseMarkerCommitWorker()
+	}
+	if len(args) == 1 && args[0] == "relay-f7-lease-marker-verify-head-worker" {
+		return runStandaloneRelayF7LeaseMarkerVerifyHeadWorker()
+	}
 	if len(args) > 0 && args[0] == "relay-v2-budget-broker-worker" {
 		return runStandaloneRelayV2BudgetBrokerWorker(args[1:])
 	}

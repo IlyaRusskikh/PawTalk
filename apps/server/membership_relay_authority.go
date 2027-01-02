@@ -38,7 +38,7 @@ func relayPlannedBudgetProjection(label string, budget relaypolicy.DeviceMailbox
 func (authority relayAuthorityDatabase) valid() bool {
 	return authority.db != nil && validHexID(authority.scope.RelayID, 64) &&
 		validHexID(authority.scope.GenerationID, 64) && authority.maxRows > 0 && int64(authority.maxRows) <= relayHostSafeInteger &&
-		(authority.protocol == 0 || authority.protocol == 3 || authority.protocol == 4 || authority.protocol == 5 || authority.protocol == 6 || authority.protocol == 7)
+		(authority.protocol == 0 || authority.protocol == 3 || authority.protocol == 4 || authority.protocol == 5 || authority.protocol == 6 || authority.protocol == 7 || authority.protocol == 8)
 }
 
 type relayAuthorityRows struct {
@@ -233,6 +233,12 @@ var relayOpaqueFriendAuthorityProjection = []relayAuthorityRows{
 		ORDER BY secret_digest`, true},
 }
 
+var relayFriendDecisionV7LeaseMarkerProjection = relayAuthorityRows{
+	"preaccept-f7-holder-lease-markers", `SELECT json_array(hex(secret_digest),lease_json,genesis_json)
+		FROM main.relay_friend_decision_v7_lease_markers WHERE relay_id=? AND generation_id=?
+		ORDER BY secret_digest`, true,
+}
+
 const relayFriendDecisionHeadTable = "relay_friend_decision_heads"
 
 var relayFriendDecisionHeadAuthorityProjection = relayAuthorityRows{
@@ -401,7 +407,7 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 	if !authority.valid() || tx == nil {
 		return "", errRelayServerAuthorityMismatch
 	}
-	if (protocol < 3 || protocol > 7) || (preacceptPlan && protocol == 3) {
+	if (protocol < 3 || protocol > 8) || (preacceptPlan && protocol == 3) {
 		return "", errRelayServerAuthorityMismatch
 	}
 	if protocol == 7 && preacceptPlan {
@@ -427,15 +433,19 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 		return "", errors.Join(errRelayServerAuthorityMismatch, err)
 	}
 	fenceTable, err := relayStrictRouteTablePresent(ctx, tx, relayFriendDecisionEventFenceTable)
-	if err != nil || fenceTable != (protocol == 7 && !preacceptPlan) {
+	if err != nil || fenceTable != (protocol >= 7 && !(protocol == 7 && preacceptPlan)) {
 		return "", errors.Join(errRelayServerAuthorityMismatch, err)
 	}
 	lineageTable, err := relayStrictRouteTablePresent(ctx, tx, relayFriendDecisionLineageTable)
-	if err != nil || lineageTable != (protocol == 7 && !preacceptPlan) {
+	if err != nil || lineageTable != (protocol >= 7 && !(protocol == 7 && preacceptPlan)) {
 		return "", errors.Join(errRelayServerAuthorityMismatch, err)
 	}
 	v2BudgetTable, err := relayStrictRouteTablePresent(ctx, tx, relayDeviceMailboxV2BudgetTable)
-	if err != nil || (protocol == 7 && !v2BudgetTable) {
+	if err != nil || (protocol >= 7 && !v2BudgetTable && !(protocol == 7 && preacceptPlan)) {
+		return "", errors.Join(errRelayServerAuthorityMismatch, err)
+	}
+	markerTable, err := relayStrictRouteTablePresent(ctx, tx, relaypolicy.FriendDecisionV7LeaseMarkerTable)
+	if err != nil || markerTable != (protocol == 8 && !preacceptPlan) {
 		return "", errors.Join(errRelayServerAuthorityMismatch, err)
 	}
 	if protocol >= 4 {
@@ -450,6 +460,9 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 		if protocol == 7 {
 			expected = 5
 		}
+		if protocol == 8 {
+			expected = 6
+		}
 		if preacceptPlan && protocol == 4 {
 			expected = 1
 		}
@@ -461,6 +474,9 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 		}
 		if preacceptPlan && protocol == 7 {
 			expected = 4
+		}
+		if preacceptPlan && protocol == 8 {
+			expected = 5
 		}
 		if err := tx.QueryRowContext(ctx, `SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&schema); err != nil || schema != expected {
 			return "", errors.Join(errRelayServerAuthorityMismatch, err)
@@ -486,6 +502,8 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 		domain = "pawtalk-relay-server-authority-successor-prekey-v1"
 	} else if protocol == 7 {
 		domain = "pawtalk-relay-server-authority-device-mailbox-split-v1"
+	} else if protocol == 8 {
+		domain = "pawtalk-relay-server-authority-f7-holder-lease-v1"
 	}
 	if err := writeFrame(domain, authority.scope.RelayID, authority.scope.GenerationID); err != nil {
 		return "", err
@@ -537,6 +555,8 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 				next = 4
 			} else if protocol == 7 {
 				next = 5
+			} else if protocol == 8 {
+				next = 6
 			}
 			projection.query = fmt.Sprintf(`SELECT json_array(id,%d) FROM main.relay_policy_schema ORDER BY id`, next)
 		}
@@ -606,7 +626,7 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 			return "", err
 		}
 	}
-	if protocol == 7 && !preacceptPlan {
+	if protocol >= 7 && !(protocol == 7 && preacceptPlan) {
 		if err := project(relayFriendDecisionEventFenceProjection, true, &remaining); err != nil {
 			return "", err
 		}
@@ -630,13 +650,23 @@ func (authority relayAuthorityDatabase) authorityDigestWithPreacceptPlan(ctx con
 			return "", err
 		}
 	}
-	if protocol == 7 && !preacceptPlan {
+	if protocol >= 7 && !(protocol == 7 && preacceptPlan) {
 		if err := project(relayDeviceMailboxV2BudgetProjection, false, &remaining); err != nil {
 			return "", err
 		}
 	} else if protocol == 7 && preacceptPlan {
 		projection := relayPlannedBudgetProjection(relayDeviceMailboxV2BudgetProjection.label,
 			authority.f7Plan.V2, authority.f7Plan.DecisionDigest)
+		if err := project(projection, false, &remaining); err != nil {
+			return "", err
+		}
+	}
+	if protocol == 8 {
+		projection := relayFriendDecisionV7LeaseMarkerProjection
+		if preacceptPlan {
+			projection.query = `SELECT json_array('') WHERE 0`
+			projection.scoped = false
+		}
 		if err := project(projection, false, &remaining); err != nil {
 			return "", err
 		}

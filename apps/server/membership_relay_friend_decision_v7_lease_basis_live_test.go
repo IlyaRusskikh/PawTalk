@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -344,6 +346,87 @@ func TestFriendDecisionV7LeaseBasisUsesSignedOriginAndCurrentHolder(t *testing.T
 		receipt.ExpiresAtMS <= fixture.now.UnixMilli() {
 		t.Fatalf("positive pinned F7 worker = %+v, %v", receipt, err)
 	}
+	workerRequest.Head = f7Head
+	workerRaw, _ = json.Marshal(workerRequest)
+	if _, err = verifyFriendDecisionV7LeaseSnapshot(ctx, path, workerRaw, func() time.Time { return fixture.now }); err == nil {
+		t.Fatal("stale Host F7 authority head admitted")
+	}
+	read, err = authority.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaseHead, err := authority.planFriendDecisionV7LeaseMarkerMigration(ctx, read,
+		currentHostHead, strings.Repeat("d", 64))
+	_ = read.Rollback()
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrationRoom := t.TempDir()
+	if _, err = authority.db.ExecContext(ctx, `VACUUM INTO ?`, filepath.Join(migrationRoom, membershipDatabaseFile)); err != nil {
+		t.Fatal(err)
+	}
+	var migrationKey [32]byte
+	copy(migrationKey[:], bytesRepeated(0x76, 32))
+	migrationFrame := relayPreacceptPlanFrame{Version: 1,
+		Binding: protected.gate.runtime.hostBinding(protected.gate.project), Head: currentHostHead,
+		Operation: strings.Repeat("d", 64), Nonce: strings.Repeat("8", 64),
+		Key: hex.EncodeToString(migrationKey[:])}
+	mac, err := relayHostMAC(migrationKey, append([]string{relayF7LeaseMarkerPlanRequestDomain},
+		relayPreacceptPlanFields(migrationFrame)...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrationFrame.MAC = hex.EncodeToString(mac)
+	migrationRaw, _ := json.Marshal(migrationFrame)
+	var migrationOut bytes.Buffer
+	if err = runRelayMigrationPlanWorker(ctx, migrationRoom,
+		bytes.NewReader(append(migrationRaw, '\n')), &migrationOut, 8); err != nil {
+		t.Fatal("stopped protocol-8 plan worker", err)
+	}
+	var migrationResponse relayPreacceptPlanFrame
+	if json.Unmarshal(bytes.TrimSpace(migrationOut.Bytes()), &migrationResponse) != nil ||
+		migrationResponse.Successor == nil || *migrationResponse.Successor != leaseHead {
+		t.Fatalf("stopped F7 marker plan differs from local plan: %s", migrationOut.Bytes())
+	}
+	migrationFrame.Successor = &leaseHead
+	mac, err = relayHostMAC(migrationKey, append([]string{relayF7LeaseMarkerCommitRequestDomain},
+		relayPreacceptCommitFields(migrationFrame)...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrationFrame.MAC = hex.EncodeToString(mac)
+	migrationRaw, _ = json.Marshal(migrationFrame)
+	migrationOut.Reset()
+	if err = runRelayMigrationCommitWorker(ctx, migrationRoom,
+		bytes.NewReader(append(migrationRaw, '\n')), &migrationOut, 8); err != nil {
+		t.Fatal("stopped protocol-8 commit worker", err)
+	}
+	testRelayMigrationVerifyHead(t, migrationRoom, relayPreacceptPlanFrame{Version: 1,
+		Binding: migrationFrame.Binding, Head: leaseHead, Operation: leaseHead.Operation,
+		Nonce: migrationFrame.Nonce, Key: migrationFrame.Key}, 8, true)
+	if err = authority.commitPreparedFriendDecisionV7LeaseMarkerMigration(ctx, currentHostHead, leaseHead); err != nil {
+		t.Fatal(err)
+	}
+	if err = authority.commitPreparedFriendDecisionV7LeaseMarkerMigration(ctx, currentHostHead, leaseHead); err != nil {
+		t.Fatal("exact stopped F7 marker migration replay rejected", err)
+	}
+	read, err = authority.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = authority.current(ctx, read); err == nil {
+		t.Fatal("protocol 7 Server accepted protocol 8 marker schema")
+	}
+	_ = read.Rollback()
+	authority.protocol = 8
+	verifyRoom := t.TempDir()
+	if _, err = authority.db.ExecContext(ctx, `VACUUM INTO ?`, filepath.Join(verifyRoom, membershipDatabaseFile)); err != nil {
+		t.Fatal(err)
+	}
+	testRelayMigrationVerifyHead(t, verifyRoom, relayPreacceptPlanFrame{Version: 1,
+		Binding: protected.gate.runtime.hostBinding(protected.gate.project), Head: leaseHead,
+		Operation: leaseHead.Operation, Nonce: strings.Repeat("8", 64),
+		Key: hex.EncodeToString(bytesRepeated(0x76, 32))}, 8, true)
 	issuer := ed25519.NewKeyFromSeed(bytesRepeated(0x74, 32))
 	bearer := base64.RawURLEncoding.EncodeToString(bytesRepeated(0x75, 32))
 	bearerDigest, err := opaqueFriendBearerDigest(bearer)
@@ -351,7 +434,7 @@ func TestFriendDecisionV7LeaseBasisUsesSignedOriginAndCurrentHolder(t *testing.T
 		t.Fatal(err)
 	}
 	lease := relayFriendDecisionV7HolderLease{Schema: 1, Scope: workerRequest.Scope,
-		Head: currentHostHead, Lineage: relayFriendDecisionHostLineage{
+		Head: leaseHead, Lineage: relayFriendDecisionHostLineage{
 			PredecessorHead: f6Head, TransitionHead: f7Head, ApprovalDigest: approved.DecisionDigest},
 		Decision: receipt.Decision, Holder: receipt.Holder,
 		Budget: relayFriendDecisionV7LeaseBudget{AudienceCount: 2, MaxCapabilitiesPerRequest: 7,
@@ -404,13 +487,46 @@ func TestFriendDecisionV7LeaseBasisUsesSignedOriginAndCurrentHolder(t *testing.T
 		fixture.scope.RelayID, fixture.scope.GenerationID, requestID, holderID).Scan(&recorded); err != nil || recorded != 1 {
 		t.Fatalf("durable exact holder capability count = %d, %v", recorded, err)
 	}
-	if err = recordTx.Rollback(); err != nil {
+	if err = recordTx.QueryRowContext(ctx, `SELECT COUNT(*) FROM relay_friend_decision_v7_lease_markers
+		WHERE relay_id=? AND generation_id=? AND secret_digest=?`,
+		fixture.scope.RelayID, fixture.scope.GenerationID, bearerDigest[:]).Scan(&recorded); err != nil || recorded != 1 {
+		t.Fatalf("durable F7 marker count = %d, %v", recorded, err)
+	}
+	marked, err := relaypolicy.FriendDecisionV7LeaseMarkerPresent(ctx, recordTx,
+		fixture.scope, bearerDigest)
+	if err != nil || !marked {
+		t.Fatalf("issued F7 bearer lacks mandatory marker: %v", err)
+	}
+	if err = genericOpaqueFriendBearerAllowed(ctx, recordTx, fixture.scope, 8, bearer); err == nil {
+		t.Fatal("generic protocol-8 submit accepted marked F7 bearer")
+	}
+	if err = genericOpaqueFriendBearerAllowed(ctx, recordTx, fixture.scope, 6, bearer); err != nil {
+		t.Fatal("legacy protocol-6 generic bearer behavior changed", err)
+	}
+	if _, err = authority.current(ctx, recordTx); err == nil {
+		t.Fatal("uncommitted F7 capability/marker was accepted under old Host head")
+	}
+	projection, err = authority.authorityDigest(ctx, recordTx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	workerRequest.Head = f7Head
-	workerRaw, _ = json.Marshal(workerRequest)
-	if _, err = verifyFriendDecisionV7LeaseSnapshot(ctx, path, workerRaw, func() time.Time { return fixture.now }); err == nil {
-		t.Fatal("stale Host F7 authority head admitted")
+	if _, err = recordTx.ExecContext(ctx, `UPDATE relay_server_authority SET revision=?,operation=?,digest=? WHERE id=1`,
+		leaseHead.Revision+1, strings.Repeat("e", 64), projection); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = authority.current(ctx, recordTx); err != nil {
+		t.Fatal("new F7 capability/marker projection not covered by Host head", err)
+	}
+	if _, err = recordTx.ExecContext(ctx, `UPDATE relay_friend_decision_v7_lease_markers
+		SET lease_json='{}' WHERE relay_id=? AND generation_id=? AND secret_digest=?`,
+		fixture.scope.RelayID, fixture.scope.GenerationID, bearerDigest[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = authority.current(ctx, recordTx); err == nil {
+		t.Fatal("tampered F7 lease marker retained Host authority")
+	}
+	if err = recordTx.Rollback(); err != nil {
+		t.Fatal(err)
 	}
 	tx = fixture.tx(t)
 	defer tx.Rollback()

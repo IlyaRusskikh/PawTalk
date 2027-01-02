@@ -22,6 +22,8 @@ const relayPreacceptCommitRequestDomain = "pawtalk-relay-preaccept-commit-reques
 const relayPreacceptCommitResponseDomain = "pawtalk-relay-preaccept-commit-response-v1"
 const relayV2BudgetCommitRequestDomain = "pawtalk-relay-v2-budget-commit-request-v1"
 const relayV2BudgetCommitResponseDomain = "pawtalk-relay-v2-budget-commit-response-v1"
+const relayF7LeaseMarkerCommitRequestDomain = "pawtalk-relay-f7-lease-marker-commit-request-v1"
+const relayF7LeaseMarkerCommitResponseDomain = "pawtalk-relay-f7-lease-marker-commit-response-v1"
 
 func relayPreacceptCommitFields(frame relayPreacceptPlanFrame) []string {
 	fields := relayPreacceptPlanFields(frame)
@@ -82,6 +84,17 @@ func runStandaloneRelayV2BudgetCommitWorker() error {
 
 func runRelayV2BudgetCommitWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer) error {
 	return runRelayMigrationCommitWorker(ctx, dataDir, input, output, 7)
+}
+
+func runStandaloneRelayF7LeaseMarkerCommitWorker() error {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		return errRelayServerAuthorityMismatch
+	}
+	ctx, stop := standaloneOneShotWorkerContext()
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	return runRelayMigrationCommitWorker(ctx, stateDir(), os.Stdin, os.Stdout, 8)
 }
 
 func runRelayDecisionCommitWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer) error {
@@ -155,6 +168,8 @@ func runRelayMigrationCommitWorker(ctx context.Context, dataDir string, input io
 		requestDomain, responseDomain = relaySuccessorPreKeyCommitRequestDomain, relaySuccessorPreKeyCommitResponseDomain
 	} else if target == 7 {
 		requestDomain, responseDomain = relayV2BudgetCommitRequestDomain, relayV2BudgetCommitResponseDomain
+	} else if target == 8 {
+		requestDomain, responseDomain = relayF7LeaseMarkerCommitRequestDomain, relayF7LeaseMarkerCommitResponseDomain
 	} else if target != 4 {
 		return errRelayServerAuthorityMismatch
 	}
@@ -218,6 +233,9 @@ func runRelayMigrationCommitWorker(ctx context.Context, dataDir string, input io
 	} else if target == 7 {
 		authority.protocol = 6
 		err = authority.commitPreparedRelayV2BudgetMigration(ctx, request.Head, *request.Successor, approved)
+	} else if target == 8 {
+		authority.protocol = 7
+		err = authority.commitPreparedFriendDecisionV7LeaseMarkerMigration(ctx, request.Head, *request.Successor)
 	} else {
 		err = authority.commitPreparedRelayPreacceptMigration(ctx, request.Head, *request.Successor)
 	}

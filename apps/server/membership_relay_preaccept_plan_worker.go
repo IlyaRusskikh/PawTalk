@@ -21,6 +21,8 @@ const relayPreacceptPlanFrameLimit = 4096
 const relayV2BudgetFrameLimit = 8192
 const relayV2BudgetPlanRequestDomain = "pawtalk-relay-v2-budget-plan-request-v1"
 const relayV2BudgetPlanResponseDomain = "pawtalk-relay-v2-budget-plan-response-v1"
+const relayF7LeaseMarkerPlanRequestDomain = "pawtalk-relay-f7-lease-marker-plan-request-v1"
+const relayF7LeaseMarkerPlanResponseDomain = "pawtalk-relay-f7-lease-marker-plan-response-v1"
 
 const relayPreacceptPlanRequestDomain = "pawtalk-relay-preaccept-plan-request-v1"
 const relayPreacceptPlanResponseDomain = "pawtalk-relay-preaccept-plan-response-v1"
@@ -86,6 +88,14 @@ func runStandaloneRelayV2BudgetPlanWorker() error {
 
 func runRelayV2BudgetPlanWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer) error {
 	return runRelayMigrationPlanWorker(ctx, dataDir, input, output, 7)
+}
+
+func runStandaloneRelayF7LeaseMarkerPlanWorker() error {
+	ctx, stop := standaloneOneShotWorkerContext()
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	return runRelayMigrationPlanWorker(ctx, stateDir(), os.Stdin, os.Stdout, 8)
 }
 
 func runRelayDecisionPlanWorker(ctx context.Context, dataDir string, input io.Reader, output io.Writer) error {
@@ -155,6 +165,8 @@ func runRelayMigrationPlanWorker(ctx context.Context, dataDir string, input io.R
 		requestDomain, responseDomain = relaySuccessorPreKeyPlanRequestDomain, relaySuccessorPreKeyPlanResponseDomain
 	} else if target == 7 {
 		requestDomain, responseDomain = relayV2BudgetPlanRequestDomain, relayV2BudgetPlanResponseDomain
+	} else if target == 8 {
+		requestDomain, responseDomain = relayF7LeaseMarkerPlanRequestDomain, relayF7LeaseMarkerPlanResponseDomain
 	} else if target != 4 {
 		return errRelayServerAuthorityMismatch
 	}
@@ -207,6 +219,9 @@ func runRelayMigrationPlanWorker(ctx context.Context, dataDir string, input io.R
 	} else if target == 7 {
 		authority.protocol = 6
 		successor, err = authority.planRelayV2BudgetMigration(ctx, tx, request.Head, request.Operation, approved)
+	} else if target == 8 {
+		authority.protocol = 7
+		successor, err = authority.planFriendDecisionV7LeaseMarkerMigration(ctx, tx, request.Head, request.Operation)
 	} else {
 		successor, err = authority.planRelayPreacceptMigration(ctx, tx, request.Head, request.Operation)
 	}

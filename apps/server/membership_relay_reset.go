@@ -63,6 +63,7 @@ var relayOptionalMailboxTables = []string{
 	relayOpaqueFriendEventReleasedTable,
 	relayOpaqueFriendReceiptTable,
 	relayOpaqueFriendEventTable,
+	relaypolicy.FriendDecisionV7LeaseMarkerTable,
 	relayOpaqueFriendCapabilityTable,
 	relayDirectConsentOfferTable,
 	relayDirectConsentTable,
@@ -123,6 +124,7 @@ var relayResetTables = []string{
 	relayOpaqueFriendEventReleasedTable,
 	relayOpaqueFriendReceiptTable,
 	relayOpaqueFriendEventTable,
+	relaypolicy.FriendDecisionV7LeaseMarkerTable,
 	relayOpaqueFriendCapabilityTable,
 	relayDirectConsentOfferTable,
 	relayDirectConsentTable,
@@ -199,6 +201,7 @@ var relayScopedResetTables = []string{
 	relayOpaqueFriendEventReleasedTable,
 	relayOpaqueFriendReceiptTable,
 	relayOpaqueFriendEventTable,
+	relaypolicy.FriendDecisionV7LeaseMarkerTable,
 	relayOpaqueFriendCapabilityTable,
 	relayDirectConsentOfferTable,
 	relayDirectConsentTable,
@@ -454,7 +457,7 @@ func verifyRelayResetWriteBoundary(ctx context.Context, tx *sql.Tx) error {
 	if err := tx.QueryRowContext(ctx, `SELECT version FROM main.relay_policy_schema WHERE id=1`).Scan(&schema); err != nil {
 		return err
 	}
-	if schema != 5 {
+	if schema != 5 && schema != 6 {
 		return verifyRelayWriteBoundary(ctx, tx, relayResetTables, false)
 	}
 	// These exact schema-5 triggers charge Host-approved evidence and require

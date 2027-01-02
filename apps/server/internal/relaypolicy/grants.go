@@ -76,7 +76,7 @@ func EnsureSchema(ctx context.Context, tx *sql.Tx) error {
 	if err := tx.QueryRowContext(ctx, "SELECT version FROM main.relay_policy_schema WHERE id = 1").Scan(&version); err != nil {
 		return err
 	}
-	if version != relaySchemaVersion && version != 2 && version != 3 && version != 4 && version != 5 {
+	if version != relaySchemaVersion && version != 2 && version != 3 && version != 4 && version != 5 && version != 6 {
 		return ErrUnsupportedSchema
 	}
 	if version >= 2 {
@@ -94,9 +94,17 @@ func EnsureSchema(ctx context.Context, tx *sql.Tx) error {
 			return err
 		}
 	}
-	if version == 5 {
+	if version >= 5 {
 		if err := requireDeviceMailboxV2BudgetSchema(ctx, tx); err != nil {
 			return err
+		}
+	}
+	if version >= 6 {
+		var kind string
+		var strict bool
+		if err := tx.QueryRowContext(ctx, `SELECT type,strict FROM pragma_table_list
+			WHERE schema='main' AND name=?`, FriendDecisionV7LeaseMarkerTable).Scan(&kind, &strict); err != nil || kind != "table" || !strict {
+			return ErrUnsupportedSchema
 		}
 	}
 	if _, err := tx.ExecContext(ctx, grantsSchema); err != nil {

@@ -21,7 +21,7 @@ func recordFriendDecisionV7HolderCapability(ctx context.Context, tx *sql.Tx,
 	lease relayFriendDecisionV7HolderLease, hostKey ed25519.PublicKey,
 	genesisRaw json.RawMessage, senderDeviceID, senderGrantID, bearer string,
 	requestedExpiry, now time.Time, approved relaypolicy.OpaqueFriendLimits) error {
-	if ctx == nil || tx == nil || ctx.Err() != nil || authority.protocol != 7 || now.IsZero() ||
+	if ctx == nil || tx == nil || ctx.Err() != nil || authority.protocol != 8 || now.IsZero() ||
 		!lease.verifySignature(hostKey, now.UnixMilli()) || lease.Scope != scope ||
 		authority.scope.RelayID != scope.RelayID || authority.scope.GenerationID != scope.GenerationID ||
 		!requestedExpiry.Equal(time.UnixMilli(requestedExpiry.UnixMilli())) ||
@@ -77,9 +77,17 @@ func recordFriendDecisionV7HolderCapability(ctx context.Context, tx *sql.Tx,
 		requestedExpiry.After(now.Add(time.Duration(lease.Budget.MaxCapabilityLifetimeMS)*time.Millisecond)) {
 		return errRelaySessionDenied
 	}
-	return relaypolicy.RecordOpaqueFriendPrototypeCapability(ctx, tx, authority.scope, now, bounded,
+	if err := relaypolicy.RecordOpaqueFriendPrototypeCapability(ctx, tx, authority.scope, now, bounded,
 		relaypolicy.OpaqueFriendCapability{RequestID: current.RequestID,
 			SenderID: current.RequesterID, SenderDeviceID: requesterDevice, SenderGrantID: requesterGrant,
 			RecipientID: current.RecipientID, RecipientDeviceID: basis.DeviceID,
-			RecipientGrantID: holderGrant, SecretDigest: digest, ExpiresAt: requestedExpiry})
+			RecipientGrantID: holderGrant, SecretDigest: digest, ExpiresAt: requestedExpiry}); err != nil {
+		return err
+	}
+	leaseJSON, err := json.Marshal(lease)
+	if err != nil || len(leaseJSON) > 4096 || len(genesisRaw) > 2048 {
+		return errRelaySessionDenied
+	}
+	return relaypolicy.RecordFriendDecisionV7LeaseMarker(ctx, tx, authority.scope,
+		digest, string(leaseJSON), string(genesisRaw))
 }

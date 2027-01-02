@@ -19,8 +19,8 @@ func (mailbox relayDeviceMailbox) issueFriendDecisionV7HolderCapability(ctx cont
 	requestedExpiry time.Time) (relayFriendDecisionV7HolderLease, error) {
 	var denied relayFriendDecisionV7HolderLease
 	if ctx == nil || ctx.Err() != nil || mailbox.gate == nil ||
-		mailbox.gate.authority.protocol != 7 || !mailbox.friendDecisionV7Qualified ||
-		!mailbox.qualifiedOpaqueFriendCapacity() || mailbox.friendRequests == nil ||
+		mailbox.gate.authority.protocol != 8 || !mailbox.friendDecisionV7Qualified ||
+		!mailbox.qualifiedOpaqueFriendCapacityBase() || mailbox.friendRequests == nil ||
 		mailbox.friendDecisionV7LeaseQuery == nil || len(mailbox.friendDecisionHostKey) != 32 ||
 		!mailbox.friendDecisionHostScope.valid() || binding == [32]byte{} ||
 		!validHexID(requesterID, 64) || !validHexID(requestID, 64) ||

@@ -42,6 +42,8 @@ func TestRelayMigrationCommitWorkerSubprocess(t *testing.T) {
 		err = runStandaloneRelaySuccessorPreKeyCommitWorker()
 	case "v2-budget":
 		err = runStandaloneRelayV2BudgetCommitWorker()
+	case "f7-lease-marker":
+		err = runStandaloneRelayF7LeaseMarkerCommitWorker()
 	case "preaccept-verify-head":
 		err = runStandaloneRelayPreacceptVerifyHeadWorker()
 	case "decision-verify-head":
@@ -50,6 +52,8 @@ func TestRelayMigrationCommitWorkerSubprocess(t *testing.T) {
 		err = runStandaloneRelaySuccessorPreKeyVerifyHeadWorker()
 	case "v2-budget-verify-head":
 		err = runStandaloneRelayV2BudgetVerifyHeadWorker()
+	case "f7-lease-marker-verify-head":
+		err = runStandaloneRelayF7LeaseMarkerVerifyHeadWorker()
 	default:
 		err = errRelayServerAuthorityMismatch
 	}
