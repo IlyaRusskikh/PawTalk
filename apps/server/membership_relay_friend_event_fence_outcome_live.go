@@ -13,13 +13,14 @@ import (
 // signed COMPLETE artifact in addition to the authenticated runtime MAC.
 func exchangeFriendEventFenceLiveProtectedOutcome(ctx context.Context, binding relayHostBinding,
 	scope relayCommunityAuthorityScope, head relayHostAuthorityHead,
-	lineage *relayFriendDecisionHostLineage, requesterID, requestID, eventDigest string,
+	lineage *relayFriendDecisionHostLineage, requesterID, requestID, eventDigest, clientNonce string,
 	secret [32]byte, hostPublic ed25519.PublicKey, clock func() time.Time,
 	read func() (friendEventFenceProtectedRead, error),
 	exchange exchangeFriendEventFenceHost) (friendEventFenceProtectedRead, friendEventFenceOutcome, error) {
 	var deniedRead friendEventFenceProtectedRead
 	var deniedOutcome friendEventFenceOutcome
-	if ctx == nil || len(hostPublic) != ed25519.PublicKeySize || clock == nil || exchange == nil {
+	if ctx == nil || len(hostPublic) != ed25519.PublicKeySize || clock == nil || exchange == nil ||
+		!validHexID(clientNonce, 64) {
 		return deniedRead, deniedOutcome, errFriendEventFenceOutcome
 	}
 	var signed friendEventFenceOutcome
@@ -57,7 +58,8 @@ func exchangeFriendEventFenceLiveProtectedOutcome(ctx context.Context, binding r
 		if json.Unmarshal(request, &finish) != nil || signed.Scope != scope || signed.Head != head ||
 			!sameFriendEventFenceOutcomeLineage(signed.Lineage, lineage) ||
 			signed.RequesterID != requesterID || signed.RequestID != requestID ||
-			signed.EventDigest != eventDigest || signed.ClientNonce != finish.Request.Nonce ||
+			signed.EventDigest != eventDigest || signed.ClientNonce != clientNonce ||
+			finish.Request.Nonce != clientNonce ||
 			signed.DecisionHeadDigest != finish.Request.DecisionHeadDigest ||
 			signed.CurrentDecisionHeadDigest != finish.Request.CurrentDecisionHeadDigest ||
 			signed.AudienceDigest != finish.Request.AudienceDigest ||
@@ -80,8 +82,8 @@ func exchangeFriendEventFenceLiveProtectedOutcome(ctx context.Context, binding r
 		observed = true
 		return stripped, nil
 	}
-	verified, err := exchangeFriendEventFenceLiveProtected(ctx, binding, scope, head, lineage,
-		requesterID, requestID, eventDigest, secret, clock, read, wrapped)
+	verified, err := exchangeFriendEventFenceLiveProtectedNonce(ctx, binding, scope, head, lineage,
+		requesterID, requestID, eventDigest, clientNonce, secret, clock, read, wrapped)
 	if err != nil || !observed || verified.Phase != "COMPLETE" ||
 		signed.DecisionHeadDigest != verified.FrozenHeadDigest ||
 		signed.CurrentDecisionHeadDigest != verified.CurrentHeadDigest ||

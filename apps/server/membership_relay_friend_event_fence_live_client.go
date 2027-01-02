@@ -101,9 +101,20 @@ func exchangeFriendEventFenceLiveProtected(ctx context.Context, binding relayHos
 	secret [32]byte, clock func() time.Time,
 	read func() (friendEventFenceProtectedRead, error),
 	exchange exchangeFriendEventFenceHost) (friendEventFenceProtectedRead, error) {
+	return exchangeFriendEventFenceLiveProtectedNonce(ctx, binding, scope, head, lineage,
+		requesterID, requestID, eventDigest, "", secret, clock, read, exchange)
+}
+
+func exchangeFriendEventFenceLiveProtectedNonce(ctx context.Context, binding relayHostBinding,
+	scope relayCommunityAuthorityScope, head relayHostAuthorityHead,
+	lineage *relayFriendDecisionHostLineage, requesterID, requestID, eventDigest, clientNonce string,
+	secret [32]byte, clock func() time.Time,
+	read func() (friendEventFenceProtectedRead, error),
+	exchange exchangeFriendEventFenceHost) (friendEventFenceProtectedRead, error) {
 	var denied friendEventFenceProtectedRead
 	if ctx == nil || clock == nil || read == nil || exchange == nil ||
-		secret == [32]byte{} || !lineage.valid(head) {
+		secret == [32]byte{} || !lineage.valid(head) ||
+		(clientNonce != "" && !validHexID(clientNonce, 64)) {
 		return denied, errFriendEventFenceHostRead
 	}
 	first, err := read()
@@ -113,9 +124,12 @@ func exchangeFriendEventFenceLiveProtected(ctx context.Context, binding relayHos
 	if first.Phase != "COMPLETE" || first.ReceiptCount < 1 {
 		return denied, errFriendEventFenceHostRead
 	}
-	var random [32]byte
-	if _, err := rand.Read(random[:]); err != nil || random == [32]byte{} {
-		return denied, errFriendEventFenceHostRead
+	if clientNonce == "" {
+		var random [32]byte
+		if _, err := rand.Read(random[:]); err != nil || random == [32]byte{} {
+			return denied, errFriendEventFenceHostRead
+		}
+		clientNonce = hex.EncodeToString(random[:])
 	}
 	issued := clock().UnixMilli()
 	if issued <= 0 || issued > relayHostSafeInteger-5000 {
@@ -124,7 +138,7 @@ func exchangeFriendEventFenceLiveProtected(ctx context.Context, binding relayHos
 	begin := friendEventFenceLiveFrame{Version: 1, Binding: binding,
 		Scope: scope, Head: head, Lineage: lineage,
 		RequesterID: requesterID, RequestID: requestID, EventDigest: eventDigest,
-		Nonce: hex.EncodeToString(random[:]), IssuedAtMS: issued, ExpiresAtMS: issued + 5000}
+		Nonce: clientNonce, IssuedAtMS: issued, ExpiresAtMS: issued + 5000}
 	begin.MAC, err = begin.mac(secret, false)
 	if err != nil {
 		return denied, errFriendEventFenceHostRead

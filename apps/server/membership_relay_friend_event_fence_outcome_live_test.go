@@ -33,12 +33,14 @@ func TestFriendEventFenceLiveOutcomeRequiresSignedCompleteResult(t *testing.T) {
 	for _, scenario := range []struct {
 		name        string
 		mutate      func(*friendEventFenceOutcome)
+		beforeSign  func(*friendEventFenceOutcome)
 		missing, ok bool
 	}{
-		{"exact", nil, false, true},
-		{"missing-outcome", nil, true, false},
-		{"changed-count", func(o *friendEventFenceOutcome) { o.ReceiptCount = 1 }, false, false},
-		{"changed-event", func(o *friendEventFenceOutcome) { o.EventDigest = h("0") }, false, false},
+		{name: "exact", ok: true},
+		{name: "missing-outcome", missing: true},
+		{name: "changed-count", mutate: func(o *friendEventFenceOutcome) { o.ReceiptCount = 1 }},
+		{name: "changed-event", mutate: func(o *friendEventFenceOutcome) { o.EventDigest = h("0") }},
+		{name: "signed-wrong-nonce", beforeSign: func(o *friendEventFenceOutcome) { o.ClientNonce = h("f") }},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			reads, exchanges := 0, 0
@@ -51,6 +53,9 @@ func TestFriendEventFenceLiveOutcomeRequiresSignedCompleteResult(t *testing.T) {
 				}
 				if json.Unmarshal(wire, &outer) != nil {
 					t.Fatal("invalid request")
+				}
+				if outer.Request.Nonce != h("0") {
+					t.Fatal("Client nonce was not bound to the Host challenge")
 				}
 				if outer.Operation == friendEventFenceLiveBeginOperation {
 					response := friendEventFenceLiveBeginResponse{Version: 1, Nonce: outer.Request.Nonce,
@@ -79,6 +84,9 @@ func TestFriendEventFenceLiveOutcomeRequiresSignedCompleteResult(t *testing.T) {
 					ReceiptsRoot: state.ReceiptsRoot, EvidenceDigest: state.EvidenceDigest,
 					ClientNonce: outer.Request.Nonce, IssuedAtMS: outer.Request.IssuedAtMS,
 					ExpiresAtMS: outer.Request.ExpiresAtMS, IssuerKeyID: publicKeyID(public)}
+				if scenario.beforeSign != nil {
+					scenario.beforeSign(&outcome)
+				}
 				frame, err := outcome.frame()
 				if err != nil {
 					t.Fatal(err)
@@ -97,7 +105,7 @@ func TestFriendEventFenceLiveOutcomeRequiresSignedCompleteResult(t *testing.T) {
 				}{response.Version, response.Nonce, response.Challenge, response.EvidenceDigest, response.MAC, outcome})
 			}
 			got, outcome, err := exchangeFriendEventFenceLiveProtectedOutcome(t.Context(), binding, scope, head,
-				lineage, h("7"), h("8"), h("9"), key, public,
+				lineage, h("7"), h("8"), h("9"), h("0"), key, public,
 				func() time.Time { return time.UnixMilli(1800000000000) }, read, exchange)
 			if (err == nil) != scenario.ok || exchanges != 2 ||
 				(scenario.ok && (reads != 3 || got != state || outcome.ReceiptCount != 2)) ||

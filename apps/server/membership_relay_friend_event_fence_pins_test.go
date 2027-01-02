@@ -587,7 +587,7 @@ func TestFriendEventFencePinnedHoldersRequireSignedProtectedRoster(t *testing.T)
 	}
 	gotRead, gotOutcome, err := exchangeFriendEventFenceLiveProtectedOutcome(ctx,
 		binding, hostScope, hostHead, hostLineage, fence.RequesterID, fence.RequestID,
-		fence.EventDigest, hostSecret, hostPublic, func() time.Time { return time.UnixMilli(1800000007000) },
+		fence.EventDigest, strings.Repeat("0", 64), hostSecret, hostPublic, func() time.Time { return time.UnixMilli(1800000007000) },
 		readComplete, exchangeComplete)
 	if err != nil || gotRead != completeRead || gotOutcome.ReceiptCount != 1 ||
 		gotOutcome.ReceiptsRoot != completeFence.ReceiptsRoot {
