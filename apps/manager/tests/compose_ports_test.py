@@ -8,6 +8,17 @@ from manager_relay_capacity_operator_plan_test import LIMITS, BUDGETS
 
 
 class ComposePortTests(unittest.TestCase):
+    def test_confirmed_host_waits_for_server_router_without_masking_other_status(self):
+        def closed(_expected):
+            raise AssertionError(503)
+        self.assertFalse(fixture.qa_successor_router_ready(lambda: True, closed))
+        with self.assertRaises(AssertionError):
+            fixture.qa_successor_router_ready(lambda: False, closed)
+        with self.assertRaises(AssertionError):
+            fixture.qa_successor_router_ready(lambda: True,
+                lambda _expected: (_ for _ in ()).throw(AssertionError(403)))
+        self.assertTrue(fixture.qa_successor_router_ready(lambda: True, lambda _expected: None))
+
     def test_test_only_initial_capacity_budget_preserves_b38_default(self):
         limits, budgets = fixture.qa_initial_capacity_choice(LIMITS, BUDGETS)
         self.assertEqual(limits['maxQueuedBytes'], '128000000')

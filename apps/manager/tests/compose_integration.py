@@ -333,6 +333,17 @@ def qa_initial_capacity_choice(sample_limits, sample_budgets, device_max_bytes=N
     return limits, budgets
 
 
+def qa_successor_router_ready(confirmed_successor, assert_relay_http):
+    try:
+        assert_relay_http(200)
+        return True
+    except AssertionError as error:
+        if str(error) != '503' or not confirmed_successor():
+            raise
+        # Durable Host OPEN_CONFIRMED precedes the Server's next driver poll.
+        return False
+
+
 def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                     reconcile_v2=False, kill_f_v2=False, kill_after_f_v2=False,
                     kill_after_closed_v2=False, kill_twice_v2=False,
@@ -752,8 +763,8 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                                                 refreshed[-1]['command']['hostAuthorityHead'] == current_f)
                                     while time.monotonic() < deadline:
                                         if confirmed_successor():
-                                            assert_community_http(200)
-                                            return
+                                            if qa_successor_router_ready(confirmed_successor, assert_community_http):
+                                                return
                                         if not closed_checked:
                                             try:
                                                 assert_community_http(503)
@@ -762,8 +773,8 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                                                 # journal inspection and the HTTP probe.
                                                 if not confirmed_successor():
                                                     raise
-                                                assert_community_http(200)
-                                                return
+                                                if qa_successor_router_ready(confirmed_successor, assert_community_http):
+                                                    return
                                             closed_checked = True
                                         time.sleep(0.25)
                                     output = subprocess.run(['docker', 'logs', current['Id']],
