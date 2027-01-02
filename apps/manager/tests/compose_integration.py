@@ -693,6 +693,26 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                                 assert all(party['grantId'] and party['friendsRosterHead']
                                            for party in enrolled_parties.values())
                                 print('PASS B38 installed bilateral Community-backed Relay grants and rosters')
+                                # Each public enrollment/roster mutation advances
+                                # F. The old OPEN must close; only the automatic
+                                # live watcher may confirm a successor command.
+                                old_command = int(records[-1]['command']['commandRevision'])
+                                refresh_deadline = time.monotonic() + 60
+                                while time.monotonic() < refresh_deadline:
+                                    refreshed = journal.read()
+                                    floor = release.read_relay_recovery_floor(c.directory)
+                                    current_f = floor['authority']['committed']['digest']
+                                    if (refreshed[-1]['phase'] == 'OPEN_CONFIRMED' and
+                                            int(refreshed[-1]['command']['commandRevision']) > old_command and
+                                            refreshed[-1]['command']['hostAuthorityHead'] == current_f):
+                                        assert_community_http(200)
+                                        print('PASS B38 installed automatic live F refresh and exact successor OPEN')
+                                        break
+                                    assert_community_http(503)
+                                    time.sleep(0.25)
+                                else:
+                                    raise AssertionError('B38 live F refresh did not confirm the current Host head: '
+                                        + repr([record['phase'] for record in journal.read()[-8:]]))
                             break
                         if time.monotonic() >= deadline:
                             relay_logs = subprocess.run(['docker', 'logs', current['Id']],
