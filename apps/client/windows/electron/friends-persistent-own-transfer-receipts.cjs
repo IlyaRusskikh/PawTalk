@@ -4,7 +4,9 @@ const { createHash } = require('node:crypto');
 
 const rowSpace = 'own-device-persistent-transfer-receipt';
 const indexSpace = 'own-device-persistent-transfer-receipt-index';
+const scopesSpace = 'own-device-persistent-transfer-receipt-scopes';
 const maxRows = 128;
+const maxScopes = 128;
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const transferId = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
 const exact = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
@@ -25,8 +27,11 @@ function scopeKey(scope) {
 
 function rowKey(scope, t) {
   if (!transferId(t)) throw invalid();
-  return hash(['pawtalk-own-transfer-receipt-row-v1', scopeKey(scope), t]);
+  return rowKeyAt(scopeKey(scope), t);
 }
+const rowKeyAt = (key, t) => hash(['pawtalk-own-transfer-receipt-row-v1', key, t]);
+const scopesKey = scope => hash(['pawtalk-own-transfer-receipt-scopes-v1',
+  scope.terms.profileId, scope.localDeviceId]);
 
 async function load(tx, namespace, key, max) {
   const raw = await tx.getState(namespace, key);
@@ -44,16 +49,42 @@ async function save(tx, namespace, key, value) {
   try { await tx.putState(namespace, key, bytes); } finally { bytes.fill(0); }
 }
 
-async function index(tx, scope) {
-  const saved = await load(tx, indexSpace, scopeKey(scope), 16 * 1024) ?? [];
+async function indexAt(tx, key) {
+  const saved = await load(tx, indexSpace, key, 16 * 1024) ?? [];
   if (!Array.isArray(saved) || saved.length > maxRows || saved.some((entry, position) =>
     !exact(entry, ['t', 'e']) || !transferId(entry.t) ||
     !Number.isSafeInteger(entry.e) || entry.e <= 0 ||
     position > 0 && saved[position - 1].t >= entry.t)) throw invalid();
   return saved;
 }
+const index = (tx, scope) => indexAt(tx, scopeKey(scope));
+
+async function registerAndPruneScopes(tx, scope, add) {
+  const key = scopesKey(scope);
+  const current = scopeKey(scope);
+  const saved = await load(tx, scopesSpace, key, 16 * 1024) ?? [];
+  if (!Array.isArray(saved) || saved.length > maxScopes || saved.some((entry, position) =>
+    !exact(entry, ['k', 'e']) || !id(entry.k) || !Number.isSafeInteger(entry.e) ||
+    entry.e <= 0 || position > 0 && saved[position - 1].k >= entry.k)) throw invalid();
+  const retained = [];
+  for (const entry of saved) {
+    if (entry.e > scope.nowMs) { retained.push(entry); continue; }
+    for (const row of await indexAt(tx, entry.k)) await tx.removeState(rowSpace, rowKeyAt(entry.k, row.t));
+    await tx.removeState(indexSpace, entry.k);
+  }
+  const previous = retained.find(entry => entry.k === current);
+  if (previous && previous.e !== scope.terms.expiresAtMs) throw invalid();
+  if (add && !previous) {
+    if (scope.terms.expiresAtMs <= scope.nowMs || retained.length >= maxScopes) throw invalid();
+    retained.push({ k: current, e: scope.terms.expiresAtMs });
+    retained.sort((a, b) => a.k.localeCompare(b.k));
+  }
+  if (retained.length) await save(tx, scopesSpace, key, retained);
+  else await tx.removeState(scopesSpace, key);
+}
 
 async function updateIndex(tx, scope, t, add) {
+  await registerAndPruneScopes(tx, scope, add);
   const kept = [];
   for (const entry of await index(tx, scope)) {
     if (entry.t === t && add) continue;
@@ -112,6 +143,8 @@ async function recordAck(tx, scope, t, s) {
 
 async function due(tx, scope) {
   const result = [];
+  await registerAndPruneScopes(tx, scope, false);
+  if (scope.terms.expiresAtMs <= scope.nowMs) return result;
   await updateIndex(tx, scope, null, false);
   for (const entry of await index(tx, scope)) {
     const row = await read(tx, scope, entry.t);

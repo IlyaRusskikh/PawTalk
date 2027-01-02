@@ -71,3 +71,26 @@ test('completed tombstones remain indexed for replay and are physically pruned a
     { ...recipient, nowMs: 2000 }));
   assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-transfer-receipt.')).length, 0);
 });
+
+test('new consent prunes tombstones from many expired scopes without ending live replay', async () => {
+  const { storage, recipient, states, s } = fixture();
+  const first = { ...recipient, approvalDigest: id('consent-0') };
+  const firstTransfer = id('transfer-0').slice(0, 32);
+  await storage.transaction(tx => receipts.recordPersistentOwnTransferApplied(tx, first, firstTransfer, s));
+  await storage.transaction(tx => receipts.recordPersistentOwnTransferAck(tx, first, firstTransfer, s));
+  for (let index = 1; index < 40; index++) {
+    const scope = { ...recipient, approvalDigest: id(`consent-${index}`) };
+    const transfer = id(`transfer-${index}`).slice(0, 32);
+    await storage.transaction(tx => receipts.recordPersistentOwnTransferApplied(tx, scope, transfer, s));
+    await storage.transaction(tx => receipts.recordPersistentOwnTransferAck(tx, scope, transfer, s));
+  }
+  assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-transfer-receipt.')).length, 40);
+  assert.equal((await storage.transaction(tx => receipts.readPersistentOwnTransferReceipt(tx,
+    first, firstTransfer))).confirmed, true);
+  const next = { ...recipient, approvalDigest: id('new-consent'), nowMs: 2000,
+    terms: { ...recipient.terms, expiresAtMs: 4000 } };
+  await storage.transaction(tx => receipts.recordPersistentOwnTransferApplied(tx, next,
+    id('new-transfer').slice(0, 32), s));
+  assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-transfer-receipt.')).length, 1);
+  assert.equal([...states.keys()].filter(key => key.startsWith('own-device-persistent-transfer-receipt-index.')).length, 1);
+});
