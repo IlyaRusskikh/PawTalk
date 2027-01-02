@@ -85,3 +85,28 @@ func TestFriendDecisionV7TransferFollowupHTTPProofShape(t *testing.T) {
 		}
 	}
 }
+
+func TestFriendDecisionV7SuccessorHTTPProofShape(t *testing.T) {
+	ident := strings.Repeat("a", 64)
+	for _, operation := range []struct {
+		name, suffix string
+	}{
+		{"claimFriendDecisionSuccessorPreKeyV7", ""},
+		{"issueFriendDecisionSuccessorControlV7", `,"opaqueBearer":"bearer","expiresAtMs":1800000000000`},
+	} {
+		body := `{"op":"` + operation.name + `","requesterId":"` + ident +
+			`","requestId":"` + ident + `","decisionGenesis":{},"decisionTransfer":{},"decisionAck":{}` +
+			operation.suffix + `}`
+		if _, err := readRelayMailboxHTTPRequest(strings.NewReader(body)); err != nil {
+			t.Fatalf("%s exact signed shape: %v", operation.name, err)
+		}
+		if _, err := readRelayMailboxHTTPRequest(strings.NewReader(strings.Replace(body,
+			`"decisionGenesis":{},`, "", 1))); err == nil {
+			t.Fatalf("%s accepted missing genesis", operation.name)
+		}
+		if _, err := readRelayMailboxHTTPRequest(strings.NewReader(strings.Replace(body,
+			`"decisionAck":{}`, `"decisionAck":null`, 1))); err == nil {
+			t.Fatalf("%s accepted null ACK", operation.name)
+		}
+	}
+}

@@ -374,10 +374,29 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			len(request.decisionAckRaw) < 2 || len(request.decisionAckRaw) > 2048 {
 			return request, errRelaySessionDenied
 		}
+	case "claimFriendDecisionSuccessorPreKeyV7":
+		expected = []string{"requesterId", "requestId", "decisionGenesis", "decisionTransfer", "decisionAck"}
+		if len(request.decisionGenesisRaw) < 2 || len(request.decisionGenesisRaw) > 2048 ||
+			len(request.decisionTransferRaw) < 2 || len(request.decisionTransferRaw) > 2048 ||
+			len(request.decisionAckRaw) < 2 || len(request.decisionAckRaw) > 2048 ||
+			request.decisionGenesisRaw[0] != '{' || request.decisionTransferRaw[0] != '{' ||
+			request.decisionAckRaw[0] != '{' {
+			return request, errRelaySessionDenied
+		}
 	case "issueFriendDecisionSuccessorControl":
 		expected = []string{"requesterId", "requestId", "decisionTransfer", "decisionAck", "opaqueBearer", "expiresAtMs"}
 		if len(request.decisionTransferRaw) < 2 || len(request.decisionTransferRaw) > 2048 ||
 			len(request.decisionAckRaw) < 2 || len(request.decisionAckRaw) > 2048 ||
+			request.expiresAtMS <= 0 || request.expiresAtMS > relayHostSafeInteger {
+			return request, errRelaySessionDenied
+		}
+	case "issueFriendDecisionSuccessorControlV7":
+		expected = []string{"requesterId", "requestId", "decisionGenesis", "decisionTransfer", "decisionAck", "opaqueBearer", "expiresAtMs"}
+		if len(request.decisionGenesisRaw) < 2 || len(request.decisionGenesisRaw) > 2048 ||
+			len(request.decisionTransferRaw) < 2 || len(request.decisionTransferRaw) > 2048 ||
+			len(request.decisionAckRaw) < 2 || len(request.decisionAckRaw) > 2048 ||
+			request.decisionGenesisRaw[0] != '{' || request.decisionTransferRaw[0] != '{' ||
+			request.decisionAckRaw[0] != '{' ||
 			request.expiresAtMS <= 0 || request.expiresAtMS > relayHostSafeInteger {
 			return request, errRelaySessionDenied
 		}
@@ -1139,10 +1158,34 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 				})
 			})
 	}
+	if request.op == "claimFriendDecisionSuccessorPreKeyV7" {
+		return mailbox.claimFriendDecisionSuccessorPreKeyV7(ctx, binding, credential,
+			request.requesterID, request.requestID, request.decisionGenesisRaw,
+			request.decisionTransferRaw, request.decisionAckRaw,
+			func(handoff context.Context, proof relaySignalPreKeyProof) error {
+				return relayMailboxHandoff(handoff, controller, func() error {
+					return reply(struct {
+						Proof relaySignalPreKeyProof `json:"proof"`
+					}{Proof: proof})
+				})
+			})
+	}
 	if request.op == "issueFriendDecisionSuccessorControl" {
 		expiry, err := mailbox.issueFriendDecisionSuccessorControl(ctx, binding, credential,
 			request.requesterID, request.requestID, request.opaqueBearer,
 			request.decisionTransferRaw, request.decisionAckRaw, time.UnixMilli(request.expiresAtMS))
+		if err != nil {
+			return err
+		}
+		return reply(struct {
+			ExpiresAtMS int64 `json:"expiresAtMs"`
+		}{ExpiresAtMS: expiry.UnixMilli()})
+	}
+	if request.op == "issueFriendDecisionSuccessorControlV7" {
+		expiry, err := mailbox.issueFriendDecisionSuccessorControlV7(ctx, binding, credential,
+			request.requesterID, request.requestID, request.opaqueBearer,
+			request.decisionGenesisRaw, request.decisionTransferRaw, request.decisionAckRaw,
+			time.UnixMilli(request.expiresAtMS))
 		if err != nil {
 			return err
 		}
