@@ -343,6 +343,25 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			request.decisionGenesisRaw[0] != '{' || request.decisionTransferRaw[0] != '{' {
 			return request, errRelaySessionDenied
 		}
+	case "ackFriendDecisionTransferV7":
+		expected = []string{"requesterId", "requestId", "decisionGenesis", "decisionTransfer", "decisionAck"}
+		if len(request.decisionGenesisRaw) < 2 || len(request.decisionGenesisRaw) > 2048 ||
+			len(request.decisionTransferRaw) < 2 || len(request.decisionTransferRaw) > 2048 ||
+			len(request.decisionAckRaw) < 2 || len(request.decisionAckRaw) > 2048 ||
+			request.decisionGenesisRaw[0] != '{' || request.decisionTransferRaw[0] != '{' ||
+			request.decisionAckRaw[0] != '{' {
+			return request, errRelaySessionDenied
+		}
+	case "confirmFriendDecisionTransferV7":
+		expected = []string{"requesterId", "requestId", "decisionGenesis", "decisionTransfer", "decisionAck", "decisionConfirmation"}
+		if len(request.decisionGenesisRaw) < 2 || len(request.decisionGenesisRaw) > 2048 ||
+			len(request.decisionTransferRaw) < 2 || len(request.decisionTransferRaw) > 2048 ||
+			len(request.decisionAckRaw) < 2 || len(request.decisionAckRaw) > 2048 ||
+			len(request.decisionConfirmationRaw) < 2 || len(request.decisionConfirmationRaw) > 2048 ||
+			request.decisionGenesisRaw[0] != '{' || request.decisionTransferRaw[0] != '{' ||
+			request.decisionAckRaw[0] != '{' || request.decisionConfirmationRaw[0] != '{' {
+			return request, errRelaySessionDenied
+		}
 	case "ackFriendDecisionTransfer":
 		expected = []string{"requesterId", "requestId", "decisionTransfer", "decisionAck"}
 		if len(request.decisionTransferRaw) < 2 || len(request.decisionTransferRaw) > 2048 ||
@@ -1081,6 +1100,23 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	if request.op == "beginFriendDecisionTransferV7" {
 		if err := mailbox.beginFriendDecisionTransferV7(ctx, binding, credential,
 			request.requesterID, request.requestID, request.decisionGenesisRaw, request.decisionTransferRaw); err != nil {
+			return err
+		}
+		return reply(map[string]bool{"ok": true})
+	}
+	if request.op == "ackFriendDecisionTransferV7" {
+		if err := mailbox.acknowledgeFriendDecisionTransferV7(ctx, binding, credential,
+			request.requesterID, request.requestID, request.decisionGenesisRaw,
+			request.decisionTransferRaw, request.decisionAckRaw); err != nil {
+			return err
+		}
+		return reply(map[string]bool{"ok": true})
+	}
+	if request.op == "confirmFriendDecisionTransferV7" {
+		if err := mailbox.confirmFriendDecisionTransferV7(ctx, binding, credential,
+			request.requesterID, request.requestID, request.decisionGenesisRaw,
+			request.decisionTransferRaw, request.decisionAckRaw,
+			request.decisionConfirmationRaw); err != nil {
 			return err
 		}
 		return reply(map[string]bool{"ok": true})
