@@ -2,6 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { inspectShadowDecisionChainForRequest } = require('./friends-preaccept-decision-authority-prototype.cjs');
+const { inspectF7DecisionChainForRequest } = require('./friends-preaccept-transfer-submission-v7.cjs');
 
 // Independent Client credential slot, outside the DM SQLCipher snapshot. This
 // detects a local DM-state rollback; it is not a network freshness witness.
@@ -20,6 +21,14 @@ function parse(raw) {
   if (typeof raw !== 'string' || Buffer.byteLength(raw) > 2048) throw new Error('Invalid pinned decision checkpoint');
   let value;
   try { value = JSON.parse(raw); } catch { throw new Error('Invalid pinned decision checkpoint'); }
+  if (value?.version === 4) {
+    if (Object.keys(value).sort().join(',') !== 'epoch,head,originProtocol,phase,version' ||
+        value.originProtocol !== 7 || value.phase !== 'active' ||
+        !Number.isSafeInteger(value.epoch) || value.epoch < 1 || value.epoch > 17 ||
+        !hex(value.head) || JSON.stringify(value) !== raw)
+      throw new Error('Invalid pinned decision checkpoint');
+    return value;
+  }
   if (value?.version === 3) {
     if (Object.keys(value).sort().join(',') !== 'operationDigest,phase,prior,version' ||
         value.phase !== 'prepared' || !hex(value.operationDigest) ||
@@ -89,9 +98,33 @@ class FriendsPreacceptDecisionCheckpoint {
     const previousTask = byKey.get(key) ?? Promise.resolve();
     const task = previousTask.catch(() => {}).then(async () => {
       const prior = parse(await this.#credentials.load(key, { required: true }));
+      if (prior?.version === 4) return { decision: 'version-downgrade', authoritative: false };
       if (prior?.phase === 'prepared') return { decision: 'commit-ambiguous', authoritative: false };
       const next = projection(chain, record);
       if (!extendsPinned(prior, next, record)) return { decision: 'rollback-or-fork', authoritative: false };
+      if (JSON.stringify(prior) !== JSON.stringify(next)) await this.#credentials.save(key, JSON.stringify(next));
+      return { decision: 'observed', epoch: next.epoch, phase: next.phase,
+        head: next.head, authoritative: false };
+    });
+    byKey.set(key, task);
+    try { return await task; } finally { if (byKey.get(key) === task) byKey.delete(key); }
+  }
+  async observeF7({ request, record }) {
+    const key = slot(request);
+    const chain = inspectF7DecisionChainForRequest({ request, record });
+    if (!chain) return { decision: 'invalid-chain', authoritative: false };
+    const byKey = queues.get(this.#credentials) ?? new Map();
+    queues.set(this.#credentials, byKey);
+    const previousTask = byKey.get(key) ?? Promise.resolve();
+    const task = previousTask.catch(() => {}).then(async () => {
+      const prior = parse(await this.#credentials.load(key, { required: true }));
+      if (prior && prior.version !== 4) return { decision: 'version-downgrade', authoritative: false };
+      if (prior && (chain.epoch < prior.epoch ||
+          (prior.epoch === 1 ? createHash('sha256').update(JSON.stringify(record.genesis.proof)).digest('hex') :
+            createHash('sha256').update(JSON.stringify(record.transfers[prior.epoch - 2]?.confirmation)).digest('hex')) !== prior.head))
+        return { decision: 'rollback-or-fork', authoritative: false };
+      const next = { version: 4, originProtocol: 7, epoch: chain.epoch,
+        head: chain.head, phase: 'active' };
       if (JSON.stringify(prior) !== JSON.stringify(next)) await this.#credentials.save(key, JSON.stringify(next));
       return { decision: 'observed', epoch: next.epoch, phase: next.phase,
         head: next.head, authoritative: false };

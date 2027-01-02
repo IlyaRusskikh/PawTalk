@@ -15,6 +15,8 @@ const { stageF7PreacceptFanout, readStagedF7Fanout, listStagedF7Fanout,
 const { stageQualifiedF7PreacceptFanout, protectedLeaseIntent } =
   require('../electron/friends-preaccept-f7-qualified-stage.cjs');
 const { observeF8SubmitBasis } = require('../electron/friends-decision-host-f8-submit.cjs');
+const { FriendsPreacceptDecisionCheckpoint } =
+  require('../electron/friends-preaccept-decision-checkpoint.cjs');
 const id = value => String(value).padStart(64, '0');
 const at = 1_800_000_000_000;
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -100,7 +102,7 @@ function tx() {
 }
 
 test('F8 submit observation binds signed F7 chain to an independent checkpoint', async () => {
-  const { request, transferred, second, route } = fixture();
+  const { request, record, transferred, second, route } = fixture();
   const host = generateKeyPairSync('ed25519');
   const pinnedPublicKey = host.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32);
   const scope = { project: 'pawtalk-012345abcdef', serverId: id(1).slice(0, 32),
@@ -127,14 +129,27 @@ test('F8 submit observation binds signed F7 chain to an independent checkpoint',
       artifact.signature = sign(null, signatureFrame(...values), host.privateKey).toString('base64url');
       return artifact;
     } };
-  const checkpoint = { async observe() { return { decision: 'observed', epoch: 2,
-    phase: 'active', head: decision.headDigest, authoritative: false }; } };
+  const pinned = new Map();
+  const checkpoint = new FriendsPreacceptDecisionCheckpoint({
+    async load(key) { return pinned.get(key) ?? null; },
+    async save(key, value) { pinned.set(key, value); } });
   const args = { mailbox, request, record: transferred, pinnedPublicKey,
     expectedScope: scope, expectedLineage: lineage, checkpoint,
     requireCurrent: () => true, now: () => at + 300 };
   assert.equal((await observeF8SubmitBasis(args)).status, 'verified');
+  assert.equal((await checkpoint.observe({ request, record: transferred })).decision,
+    'invalid-chain');
+  assert.equal((await checkpoint.observeF7({ request, record })).decision,
+    'rollback-or-fork');
+  const pinnedKey = [...pinned.keys()][0];
+  const f7Pinned = pinned.get(pinnedKey);
+  pinned.set(pinnedKey, JSON.stringify({ version: 2, epoch: 2,
+    head: decision.headDigest, phase: 'active', pendingDigest: null, ackDigest: null }));
+  assert.equal((await checkpoint.observeF7({ request, record: transferred })).decision,
+    'version-downgrade');
+  pinned.set(pinnedKey, f7Pinned);
   assert.equal(await observeF8SubmitBasis({ ...args,
-    checkpoint: { observe: async () => ({ decision: 'stale' }) } }), null);
+    checkpoint: { observeF7: async () => ({ decision: 'stale' }) } }), null);
   assert.equal(await observeF8SubmitBasis({ ...args,
     expectedLineage: { ...lineage, approvalDigest: id(99) } }), null);
   assert.equal(await observeF8SubmitBasis({ ...args,

@@ -1742,6 +1742,29 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         return artifact;
       }, 4096, ...sendGuard(guard));
     },
+    async observeFriendDecisionHostReceiveV8(input, guard) {
+      if (!supportsDecisionV8SubmitObservation ||
+          !(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
+      if (!isShape(input, ['requesterId', 'requestId', 'digest', 'clientNonce']) ||
+          !hex(input.requesterId) || input.requesterId === selected.profileId ||
+          !hex(input.requestId) || !hex(input.digest) || !hex(input.clientNonce))
+        throw mailboxError('INVALID');
+      return serial(() => ({ op: 'observeFriendDecisionHost', ...input }), reply => {
+        const artifact = reply?.hostAttestation;
+        if (!isShape(reply, ['hostAttestation']) || !isShape(artifact,
+          ['schema', 'scope', 'head', 'decision', 'clientNonce', 'expiresAtMs',
+            'issuerKeyId', 'signature', 'lineage']) || artifact.schema !== 4 ||
+            !isShape(artifact.lineage, ['predecessorHead', 'transitionHead', 'approvalDigest']) ||
+            !isShape(artifact.lineage.predecessorHead, ['revision', 'operation', 'digest']) ||
+            !isShape(artifact.lineage.transitionHead, ['revision', 'operation', 'digest']) ||
+            artifact.clientNonce !== input.clientNonce ||
+            artifact.decision?.requesterId !== input.requesterId ||
+            artifact.decision?.requestId !== input.requestId ||
+            artifact.decision?.friendRequestDigest !== input.digest ||
+            artifact.decision?.recipientId !== selected.profileId) throw mailboxError('PROTOCOL');
+        return artifact;
+      }, 4096, ...sendGuard(guard));
+    },
     async beginFriendDecisionTransfer(input, { signal: operationSignal, beforeSend, withSend } = {}) {
       if (!supportsDecisionHead || !(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
       if (!isShape(input, ['requesterId', 'requestId', 'decisionTransfer']) ||

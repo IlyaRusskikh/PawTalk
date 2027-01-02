@@ -10,7 +10,7 @@ async function observeF8SubmitBasis({ mailbox, request, record, pinnedPublicKey,
   expectedScope, expectedLineage, checkpoint, requireCurrent, now = Date.now }) {
   if (mailbox?.supportsDecisionV8SubmitObservation !== true ||
       typeof mailbox.observeFriendDecisionHostSubmitV8 !== 'function' ||
-      typeof checkpoint?.observe !== 'function' ||
+      typeof checkpoint?.observeF7 !== 'function' ||
       typeof requireCurrent !== 'function' || requireCurrent() !== true) return null;
   const chain = inspectF7DecisionChainForRequest({ request, record });
   if (!chain || chain.phase !== 'active') return null;
@@ -33,7 +33,7 @@ async function observeF8SubmitBasis({ mailbox, request, record, pinnedPublicKey,
         decision.pendingDigest !== '' || decision.ackDigest !== '' ||
         decision.closedAtMs !== 0 ||
         artifact.head.revision < artifact.lineage.transitionHead.revision) return null;
-    const pinned = await checkpoint.observe({ request, record });
+    const pinned = await checkpoint.observeF7({ request, record });
     if (pinned?.decision !== 'observed' || pinned.epoch !== chain.epoch ||
         pinned.phase !== chain.phase || pinned.head !== chain.head ||
         pinned.authoritative !== false || requireCurrent() !== true ||

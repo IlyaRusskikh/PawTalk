@@ -2226,6 +2226,20 @@ test('F8 submit Host observation cannot open recipient operations', async t => {
   await assert.rejects(mailbox.observeFriendDecisionHost(input), denied);
   await assert.rejects(mailbox.observeFriendDecisionHostSubmitV8({ ...input,
     requesterId: hexId('f') }), invalid);
+  const recipientArtifact = { ...artifact, decision: { ...artifact.decision,
+    requesterId: hexId('f') } };
+  const recipientRelay = await fixture(t, (sent, response, reply) => {
+    if (sent.op !== 'observeFriendDecisionHost') return false;
+    reply(response, 200, { hostAttestation: recipientArtifact });
+    return true;
+  }, undefined, { ...capabilities, scopes: 2 });
+  const recipientMailbox = await recipientRelay.open();
+  recipientArtifact.decision.recipientId = recipientRelay.expected.profileId;
+  const recipientInput = { ...input, requesterId: recipientArtifact.decision.requesterId };
+  assert.deepEqual(await recipientMailbox.observeFriendDecisionHostReceiveV8(recipientInput),
+    recipientArtifact);
+  await assert.rejects(recipientMailbox.observeFriendDecisionHostSubmitV8(recipientInput), denied);
+  await assert.rejects(recipientMailbox.observeFriendDecisionHost(recipientInput), denied);
 });
 
 test('decision Host observation is gated and returns an untrusted exact artifact', async t => {
