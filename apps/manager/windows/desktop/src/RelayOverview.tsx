@@ -1,6 +1,7 @@
 import {Fragment, useCallback, useEffect, useRef, useState} from 'react';
 import {RelayOperationsJournal} from './RelayOperationsJournal';
 import {RelayWarningSettings, relayWarningValues, type RelayWarningValues} from './RelayWarningSettings';
+import {relayGuidanceDetails} from './RelayGuidance';
 
 type Checkpoint = {id: string; generation: string};
 type ConfirmedCheckpoint = Checkpoint & {recordedAtMs: number};
@@ -92,6 +93,7 @@ const hostStatusKeys = {
 function guidanceKey(record: RelayOverview | null, runtime: RuntimeState | undefined, diskLow: boolean,
   request: 'idle' | 'reading' | 'ready' | 'failed') {
   if (request === 'idle' || request === 'reading') return 'relayGuideReading';
+  if (request === 'failed') return 'relayGuideUnconfirmed';
   if (record?.hostState === 'not-installed' || record?.hostState === 'not-configured') return 'relayGuideSetup';
   if (record?.hostState === 'transition') return 'relayGuideTransition';
   if (record?.hostState === 'quarantined' || runtime?.health === 'quarantined') {
@@ -325,6 +327,8 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
   const current = record?.recovery.available ? record.recovery.current : null;
   const outcomeMatches = current !== null && lastConfirmed?.id === current.id && lastConfirmed.generation === current.generation;
   const diskLow = currentDisk !== undefined && currentDisk.freeBytes <= currentDisk.minimum;
+  const guidance = relayGuidanceDetails({hostState: record?.hostState, request, health: runtime?.health,
+    desiredMode: runtime?.desiredMode, appliedMode: runtime?.appliedMode, resetState});
 
   function openJournal() {
     if (!journal.current) return;
@@ -425,7 +429,12 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
           <dd><time dateTime={attemptedAt.toISOString()}>{new Intl.DateTimeFormat(language, {dateStyle: 'medium', timeStyle: 'medium'}).format(attemptedAt)}</time></dd>
         </dl>}
         <h3 id="relay-guidance-heading">{t('relayGuidance')}</h3>
-        <p role="status" aria-labelledby="relay-guidance-heading">{t(guidanceKey(record, runtime, diskLow, request))}</p>
+        <dl className="relay-facts" aria-labelledby="relay-guidance-heading">
+          <dt>{t('relayParticipation')}</dt><dd>{t(guidance.participation)}</dd>
+          <dt>{t('relaySystemAction')}</dt><dd>{t(guidance.system)}</dd>
+          <dt>{t('relayNextStep')}</dt><dd><span role="status">{t(guidanceKey(record, runtime, diskLow, request))}</span></dd>
+          <dt>{t('relayExpectedResult')}</dt><dd>{t(guidance.expected)}</dd>
+        </dl>
         <div className="modal-actions relay-actions">
           <button type="button" className="secondary"
             disabled={(blocked && !readingInBackground.current) || request === 'reading'}
