@@ -11,7 +11,7 @@ const { saveVerifiedF7HolderLocatorFromTransaction, readCompleteF7HolderLocators
   require('../electron/friends-preaccept-holder-locators-v7.cjs');
 const { stageF7PreacceptFanout, readStagedF7Fanout, listStagedF7Fanout,
   markF7RelayAcknowledged } = require('../electron/friends-preaccept-f7-fanout-planner.cjs');
-const { stageQualifiedF7PreacceptFanout } =
+const { stageQualifiedF7PreacceptFanout, protectedLeaseIntent } =
   require('../electron/friends-preaccept-f7-qualified-stage.cjs');
 const id = value => String(value).padStart(64, '0');
 const at = 1_800_000_000_000;
@@ -96,6 +96,23 @@ function tx() {
       return result;
     } };
 }
+
+test('F7 protected intent holds 17 exact holders and original Host head within bound', async () => {
+  const storage = tx();
+  const scope = { localProfileId: id(1), localDeviceId: id(2), peerProfileId: id(3),
+    requestId: id(4), relayId: id(5), generationId: id(6) };
+  const holders = Array.from({ length: 17 }, (_, index) => ({ deviceId: id(index + 10) }));
+  const head = { revision: 7, operation: id(80), digest: id(81) };
+  const first = await protectedLeaseIntent(storage, scope, id(82), holders,
+    at + 10000, at + 20000, at, head);
+  assert.equal(first.holders.length, 17);
+  assert.deepEqual(first.originalHead, head);
+  const raw = [...storage.rows.values()][0];
+  assert.ok(raw.length > 4096 && raw.length <= 8192);
+  assert.deepEqual(await protectedLeaseIntent(storage, scope, id(82), holders,
+    at + 11000, at + 20000, at + 500,
+    { revision: 8, operation: id(83), digest: id(84) }), first);
+});
 
 test('F7 protected locator ledger requires each exact historical holder and preserves only identity metadata', async () => {
   const { request, record, transferred, route, first, second, device } = fixture();
@@ -229,7 +246,8 @@ test('F7 fanout stages exact bytes atomically only with every current holder lea
     requirePostCommitHost: async () => false };
   assert.deepEqual(await stageF7PreacceptFanout(protectedBatch),
     { status: 'staged-unconfirmed', count: 2, terminal: false });
-  assert.deepEqual(await stageF7PreacceptFanout(protectedBatch),
+  assert.deepEqual(await stageF7PreacceptFanout({ ...protectedBatch,
+    requireProtectedRequest: async () => false }),
     { status: 'staged-unconfirmed', count: 2, terminal: false });
   const committedDespiteLostHostReply = await readStagedF7Fanout({ storage, scope,
     logicalId: id(46), requireCurrent: () => true, now: () => at + 301 });
@@ -313,9 +331,10 @@ test('F7 qualified caller retains exact protected lease intent after lost issue 
       throw new Error('lost Host response');
     } };
   let retryNow = at + 300;
+  let observedHead = { revision: 7, operation: id(87), digest: id(88) };
   const args = { storage, mailbox, scope, request, record: transferred,
     logicalId: id(73), kind: 'shorten', proof: {}, pinnedPublicKey: Buffer.alloc(32, 1),
-    readVerifiedHostBasis: async () => ({ status: 'verified',
+    readVerifiedHostBasis: async () => ({ status: 'verified', head: observedHead,
       decision: { requesterId: scope.localProfileId, requestId: scope.requestId,
         friendRequestDigest: request.requestDigest, recipientId: scope.peerProfileId } }),
     verifyPostCommit: async () => false, requireProtectedRequest: async () => true,
@@ -323,6 +342,7 @@ test('F7 qualified caller retains exact protected lease intent after lost issue 
     requireCurrent: () => true, now: () => retryNow };
   await assert.rejects(stageQualifiedF7PreacceptFanout(args), /lost Host response/);
   retryNow += 200;
+  observedHead = { revision: 8, operation: id(89), digest: id(90) };
   await assert.rejects(stageQualifiedF7PreacceptFanout(args), /lost Host response/);
   assert.equal(attempts.length, 2);
   assert.deepEqual(attempts[0], attempts[1]);

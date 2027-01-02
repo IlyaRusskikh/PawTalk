@@ -111,6 +111,16 @@ func readCommittedFriendDecisionV7HolderBatch(ctx context.Context, tx *sql.Tx,
 		if json.Unmarshal([]byte(raw), &lease) != nil {
 			return denied, false, errRelaySessionDenied
 		}
+		if decision.RequesterID != lease.Decision.RequesterID ||
+			decision.RequestID != lease.Decision.RequestID ||
+			decision.RequestDigest != lease.Decision.FriendRequestDigest ||
+			decision.RecipientID != lease.Decision.RecipientID ||
+			decision.CurrentDeviceID != lease.Decision.CurrentDeviceID ||
+			decision.Epoch != lease.Decision.Epoch || decision.HeadDigest != lease.Decision.HeadDigest ||
+			decision.PendingDigest != lease.Decision.PendingDigest ||
+			decision.AckDigest != lease.Decision.AckDigest || decision.ClosedAtMS != lease.Decision.ClosedAtMS {
+			return denied, false, errRelaySessionDenied
+		}
 		basis, until, err := readCurrentFriendDecisionV7LeaseBasis(ctx, tx, policyScope, decision,
 			json.RawMessage(originalRaw), genesis, holder.RecipientDeviceID, holder.ClientNonce, now)
 		if err != nil || basis != lease.Holder || requestedExpiry.UnixMilli() > until {

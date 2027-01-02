@@ -7,6 +7,7 @@ const { readCompleteF7HolderLocatorsFromTransaction } =
   require('./friends-preaccept-holder-locators-v7.cjs');
 
 const namespace = 'friends-f7-lease-intent-v1';
+const maxIntentBytes = 8192;
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const exact = (value, fields) => value && typeof value === 'object' && !Array.isArray(value) &&
   Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
@@ -17,15 +18,18 @@ const keyFor = (scope, logicalId) => createHash('sha256')
 
 // Store bearer and nonce before any network call. An ambiguous issue response
 // can only retry this exact protected intent; it never creates another set.
-async function protectedLeaseIntent(storage, scope, logicalId, locators, expiresAtMs, requestExpiry, nowMs) {
+async function protectedLeaseIntent(storage, scope, logicalId, locators, expiresAtMs, requestExpiry, nowMs, originalHead) {
   return storage.transaction(async tx => {
     const key = keyFor(scope, logicalId);
     const raw = await tx.getState(namespace, key);
     if (raw !== null) {
       try {
-        if (!Buffer.isBuffer(raw) || raw.length < 2 || raw.length > 4096) return null;
+        if (!Buffer.isBuffer(raw) || raw.length < 2 || raw.length > maxIntentBytes) return null;
         const saved = JSON.parse(raw.toString('utf8'));
-        if (!exact(saved, ['version', 'expiresAtMs', 'holders']) || saved.version !== 1 ||
+        if (!exact(saved, ['version', 'expiresAtMs', 'originalHead', 'holders']) || saved.version !== 1 ||
+            !exact(saved.originalHead, ['revision', 'operation', 'digest']) ||
+            !Number.isSafeInteger(saved.originalHead.revision) ||
+            !hex(saved.originalHead.operation) || !hex(saved.originalHead.digest) ||
             !Number.isSafeInteger(saved.expiresAtMs) || saved.expiresAtMs <= nowMs ||
             saved.expiresAtMs > requestExpiry || !Array.isArray(saved.holders) ||
             saved.holders.length !== locators.length ||
@@ -38,13 +42,13 @@ async function protectedLeaseIntent(storage, scope, logicalId, locators, expires
       } catch { return null; }
       finally { raw.fill(0); }
     }
-    const intent = { version: 1, expiresAtMs,
+    const intent = { version: 1, expiresAtMs, originalHead,
       holders: locators.map(locator => ({ recipientDeviceId: locator.deviceId,
         opaqueBearer: randomBytes(32).toString('base64url'),
         clientNonce: randomBytes(32).toString('hex') })) };
     const bytes = Buffer.from(JSON.stringify(intent));
     try {
-      if (bytes.length > 4096) return null;
+      if (bytes.length > maxIntentBytes) return null;
       await tx.insertState(namespace, key, bytes);
       return intent;
     } finally { bytes.fill(0); }
@@ -59,7 +63,8 @@ async function stageQualifiedF7PreacceptFanout({ storage, mailbox, scope, reques
   record, logicalId, kind, proof, pinnedPublicKey, readVerifiedHostBasis,
   verifyPostCommit, requireProtectedRequest, commitLocalEvent, sealPacket,
   requireCurrent, now = Date.now, newId }) {
-  if (!hex(logicalId) || typeof storage?.transaction !== 'function' ||
+  if (!hex(logicalId) || logicalId === '0'.repeat(64) ||
+      typeof storage?.transaction !== 'function' ||
       typeof mailbox?.issueFriendDecisionV7HolderCapabilities !== 'function' ||
       mailbox.supportsDecisionV7HolderLease !== true ||
       !Buffer.isBuffer(pinnedPublicKey) || pinnedPublicKey.length !== 32 ||
@@ -77,8 +82,11 @@ async function stageQualifiedF7PreacceptFanout({ storage, mailbox, scope, reques
     { request, record, nowMs: started }));
   if (!initialLocators) return { status: 'unavailable' };
   const intent = await protectedLeaseIntent(storage, scope, logicalId, initialLocators,
-    Math.min(request.expiresAtMs, started + 900000), request.expiresAtMs, started);
+    Math.min(request.expiresAtMs, started + 900000), request.expiresAtMs, started, basis.head);
   if (!intent) return { status: 'unavailable' };
+  const replayBasis = basis.head?.revision === intent.originalHead.revision + 1;
+  if (!replayBasis && JSON.stringify(basis.head) !== JSON.stringify(intent.originalHead))
+    return { status: 'unavailable' };
   const expiry = intent.expiresAtMs;
   return stageF7PreacceptFanout({ storage, scope, request, record, logicalId, kind, proof,
     requireProtectedRequest, commitLocalEvent, sealPacket, requireCurrent, now, newId,
@@ -96,7 +104,7 @@ async function stageQualifiedF7PreacceptFanout({ storage, mailbox, scope, reques
       if (response?.status !== 'unverified' || !Array.isArray(response.leases) ||
           !exact(response.committedHead, ['revision', 'operation', 'digest']) ||
           !Number.isSafeInteger(response.committedHead.revision) ||
-          response.committedHead.revision !== basis.head?.revision + 1 ||
+          response.committedHead.revision !== intent.originalHead.revision + 1 ||
           !hex(response.committedHead.operation) ||
           !hex(response.committedHead.digest)) return null;
       issued = response.leases;
@@ -109,9 +117,12 @@ async function stageQualifiedF7PreacceptFanout({ storage, mailbox, scope, reques
         opaqueBearer: intent.holders[index].opaqueBearer,
         clientNonce: intent.holders[index].clientNonce })),
         expectedDeviceIds: locators.map(locator => locator.deviceId),
-        pinnedPublicKey, expectedScope: basis.scope, expectedHead: basis.head,
+        pinnedPublicKey, expectedScope: basis.scope, expectedHead: intent.originalHead,
         expectedLineage: basis.lineage, expectedDecision: basis.decision, nowMs: now() });
       if (!audience || now() - started >= 5000) return null;
+      if (replayBasis && (JSON.stringify(basis.head) !== JSON.stringify(committedHead) ||
+          await verifyPostCommit({ scope, request, record, originalHead: intent.originalHead,
+            committedHead, leases: issued, intent, nowMs: now() }) !== true)) return null;
       return locators.map((locator, index) => ({ status: 'verified',
         deviceId: locator.deviceId, deviceKey: locator.deviceKey,
         signalPublicKey: locator.signalPublicKey, route: locator.route,
@@ -125,7 +136,7 @@ async function stageQualifiedF7PreacceptFanout({ storage, mailbox, scope, reques
       { status: 'verified', epoch: basis.decision.epoch, head: basis.decision.headDigest,
         historicalHolderDeviceIds: locators.map(locator => locator.deviceId) } : null,
     requirePostCommitHost: () => verifyPostCommit({ scope, request, record,
-      originalHead: basis.head, committedHead, leases: issued, intent, nowMs: now() }) });
+      originalHead: intent.originalHead, committedHead, leases: issued, intent, nowMs: now() }) });
 }
 
-module.exports = { stageQualifiedF7PreacceptFanout };
+module.exports = { stageQualifiedF7PreacceptFanout, protectedLeaseIntent };

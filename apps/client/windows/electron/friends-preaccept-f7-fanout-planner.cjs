@@ -132,6 +132,7 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
   now = Date.now,
   newId = () => randomBytes(32).toString('hex') }) {
   keyFor(scope, logicalId);
+  if (logicalId === '0'.repeat(64)) return { status: 'unavailable' };
   const chain = inspectF7DecisionChainForRequest({ request, record });
   if (!chain || !matchingScope(scope, request) || !['shorten', 'withdraw'].includes(kind) ||
       !proof || typeof proof !== 'object' ||
@@ -147,7 +148,8 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
   const packetExpiry = transportExpiresAtMs ?? request.expiresAtMs;
   if (!tick(at) || !tick(packetExpiry) || packetExpiry > request.expiresAtMs ||
       at >= packetExpiry) return { status: 'unavailable' };
-  if (await storage.transaction(tx => requireProtectedRequest({ tx, scope,
+  const prior = await storage.transaction(tx => load(tx, scope, logicalId));
+  if (!prior && await storage.transaction(tx => requireProtectedRequest({ tx, scope,
     request, kind, proof, nowMs: at })) !== true) return { status: 'unavailable' };
   const locators = await storage.transaction(tx => readCompleteF7HolderLocatorsFromTransaction(tx,
     { request, record, nowMs: at }));
@@ -168,7 +170,6 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
       const lease = batch ? batch[index] : await acquireHolderLease({ scope, request, record, locator, nowMs: at });
       if (!validLease(lease, locator, scope, chain, at) ||
           leases.some(prior => prior.opaqueBearer === lease.opaqueBearer)) {
-        lease?.release?.();
         return { status: 'unavailable' };
       }
       leases.push(lease);
@@ -187,8 +188,7 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
           time - at >= 5000 ||
           !verifiedAudience(currentAudience, chain) ||
           !currentLocators || JSON.stringify(currentLocators) !== JSON.stringify(locators) ||
-          leases.some((lease, index) => !validLease(lease, locators[index], scope, chain, time)) ||
-          await requireProtectedRequest({ tx, scope, request, kind, proof, nowMs: time }) !== true) {
+          leases.some((lease, index) => !validLease(lease, locators[index], scope, chain, time))) {
         return { status: 'unavailable' };
       }
       const saved = await load(tx, scope, logicalId);
@@ -201,6 +201,8 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
           packet.opaqueBearer === leases[index].opaqueBearer &&
           routeEquals(packet.route, leases[index].route)) ?
         { status: 'already-staged', count: saved.packets.length, terminal: false } : { status: 'conflict' };
+      if (await requireProtectedRequest({ tx, scope, request, kind, proof, nowMs: time }) !== true)
+        return { status: 'unavailable' };
       const index = canonicalIndex(await tx.getState(indexNamespace, indexKey(scope)));
       if (index.length >= maxRows) return { status: 'capacity' };
       const ids = new Set();
@@ -274,6 +276,11 @@ async function stageF7PreacceptFanout({ storage, scope, request, record, logical
         try { await tx.putState(namespace, keyFor(scope, logicalId), bytes); }
         finally { bytes.fill(0); }
         return true;
+      }, () => {
+        if (!currentNow(requireCurrent) || now() - at >= 5000 || now() >= packetExpiry ||
+            leases.some((lease, index) => !validLease(lease, locators[index], scope, chain, now()))) {
+          throw new Error('F7 Host confirmation changed before commit');
+        }
       });
       if (confirmed !== true) return { status: 'staged-unconfirmed', count: existing.count,
         terminal: false };
