@@ -523,6 +523,27 @@ class RelaySupervisorCommandTests(unittest.TestCase):
                 runtime.start.assert_called_once_with(state, {})
                 mode.assert_called_once_with(manager.directory, state, windows=False)
 
+    def test_f7_late_supervisor_fault_closes_operator_before_community(self):
+        class ClosedController(SimpleNamespace):
+            def start_f7_community_only(self):
+                self.closed_calls += 1
+                return True
+
+        self.controller = ClosedController(**vars(self.controller), closed_calls=0)
+        self.controller.serve_relay_authority.side_effect = ValueError('F7 stopped broker changed')
+        stack, atomic, run = self.host_operations()
+        with stack:
+            stack.enter_context(patch.object(cli, '_registered_relay_unit',
+                                             return_value=(self.unit_path, cli.RELAY_SUPERVISOR_UNIT)))
+            stack.enter_context(patch.object(cli, '_relay_supervisor_notify_address', return_value='\0/relay-testing'))
+            operator = stack.enter_context(patch.object(relay_checkpoint_operator,
+                                                        'RelayCheckpointOperator')).return_value
+            self.assertEqual(cli.relay_authority_command(self.controller, self.arguments('supervise')), 0)
+        self.assertEqual(self.controller.closed_calls, 1)
+        operator.close.assert_called_once()
+        atomic.assert_not_called()
+        run.assert_not_called()
+
     def test_registered_authority_with_unavailable_policy_can_register_or_stop_but_cannot_launch(self):
         def check_authority(*, closed_launch):
             if closed_launch:
