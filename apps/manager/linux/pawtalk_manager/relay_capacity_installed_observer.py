@@ -19,6 +19,29 @@ from .relay_capacity_store import CapacityUnavailable
 from .relay_capacity_wire import CapacityWireError, NeutralCapacityWire, neutral_runtime_ids
 
 
+def refresh_live_observation_after_drain(runtime_root, process, runtime_epoch, cache,
+                                         runtime_id, session_nonce, peer, predecessor, candidate):
+    """Rechallenge the same Server after DRAIN, before any successor Host write."""
+    from .relay_checkpoint_operator import (
+        observe_relay_checkpoint_operator, request_relay_capacity_observation)
+    process.require_live()
+    if getattr(process, 'compose_epoch', None) != runtime_epoch:
+        raise CapacityUnavailable('Live capacity process epoch changed after DRAIN')
+    exact = observe_relay_checkpoint_operator(runtime_root, os.getpid())
+    if request_relay_capacity_observation(runtime_root, os.getpid(), exact) != {
+            'status': 'observed'}:
+        raise CapacityUnavailable('Fresh Server observation after DRAIN is unavailable')
+    refreshed = cache.snapshot(runtime_id, session_nonce, peer)
+    if (refreshed != predecessor or refreshed['f'] != {
+            'revision': str(candidate['new_f']['revision']),
+            'operation': candidate['new_f']['operation'],
+            'digest': candidate['new_f']['digest']}):
+        raise CapacityUnavailable('Server F/S/C changed during live capacity DRAIN')
+    process.require_live()
+    if getattr(process, 'compose_epoch', None) != runtime_epoch:
+        raise CapacityUnavailable('Live capacity process epoch changed after DRAIN')
+
+
 def installed_closed_observer_factory(control_root, runtime_root=None):
     identity = InstalledCapacityHostIdentity(control_root)
     identity.current_scope()
@@ -429,7 +452,10 @@ def installed_closed_observer_factory(control_root, runtime_root=None):
                                 binding['relayId'], binding['generation'], candidate['limits'],
                                 candidate['expected_revision'], secrets.token_hex(32), secrets.token_hex(32),
                                 candidate['command_revision'], runtime_id, session_nonce, timeout=30,
-                                operator_plan=candidate['operator_plan'])
+                                operator_plan=candidate['operator_plan'],
+                                post_drain_observe=lambda: refresh_live_observation_after_drain(
+                                    runtime_root, process, runtime_epoch, cache, runtime_id, session_nonce,
+                                    peer, observed, candidate))
                         except (OSError, ValueError) as error:
                             # An interrupted Host transition leaves the Relay
                             # closed. It must not be interpreted as permission

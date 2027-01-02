@@ -88,13 +88,14 @@ class CapacityCoordinatorTest(unittest.TestCase):
             runtime_epoch=('1' * 64, 1234, '2026-12-17T12:34:56.123456789Z'))
         self.wire.proof_provider = self.coordinator.proof_provider
 
-    def apply_async(self):
+    def apply_async(self, *, post_drain_observe=None):
         result = {}
 
         def run():
             try:
                 result['opened'] = self.coordinator.apply_after_drain(RELAY, GENERATION,
-                    LIMITS, 0, OPERATION, OPEN_OPERATION, 1, RUNTIME, SESSION, timeout=2)
+                    LIMITS, 0, OPERATION, OPEN_OPERATION, 1, RUNTIME, SESSION, timeout=2,
+                    post_drain_observe=post_drain_observe)
             except Exception as error:
                 result['error'] = error
 
@@ -173,6 +174,35 @@ class CapacityCoordinatorTest(unittest.TestCase):
                 finally:
                     cancellation.set()
                     serving.result(timeout=3)
+
+    def test_live_refresh_reobserves_only_after_exact_drain(self):
+        refreshed = []
+        def reobserve():
+            refreshed.append(True)
+            self.f_ok = True
+        worker, result, drain = self.apply_async(post_drain_observe=reobserve)
+        self.assertEqual(refreshed, [])
+        # The old snapshot expires while Server handles DRAIN. A new snapshot
+        # must be installed before the second Host F/S/C check.
+        self.f_ok = False
+        self.ack(drain)
+        worker.join(timeout=3)
+        self.assertFalse(worker.is_alive())
+        self.assertNotIn('error', result)
+        self.assertEqual(refreshed, [True])
+        self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
+
+    def test_missing_post_drain_observation_keeps_relay_closed(self):
+        def reobserve():
+            raise CapacityUnavailable('Fresh Server observation after DRAIN is unavailable')
+        worker, result, drain = self.apply_async(post_drain_observe=reobserve)
+        self.ack(drain)
+        worker.join(timeout=3)
+        self.assertFalse(worker.is_alive())
+        self.assertIsInstance(result.get('error'), CapacityUnavailable)
+        self.assertEqual(self.commands.read()[-1]['phase'], 'DRAIN_INTENT')
+        self.assertEqual(self.wire._command, drain)
+        self.assertEqual(self.store.read()['status'], 'empty')
 
     def test_exact_drain_then_atomic_host_commit_and_open_command(self):
         worker, result, drain = self.apply_async()

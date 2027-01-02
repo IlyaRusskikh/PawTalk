@@ -1,9 +1,14 @@
 """A changed F never reuses the old installed OPEN command."""
 
 from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from pawtalk_manager.relay_capacity_live_refresh import live_refresh_candidate, retire_live_predecessor
+from pawtalk_manager.relay_capacity_installed_observer import refresh_live_observation_after_drain
+from pawtalk_manager.relay_capacity_store import CapacityUnavailable
 
 
 class LiveRefreshCandidateTest(unittest.TestCase):
@@ -97,6 +102,30 @@ class LiveRefreshCandidateTest(unittest.TestCase):
         changed[-1]['command']['runtimeInstanceID'] = 'e' * 64
         with self.assertRaises(ValueError):
             self.select(records=changed)
+
+    def test_post_drain_challenge_requires_same_runtime_and_exact_fsc(self):
+        candidate = self.select()
+        epoch = ('d' * 64, 17, '2027-01-02T00:00:00Z')
+        process = SimpleNamespace(compose_epoch=epoch, require_live=lambda: None)
+        cache = SimpleNamespace(snapshot=lambda *_: deepcopy(self.observed))
+        route = 'pawtalk_manager.relay_checkpoint_operator.'
+        with (patch(route + 'observe_relay_checkpoint_operator', return_value={'runtime': 'exact'}),
+              patch(route + 'request_relay_capacity_observation', return_value={'status': 'observed'})):
+            refresh_live_observation_after_drain(Path('/tmp'), process, epoch, cache,
+                self.runtime, self.session, object(), self.observed, candidate)
+            for field in ('f', 's', 'c', 'scope'):
+                with self.subTest(field=field):
+                    changed = deepcopy(self.observed)
+                    changed[field] = None
+                    cache.snapshot = lambda *_, changed=changed: changed
+                    with self.assertRaises(CapacityUnavailable):
+                        refresh_live_observation_after_drain(Path('/tmp'), process, epoch, cache,
+                            self.runtime, self.session, object(), self.observed, candidate)
+            cache.snapshot = lambda *_: deepcopy(self.observed)
+            process.compose_epoch = ('e' * 64, 17, '2027-01-02T00:00:00Z')
+            with self.assertRaises(CapacityUnavailable):
+                refresh_live_observation_after_drain(Path('/tmp'), process, epoch, cache,
+                    self.runtime, self.session, object(), self.observed, candidate)
 
 
 if __name__ == '__main__':

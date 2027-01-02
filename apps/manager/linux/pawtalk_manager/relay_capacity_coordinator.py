@@ -150,7 +150,7 @@ class CapacityCoordinator:
     def apply_after_drain(self, relay_id, generation, limits, expected_revision,
                           operation_id, open_operation_id, command_revision,
                           runtime, session, *, timeout=120, operator_plan=None,
-                          resume=False):
+                          resume=False, post_drain_observe=None):
         """Return exact OPEN C, or leave Relay closed on every failure.
 
         The caller must separately authenticate and persist command high-water
@@ -164,6 +164,7 @@ class CapacityCoordinator:
         for value in (relay_id, generation, operation_id, open_operation_id, runtime, session):
             hex_id(value)
         if (open_operation_id == operation_id or type(resume) is not bool or
+                (post_drain_observe is not None and not callable(post_drain_observe)) or
                 type(expected_revision) is not int
                 or not 0 <= expected_revision < 2**53 - 1 or type(command_revision) is not int
                 or not 1 <= command_revision < 2**53 - 1):
@@ -247,6 +248,11 @@ class CapacityCoordinator:
         ticket = self.wire.publish(drain)
         if not self.wire.wait_drained(drain, timeout=timeout, ticket=ticket):
             raise CapacityUnavailable('Exact Relay DRAINED acknowledgement is unavailable')
+        # A process-bound observation can expire while the old owner drains.
+        # Refresh outside operation.lock and before the durable Host writes;
+        # the second planned check still verifies exact F/S/C and runtime.
+        if post_drain_observe is not None:
+            post_drain_observe()
         with lock(self.store.control_root / 'operation.lock', timeout=5):
             repeated_context, repeated_f, repeated_policy, repeated_drain = self._planned_locked(
                 relay_id, generation, limits, expected_revision, operation_id,
