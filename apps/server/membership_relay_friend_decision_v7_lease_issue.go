@@ -74,6 +74,70 @@ func validFriendDecisionV7LeaseBatch(leases []relayFriendDecisionV7HolderLease,
 	return true
 }
 
+// Reconcile only the exact, complete batch that was already committed. A
+// partial marker set is never interpreted as permission to issue the rest.
+func readCommittedFriendDecisionV7HolderBatch(ctx context.Context, tx *sql.Tx,
+	scope relayCommunityAuthorityScope, current relayHostAuthorityHead,
+	holders []relayFriendDecisionV7HolderRequest, genesis json.RawMessage,
+	requesterID, requestID, requestDigest string, hostKey ed25519.PublicKey,
+	requestedExpiry time.Time, now time.Time) (relayFriendDecisionV7BatchIssue, bool, error) {
+	var denied relayFriendDecisionV7BatchIssue
+	policyScope := relaypolicy.FriendCodeScope{RelayID: scope.RelayID, GenerationID: scope.GenerationID}
+	decision, originalRaw, err := relaypolicy.ReadFriendDecisionCommitment(ctx, tx, policyScope, requesterID, requestID)
+	if err != nil || decision.Phase != "ACTIVE" || decision.RequestDigest != requestDigest ||
+		!requestedExpiry.After(now) {
+		return denied, false, errRelaySessionDenied
+	}
+	leases := make([]relayFriendDecisionV7HolderLease, 0, len(holders))
+	found := 0
+	for _, holder := range holders {
+		digest, err := opaqueFriendBearerDigest(holder.OpaqueBearer)
+		if err != nil {
+			return denied, false, errRelaySessionDenied
+		}
+		present, err := relaypolicy.FriendDecisionV7LeaseMarkerPresent(ctx, tx, policyScope, digest)
+		if err != nil {
+			return denied, false, errRelaySessionDenied
+		}
+		if !present {
+			continue
+		}
+		found++
+		raw, savedGenesis, err := relaypolicy.ReadFriendDecisionV7LeaseMarker(ctx, tx, policyScope, digest)
+		if err != nil || savedGenesis != string(genesis) {
+			return denied, false, errRelaySessionDenied
+		}
+		var lease relayFriendDecisionV7HolderLease
+		if json.Unmarshal([]byte(raw), &lease) != nil {
+			return denied, false, errRelaySessionDenied
+		}
+		basis, until, err := readCurrentFriendDecisionV7LeaseBasis(ctx, tx, policyScope, decision,
+			json.RawMessage(originalRaw), genesis, holder.RecipientDeviceID, holder.ClientNonce, now)
+		if err != nil || basis != lease.Holder || requestedExpiry.UnixMilli() > until {
+			return denied, false, errRelaySessionDenied
+		}
+		leases = append(leases, lease)
+		var expiry, revoked int64
+		if err := tx.QueryRowContext(ctx, `SELECT expires_at_ms,revoked_at_ms FROM main.relay_friend_opaque_capabilities
+   WHERE relay_id=? AND generation_id=? AND secret_digest=? AND request_id=? AND sender_id=?
+   AND recipient_id=? AND recipient_device_id=?`, scope.RelayID, scope.GenerationID, digest[:],
+			requestID, requesterID, lease.Decision.RecipientID, holder.RecipientDeviceID).Scan(&expiry, &revoked); err != nil ||
+			revoked != 0 || expiry != requestedExpiry.UnixMilli() || expiry <= now.UnixMilli() {
+			return denied, false, errRelaySessionDenied
+		}
+	}
+	if found == 0 {
+		return denied, false, nil
+	}
+	if found != len(holders) || !validFriendDecisionV7LeaseBatch(leases, holders,
+		leases[0].Head, scope, requesterID, requestID, requestDigest, hostKey, now.UnixMilli()) ||
+		current.Revision != leases[0].Head.Revision+1 || current.Operation == leases[0].Head.Operation ||
+		current.Digest == leases[0].Head.Digest {
+		return denied, false, errRelaySessionDenied
+	}
+	return relayFriendDecisionV7BatchIssue{Leases: leases, CommittedHead: current}, true, nil
+}
+
 func (mailbox relayDeviceMailbox) issueFriendDecisionV7HolderCapabilities(ctx context.Context,
 	binding [32]byte, credential, requesterID, requestID, requestDigest string,
 	genesis json.RawMessage, holders []relayFriendDecisionV7HolderRequest,
@@ -119,6 +183,8 @@ func (mailbox relayDeviceMailbox) issueFriendDecisionV7HolderCapabilities(ctx co
 	// The actual recipient profile is part of the signed request commitment.
 	// Read it under the same Host fence before asking Host to sign a route.
 	var recipientID string
+	var replayed relayFriendDecisionV7BatchIssue
+	var exactReplay bool
 	if err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
@@ -138,6 +204,12 @@ func (mailbox relayDeviceMailbox) issueFriendDecisionV7HolderCapabilities(ctx co
 		if err != nil || session.Claim.DeviceID != device || session.GrantID != grant {
 			return errRelaySessionDenied
 		}
+		replayed, exactReplay, err = readCommittedFriendDecisionV7HolderBatch(ctx, tx,
+			scope, observation.head, holders, genesis, requesterID, requestID, requestDigest,
+			mailbox.friendDecisionHostKey, requestedExpiry, gate.clock())
+		if err != nil {
+			return errRelaySessionDenied
+		}
 		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
 	}); err != nil {
 		return denied, errRelaySessionDenied
@@ -145,6 +217,14 @@ func (mailbox relayDeviceMailbox) issueFriendDecisionV7HolderCapabilities(ctx co
 	physicalBroker, ok := mailbox.broker.(*embeddedRelayBroker)
 	if !ok {
 		return denied, errRelaySessionDenied
+	}
+	if exactReplay {
+		if err := gate.confirmRelayV2LiveBrokerStatusV8(held, observation.head,
+			physicalBroker, mailbox.friendDecisionV7BrokerExchange); err != nil ||
+			!requestedExpiry.After(gate.clock()) {
+			return denied, errRelaySessionDenied
+		}
+		return replayed, nil
 	}
 	// Each Host lease query consumes exactly one fresh broker-status receipt.
 	// Keep one observed authority head and one later SQLite transition.

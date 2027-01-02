@@ -552,10 +552,30 @@ func TestFriendDecisionV7LeaseBasisUsesSignedOriginAndCurrentHolder(t *testing.T
 		bearer, fixture.now.Add(30*time.Second), fixture.now, opaqueLimits); err != nil {
 		t.Fatal("first holder of atomic batch", err)
 	}
+	replayHead := relayHostAuthorityHead{Revision: leaseHead.Revision + 1,
+		Operation: strings.Repeat("a", 64), Digest: strings.Repeat("b", 64)}
+	replay := func(head relayHostAuthorityHead, requests []relayFriendDecisionV7HolderRequest) (relayFriendDecisionV7BatchIssue, bool, error) {
+		return readCommittedFriendDecisionV7HolderBatch(ctx, batchTx, workerRequest.Scope, head,
+			requests, genesisRaw, current.RequesterID, requestID, requestDigest,
+			issuer.Public().(ed25519.PublicKey), fixture.now.Add(30*time.Second), fixture.now)
+	}
+	if _, present, err := replay(replayHead, holderRequests); err == nil || present {
+		t.Fatal("partial marker set replayed", err)
+	}
 	if err = recordFriendDecisionV7HolderCapabilityInBatch(ctx, batchTx, authority, workerRequest.Scope,
 		secondLease, issuer.Public().(ed25519.PublicKey), genesisRaw, requesterID, requesterGrant,
 		secondBearer, fixture.now.Add(30*time.Second), fixture.now, opaqueLimits, true); err != nil {
 		t.Fatal("second holder of atomic batch", err)
+	}
+	if restored, present, err := replay(replayHead, holderRequests); err != nil || !present ||
+		len(restored.Leases) != 2 || restored.CommittedHead != replayHead ||
+		restored.Leases[0] != signedLeases[0] || restored.Leases[1] != signedLeases[1] {
+		t.Fatal("exact committed holder set not replayed", err)
+	}
+	wrongReplay := replayHead
+	wrongReplay.Revision++
+	if _, present, err := replay(wrongReplay, holderRequests); err == nil || present {
+		t.Fatal("stale Host head replayed", err)
 	}
 	var batchCount int
 	if err = batchTx.QueryRowContext(ctx, `SELECT COUNT(*) FROM relay_friend_opaque_capabilities
