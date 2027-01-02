@@ -15,6 +15,8 @@ const { signFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
 const { readTemporaryOwnDeviceConsentOffer, temporaryOwnDeviceConsentConfirmFrame } =
   require('./friends-temporary-own-device-consent.cjs');
 const { preparePermanentOwnDeviceConfirmation } = require('./friends-permanent-own-device-pair.cjs');
+const { persistentOwnDeviceContentConsentDigest, persistentOwnDeviceContentVoteFrame } =
+  require('./friends-persistent-own-device-content-consent.cjs');
 const { readTemporarySiblingReactivationOffer, temporarySiblingReactivationVoteFrame } = require('./friends-temporary-sibling-reactivation.cjs');
 const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
 const { closureFrame } = require('./friends-lifecycle-journal.cjs');
@@ -612,6 +614,31 @@ class FriendsDeviceIdentity {
             typeof requireCurrent !== 'function' || requireCurrent() !== true) return null;
         const signature = sign(null, prepared.frame, key).toString('base64url');
         return Object.freeze({ deviceId, digest: prepared.digest, signature });
+      });
+    });
+  }
+
+  // Content approval is a separate user decision. It never signs the Relay's
+  // shared-unpin permission, and it includes the exact peer and episode in a
+  // frame that is retained only by the two own devices.
+  async signPersistentOwnDeviceContentVote({ terms, localDeviceId, reviewedDigest, withCurrent,
+    clock = Date.now, signal }) {
+    signal?.throwIfAborted();
+    const approvalDigest = persistentOwnDeviceContentConsentDigest(terms);
+    const startedAt = clock();
+    if (!approvalDigest || approvalDigest !== reviewedDigest ||
+        !terms.deviceIds.includes(localDeviceId) || typeof withCurrent !== 'function' ||
+        !Number.isSafeInteger(startedAt) || startedAt <= 0 || startedAt >= terms.expiresAtMs) return null;
+    const frame = persistentOwnDeviceContentVoteFrame(approvalDigest, localDeviceId);
+    return this.#use(terms.profileId, (_slot, key) => {
+      signal?.throwIfAborted();
+      if (!key || publicIdentity(terms.profileId, key).deviceId !== localDeviceId) return null;
+      return withCurrent(requireCurrent => {
+        signal?.throwIfAborted();
+        const now = clock();
+        if (!Number.isSafeInteger(now) || now < startedAt || now >= terms.expiresAtMs ||
+            typeof requireCurrent !== 'function' || requireCurrent() !== true) return null;
+        return Object.freeze({ deviceId: localDeviceId, signature: sign(null, frame, key).toString('base64url') });
       });
     });
   }
