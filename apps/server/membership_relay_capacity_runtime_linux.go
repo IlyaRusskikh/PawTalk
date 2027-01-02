@@ -395,6 +395,11 @@ func installedRelayCapacityStarterWithPlan(base standaloneRelayPolicy, launch *r
 				}
 				if attachDisclosure != nil {
 					attachDisclosure(handler)
+					if err := attachQualifiedLinuxF8Issuer(openCtx, writer, binding, secret,
+						transport.exchangeCommunityDisclosureHost, handler, true); err != nil &&
+						handler.mailbox.gate != nil && handler.mailbox.gate.authority.protocol == 8 {
+						log.Printf("F8 Host issuer unavailable: %v", err)
+					}
 				}
 				return handler, release, nil
 			}, nil

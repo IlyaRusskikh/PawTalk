@@ -51,6 +51,22 @@ _F8_HOLDER_LEASE_QUALIFIED = False
 _F8_LIVE_BUDGET_READ_QUALIFIED = False
 
 
+def _selected_friend_decision_issuer(directory, floor, authority, disclosure_plan):
+    protocol = floor['minimumProtocol']
+    if protocol not in (RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL,
+                        RELAY_F7_LEASE_PROTOCOL) or authority['pending'] is not None:
+        return None
+    from .relay_community_disclosure_attestation import read_host_key_identity
+    try:
+        issuer = read_host_key_identity(directory)['publicKey']
+    except (OSError, ValueError):
+        return None
+    if protocol == RELAY_F7_LEASE_PROTOCOL and (
+            disclosure_plan is None or disclosure_plan.get('issuerPublicKey') != issuer):
+        return None
+    return issuer
+
+
 def _manager_timer_snapshot():
     """Record host timer state before an update mutates systemd."""
     snapshot = {}
@@ -2687,15 +2703,10 @@ class Controller:
                     disclosure_plan = None
                 if disclosure_plan is not None:
                     launch_options['community_disclosure_plan'] = disclosure_plan
-                if floor['minimumProtocol'] in (RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL) and authority['pending'] is None:
-                    from .relay_community_disclosure_attestation import read_host_key_identity
-                    try:
-                        launch_options['friend_decision_issuer_public'] = read_host_key_identity(
-                            self.directory)['publicKey']
-                    except (OSError, ValueError):
-                        # The signer is independently provisioned. Missing or
-                        # damaged key closes only decision observation.
-                        pass
+                issuer = _selected_friend_decision_issuer(
+                    self.directory, floor, authority, disclosure_plan)
+                if issuer is not None:
+                    launch_options['friend_decision_issuer_public'] = issuer
                 if launch_options:
                     launch_options['capacity_observation_only'] = capacity_observation_only
                 launched_disclosure_plan = disclosure_plan
@@ -2714,7 +2725,8 @@ class Controller:
                     launched = self.runtime.start_relay(state, config, run_directory, binding,
                                                         **bootstrap, **stage_options,
                                                         **{key: launch_options[key] for key in ('friend_decision_issuer_public',)
-                                                           if key in launch_options})
+                                                           if key in launch_options and
+                                                           floor['minimumProtocol'] != RELAY_F7_LEASE_PROTOCOL})
                 if type(launched) is dict and launched.get(RELAY_CAPACITY_FALLBACK_MARKER) is True:
                     capacity_options = {}
                     capacity_wire_factory = None

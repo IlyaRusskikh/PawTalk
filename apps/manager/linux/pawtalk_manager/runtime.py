@@ -526,7 +526,11 @@ def _pin_relay_capacity_directory(directory):
         os.close(descriptor)
 
 
-def _require_relay_launch_identity(info, run_directory, binding, community_disclosure_plan=None):
+_UNSPECIFIED_FRIEND_ISSUER = object()
+
+
+def _require_relay_launch_identity(info, run_directory, binding, community_disclosure_plan=None,
+                                   friend_decision_issuer_public=_UNSPECIFIED_FRIEND_ISSUER):
     """Match the exact Host mount and runtime binding in Docker's own snapshot."""
     if not _relay_binding_valid(binding) or not _relay_authority_mount_matches(info, run_directory):
         raise ValueError('Relay Server does not match the read-only authority mount')
@@ -558,6 +562,12 @@ def _require_relay_launch_identity(info, run_directory, binding, community_discl
             raise ValueError('Invalid Community disclosure launch plan') from None
         if disclosure_observed != community_disclosure_plan:
             raise ValueError('Relay Server changed the Community disclosure launch plan')
+    if friend_decision_issuer_public is not _UNSPECIFIED_FRIEND_ISSUER:
+        issuer_prefix = 'PAWTALK_RELAY_DECISION_ISSUER_PUBLIC='
+        issuer_values = [entry[len(issuer_prefix):] for entry in environment
+                         if isinstance(entry, str) and entry.startswith(issuer_prefix)]
+        if issuer_values != ([] if friend_decision_issuer_public is None else [friend_decision_issuer_public]):
+            raise ValueError('Relay Server changed the exact friend decision Host issuer')
 
 
 def _require_terminal_relay_container(info, volume, *, allow_automatic_restart=False):
@@ -1900,8 +1910,13 @@ class Runtime:
             environment['PAWTALK_RELAY_COMMUNITY_DISCLOSURE_PLAN'] = json.dumps(
                 community_disclosure_plan, sort_keys=True, separators=(',', ':'))
         if friend_decision_issuer_public is not None:
-            if floor['minimumProtocol'] not in (RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL) or authority['pending'] is not None:
+            if floor['minimumProtocol'] not in (RELAY_DECISION_PROTOCOL, RELAY_SUCCESSOR_PREKEY_PROTOCOL,
+                                               RELAY_F7_LEASE_PROTOCOL) or authority['pending'] is not None:
                 raise ValueError('Friend decision Host issuer requires clean decision floor')
+            if floor['minimumProtocol'] == RELAY_F7_LEASE_PROTOCOL and (
+                    community_disclosure_plan is None or
+                    community_disclosure_plan.get('issuerPublicKey') != friend_decision_issuer_public):
+                raise ValueError('F8 Host issuer is not pinned by the exact disclosure plan')
             environment['PAWTALK_RELAY_DECISION_ISSUER_PUBLIC'] = friend_decision_issuer_public
         if checkpoint_state_binding is not None:
             environment[_RELAY_CHECKPOINT_STATE_ENV] = checkpoint_state_binding
@@ -1938,7 +1953,8 @@ class Runtime:
                          _override=json.dumps(override, separators=(',', ':')).encode('utf-8'))
             info = self.container(state, config)
             require_stage()
-            _require_relay_launch_identity(info, path, binding, community_disclosure_plan)
+            _require_relay_launch_identity(info, path, binding, community_disclosure_plan,
+                                           friend_decision_issuer_public)
             _require_relay_checkpoint_mount(info, stage, checkpoint_state_binding, binding)
             try:
                 require_exact_capacity()
@@ -1956,7 +1972,8 @@ class Runtime:
                              _override=json.dumps(override, separators=(',', ':')).encode('utf-8'))
                 info = self.container(state, config)
                 require_stage()
-                _require_relay_launch_identity(info, path, binding, community_disclosure_plan)
+                _require_relay_launch_identity(info, path, binding, community_disclosure_plan,
+                                               friend_decision_issuer_public)
                 _require_relay_checkpoint_mount(info, stage, checkpoint_state_binding, binding)
                 _require_relay_capacity_mount(info, None)
                 info = dict(info)

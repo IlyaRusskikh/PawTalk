@@ -33,6 +33,17 @@ class CommunityDisclosureLaunchIdentityTests(unittest.TestCase):
             self.assertEqual(_relay_compose_epoch(info, image, Path('/run/relay'),
                 runtime_binding=binding, community_disclosure_plan=plan),
                 (info['Id'], 101, info['State']['StartedAt']))
+            info['Config']['Env'].append('PAWTALK_RELAY_DECISION_ISSUER_PUBLIC=' + 'K' * 43)
+            with self.assertRaisesRegex(ValueError, 'exact friend decision Host issuer'):
+                _require_relay_launch_identity(info, Path('/run/relay'), binding, plan,
+                                               friend_decision_issuer_public=None)
+            _require_relay_launch_identity(info, Path('/run/relay'), binding, plan,
+                                           friend_decision_issuer_public='K' * 43)
+            info['Config']['Env'].append('PAWTALK_RELAY_DECISION_ISSUER_PUBLIC=' + 'K' * 43)
+            with self.assertRaisesRegex(ValueError, 'exact friend decision Host issuer'):
+                _require_relay_launch_identity(info, Path('/run/relay'), binding, plan,
+                                               friend_decision_issuer_public='K' * 43)
+            info['Config']['Env'] = info['Config']['Env'][:-2]
             with self.assertRaisesRegex(ValueError, 'Unexpected Community disclosure launch plan'):
                 _relay_compose_epoch(info, image, Path('/run/relay'), runtime_binding=binding)
             with self.assertRaisesRegex(ValueError, 'changed'):

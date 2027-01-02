@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
+	"encoding/base64"
 	"log"
 	"net"
 	"sync/atomic"
@@ -99,7 +101,7 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 	}
 	if issuer, present, keyErr := configuredFriendDecisionIssuer(); keyErr != nil {
 		log.Printf("Friend decision Host issuer unavailable: %v", keyErr)
-	} else if present {
+	} else if present && handler.mailbox.gate != nil && handler.mailbox.gate.authority.protocol != 8 {
 		scope, scopeErr := friendDecisionInstalledScope(ctx, store.db, binding)
 		if scopeErr == nil {
 			scopeErr = attachFriendDecisionHostIssuer(handler, binding, scope, secret,
@@ -176,6 +178,11 @@ func attachLinuxCommunityDisclosure(ctx context.Context, store *membershipStore,
 	attach, closeGuard := startLinuxCommunityDisclosureGuard(ctx, store, binding, secret, exchange, probe)
 	if attach != nil {
 		attach(handler)
+		if handler.mailbox.gate != nil && handler.mailbox.gate.authority.protocol == 8 {
+			if err := attachQualifiedLinuxF8Issuer(ctx, store, binding, secret, exchange, handler, true); err != nil {
+				log.Printf("F8 Host issuer unavailable: %v", err)
+			}
+		}
 	}
 	return handler, func() {
 		releaseDisclosure()
@@ -183,6 +190,39 @@ func attachLinuxCommunityDisclosure(ctx context.Context, store *membershipStore,
 			closeGuard()
 		}
 	}, nil
+}
+
+// F8 is a closed installed QA route. The environment key alone is never
+// authority: the B38 writer guard must have opened against the same Host,
+// and its exact launch scope must pin this key before any issuer is attached.
+func attachQualifiedLinuxF8Issuer(ctx context.Context, store *membershipStore,
+	binding relayHostBinding, secret [32]byte, exchange exchangeCommunityDisclosureHost,
+	handler *relayMailboxHTTPHandler, disclosureGuardOpen bool) error {
+	if !relayF8IssuerQAQualified || !relayStockCommonCommunityNativeQualified ||
+		!disclosureGuardOpen || store == nil || store.db == nil || handler == nil ||
+		handler.mailbox.gate == nil || handler.mailbox.gate.authority.protocol != 8 {
+		return errFriendDecisionHostClient
+	}
+	issuer, present, err := configuredFriendDecisionIssuer()
+	if err != nil || !present {
+		return errFriendDecisionHostClient
+	}
+	plan, present, err := configuredCommunityDisclosureLaunchPlan(binding)
+	if err != nil || !present || plan.IssuerPublicKey == "" ||
+		plan.IssuerPublicKey != base64.RawURLEncoding.EncodeToString(issuer) ||
+		verifyCommunityDisclosureLaunchScope(ctx, store.db, plan.Scope) != nil {
+		return errFriendDecisionHostClient
+	}
+	scope, err := friendDecisionInstalledScope(ctx, store.db, binding)
+	if err != nil || scope != plan.Scope {
+		return errFriendDecisionHostClient
+	}
+	if err := attachFriendDecisionHostIssuer(handler, binding, scope, secret,
+		ed25519.PublicKey(issuer), time.Now, exchange); err != nil {
+		return err
+	}
+	handler.mailbox.friendDecisionV7Qualified = true
+	return nil
 }
 
 func openLinuxStandaloneRelayPayload(roomDir string, scope relaypolicy.FriendCodeScope) (standaloneRelayEmbeddedPayload, error) {
