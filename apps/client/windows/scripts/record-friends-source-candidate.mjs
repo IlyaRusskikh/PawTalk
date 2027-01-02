@@ -23,6 +23,15 @@ export const sourceFiles = Object.freeze([
   'apps/client/windows/native/binding.gyp',
   'apps/client/windows/native/paw-lock/hello.cc',
 ]);
+export const requiredRelayE2EFields = Object.freeze([
+  'renderedConversationUIQualified', 'pendingPreviewIPCQualified',
+  'pendingPreviewUIQualified', 'pendingOriginalFetchZeroQualified',
+  'receiptQualified', 'attachmentQualified', 'attachmentReopenQualified',
+  'postReopenDeliveryQualified',
+]);
+export const requiredInstalledRelayEvidence = Object.freeze([
+  'stockFriendsMainQualified', 'renderedProfileUIQualified', ...requiredRelayE2EFields,
+]);
 
 export function friendsSourceCandidateReceipt({ run, stage, installerSha256, sums,
   licenseZipSha256, sourceDigests, sourceReceiptSha256, storageReceiptSha256,
@@ -57,6 +66,16 @@ export function friendsSourceCandidateReceipt({ run, stage, installerSha256, sum
   assert.equal(active.sourceStageQualified, true);
   assert.equal(active.installedProfilesQualified, 2);
   assert.match(active.installerSha256, hex);
+  for (const result of [relay, active]) {
+    for (const field of requiredInstalledRelayEvidence) assert.equal(result[field], true,
+      `Installed Friends source candidate lacks ${field}`);
+    assert.equal(result.stockFriendsUIQualified, false,
+      'Installed Friends Main/IPC evidence is not complete UI acceptance');
+    assert.equal(result.relaySyntheticPublicAliasOnly, true,
+      'Source candidate must not imply public Internet reachability');
+    assert.equal(result.relayInternetReachabilityQualified, false,
+      'Source candidate must not claim external network reachability');
+  }
   return {
     schema: 1,
     scope: 'unpublished ordinary Friends source-native candidate',
@@ -71,6 +90,9 @@ export function friendsSourceCandidateReceipt({ run, stage, installerSha256, sum
     helloSha256: stage.helloSha256,
     pawLockActivation: false,
     activeQaInstallerSha256: active.installerSha256,
+    installedRelayEvidence: Object.fromEntries(requiredInstalledRelayEvidence.map(field => [field, true])),
+    stockFriendsUIQualified: false, relaySyntheticPublicAliasOnly: true,
+    relayInternetReachabilityQualified: false,
     releaseEligible: false,
   };
 }

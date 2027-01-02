@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { requiredRelayE2EFields } from './record-friends-source-candidate.mjs';
 
 // Installs the unmodified stock-shaped candidate on an ephemeral hosted runner.
 // Update/downgrade compatibility and Friends UI remain separate gates.
@@ -213,9 +214,7 @@ const aliasCommand = (verb, extra = '') => spawnSync('powershell.exe', ['-NoProf
 const added = aliasCommand('New-NetIPAddress', '-PrefixLength 32 -SkipAsSource $true');
 if (added.error) throw added.error;
 assert.equal(added.status, 0, `Could not establish disposable stock Relay route: ${added.stderr}`);
-let renderedConversationUIQualified = false;
-let pendingPreviewIPCQualified = false;
-let pendingPreviewUIQualified = false;
+let installedRelayEvidence = null;
 try {
   const hostsFile = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'drivers', 'etc', 'hosts');
   const originalHosts = await readFile(hostsFile);
@@ -253,9 +252,10 @@ try {
       'Installed stock Relay did not expose an addressed JPEG before the original download');
     assert.equal(report.pendingPreviewUIQualified, true,
       'Installed stock Relay did not render the addressed JPEG before the original download');
-    renderedConversationUIQualified = true;
-    pendingPreviewIPCQualified = true;
-    pendingPreviewUIQualified = true;
+    for (const field of requiredRelayE2EFields) {
+      assert.equal(report[field], true, `Installed stock Relay did not qualify ${field}`);
+    }
+    installedRelayEvidence = Object.fromEntries(requiredRelayE2EFields.map(field => [field, report[field]]));
   } finally {
     await writeFile(hostsFile, originalHosts);
   }
@@ -265,10 +265,10 @@ try {
   assert.equal(removed.status, 0, `Could not remove disposable stock Relay route: ${removed.stderr}`);
 }
 const installerSha256 = createHash('sha256').update(await readFile(installer)).digest('hex');
+assert.ok(installedRelayEvidence, 'Installed Relay evidence was not recorded');
 console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_NATIVE_PASS',
   installerSha256, installed, updateDowngradeQualified: false, stockFriendsUIQualified: false,
   stockFriendsMainQualified: true, installedProfilesQualified: 2, renderedProfileUIQualified: true,
-  renderedConversationUIQualified,
-  pendingPreviewIPCQualified, pendingPreviewUIQualified,
+  ...installedRelayEvidence,
   relayE2EQualified: true, sourceStageQualified: sourceStage || ordinaryStage,
   relaySyntheticPublicAliasOnly: true, relayInternetReachabilityQualified: false }));

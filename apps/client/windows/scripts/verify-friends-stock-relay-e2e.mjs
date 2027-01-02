@@ -1233,6 +1233,7 @@ try {
     internetReachabilityQualified: false, messageId: sent.messageId, receiptQualified: true,
     attachmentQualified: true, attachmentReopenQualified: true,
     pendingPreviewIPCQualified: !managed, pendingPreviewUIQualified: !managed,
+    pendingOriginalFetchZeroQualified: !managed,
     renderedConversationUIQualified: true, postReopenDeliveryQualified: true,
     sharedCommunityInstalledConsentCardRevokeQualified: managed,
     sharedCommunityQACapabilityQualified: true, sharedCommunityDisclosureQualified: false,
