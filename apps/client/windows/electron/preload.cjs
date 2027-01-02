@@ -58,6 +58,11 @@ contextBridge.exposeInMainWorld('desktop', {
   queuePersistentOwnPreviewTransfer: (profileId, peerDeviceId, rosterHead, peerId, approvalDigest, role, messageId = null) =>
     ipcRenderer.invoke('friends-persistent-own-preview-queue', profileId, peerDeviceId, rosterHead,
       peerId, approvalDigest, role, messageId),
+  checkPersistentOwnTextConsent: (profileId, peerDeviceId, rosterHead, peerId) =>
+    ipcRenderer.invoke('friends-persistent-own-text-consent', profileId, peerDeviceId, rosterHead, peerId),
+  queuePersistentOwnTextTransfer: (profileId, peerDeviceId, rosterHead, peerId, approvalDigest, role) =>
+    ipcRenderer.invoke('friends-persistent-own-text-queue', profileId, peerDeviceId, rosterHead,
+      peerId, approvalDigest, role),
   renameFriendsOwnDevice: (profileId, deviceId, rosterHead, name) => ipcRenderer.invoke('friends-device-roster-rename', profileId, deviceId, rosterHead, name),
   revokeFriendsOwnDevice: (profileId, deviceId, rosterHead) => ipcRenderer.invoke('friends-device-roster-revoke', profileId, deviceId, rosterHead),
   publishFriendsOwnRoster: (profileId, rosterHead) => ipcRenderer.invoke('friends-device-roster-publish', profileId, rosterHead),

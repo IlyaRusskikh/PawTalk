@@ -355,6 +355,10 @@ interface Window {
       peerId: string): Promise<FriendsOwnPreviewConsentResult>;
     queuePersistentOwnPreviewTransfer?(profileId: string, peerDeviceId: string, rosterHead: string,
       peerId: string, approvalDigest: string, role: 'sender' | 'recipient', messageId: string | null): Promise<FriendsOwnPreviewTransferResult>;
+    checkPersistentOwnTextConsent?(profileId: string, peerDeviceId: string, rosterHead: string,
+      peerId: string): Promise<FriendsOwnPreviewConsentResult>;
+    queuePersistentOwnTextTransfer?(profileId: string, peerDeviceId: string, rosterHead: string,
+      peerId: string, approvalDigest: string, role: 'sender' | 'recipient'): Promise<FriendsOwnPreviewTransferResult>;
     renameFriendsOwnDevice?(profileId: string, deviceId: string, rosterHead: string, name: string): Promise<FriendsDeviceRenameResult>;
     revokeFriendsOwnDevice?(profileId: string, deviceId: string, rosterHead: string): Promise<FriendsDeviceRevocationResult>;
     publishFriendsOwnRoster?(profileId: string, rosterHead: string): Promise<FriendsRosterPublicationResult>;

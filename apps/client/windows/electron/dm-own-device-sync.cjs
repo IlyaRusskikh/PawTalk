@@ -29,6 +29,7 @@ const { captureArchivedFriendsAttachment, readArchivedFriendsAttachment, decodeA
   require('./friends-history-attachment-transfer.cjs');
 const { captureVerifiedOwnPreviewTransfer, readOwnPreviewTransfer, ownPreviewPage, splitOwnPreviewTransfer } =
   require('./friends-own-preview-transfer.cjs');
+const { readOwnContentReceipt, recordOwnContentReceipt } = require('./friends-own-content-receipts.cjs');
 
 const sent = 'own-device-profile-outbox';
 const received = 'own-device-profile-inbox';
@@ -117,7 +118,8 @@ function readOfferPacket(bytes, binding, envelopeId, expiresAtMs) {
 
 function contentPacket(binding, envelopeId, expiresAtMs, kind, payload) {
   if (![binding, envelopeId].every(isId) || !positive(expiresAtMs) ||
-      !['consent-vote', 'transfer-offer', 'transfer-page', 'transfer-receipt'].includes(kind) ||
+      !['consent-vote', 'transfer-offer', 'transfer-page', 'transfer-receipt',
+        'text-manifest', 'text-segment', 'text-page'].includes(kind) ||
       payload === null || typeof payload !== 'object' || Array.isArray(payload)) throw invalid();
   if (kind === 'consent-vote' && (!exact(payload, ['approvalDigest', 'deviceId', 'signature']) ||
       ![payload.approvalDigest, payload.deviceId].every(isId) ||
@@ -272,7 +274,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   if (contentOutbox !== undefined && (role !== 'sender' ||
       !exact(contentOutbox, ['kind', 'keyId', 'requireCurrent', 'capture', 'authorizeData', 'check']) ||
       !isId(contentOutbox.keyId) || typeof contentOutbox.kind !== 'string' ||
-      !['consent-vote', 'transfer-offer', 'transfer-page', 'transfer-receipt'].includes(contentOutbox.kind) ||
+      !['consent-vote', 'transfer-offer', 'transfer-page', 'transfer-receipt',
+        'text-manifest', 'text-segment', 'text-page'].includes(contentOutbox.kind) ||
       ['requireCurrent', 'capture', 'authorizeData', 'check'].some(field => typeof contentOutbox[field] !== 'function'))) throw invalid();
   const temporary = temporaryOwnDeviceStateBinding(context, authority.consentBinding);
   if (context.temporaryRoom && !temporary) throw invalid();
@@ -847,6 +850,15 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     } catch (error) { if (error instanceof ScopeLost) return unavailable; throw error; }
   }
 
+  async function retireAcceptedContentInTransaction(tx, operationId) {
+    if (!contentOutbox || role !== 'sender' || !isOperation(operationId)) return false;
+    const row = await readState(tx, outbox, key, sentRow);
+    if (!row || row.binding !== binding || row.operationId !== operationId ||
+        row.revision !== 1 || row.accepted !== true) return false;
+    await tx.removeState(outbox, key);
+    return true;
+  }
+
   async function stageCompletion({ operationId, expectedRevision, expiresAtMs } = {}) {
     if (!interactiveCompletion || role !== 'sender') return unavailable;
     return stage(operationId, expectedRevision, expiresAtMs, tx => interactiveCompletion.capture(tx, expiresAtMs));
@@ -1259,7 +1271,10 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       return found;
     }
     try {
-      const before = await writer(storage, expiresAtMs, tx => readState(tx, inbox, key, receivedRow));
+      // Content-purpose packets can contain thousands of bounded history
+      // segments. Their exact replay receipts live in protected shards; one
+      // small rolling inbox row cannot carry every live envelope ID.
+      const before = contentInbox ? null : await writer(storage, expiresAtMs, tx => readState(tx, inbox, key, receivedRow));
       let saved = marker(before);
       let status = 'duplicate';
       if (!saved) {
@@ -1270,7 +1285,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         const result = await writer(delivery, expiresAtMs, async tx => {
           signal?.throwIfAborted();
           const previous = await readState(tx, inbox, key, receivedRow);
-          const existing = marker(previous);
+          const existing = contentInbox ? await readOwnContentReceipt(tx,
+            { binding, envelopeId, expiresAtMs, nowMs: current(expiresAtMs) }) : marker(previous);
           if (existing) {
             if (existing.digest !== packetDigest) throw invalid();
             return { saved: existing, status: 'duplicate' };
@@ -1279,7 +1295,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
           const recent = (previous?.seen ?? []).filter(item => item.expiresAtMs > observedAt);
           // Never discard a live duplicate proof. A lost acknowledgement can
           // be retried without touching the session until its envelope expires.
-          if (recent.length === maxSeen) return null;
+          if (recent.length === maxSeen && !contentInbox) return null;
           const plaintext = await tx.decryptMessage(reference.address, packet.ciphertext);
           try {
             if (relationshipScope) {
@@ -1293,8 +1309,10 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
               const outcome = await contentInbox.apply(tx, body);
               if (!['applied', 'duplicate'].includes(outcome)) throw invalid();
               const item = { binding, envelopeId, expiresAtMs, digest: packetDigest };
+              await recordOwnContentReceipt(tx, { binding, envelopeId, expiresAtMs,
+                digest: packetDigest, nowMs: observedAt });
               await writeState(tx, inbox, key, { version: 10, revision: (previous?.revision ?? 0) + 1,
-                binding, contentDigest: body.digest, seen: [...recent, item] });
+                binding, contentDigest: body.digest, seen: [...recent.slice(-(maxSeen - 1)), item] });
               signal?.throwIfAborted();
               return { saved: item, status: outcome };
             }
@@ -1385,7 +1403,9 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         }
       }
       const result = await transfer(transport, 'acknowledge', { ...reference, digest: saved.digest }, signal, expiresAtMs, async tx => {
-        const existing = marker(await readState(tx, inbox, key, receivedRow));
+        const existing = contentInbox ? await readOwnContentReceipt(tx,
+          { binding, envelopeId, expiresAtMs, nowMs: current(expiresAtMs) }) :
+          marker(await readState(tx, inbox, key, receivedRow));
         return existing?.digest === saved.digest;
       });
       current(expiresAtMs);
@@ -1461,7 +1481,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   if (discoverRelationship) return Object.freeze({ receive });
   if (outboundClosure) return Object.freeze({ planClosure, stageClosure, sendPending });
   if (relationshipScope) return Object.freeze({ planRelationship, stageRelationship, sendPending, receive, readRelationshipSubmission: readSubmission });
-  if (contentOutbox) return Object.freeze({ stageContentPacket, sendPending, readContentProgress: readOfferProgress });
+  if (contentOutbox) return Object.freeze({ stageContentPacket, sendPending,
+    readContentProgress: readOfferProgress, retireAcceptedContentInTransaction });
   if (contentInbox) return Object.freeze({ receive });
   if (offer) return role === 'sender' ? Object.freeze({ stageOffer, sendPending, readOfferProgress }) : Object.freeze({ receive });
   if (interactiveCompletion) return role === 'sender'

@@ -1,0 +1,71 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+import test from 'node:test';
+import codec, { splitPersistentOwnTextSegments } from '../electron/friends-persistent-own-text-segments.cjs';
+
+const id = value => createHash('sha256').update(value).digest('hex');
+const approvalDigest = id('text consent');
+const transferId = id('text transfer').slice(0, 32);
+const source = Array.from({ length: 800 }, (_, index) => ({ direction: 'incoming',
+  messageId: id(`text-${index}`), text: `Original ${index}`, timeMs: 1000 + index }));
+
+function fixture() {
+  const states = new Map();
+  const imported = [];
+  let allowed = true;
+  const terms = { category: 'text-history', profileId: id('profile'), peerId: id('peer'),
+    episodeId: id('episode'), relayId: id('relay'), generationId: id('generation'),
+    deviceIds: [id('device-a'), id('device-b')], expiresAtMs: 2000 };
+  const storage = { async transaction(work) {
+    const tx = { async getState(space, key) { const bytes = states.get(`${space}.${key}`);
+      return bytes ? Buffer.from(bytes) : null; },
+    async putState(space, key, bytes) { states.set(`${space}.${key}`, Buffer.from(bytes)); },
+    async removeState(space, key) { states.delete(`${space}.${key}`); },
+    async importFriendsHistoryText({ rows }) { imported.push(...rows); } };
+    return work(tx);
+  } };
+  const sourceCode = readFileSync(new URL('../electron/friends-persistent-own-text-inbox.cjs', import.meta.url), 'utf8');
+  const module = { exports: {} };
+  const names = {
+    './friends-persistent-own-text-segments.cjs': codec,
+    './friends-persistent-own-device-transfer-gate.cjs': {
+      listCurrentPersistentOwnTransferJobsFromTransaction: () => allowed ?
+        [{ role: 'recipient', peerId: terms.peerId, episodeId: terms.episodeId }] : [] },
+  };
+  runInNewContext(sourceCode, { module, Buffer, Date,
+    require: name => names[name] ?? (name === 'node:crypto' ? { createHash } : assert.fail(name)) });
+  const inbox = module.exports.createPersistentOwnTextInbox({ storage, localDeviceId: terms.deviceIds[0],
+    terms, approvalDigest, requireCurrent: () => allowed, clock: () => 1000 });
+  const apply = (kind, payload) => storage.transaction(tx => inbox.apply(tx, {
+    kind, payload, expiresAtMs: 1500 }));
+  return { apply, imported, setAllowed(value) { allowed = value; }, states };
+}
+
+test('protected receiver imports 800 reviewed rows only after every exact segment is complete', async () => {
+  const item = fixture();
+  const package_ = splitPersistentOwnTextSegments(source, approvalDigest, transferId);
+  assert.equal(await item.apply('text-manifest', package_.manifest), 'applied');
+  for (let s = 0; s < package_.segments.length; s++) {
+    assert.equal(await item.apply('text-segment', package_.segments[s]), 'applied');
+    for (const page of package_.pages[s]) assert.equal(await item.apply('text-page', page), 'applied');
+    if (s + 1 < package_.segments.length) assert.equal(item.imported.length, 0);
+  }
+  assert.deepEqual(item.imported, source);
+  assert.equal(await item.apply('text-manifest', package_.manifest), 'duplicate');
+  assert.equal(await item.apply('text-page', package_.pages[0][0]), null);
+});
+
+test('protected receiver rejects a conflict or revoked category without importing', async () => {
+  const item = fixture();
+  const package_ = splitPersistentOwnTextSegments(source, approvalDigest, transferId);
+  assert.equal(await item.apply('text-page', package_.pages[0][0]), null);
+  assert.equal(await item.apply('text-manifest', package_.manifest), 'applied');
+  assert.equal(await item.apply('text-segment', package_.segments[0]), 'applied');
+  assert.equal(await item.apply('text-page', package_.pages[0][0]), 'applied');
+  assert.equal(await item.apply('text-page', { ...package_.pages[0][0], f: package_.pages[0][1].f }), null);
+  item.setAllowed(false);
+  assert.equal(await item.apply('text-page', package_.pages[0][1]), null);
+  assert.equal(item.imported.length, 0);
+});

@@ -520,7 +520,8 @@ test('content transport has a separate protected ratchet and cannot authorize da
     storage: { transaction() {}, delivery() {} }, capability: content,
     contentOutbox: { kind: 'consent-vote', keyId: '8'.repeat(64), requireCurrent: () => true,
       capture: () => packet.payload, authorizeData: () => false, check: () => true } });
-  assert.deepEqual(Object.keys(contentOutbox), ['stageContentPacket', 'sendPending', 'readContentProgress']);
+  assert.deepEqual(Object.keys(contentOutbox), ['stageContentPacket', 'sendPending',
+    'readContentProgress', 'retireAcceptedContentInTransaction']);
   assert.throws(() => createDMOwnDeviceSync({ api: { CiphertextMessageType: { Whisper: 2 } },
     storage: { transaction() {}, delivery() {} }, capability: legacy,
     contentInbox: { requireCurrent: () => true, apply: () => 'applied' } }));
@@ -568,6 +569,7 @@ test('one protected content decrypt routes two consent digests and interleaved d
     reply: { envelopeId: '2'.repeat(64), digest: hash(packet), ciphertext: packet.toString('base64'), accepted: true },
     ready: true };
   const states = new Map();
+  let contentDecryptions = 0;
   const storage = { async transaction(work, fence) {
     const staged = new Map(states);
     const tx = { getState: async (space, key) => space === 'own-device-signal-bootstrap'
@@ -580,7 +582,7 @@ test('one protected content decrypt routes two consent digests and interleaved d
     },
     readInboxActivityHead: async () => null,
     encryptMessage: async (_address, bytes) => Buffer.concat([Buffer.of(2), bytes]),
-    decryptMessage: async (_address, bytes) => Buffer.from(bytes.subarray(1)) };
+    decryptMessage: async (_address, bytes) => { contentDecryptions++; return Buffer.from(bytes.subarray(1)); } };
     const value = await work(tx);
     fence?.();
     states.clear();
@@ -641,6 +643,33 @@ test('one protected content decrypt routes two consent digests and interleaved d
   }
   assert.deepEqual(applied, [['consent-vote', 'a'.repeat(64)], ['transfer-page', 'a'.repeat(64)],
     ['consent-vote', 'b'.repeat(64)]]);
+
+  let firstBulk;
+  for (let index = 0; index < 40; index++) {
+    const envelopeId = hash(Buffer.from(`persistent-content-page-${index}`));
+    const body = encodeOwnDeviceContentPacket(binding, envelopeId, expiresAtMs,
+      'transfer-page', { approvalDigest: 'a'.repeat(64), page: index });
+    const ciphertext = Buffer.concat([Buffer.of(2), Buffer.from(JSON.stringify(body))]);
+    const reference = { address: { senderProfileId: context.profileId, senderDeviceId: peer.deviceId,
+      recipientProfileId: context.profileId, recipientDeviceId: local.deviceId, envelopeId },
+    expiresAtMs, routeRevision: context.routeRevision };
+    const transport = { context, role: 'recipient', deviceId: local.deviceId, requireCurrent: () => true,
+      async fetch(_ref, { withSend }) { await withSend(() => {}); return { expiresAtMs, ciphertext }; },
+      async acknowledge(_ref, { withSend }) { await withSend(() => {}); return { status: 'acknowledged' }; } };
+    if (index === 0) firstBulk = { reference, transport };
+    assert.deepEqual(await engine.receive({ reference, transport, signal: input.signal }),
+      { status: 'applied', acknowledged: true });
+  }
+  const beforeDuplicate = contentDecryptions;
+  assert.deepEqual(await engine.receive({ ...firstBulk, signal: input.signal }),
+    { status: 'duplicate', acknowledged: true });
+  assert.equal(contentDecryptions, beforeDuplicate, 'old page retries must not advance the Signal ratchet');
+  const changedTransport = { ...firstBulk.transport,
+    async fetch(_ref, { withSend }) { await withSend(() => {}); return {
+      expiresAtMs, ciphertext: Buffer.of(2, 1, 2, 3) }; } };
+  assert.deepEqual(await engine.receive({ reference: firstBulk.reference,
+    transport: changedTransport, signal: input.signal }), { status: 'retry' });
+  assert.equal(contentDecryptions, beforeDuplicate, 'conflicting ciphertext must not advance the Signal ratchet');
 
   const terms = { profileId: context.profileId, deviceIds: [local.deviceId, peer.deviceId].sort(),
     relayId: context.route.relayId, generationId: context.route.generationId, origin: context.route.origin,

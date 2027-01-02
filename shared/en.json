@@ -2632,5 +2632,15 @@
   "Перенос поставлен в очередь для выбранного устройства.": "Transfer queued for the selected device.",
   "Перенос отменён.": "Transfer cancelled.",
   "Согласие или источник устарели. Обновите список.": "The consent or source is stale. Refresh the list.",
-  "Не удалось поставить перенос в очередь.": "Could not queue the transfer."
+  "Не удалось поставить перенос в очередь.": "Could not queue the transfer.",
+  "Проверить согласие на текстовую историю": "Check text history consent",
+  "Передать текстовую историю своему устройству": "Transfer text history to your device",
+  "Принять текстовую историю со своего устройства": "Receive text history from your device",
+  "Оба устройства отдельно разрешили эту категорию и диалог. История переносится без ключей собеседника и старых Signal-сессий.": "Both devices separately approved this category and conversation. History is transferred without the peer's keys or old Signal sessions.",
+  "Оба устройства подтвердили перенос текста для выбранного диалога.": "Both devices approved text transfer for this conversation.",
+  "Перенос текста ждёт подтверждения категории на обоих устройствах.": "Text transfer is waiting for category approval on both devices.",
+  "Не удалось проверить согласие на текст.": "Could not check text consent.",
+  "Перенос текста поставлен в очередь для выбранного устройства.": "Text transfer queued for the selected device.",
+  "Согласие или текстовая история устарели. Обновите список.": "The consent or text history is stale. Refresh the list.",
+  "Не удалось поставить текст в очередь.": "Could not queue the text transfer."
 }

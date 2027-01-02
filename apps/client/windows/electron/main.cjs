@@ -35,6 +35,7 @@ const { registerFriendsOwnDeviceRelayIPC } = require('./friends-own-device-relay
 const { registerPersistentOwnDeviceTransportVoteIPC } = require('./friends-persistent-own-device-transport-ipc.cjs');
 const { registerPersistentOwnDeviceContentVoteIPC } = require('./friends-persistent-own-device-content-ipc.cjs');
 const { registerPersistentOwnPreviewTransferIPC } = require('./friends-persistent-own-preview-ipc.cjs');
+const { registerPersistentOwnTextTransferIPC } = require('./friends-persistent-own-text-ipc.cjs');
 const { registerTemporaryFriendsOwnDeviceSyncIPC } = require('./friends-temporary-own-device-ipc.cjs');
 const { registerTemporaryFriendsRelationshipIPC } = require('./friends-temporary-relationship-ipc.cjs');
 const { registerTemporarySiblingRenewalIPC } = require('./friends-temporary-sibling-renewal-ipc.cjs');
@@ -968,6 +969,23 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
           t('Другое устройство') + ' ' + peerDeviceId, t('ID контакта') + ' ' + peerId,
           t('Эпизод дружбы') + ' ' + episodeId,
           ...(messageId ? [t('ID сообщения') + ' ' + messageId] : [])].join('\n'),
+        buttons: [t('Отмена'), t('Подтвердить')], cancelId: 0, defaultId: 0, noLink: true });
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
+  });
+  registerPersistentOwnTextTransferIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
+    captureForeground, withSelectionAccess: withRelaySelection, identity, devices: relayDevice,
+    rosters: rosterReader, enabled: nativeSignal?.ownDeviceSync?.persistentContentTransport === true,
+    onChanged(peerDeviceId) { ownDeviceRelay?.wake(peerDeviceId); },
+    async confirmTransfer({ role, peerId, peerDeviceId, episodeId, rowCount }) {
+      const title = t(role === 'sender' ? 'Передать текстовую историю своему устройству' :
+        'Принять текстовую историю со своего устройства');
+      const result = await dialog.showMessageBox(win, { type: 'question', title, message: title,
+        detail: [t('Оба устройства отдельно разрешили эту категорию и диалог. История переносится без ключей собеседника и старых Signal-сессий.'),
+          t('Другое устройство') + ' ' + peerDeviceId,
+          t('ID контакта') + ' ' + peerId, t('Эпизод дружбы') + ' ' + episodeId,
+          ...(rowCount !== null ? [t('Строк истории') + ' ' + rowCount] : [])].join('\n'),
         buttons: [t('Отмена'), t('Подтвердить')], cancelId: 0, defaultId: 0, noLink: true });
       await new Promise(resolve => setImmediate(resolve));
       return result.response === 1;

@@ -12,6 +12,8 @@ type Props = {
   checkPreview?(peerId: string): Promise<FriendsOwnPreviewConsentResult>;
   queuePreview?(peerId: string, approvalDigest: string, role: 'sender' | 'recipient',
     messageId: string | null): Promise<FriendsOwnPreviewTransferResult>;
+  checkText?(peerId: string): Promise<FriendsOwnPreviewConsentResult>;
+  queueText?(peerId: string, approvalDigest: string, role: 'sender' | 'recipient'): Promise<FriendsOwnPreviewTransferResult>;
   onClose(): void;
   onLocked(): void;
 };
@@ -25,7 +27,7 @@ const phaseText: Record<Extract<FriendsOwnDeviceRelayPage, { status: 'ready' }>[
 };
 
 export function FriendsOwnDeviceRelay({ load, apply, reviewTransport, reviewContent,
-  listContacts, readHistory, checkPreview, queuePreview, onClose, onLocked }: Props) {
+  listContacts, readHistory, checkPreview, queuePreview, checkText, queueText, onClose, onLocked }: Props) {
   const [page, setPage] = useState<FriendsOwnDeviceRelayPage>();
   const [laterPage, setLaterPage] = useState(false);
   const [working, setWorking] = useState(false);
@@ -39,6 +41,7 @@ export function FriendsOwnDeviceRelay({ load, apply, reviewTransport, reviewCont
   const [contacts, setContacts] = useState<Extract<FriendsDirectoryPage, { status: 'ready' }>['rows']>([]);
   const [contactsCursor, setContactsCursor] = useState<string | null>(null);
   const [previewDigest, setPreviewDigest] = useState('');
+  const [textDigest, setTextDigest] = useState('');
   const [previewRows, setPreviewRows] = useState<Extract<FriendsHistoryPage, { status: 'ready' }>['items']>([]);
   const [previewCursor, setPreviewCursor] = useState<string | null>(null);
   const generation = useRef(0);
@@ -59,6 +62,7 @@ export function FriendsOwnDeviceRelay({ load, apply, reviewTransport, reviewCont
         setTransportVote('');
         setContentCode('');
         setPreviewDigest('');
+        setTextDigest('');
         setPreviewRows([]);
         const result = await apply(choice);
         if (!current()) return;
@@ -116,6 +120,7 @@ export function FriendsOwnDeviceRelay({ load, apply, reviewTransport, reviewCont
     setNotice(undefined);
     setContentCode('');
     setPreviewDigest('');
+    setTextDigest('');
     setPreviewRows([]);
     try {
       const result = await reviewContent(contentPeerId, contentCategory, contentReview || null);
@@ -182,6 +187,41 @@ export function FriendsOwnDeviceRelay({ load, apply, reviewTransport, reviewCont
         setPreviewCursor(reply.nextCursor);
       } else setNotice('История миниатюр сейчас недоступна.');
     } catch { if (current()) setNotice('История миниатюр сейчас недоступна.'); }
+    finally { if (turn === generation.current) { pending.current = false; setWorking(false); } }
+  }
+
+  async function checkTextConsent() {
+    if (pending.current || !checkText || !/^[a-f0-9]{64}$/.test(contentPeerId)) return;
+    pending.current = true;
+    const turn = ++generation.current;
+    const current = () => turn === generation.current && !document.hidden && document.hasFocus();
+    setWorking(true);
+    setTextDigest('');
+    try {
+      const reply = await checkText(contentPeerId);
+      if (!current()) return;
+      if (reply.status === 'locked') { onLocked(); return; }
+      if (reply.status === 'ready') { setTextDigest(reply.approvalDigest);
+        setNotice('Оба устройства подтвердили перенос текста для выбранного диалога.'); }
+      else setNotice('Перенос текста ждёт подтверждения категории на обоих устройствах.');
+    } catch { if (current()) setNotice('Не удалось проверить согласие на текст.'); }
+    finally { if (turn === generation.current) { pending.current = false; setWorking(false); } }
+  }
+
+  async function queueHistory(role: 'sender' | 'recipient') {
+    if (pending.current || !queueText || !textDigest || !contentPeerId) return;
+    pending.current = true;
+    const turn = ++generation.current;
+    const current = () => turn === generation.current && !document.hidden && document.hasFocus();
+    setWorking(true);
+    try {
+      const reply = await queueText(contentPeerId, textDigest, role);
+      if (!current()) return;
+      if (reply.status === 'locked') { onLocked(); return; }
+      setNotice(reply.status === 'queued' ? 'Перенос текста поставлен в очередь для выбранного устройства.' :
+        reply.status === 'cancelled' ? 'Перенос отменён.' :
+          'Согласие или текстовая история устарели. Обновите список.');
+    } catch { if (current()) setNotice('Не удалось поставить текст в очередь.'); }
     finally { if (turn === generation.current) { pending.current = false; setWorking(false); } }
   }
 
@@ -252,7 +292,7 @@ export function FriendsOwnDeviceRelay({ load, apply, reviewTransport, reviewCont
           onClick={() => void loadContactsPage(null)}>{t('Выбрать контакт')}</Button>}
         {contacts.length > 0 && <ul className="form-fields">{contacts.filter(row => !('direction' in row)).map(row =>
           <li key={row.peerId}><Button type="button" variant="quiet" disabled={working}
-            onClick={() => { setContentPeerId(row.peerId); setContentCode(''); setPreviewDigest('');
+            onClick={() => { setContentPeerId(row.peerId); setContentCode(''); setPreviewDigest(''); setTextDigest('');
               setPreviewRows([]); setPreviewCursor(null); }}>
             {t('Выбрать')} <bdi>{'alias' in row && row.alias || `${row.peerId.slice(0, 8)}…`}</bdi>
           </Button></li>)}</ul>}
@@ -260,7 +300,7 @@ export function FriendsOwnDeviceRelay({ load, apply, reviewTransport, reviewCont
           onClick={() => void loadContactsPage(contactsCursor)}>{t('Показать ещё диалоги')}</Button>}
         <label htmlFor="own-content-category">{t('Категория переноса')}</label>
         <select id="own-content-category" value={contentCategory} disabled={working}
-          onChange={event => { setContentCategory(event.target.value); setContentCode(''); setPreviewDigest(''); }}>
+          onChange={event => { setContentCategory(event.target.value); setContentCode(''); setPreviewDigest(''); setTextDigest(''); }}>
           <option value="text-history">{t('Текстовая история')}</option>
           <option value="thumbnail">{t('Миниатюры')}</option>
           <option value="poll">{t('Опросы')}</option>
@@ -275,6 +315,16 @@ export function FriendsOwnDeviceRelay({ load, apply, reviewTransport, reviewCont
           <label htmlFor="own-content-code">{t('Код категории для второго устройства')}</label>
           <textarea id="own-content-code" readOnly value={contentCode} onFocus={event => event.currentTarget.select()}/>
         </>}
+        {contentCategory === 'text-history' && contentPeerId && checkText && queueText && <div className="form-fields">
+          <Button type="button" variant="quiet" disabled={working}
+            onClick={() => void checkTextConsent()}>{t('Проверить согласие на текстовую историю')}</Button>
+          {textDigest && <div className="modal-actions">
+            <Button type="button" disabled={working} onClick={() => void queueHistory('sender')}>
+              {t('Передать текст этого диалога')}</Button>
+            <Button type="button" disabled={working} onClick={() => void queueHistory('recipient')}>
+              {t('Принять текст этого диалога')}</Button>
+          </div>}
+        </div>}
         {contentCategory === 'thumbnail' && contentPeerId && checkPreview && queuePreview && <div className="form-fields">
           <Button type="button" variant="quiet" disabled={working}
             onClick={() => void checkThumbnailConsent()}>{t('Проверить согласие на миниатюры')}</Button>

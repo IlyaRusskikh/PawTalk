@@ -18,13 +18,13 @@ const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const unavailable = Object.freeze({ status: 'unavailable' });
 const locked = Object.freeze({ status: 'locked' });
 
-async function activeTerms(scope, snapshot, peerId, approvalDigest, nowMs) {
+async function activeTerms(scope, snapshot, peerId, approvalDigest, nowMs, category = 'thumbnail') {
   return scope.storage.transaction(async tx => {
     const listed = await listVotes(tx, { profileId: scope.profileId,
       localDeviceId: scope.localDeviceId, deviceKeys: snapshot.deviceKeys,
       requireCurrent: () => scope.requireCurrent(), nowMs });
-    const terms = listed.find(value => value.category === 'thumbnail' && value.peerId === peerId &&
-      exactTerms(value, snapshot, scope, peerId, 'thumbnail') &&
+    const terms = listed.find(value => value.category === category && value.peerId === peerId &&
+      exactTerms(value, snapshot, scope, peerId, category) &&
       (approvalDigest === null || digest(value) === approvalDigest));
     return terms && await authorizedConsent(tx, { terms, localDeviceId: scope.localDeviceId,
       requireCurrent: () => scope.requireCurrent(), nowMs }) ? terms : null;
@@ -118,4 +118,5 @@ function registerPersistentOwnPreviewTransferIPC({ ipcMain, authorized, captureD
   });
 }
 
-module.exports = { registerPersistentOwnPreviewTransferIPC };
+module.exports = { registerPersistentOwnPreviewTransferIPC,
+  readCurrentPersistentOwnContentTerms: activeTerms };

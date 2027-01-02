@@ -84,6 +84,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply, listFriendsOwnDevices, renameFriendsOwnDevice, revokeFriendsOwnDevice,
     listFriendsOwnDeviceRelays, applyFriendsOwnDeviceRelay, signPersistentOwnDeviceTransportVote,
     signPersistentOwnDeviceContentVote, checkPersistentOwnPreviewConsent, queuePersistentOwnPreviewTransfer,
+    checkPersistentOwnTextConsent, queuePersistentOwnTextTransfer,
     friendsOwnPresenceReviewAvailable, previewFriendsOwnPresenceRequest, confirmFriendsOwnPresenceRequest, cancelFriendsOwnPresenceRequest,
     friendsPresenceAssignmentAvailable, assignFriendsPresencePublisher,
     publishFriendsOwnRoster, refreshFriendsOwnRoster, issueFriendsRosterTransfer, acceptFriendsRosterTransfer, linkFriendsDevice,
@@ -138,6 +139,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           signContentVote: signPersistentOwnDeviceContentVote,
           checkPreviewConsent: checkPersistentOwnPreviewConsent,
           queuePreviewTransfer: queuePersistentOwnPreviewTransfer,
+          checkTextConsent: checkPersistentOwnTextConsent,
+          queueTextTransfer: queuePersistentOwnTextTransfer,
           presenceAssignment: friendsPresenceAssignmentAvailable && assignFriendsPresencePublisher
             ? { available: friendsPresenceAssignmentAvailable, apply: assignFriendsPresencePublisher } : undefined,
           presenceReview: friendsOwnPresenceReviewAvailable && previewFriendsOwnPresenceRequest &&

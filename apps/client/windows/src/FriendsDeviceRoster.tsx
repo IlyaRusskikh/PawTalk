@@ -24,6 +24,10 @@ export type FriendsDeviceRosterAccess = {
   queuePreviewTransfer?(profileId: string, peerDeviceId: string, rosterHead: string,
     peerId: string, approvalDigest: string, role: 'sender' | 'recipient',
     messageId: string | null): Promise<FriendsOwnPreviewTransferResult>;
+  checkTextConsent?(profileId: string, peerDeviceId: string, rosterHead: string,
+    peerId: string): Promise<FriendsOwnPreviewConsentResult>;
+  queueTextTransfer?(profileId: string, peerDeviceId: string, rosterHead: string,
+    peerId: string, approvalDigest: string, role: 'sender' | 'recipient'): Promise<FriendsOwnPreviewTransferResult>;
   presenceReview?: FriendsOwnPresenceReviewAccess;
   presenceAssignment?: {
     available: NonNullable<NonNullable<Window['desktop']>['friendsPresenceAssignmentAvailable']>;
@@ -37,7 +41,7 @@ type PendingFocus =
   | { kind: 'device-action'; action: 'revoke' | 'rename' | 'transfer'; deviceId: string }
   | { kind: 'rename-input' | 'transfer-input' | 'transfer-code' };
 
-export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, refreshRoster, issueTransfer, acceptTransfer, listRelays, applyRelay, signTransportVote, signContentVote, checkPreviewConsent, queuePreviewTransfer, presenceReview, presenceAssignment, onClear }:
+export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, refreshRoster, issueTransfer, acceptTransfer, listRelays, applyRelay, signTransportVote, signContentVote, checkPreviewConsent, queuePreviewTransfer, checkTextConsent, queueTextTransfer, presenceReview, presenceAssignment, onClear }:
   FriendsDeviceRosterAccess & { profileId: string }) {
   const [open, setOpen] = useState(false);
   const [roster, setRoster] = useState<FriendsDeviceRosterResult>();
@@ -572,6 +576,10 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
                 checkPreviewConsent(profileId, deviceId, roster.rosterHead, peerId) : undefined}
               queuePreview={queuePreviewTransfer ? (peerId, approvalDigest, role, messageId) =>
                 queuePreviewTransfer(profileId, deviceId, roster.rosterHead, peerId, approvalDigest, role, messageId) : undefined}
+              checkText={checkTextConsent ? peerId =>
+                checkTextConsent(profileId, deviceId, roster.rosterHead, peerId) : undefined}
+              queueText={queueTextTransfer ? (peerId, approvalDigest, role) =>
+                queueTextTransfer(profileId, deviceId, roster.rosterHead, peerId, approvalDigest, role) : undefined}
               onLocked={dismissRoster} onClose={() => {
                 restoreRelayFocus.current = true;
                 setRelayDevice(undefined);
