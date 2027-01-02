@@ -25,6 +25,17 @@ const statePath = input => input.ownerFile + '.b38-route-state.json';
 const confirmedHostRevision = new WeakMap();
 const hostPaused = error => ['DM_RELAY_MAILBOX_BUSY', 'DM_RELAY_MAILBOX_UNAVAILABLE'].includes(error?.code);
 
+function consentIssueWindow(offer, requestExpiresAtMs, nowMs = Date.now()) {
+  if (!Number.isSafeInteger(offer?.challengeExpiresAtMs) ||
+      !Number.isSafeInteger(offer?.routeExpiresAtMs) ||
+      !Number.isSafeInteger(requestExpiresAtMs) || !Number.isSafeInteger(nowMs)) {
+    throw new Error('B38 QA consent issue window invalid');
+  }
+  return { challengeRemainingMs: offer.challengeExpiresAtMs - nowMs,
+    requestRemainingMs: requestExpiresAtMs - nowMs,
+    routeRemainingMs: offer.routeExpiresAtMs - nowMs };
+}
+
 function observeHostSuccessor(input, afterRevision) {
   const request = { hostDirectory: input.hostDirectory, hostCommandRevision: afterRevision,
     hostImage: input.hostImage,
@@ -270,10 +281,25 @@ async function establishRoute(input, first, second) {
     requestId, digest: digest(responseCiphertext) }, send));
   const issue = { requesterId: first.info.friendsProfileId, requestId };
   stage = 'issue-first-consent';
-  const offerFirst = await mailboxAction(input, first, (box, send) => box.issueDirectConsent(issue, send));
+  const offerFirst = await mailboxAction(input, first, (box, send) => box.issueDirectConsent({
+    ...issue, includeRouteExpiry: true }, send));
   stage = 'issue-second-consent';
-  const offerSecond = await mailboxAction(input, second, (box, send) => box.issueDirectConsent(issue, send));
+  const beforeSecond = consentIssueWindow(offerFirst, expiresAtMs);
+  if (beforeSecond.challengeRemainingMs <= 0 || beforeSecond.requestRemainingMs <= 0) {
+    throw new Error('first consent offer expired before second device: ' + JSON.stringify(beforeSecond));
+  }
+  let offerSecond;
+  try {
+    offerSecond = await mailboxAction(input, second, (box, send) => box.issueDirectConsent({
+      ...issue, includeRouteExpiry: true }, send));
+  } catch (error) {
+    if (error?.code !== 'DM_RELAY_MAILBOX_DENIED') throw error;
+    throw new Error('second device consent issue denied with window ' +
+      JSON.stringify(consentIssueWindow(offerFirst, expiresAtMs)), { cause: error });
+  }
   assert.equal(offerFirst.digest, offerSecond.digest);
+  assert.equal(offerFirst.challengeExpiresAtMs, offerSecond.challengeExpiresAtMs);
+  assert.equal(offerFirst.routeExpiresAtMs, offerSecond.routeExpiresAtMs);
   stage = 'confirm-first-consent';
   const firstVote = await mailboxAction(input, first, (box, send) => box.confirmDirectConsent({ digest: offerFirst.digest }, send));
   assert.equal(firstVote.committed, false);
@@ -387,4 +413,4 @@ if (require.main === module) {
 }
 
 module.exports = { inspectIssuedCodeResponse, hostPaused, observeHostSuccessor, waitForHostSuccessor,
-  loadState, saveState, run };
+  consentIssueWindow, loadState, saveState, run };

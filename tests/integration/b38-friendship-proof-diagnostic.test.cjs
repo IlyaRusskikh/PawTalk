@@ -3,7 +3,14 @@ const { EventEmitter } = require('node:events');
 const https = require('node:https');
 const { PassThrough } = require('node:stream');
 const { test } = require('node:test');
-const { inspectIssuedCodeResponse, hostPaused, waitForHostSuccessor } = require('./b38-friendship-proof.cjs');
+const { consentIssueWindow, inspectIssuedCodeResponse, hostPaused, waitForHostSuccessor } = require('./b38-friendship-proof.cjs');
+
+test('consent issue diagnosis distinguishes challenge, request and route deadlines without identifiers', () => {
+  assert.deepEqual(consentIssueWindow({ challengeExpiresAtMs: 12000, routeExpiresAtMs: 30000 },
+    18000, 13000), { challengeRemainingMs: -1000, requestRemainingMs: 5000,
+    routeRemainingMs: 17000 });
+  assert.throws(() => consentIssueWindow({ challengeExpiresAtMs: 12000 }, 18000, 13000), /invalid/);
+});
 
 test('route retry waits for a new exact Host successor and rejects invalid or unchanged proof', async () => {
   assert.equal(hostPaused({ code: 'DM_RELAY_MAILBOX_BUSY' }), true);
