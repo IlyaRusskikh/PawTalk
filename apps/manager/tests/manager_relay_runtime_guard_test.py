@@ -24,7 +24,6 @@ class RuntimeMigrationGuardTests(unittest.TestCase):
             with (patch.object(instance, 'relay_reset_daemon', return_value=nullcontext()),
                   patch.object(instance, 'assert_no_reset_worker'),
                   patch.object(instance, '_require_relay_reset_volume_offline'),
-                  patch.object(instance, '_relay_reset_container_options', return_value=[]),
                   patch.object(runtime, '_docker_run', side_effect=refuse_create)):
                 with self.assertRaisesRegex(RuntimeError, 'Unable to identify'):
                     instance._run_relay_migration_worker(state, {}, 'qualified-image',
@@ -33,6 +32,9 @@ class RuntimeMigrationGuardTests(unittest.TestCase):
             self.assertEqual(observed[0][-3:], ('qualified-image', 'serve',
                              'relay-v2-budget-broker-verify'))
             self.assertIn('type=volume,source=pawtalk-data,target=/data,volume-nocopy,readonly', observed[0])
+            self.assertIn('--read-only', observed[0])
+            self.assertEqual(observed[0][observed[0].index('--tmpfs') + 1],
+                             '/run/pawtalk-broker-copy:uid=65532,gid=65532,mode=0700,size=1073741824,noexec,nosuid,nodev')
 
     def test_f7_broker_verify_requires_exact_host_checkpoint_before_worker(self):
         with TemporaryDirectory() as root:

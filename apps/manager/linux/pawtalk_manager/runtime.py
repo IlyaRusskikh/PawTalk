@@ -1356,6 +1356,8 @@ class Runtime:
                               'relay-' + lane + '-' + mode + '-worker')
             args = ['create', '--name', name, '-i', *self._relay_reset_container_options(),
                     '--label', 'io.pawtalk.project=' + state['project'], '--mount', mount,
+                    *(['--tmpfs', '/run/pawtalk-broker-copy:uid=65532,gid=65532,mode=0700,size=1073741824,noexec,nosuid,nodev']
+                      if verify_broker else []),
                      image, 'serve', worker_command]
             try:
                 container_id = _docker_run(*args, timeout=_RELAY_RESET_DOCKER_TIMEOUT).decode('ascii').strip()

@@ -42,7 +42,10 @@ func copyStoppedRelayV2BrokerSnapshot(ctx context.Context, source string, maxByt
 		return "", nil, errRelayV2BrokerSnapshot
 	}
 	source = resolved
-	parent := filepath.Dir(source)
+	parent, err := relayV2BrokerSnapshotParent(source)
+	if err != nil {
+		return "", nil, errRelayV2BrokerSnapshot
+	}
 	target, err := os.MkdirTemp(parent, ".pawtalk-f7-verify-*")
 	if err != nil {
 		return "", nil, errRelayV2BrokerSnapshot

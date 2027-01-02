@@ -12,6 +12,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func relayV2BrokerSnapshotParent(source string) (string, error) {
+	return filepath.Dir(source), nil
+}
+
 func relayV2BrokerSnapshotSourcePinned(source, resolved string) bool {
 	return strings.EqualFold(source, resolved)
 }
