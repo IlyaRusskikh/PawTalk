@@ -43,6 +43,9 @@ native_cutover_qa = '--ear23-native-cutover-scm' in sys.argv
 native_restart_qa = '--ear23-native-restart-scm' in sys.argv
 native_cutover_qa = native_cutover_qa or native_restart_qa
 friends_managed_e2e = '--friends-managed-e2e' in sys.argv
+friends_managed_dm03 = '--friends-managed-dm03' in sys.argv
+if friends_managed_dm03 and not friends_managed_e2e:
+    raise RuntimeError('Installed DM03 requires the managed Friends Relay fixture')
 if friends_managed_e2e and not (native_cutover_qa and native_restart_qa):
     raise RuntimeError('Installed Friends and B38 integration requires the managed Relay successor restart')
 if native_cutover_qa and not scm:
@@ -365,9 +368,14 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
     barrier = fixtures/'friends-managed-admission-barrier'
     barrier.mkdir()
     payload['barrierDir'] = str(barrier)
+    if friends_managed_dm03:
+        assert os.environ.get('PAWTALK_FRIENDS_MANAGED_DM03_QA') == '1'
+        payload['dm03TextQualification'] = True
+        payload['dm03SiblingProfile'] = str(fixtures/'friends-managed-profile-sibling')
     process = subprocess.Popen(['node', str(delivery)], stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     failure = None
+    sibling_invitation_text = None
     try:
         process.stdin.write(json.dumps(payload).encode())
         process.stdin.close()
@@ -669,6 +677,78 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
         readiness = relay_health('before post-restart installed delivery')
         assert readiness['status'] == 'ready' and readiness['pressure'] == 'normal'
         (barrier/'continue-post-reopen-send').write_text('ready')
+        if friends_managed_dm03:
+            linked = json.loads(wait_for_client_barrier('dm03-roster-linked', timeout=360).read_text())
+            assert linked['profileId'] == profile_ids[0]
+            assert all(re.fullmatch(r'[a-f0-9]{64}', linked[name]) for name in
+                       ('rosterHead', 'firstDeviceId', 'siblingDeviceId'))
+            assert linked['firstDeviceId'] != linked['siblingDeviceId']
+            expected_revision = await_managed_relay_open('before separate installed sibling invitation', None,
+                                                         community_status, command, database,
+                                                         minimum_revision=expected_revision)
+            sibling_invitation = run_client('relay-invite', targetProfileId=profile_ids[0],
+                                            phase='installed-dm03-sibling-invite',
+                                            cutoverDigest=cutover_digest, includeInvitationForInstalledQA=True)
+            assert sibling_invitation['relayInvitation']['relayId'] == relay_id
+            assert sibling_invitation['relayInvitation']['generationId'] == generation
+            sibling_invitation_text = sibling_invitation['invitation']
+            expected_revision = await_managed_relay_open('installed sibling invitation', None,
+                                                         community_status, command, database,
+                                                         minimum_revision=expected_revision+2)
+            (barrier/'dm03-sibling-invitation').write_text(sibling_invitation_text)
+            ready_barrier = wait_for_client_barrier('dm03-roster-ready', 'dm03-friendship-proof-missing', timeout=300)
+            assert ready_barrier.name == 'dm03-roster-ready', \
+                f"Installed sibling lacks original friendship proof: {ready_barrier.read_text()}"
+            ready = json.loads(ready_barrier.read_text())
+            assert ready == linked, 'installed sibling changed the reviewed pair after invitation'
+            expected_revision = await_managed_relay_open('installed sibling admission and roster', None,
+                                                         community_status, command, database,
+                                                         minimum_revision=expected_revision)
+            now_ms = int(time.time()*1000)
+            with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
+                rows = connection.execute('''
+                    SELECT i.invite_id,i.redeemed_device,g.expires_at_ms
+                    FROM relay_admission_invitations AS i JOIN relay_admission_grants AS g
+                      ON g.grant_id=i.invite_id AND g.profile_id=i.profile_id
+                    WHERE i.relay_id=? AND i.generation_id=? AND i.profile_id=?
+                      AND i.state=1 AND g.revoked_at_ms IS NULL AND g.expires_at_ms>?
+                      AND i.redeemed_device IN (?,?)''',
+                    (relay_id, generation, profile_ids[0], now_ms,
+                     linked['firstDeviceId'], linked['siblingDeviceId'])).fetchall()
+                proof = connection.execute('''SELECT proof,quarantined FROM relay_session_rosters
+                    WHERE relay_id=? AND generation_id=? AND profile_id=?''',
+                    (relay_id, generation, profile_ids[0])).fetchone()
+            grants = {device: (grant, expires) for grant, device, expires in rows}
+            devices = sorted((linked['firstDeviceId'], linked['siblingDeviceId']))
+            assert len(rows) == len(grants) == 2 and set(grants) == set(devices), \
+                'two distinct redeemed invitation grants are required for installed DM03'
+            assert proof and proof[1] == 0, 'installed sibling roster is absent or quarantined'
+            roster_record = json.loads(proof[0])['record']
+            assert {entry['deviceId'] for entry in roster_record['devices']} >= set(devices)
+            expires_ms = min(roster_record['expiresAtMs'], *(grants[device][1] for device in devices),
+                             now_ms+5*60_000)
+            assert expires_ms > now_ms+2*60_000, 'installed pair grant or roster expires before review'
+            terms = {'relayId': relay_id, 'generationId': generation, 'profileId': profile_ids[0],
+                     'deviceIds': devices, 'category': 'content-transfer-v2',
+                     'rosterHead': linked['rosterHead'],
+                     'grantIds': [grants[device][0] for device in devices],
+                     'nonce': secrets.token_hex(32), 'permissionRevisions': [2**50, 2**50],
+                     'expiresAtMs': expires_ms, 'confirmUntilMs': now_ms+2*60_000}
+            review_text = json.dumps(terms, separators=(',', ':'), ensure_ascii=False)
+            (barrier/'dm03-transport-review.json').write_text(json.dumps({'reviewText': review_text}))
+            votes = json.loads(wait_for_client_barrier('dm03-transport-votes.json', timeout=180).read_text())
+            assert isinstance(votes.get('votes'), list) and len(votes['votes']) == 2
+            expected_revision = await_managed_relay_open('before installed own-device pair issue', None,
+                                                         community_status, command, database,
+                                                         minimum_revision=expected_revision)
+            issued = run_client('relay-own-content-issue', cutoverDigest=cutover_digest,
+                                phase='installed-dm03-pair-issue', reviewText=review_text,
+                                votes=votes['votes'])
+            assert issued['status'] == 'issued' and issued['revisions'] == [2**50+1, 2**50+1]
+            expected_revision = await_managed_relay_open('installed own-device pair issue', None,
+                                                         community_status, command, database,
+                                                         minimum_revision=expected_revision+2)
+            (barrier/'continue-dm03-transport').write_text('ready')
         stdout, stderr = process.communicate(timeout=900)
     except Exception as error:
         failure = error
@@ -677,6 +757,8 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
     output = (stdout + stderr).decode(errors='replace')
     for invitation in invitations:
         output = output.replace(invitation, '[QA invitation redacted]')
+    if sibling_invitation_text:
+        output = output.replace(sibling_invitation_text, '[QA sibling invitation redacted]')
     if failure is not None or process.returncode:
         try:
             with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:

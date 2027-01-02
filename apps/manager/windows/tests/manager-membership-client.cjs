@@ -1,9 +1,11 @@
 const {app}=require('electron');
 const fs=require('node:fs/promises'),path=require('node:path'),assert=require('node:assert/strict');
+const {randomBytes}=require('node:crypto');
 const {createClient}=require('../../../client/windows/tests/membership-electron-client.cjs');
 const {runMigrationPhase}=require('../../tests/protected_migration_client.cjs');
 const {createProtectedRelayOperatorActions}=require('../../../client/windows/electron/protected-relay-operator-ipc.cjs');
 const {decodeRelayInvitation}=require('../../../client/windows/electron/relay-admission-invitation-wire.cjs');
+const {permanentOwnDevicePairDigest}=require('../../../client/windows/electron/friends-permanent-own-device-pair.cjs');
 const fixtureText='Manager API 2 encrypted restore fixture';
 app.setPath('userData',path.join(process.env.PAWTALK_APP_TEST_DIR,'profile'));app.disableHardwareAcceleration();
 app.whenReady().then(async()=>{
@@ -154,6 +156,46 @@ app.whenReady().then(async()=>{
   }
   await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,JSON.stringify(result),{mode:0o600});
   console.log('PASS native OS-protected API 3 Client: relay-invite');app.exit(0);return;
+ }
+ if(input.mode==='relay-own-content-issue'){
+  assert.equal(process.env.GITHUB_ACTIONS,'true');
+  assert.equal(process.env.CI,'true');
+  assert.equal(process.env.PAWTALK_FRIENDS_MANAGED_RELAY_E2E,'1');
+  assert.equal(process.env.PAWTALK_FRIENDS_MANAGED_DM03_QA,'1');
+  assert.match(input.cutoverDigest,/^[a-f0-9]{64}$/);
+  assert.equal(typeof input.reviewText,'string');
+  const terms=JSON.parse(input.reviewText);
+  assert.equal(JSON.stringify(terms),input.reviewText);
+  assert.equal(terms.category,'content-transfer-v2');
+  const digest=permanentOwnDevicePairDigest(terms);
+  assert.match(digest,/^[a-f0-9]{64}$/);
+  assert.equal(input.votes?.length,2);
+  const confirmations=input.votes.map(code=>{
+   const exported=JSON.parse(code);
+   assert.equal(exported.version,1);
+   assert.equal(JSON.stringify(exported.terms),input.reviewText);
+   assert.equal(exported.vote?.digest,digest);
+   return exported.vote;
+  }).sort((a,b)=>a.deviceId.localeCompare(b.deviceId));
+  assert.deepEqual(confirmations.map(vote=>vote.deviceId),terms.deviceIds);
+  const record=(await client.registry())[0];assert.ok(record);
+  const connection=await client.openStoredProtectedRuntime(record.serverId);
+  assert.equal(connection.cutoverDigest,input.cutoverDigest);
+  const access=await client.readProtectedRelayOperator(connection,()=>true);
+  assert.ok(access);
+  assert.equal(access.relayId,terms.relayId);
+  assert.equal(access.generationId,terms.generationId);
+  const now=Date.now();
+  const review={kind:'issue',openedAtMs:now,validUntilMs:now+20_000,
+   terms,reviewedDigest:digest,confirmations};
+  const receipt=await client.changeProtectedRelayOwnDevicePair(connection,access,review,
+   {operationId:randomBytes(32).toString('hex'),requireCurrent:()=>true,
+    signal:new AbortController().signal});
+  assert.equal(receipt.approvalDigest,digest);
+  assert.equal(receipt.revoked,false);
+  await fs.writeFile(process.env.PAWTALK_APP_TEST_OUTPUT,JSON.stringify({status:'issued',
+   approvalDigest:digest,revisions:receipt.revisions,headRevision:receipt.head.revision}),{mode:0o600});
+  console.log('PASS protected permanent own-device content pair issued');app.exit(0);return;
  }
  let state;
  if(input.mode==='join'||input.mode==='audio-new'){

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createSocket } from 'node:dgram';
+import { createServer } from 'node:net';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -320,6 +322,88 @@ const outcomeNotices = {
 const clients = [];
 const InstalledClient = installedFriendsClient({ input, clients, eventually, approveModal, dismissOutcomeNotice, outcomeNotices });
 
+async function availableTemporaryRoomPort() {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const port = 44000 + Math.floor(Math.random() * 11000);
+    const sockets = [];
+    let datagram;
+    try {
+      for (const offset of [0, 1, 3]) {
+        const socket = createServer();
+        sockets.push(socket);
+        await new Promise((resolve, reject) => {
+          socket.once('error', reject);
+          socket.listen(port + offset, '0.0.0.0', resolve);
+        });
+      }
+      datagram = createSocket('udp4');
+      await new Promise((resolve, reject) => {
+        datagram.once('error', reject);
+        datagram.bind(port + 2, '0.0.0.0', resolve);
+      });
+      return port;
+    } catch { /* A temporary room must use an unused port set. */ }
+    finally { try { datagram?.close(); } catch {} await Promise.all(sockets.map(socket => new Promise(resolve => {
+      if (socket.listening) socket.close(resolve);
+      else resolve();
+    }))); }
+  }
+  throw new Error('DM03_TEMPORARY_ROOM_PORT_UNAVAILABLE');
+}
+
+async function qualifyTemporaryOriginalFriendship(source, sibling, sourceDeviceId, siblingDeviceId, peerId) {
+  const member = async (client, action, fields) => {
+    const result = await client.call('membership', action, fields);
+    assert.ok(result && !result.error, `Temporary Community ${action} unavailable: ${JSON.stringify(result?.error)}`);
+    return result.value;
+  };
+  const room = await source.call('startHost', { port: await availableTemporaryRoomPort(),
+    name: 'Installed own-device friendship transfer', protocol: 3, temporaryRelay: true });
+  try {
+    assert.equal(room?.running, true);
+    assert.match(room.serverId ?? '', /^[a-f0-9]{32}$/u);
+    assert.equal(room.relayStorage, 'volatile', 'temporary room Relay did not start');
+    await member(source, 'connect', { serverId: room.serverId });
+    const invitation = await member(source, 'invite', { serverId: room.serverId, kind: 'single' });
+    assert.match(invitation, /^pawtalk:\/\//u);
+    const localInvitation = new URL(room.localAddress);
+    localInvitation.hash = new URL(invitation).hash;
+    await member(sibling, 'join', { address: localInvitation.toString(),
+      nickname: 'Linked device', deviceLabel: 'Installed sibling' });
+    for (const client of [source, sibling]) {
+      const preview = await eventually(() => client.call('friendsRelayLocalEnrollmentPreview', room.serverId),
+        page => page?.status === 'ready', 'temporary room local Relay enrollment', 60_000);
+      const applied = await client.callWithConfirmation('friendsRelayLocalEnrollmentApply', preview.token);
+      assert.ok(['admitted', 'already-admitted'].includes(applied?.status),
+        `Temporary room local Relay admission unavailable: ${JSON.stringify(applied)}`);
+    }
+    const first = await source.callWithConfirmation('changeTemporaryFriendsOwnDeviceSync',
+      room.serverId, siblingDeviceId, 'approve-friendship');
+    assert.ok(['waiting', 'approved'].includes(first?.status));
+    const second = await sibling.callWithConfirmation('changeTemporaryFriendsOwnDeviceSync',
+      room.serverId, sourceDeviceId, 'approve-friendship');
+    assert.ok(['waiting', 'approved'].includes(second?.status));
+    await eventually(async () => {
+      const states = await Promise.all([source, sibling].map(client =>
+        client.call('listTemporaryFriendsOwnDeviceSync', room.serverId)));
+      return states.every(state => state?.status === 'ready' && state.devices?.some(device =>
+        device.status === 'approved' && device.category === 'friendship'));
+    }, Boolean, 'bilateral temporary friendship consent', 90_000);
+    await eventually(() => source.call('listTemporaryFriendsRelationships', room.serverId),
+      page => page?.status === 'ready' && page.contacts?.some(contact =>
+        contact.peerId === peerId && contact.sourceDeviceId === sourceDeviceId),
+      'original signed friendship offered through temporary room', 90_000);
+    await eventually(() => sibling.callWithConfirmation('approveTemporaryFriendsRelationship',
+      room.serverId, sourceDeviceId, peerId),
+    result => result?.status === 'installed', 'original signed friendship installation', 90_000);
+    await eventually(() => sibling.call('getFriendsRelationship', peerId),
+      relation => relation?.status === 'ready' && relation.relationship === 'friends',
+      'installed sibling original friendship', 60_000);
+  } finally {
+    await source.call('stopHost');
+  }
+}
+
 async function qualifyLinkedSibling(sampleText) {
   if (!input.dm03SiblingProfile) return null;
   // The new device starts with its own empty protected store. The installed
@@ -352,7 +436,27 @@ async function qualifyLinkedSibling(sampleText) {
   assert.notEqual(firstDeviceId, siblingDeviceId, 'installed sibling reused the first device identity');
   const publication = await source.call('publishFriendsOwnRoster', source.identity.profileId, primary.rosterHead);
   assert.equal(publication?.status, 'checked', `Linked signed roster was not published: ${JSON.stringify(publication)}`);
-  const invitationForSibling = await issueAdmission(source.identity.profileId);
+  if (input.dm03TextQualification === true) {
+    await qualifyTemporaryOriginalFriendship(source, sibling, firstDeviceId, siblingDeviceId,
+      clients[1].identity.profileId);
+  }
+  let invitationForSibling;
+  if (managed && input.dm03TextQualification === true) {
+    writeFileSync(path.join(input.barrierDir, 'dm03-roster-linked'),
+      JSON.stringify({ profileId: source.identity.profileId, rosterHead: primary.rosterHead,
+        firstDeviceId, siblingDeviceId }), { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'dm03-sibling-invitation')),
+      Boolean, 'separate managed sibling invitation', 600_000);
+    invitationForSibling = readFileSync(path.join(input.barrierDir, 'dm03-sibling-invitation'), 'utf8');
+    const carrier = decodeRelayInvitation(invitationForSibling);
+    assert.equal(carrier?.profileId, source.identity.profileId);
+    assert.equal(carrier?.relayId, input.relayId);
+    assert.equal(carrier?.generationId, input.generationId);
+    assert.equal(carrier?.origin, input.origin);
+    assert.equal(carrier?.tlsFingerprint, input.fingerprint);
+  } else {
+    invitationForSibling = await issueAdmission(source.identity.profileId);
+  }
   const admissionPreview = await sibling.call('friendsRelayInvitationPreview', invitationForSibling);
   assert.equal(admissionPreview?.status, 'ready');
   const admitted = await sibling.callWithConfirmation('friendsRelayInvitationApply', admissionPreview.token);
@@ -372,6 +476,14 @@ async function qualifyLinkedSibling(sampleText) {
   console.log(JSON.stringify({ result: 'FRIENDS_INSTALLED_SIBLING_ROUTE_PASS', ...evidence }));
   if (input.dm03TextQualification === true) {
     const peerId = clients[1].identity.profileId;
+    // A linked roster and two transport grants never establish friendship on
+    // the new SQLCipher profile. Require the original signed episode first.
+    const siblingFriendship = await sibling.call('getFriendsRelationship', peerId);
+    if (siblingFriendship?.status !== 'ready' || siblingFriendship.relationship !== 'friends') {
+      writeFileSync(path.join(input.barrierDir, 'dm03-friendship-proof-missing'),
+        JSON.stringify({ status: siblingFriendship?.status ?? 'absent' }), { flag: 'wx' });
+      throw new Error('DM03_ORIGINAL_FRIENDSHIP_PROOF_MISSING_ON_SIBLING');
+    }
     writeFileSync(path.join(input.barrierDir, 'dm03-roster-ready'), JSON.stringify(evidence), { flag: 'wx' });
     await eventually(() => existsSync(path.join(input.barrierDir, 'dm03-transport-review.json')),
       Boolean, 'Manager exact-pair transport review', 600_000);
@@ -388,9 +500,6 @@ async function qualifyLinkedSibling(sampleText) {
       JSON.stringify({ votes }), { flag: 'wx' });
     await eventually(() => existsSync(path.join(input.barrierDir, 'continue-dm03-transport')),
       Boolean, 'Manager issued exact own-device pair', 600_000);
-    await eventually(() => sibling.call('getFriendsRelationship', peerId),
-      row => row?.status === 'ready' && row.relationship === 'friends',
-      'sibling imported original friendship proof', 180_000);
     const first = await source.callWithConfirmation('signPersistentOwnDeviceContentVote',
       source.identity.profileId, siblingDeviceId, primary.rosterHead, peerId, 'text-history', null);
     assert.equal(first?.status, 'signed');

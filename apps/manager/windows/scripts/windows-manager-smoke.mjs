@@ -11,6 +11,8 @@ import { buildB38InstalledQAServer } from './build-b38-qa-server.mjs';
 const root=path.resolve(import.meta.dirname,'../../../..');
 if(process.platform!=='win32')throw Error('Windows smoke requires Windows');
 const directory=await mkdtemp(path.join(os.tmpdir(),'pawtalk-windows-manager-'));
+const dm03Installed=process.argv.includes('--friends-managed-dm03');
+if(dm03Installed&&!process.argv.includes('--friends-managed-e2e'))throw Error('DM03 installed QA requires managed Friends');
 const stage=path.resolve(process.env.PAWTALK_WINDOWS_MANAGER_STAGE || path.join(root,'release/manager/windows'));
 const hash=b=>createHash('sha256').update(b).digest('hex');
 let vite;
@@ -26,7 +28,7 @@ try{
  const version=(await readFile(path.join(root,'apps/server/VERSION'),'utf8')).trim();
  const ordinaryArchive=process.env.PAWTALK_WINDOWS_SERVER_ZIP || path.join(root,`release/server/PawTalk.Server.${version}.windows-x64.zip`);
  const archive=process.argv.includes('--friends-managed-e2e')
-  ? await buildB38InstalledQAServer({root,directory,ordinaryArchive})
+  ? await buildB38InstalledQAServer({root,directory,ordinaryArchive,dm03:dm03Installed})
   : await readFile(ordinaryArchive);
  for(const v of ['0.9.0','0.9.1','0.9.2']){
   const name=`PawTalk.Server.${v}.windows-x64.zip`;
@@ -64,6 +66,7 @@ try{
   env.PAWTALK_FRIENDS_STOCK_QA='qualified-native-candidate';
   env.PAWTALK_FRIENDS_STOCK_RELAY_E2E='1';
   env.PAWTALK_FRIENDS_MANAGED_RELAY_E2E='1';
+  if(dm03Installed)env.PAWTALK_FRIENDS_MANAGED_DM03_QA='1';
  }
  const go=process.env.PAWTALK_GO||'go';
  if(spawnSync(go,['version'],{windowsHide:true}).status===0){

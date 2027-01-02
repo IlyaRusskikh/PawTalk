@@ -179,7 +179,16 @@ func newManagedRelaySessionRuntime(store *membershipStore, binding relayHostBind
 		return nil, errRelaySessionDenied
 	}
 	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
-	return newBoundRelaySessionRuntime(store, scope, limits, clock, authorize, &binding)
+	session, err := newBoundRelaySessionRuntime(store, scope, limits, clock, authorize, &binding)
+	if err != nil {
+		return nil, err
+	}
+	// This can only be true in the disposable, separately tagged installed
+	// Windows QA binary. Ordinary Server builds never enable content transfer.
+	if relayStockOwnDeviceContentNativeQualified {
+		session.ownDeviceSync, session.ownDeviceContent = true, true
+	}
+	return session, nil
 }
 
 func newBoundRelaySessionRuntime(store *membershipStore, scope relaypolicy.FriendCodeScope, limits relaySessionLimits, clock func() time.Time,
