@@ -9,6 +9,15 @@ from pawtalk_manager.relay_capacity_operator_plan import validate_operator_plan
 
 
 class ComposePortTests(unittest.TestCase):
+    def test_f8_checkpoint_accepts_stock_roster_with_reserved_v2_headroom(self):
+        from pawtalk_manager.relay_operator_launch_plan import _decode, canonical_bytes
+        limits, budgets = fixture.qa_initial_capacity_choice(LIMITS, BUDGETS, 119650000)
+        operator = fixture.qa_roster_operator_choice(plan(budgets), True)
+        operator['checkpoint']['maxBrokerBytes'] = limits['maxQueuedBytes']
+        selection = {'schemaVersion': '2', 'relayID': 'a' * 64, 'relayGeneration': 'b' * 64,
+                     'limits': limits, 'brokerBudgets': budgets, 'operatorPlan': operator}
+        self.assertEqual(_decode(canonical_bytes(selection)), selection)
+
     def test_stock_roster_window_is_a_distinct_valid_host_operator_choice(self):
         short = plan()
         stock = fixture.qa_roster_operator_choice(short, True)

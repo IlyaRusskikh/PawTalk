@@ -1134,7 +1134,7 @@ def main():
     b38_qa_full = '--b38-qa-compose-full' in sys.argv[1:]
     b38_stock_roster = '--b38-qa-compose-stock-roster' in sys.argv[1:]
     f8_qa = '--f8-qa-compose' in sys.argv[1:]
-    if (b38_stock_roster and (f8_qa or b38_qa_full)):
+    if b38_stock_roster and b38_qa_full:
         raise SystemExit('Stock roster QA is a separate B38 baseline')
     if f8_qa and (b38_qa_full or reconcile_v2 or kill_f_v2 or kill_after_f_v2 or
                   kill_after_closed_v2 or kill_twice_v2 or changed_epoch_v2 or foreign_f_v2):
