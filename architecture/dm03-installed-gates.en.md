@@ -7,13 +7,15 @@ empty user-data directory via `PAWTALK_DM03_INSTALLED_SIBLING_PROFILE`. The
 script launches a third instance of the same installed `PawTalk.exe`, executes
 the regular `issue → respond → approve → adopt` protected IPC flow with two
 native confirmations, and compares the common Friends profile ID, distinct
-device IDs, and equal signed `rosterHead`. Its separate result marker is
-`FRIENDS_INSTALLED_SIBLING_LINK_PASS`. The ordinary two-profile path and result
+device IDs, and equal signed `rosterHead`. It then publishes the new roster,
+obtains a separate admission for the second device, and selects the same
+pinned Relay on both. Its separate result marker is
+`FRIENDS_INSTALLED_SIBLING_ROUTE_PASS`. The ordinary two-profile path and result
 marker stay unchanged.
 
-This scenario **does not complete DM-03**. It proves only the first installed
-linking step across three processes. Full acceptance still needs admission of
-both devices to the exact temporary Relay, separate category approvals, an
+This scenario **does not complete DM-03**. It checks installed linking and
+persistent Relay selection across three processes. Full acceptance still
+needs admission of both devices to the exact temporary Relay, separate category approvals, an
 original peer event, Signal transfer between protected databases, deletion,
 conflict, retry, and restart. Go and installed Electron are unavailable in
 this worktree, so the new path has not run yet.

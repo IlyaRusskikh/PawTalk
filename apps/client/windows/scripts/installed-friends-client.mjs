@@ -208,6 +208,16 @@ public static class PawInstalledForeground {
     this.phase = `confirmation-result:linkFriendsDevice:${action}`;
     return this.evaluate('window.__stockRelayConfirmation');
   }
+  async chooseOwnDeviceRelay(token, route) {
+    assert.match(token, /^[a-f0-9]{32}$/u);
+    assert.match(route?.tlsFingerprint ?? '', /^[a-f0-9]{64}$/u);
+    await this.focus('applyFriendsOwnDeviceRelay');
+    this.phase = 'confirmation-start:applyFriendsOwnDeviceRelay';
+    await this.evaluate(`window.__stockRelayConfirmation = window.desktop.applyFriendsOwnDeviceRelay(${JSON.stringify(token)}); true`);
+    approveModal(this.mainPid, { role: 'route', fingerprint: route.tlsFingerprint });
+    this.phase = 'confirmation-result:applyFriendsOwnDeviceRelay';
+    return this.evaluate('window.__stockRelayConfirmation');
+  }
   async close() {
     this.socket?.close();
     if (this.child && this.child.exitCode === null && this.child.signalCode === null) {

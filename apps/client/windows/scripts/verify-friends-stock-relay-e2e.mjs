@@ -113,11 +113,11 @@ async function readRelayPreviewCount(deviceId) {
 
 function approveModal(pid, pairing = null) {
   if (pairing) {
-    assert.ok(['writer', 'joining'].includes(pairing.role));
+    assert.ok(['writer', 'joining', 'route'].includes(pairing.role));
     assert.match(pairing.fingerprint, /^[a-f0-9]{64}$/u);
   }
   const pairRole = pairing?.role ?? '';
-  const pairFingerprint = pairing?.fingerprint.match(/.{8}/gu).join(' ') ?? '';
+  const pairFingerprint = pairing?.role === 'route' ? pairing.fingerprint : pairing?.fingerprint.match(/.{8}/gu).join(' ') ?? '';
   const command = `
 $ErrorActionPreference = 'Stop'
 Add-Type @'
@@ -189,10 +189,12 @@ $pairRole = '${pairRole}'
 $pairFingerprint = '${pairFingerprint}'
 $title = [PawInstalledDialog]::Title($dialog)
 $pairTitle = if ($pairRole -eq 'writer') { @('Добавить устройство Paw', 'Add Paw device') }
-  elseif ($pairRole -eq 'joining') { @('Подключить профиль Paw', 'Connect Paw profile') } else { @() }
+  elseif ($pairRole -eq 'joining') { @('Подключить профиль Paw', 'Connect Paw profile') }
+  elseif ($pairRole -eq 'route') { @('Выбрать Relay для устройства', 'Select Relay for device') } else { @() }
+$approveNames = if ($pairRole -eq 'route') { @('Выбрать Relay', 'Select Relay') } else { @('Код совпадает', 'Code matches') }
 $detail = ($found | ForEach-Object { $_.Current.Name }) -join ' '
 $pairValid = $pairRole -and $title -in $pairTitle -and
-  $approve.Count -eq 1 -and $approve[0].Current.Name -in @('Код совпадает', 'Code matches') -and
+  $approve.Count -eq 1 -and $approve[0].Current.Name -in $approveNames -and
   $detail.Contains($pairFingerprint)
 $ordinaryValid = -not $pairRole -and $approve.Count -eq 1 -and
   -not [string]::IsNullOrWhiteSpace($approve[0].Current.Name) -and $title -ceq $approve[0].Current.Name
@@ -337,9 +339,26 @@ async function qualifyLinkedSibling() {
   assert.match(firstDeviceId ?? '', /^[a-f0-9]{64}$/u);
   assert.match(siblingDeviceId ?? '', /^[a-f0-9]{64}$/u);
   assert.notEqual(firstDeviceId, siblingDeviceId, 'installed sibling reused the first device identity');
+  const publication = await source.call('publishFriendsOwnRoster', source.identity.profileId, primary.rosterHead);
+  assert.equal(publication?.status, 'checked', `Linked signed roster was not published: ${JSON.stringify(publication)}`);
+  const invitationForSibling = await issueAdmission(source.identity.profileId);
+  const admissionPreview = await sibling.call('friendsRelayInvitationPreview', invitationForSibling);
+  assert.equal(admissionPreview?.status, 'ready');
+  const admitted = await sibling.callWithConfirmation('friendsRelayInvitationApply', admissionPreview.token);
+  assert.equal(admitted?.status, 'admitted', `Linked sibling did not receive its own Relay grant: ${JSON.stringify(admitted)}`);
+  for (const [client, peerDeviceId] of [[source, siblingDeviceId], [sibling, firstDeviceId]]) {
+    const page = await eventually(() => client.call('listFriendsOwnDeviceRelays',
+      source.identity.profileId, peerDeviceId, primary.rosterHead, null),
+    value => value?.status === 'ready' && value.choices.some(item => item.route.relayId === input.relayId &&
+      item.route.generationId === input.generationId && item.route.tlsFingerprint === input.fingerprint),
+    'installed sibling admitted Relay choice');
+    const choice = page.choices.find(item => item.route.relayId === input.relayId &&
+      item.route.generationId === input.generationId && item.route.tlsFingerprint === input.fingerprint);
+    assert.equal((await client.chooseOwnDeviceRelay(choice.token, choice.route))?.status, 'selected');
+  }
   const evidence = { profileId: source.identity.profileId, rosterHead: primary.rosterHead,
     firstDeviceId, siblingDeviceId };
-  console.log(JSON.stringify({ result: 'FRIENDS_INSTALLED_SIBLING_LINK_PASS', ...evidence }));
+  console.log(JSON.stringify({ result: 'FRIENDS_INSTALLED_SIBLING_ROUTE_PASS', ...evidence }));
   return evidence;
 }
 
