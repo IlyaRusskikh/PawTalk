@@ -47,6 +47,17 @@ async function retryExplicitEnrollmentUnavailable(method, action, pause = delay,
   throw new Error(`B38 ${method} exhausted bounded admission warmup`);
 }
 
+async function withTemporaryRelayAddress(membership, record, serverId, approvedOrigin, work) {
+  const config = { config: { serverId, name: record.name } };
+  await membership.remember({ ...config, address: approvedOrigin }, record.address);
+  try { return await work(); }
+  finally {
+    // The Relay DNS alias is scoped to this installed QA operation. Preserve
+    // the Community registry used by stock verification and future launches.
+    await membership.remember({ ...config, address: record.address }, approvedOrigin);
+  }
+}
+
 function makeClient(file, input, { mustExist = false } = {}) {
   const fingerprint = new X509Certificate(input.certPem).fingerprint256.replaceAll(':', '').toLowerCase();
   const origin = new URL(input.origin).origin;
@@ -142,7 +153,7 @@ async function enroll(input, factory = makeClient) {
     assert.equal(oldSession.serverId, serverId);
     // The QA-only DNS alias maps to the installed loopback listener. It changes
     // no trust key and cannot bypass the certificate pin or API3 session proof.
-    await membership.remember({ config: { serverId, name: record.name }, address: approvedOrigin });
+    await withTemporaryRelayAddress(membership, record, serverId, approvedOrigin, async () => {
     const route = { origin: approvedOrigin, relayId, generationId, tlsFingerprint: fingerprint };
     const requireCurrent = () => true;
     const withCurrentCommunity = work => membership.withCurrentFriendsRelayCommunity({ route, serverId,
@@ -193,6 +204,7 @@ async function enroll(input, factory = makeClient) {
     parties.push({ communityProfileId: oldSession.profileId, communityDeviceId: oldSession.deviceId,
       friendsProfileId: root.profileId, friendsDeviceId: local.deviceId,
       friendsRosterHead: publication.rosterHead, grantId: grant.grantId });
+    });
   }
   assert.notEqual(parties[0].friendsProfileId, parties[1].friendsProfileId);
   return { first: parties[0], second: parties[1], qa: { firstGrantElapsedMs } };
@@ -213,4 +225,5 @@ if (require.main === module) {
     });
 }
 
-module.exports = { credentialsAt, retryExplicitEnrollmentUnavailable, makeClient, friendsDevice, prepare, enroll, main };
+module.exports = { credentialsAt, retryExplicitEnrollmentUnavailable, withTemporaryRelayAddress,
+  makeClient, friendsDevice, prepare, enroll, main };

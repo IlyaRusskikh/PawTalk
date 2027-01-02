@@ -5,7 +5,8 @@ const assert = require('node:assert/strict');
 const { mkdtempSync, readFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
-const { credentialsAt, retryExplicitEnrollmentUnavailable, friendsDevice, prepare, main } = require('./b38-enrollment.cjs');
+const { credentialsAt, retryExplicitEnrollmentUnavailable, withTemporaryRelayAddress,
+  friendsDevice, prepare, main } = require('./b38-enrollment.cjs');
 const { FriendsIdentity } = require('../../apps/client/windows/electron/friends-identity.cjs');
 const { DMRosterReader } = require('../../apps/client/windows/electron/dm-roster-reader.cjs');
 const { DMRosterCheckpointStore } = require('../../apps/client/windows/electron/dm-roster-checkpoint-store.cjs');
@@ -100,4 +101,26 @@ test('admission warmup repeats only explicit 503 and preserves the exact operati
   await assert.rejects(retryExplicitEnrollmentUnavailable('prepare', async () => {
     throw new Error('RELAY_ENROLLMENT_DENIED');
   }, async () => { throw new Error('unexpected retry'); }), /after 1 attempt/);
+});
+
+test('temporary Relay alias restores the exact Community registry route on success and failure', async () => {
+  const original = 'pawtalk://127.0.0.1:11446/' + 'f'.repeat(64);
+  const alias = 'https://relay.pawtalk.net:11446';
+  let address = original;
+  const membership = { async remember(next, expected) {
+    assert.equal(expected, address);
+    assert.equal(next.config.serverId, serverId);
+    address = next.address;
+  } };
+  const record = { address: original, name: 'Installed Community' };
+  assert.equal(await withTemporaryRelayAddress(membership, record, serverId, alias, async () => {
+    assert.equal(address, alias);
+    return 'enrolled';
+  }), 'enrolled');
+  assert.equal(address, original);
+  await assert.rejects(withTemporaryRelayAddress(membership, record, serverId, alias, async () => {
+    assert.equal(address, alias);
+    throw new Error('test enrollment failure');
+  }), /test enrollment failure/);
+  assert.equal(address, original);
 });
