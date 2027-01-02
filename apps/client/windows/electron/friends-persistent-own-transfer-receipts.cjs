@@ -1,0 +1,141 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+
+const rowSpace = 'own-device-persistent-transfer-receipt';
+const indexSpace = 'own-device-persistent-transfer-receipt-index';
+const maxRows = 128;
+const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const transferId = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
+const exact = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+const invalid = () => new Error('Invalid protected own-device transfer receipt');
+const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+function scopeKey(scope) {
+  const { terms, localDeviceId, approvalDigest, role } = scope ?? {};
+  if (!['sender', 'recipient'].includes(role) || !id(localDeviceId) || !id(approvalDigest) ||
+      !terms?.deviceIds?.includes(localDeviceId) ||
+      ![terms.profileId, terms.relayId, terms.generationId, terms.peerId, terms.episodeId].every(id) ||
+      !['text-history', 'thumbnail'].includes(terms.category)) throw invalid();
+  return hash(['pawtalk-own-transfer-receipt-scope-v1', terms.profileId, localDeviceId,
+    terms.deviceIds, terms.relayId, terms.generationId, terms.peerId, terms.episodeId,
+    terms.category, approvalDigest, role]);
+}
+
+function rowKey(scope, t) {
+  if (!transferId(t)) throw invalid();
+  return hash(['pawtalk-own-transfer-receipt-row-v1', scopeKey(scope), t]);
+}
+
+async function load(tx, namespace, key, max) {
+  const raw = await tx.getState(namespace, key);
+  if (raw === null) return null;
+  try {
+    if (!Buffer.isBuffer(raw) || !raw.length || raw.length > max) throw invalid();
+    const saved = JSON.parse(raw.toString('utf8'));
+    if (JSON.stringify(saved) !== raw.toString('utf8')) throw invalid();
+    return saved;
+  } finally { raw.fill(0); }
+}
+
+async function save(tx, namespace, key, value) {
+  const bytes = Buffer.from(JSON.stringify(value));
+  try { await tx.putState(namespace, key, bytes); } finally { bytes.fill(0); }
+}
+
+async function index(tx, scope) {
+  const saved = await load(tx, indexSpace, scopeKey(scope), 16 * 1024) ?? [];
+  if (!Array.isArray(saved) || saved.length > maxRows || saved.some((entry, position) =>
+    !exact(entry, ['t', 'e']) || !transferId(entry.t) ||
+    !Number.isSafeInteger(entry.e) || entry.e <= 0 ||
+    position > 0 && saved[position - 1].t >= entry.t)) throw invalid();
+  return saved;
+}
+
+async function updateIndex(tx, scope, t, add) {
+  const kept = [];
+  for (const entry of await index(tx, scope)) {
+    if (entry.t === t) continue;
+    if (entry.e > scope.nowMs) kept.push(entry);
+    else await tx.removeState(rowSpace, rowKey(scope, entry.t));
+  }
+  if (add) {
+    if (kept.length >= maxRows) throw invalid();
+    kept.push({ t, e: scope.terms.expiresAtMs });
+    kept.sort((left, right) => left.t.localeCompare(right.t));
+  }
+  if (kept.length) await save(tx, indexSpace, scopeKey(scope), kept);
+  else await tx.removeState(indexSpace, scopeKey(scope));
+}
+
+async function read(tx, scope, t) {
+  const saved = await load(tx, rowSpace, rowKey(scope, t), 512);
+  if (saved === null) return null;
+  if (!exact(saved, ['version', 't', 's', 'confirmed', 'attempt', 'nextAtMs']) ||
+      saved.version !== 1 || saved.t !== t || !id(saved.s) ||
+      typeof saved.confirmed !== 'boolean' || !Number.isSafeInteger(saved.attempt) ||
+      saved.attempt < 0 || !Number.isSafeInteger(saved.nextAtMs) || saved.nextAtMs < 0) throw invalid();
+  return saved;
+}
+
+async function write(tx, scope, t, s, confirmed, resetAttempts = false) {
+  if (!transferId(t) || !id(s)) throw invalid();
+  const prior = await read(tx, scope, t);
+  if (prior?.s !== undefined && prior.s !== s) throw invalid();
+  if (!prior || resetAttempts) await updateIndex(tx, scope, t, true);
+  const row = { version: 1, t, s, confirmed,
+    attempt: resetAttempts ? 0 : prior?.attempt ?? 0,
+    nextAtMs: resetAttempts ? 0 : prior?.nextAtMs ?? 0 };
+  await save(tx, rowSpace, rowKey(scope, t), row);
+  return row;
+}
+
+async function recordApplied(tx, scope, t, s) {
+  if (scope.role !== 'recipient') throw invalid();
+  const old = await read(tx, scope, t);
+  return old ? old.s === s ? old : null : write(tx, scope, t, s, false);
+}
+
+async function recordAppliedReceipt(tx, scope, t, s) {
+  if (scope.role !== 'sender') throw invalid();
+  return write(tx, scope, t, s, true, true);
+}
+
+async function recordAck(tx, scope, t, s) {
+  if (scope.role !== 'recipient') throw invalid();
+  const prior = await read(tx, scope, t);
+  if (prior?.s !== s) return null;
+  const saved = await write(tx, scope, t, s, true);
+  await updateIndex(tx, scope, t, false);
+  return saved;
+}
+
+async function due(tx, scope) {
+  const result = [];
+  for (const entry of await index(tx, scope)) {
+    const row = await read(tx, scope, entry.t);
+    if (row && row.nextAtMs <= scope.nowMs &&
+        (scope.role === 'recipient' ? !row.confirmed : row.confirmed && row.attempt < 2)) result.push(row);
+  }
+  return result;
+}
+
+async function recordSent(tx, scope, t, s, packetExpiresAtMs) {
+  const prior = await read(tx, scope, t);
+  if (!prior || prior.s !== s || !Number.isSafeInteger(packetExpiresAtMs) ||
+      packetExpiresAtMs <= 0 || packetExpiresAtMs > scope.terms.expiresAtMs ||
+      (scope.role === 'recipient' ? prior.confirmed : !prior.confirmed || prior.attempt >= 2)) return null;
+  const row = { ...prior, attempt: prior.attempt + 1,
+    nextAtMs: Math.max(packetExpiresAtMs, scope.nowMs) };
+  await save(tx, rowSpace, rowKey(scope, t), row);
+  if (scope.role === 'sender' && row.attempt >= 2) await updateIndex(tx, scope, t, false);
+  return row;
+}
+
+module.exports = { recordPersistentOwnTransferApplied: recordApplied,
+  recordPersistentOwnTransferAppliedReceipt: recordAppliedReceipt,
+  recordPersistentOwnTransferAck: recordAck,
+  listDuePersistentOwnTransferReceipts: due,
+  recordPersistentOwnTransferReceiptSent: recordSent,
+  readPersistentOwnTransferReceipt: read };

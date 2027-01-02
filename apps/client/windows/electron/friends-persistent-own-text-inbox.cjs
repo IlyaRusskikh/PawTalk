@@ -7,6 +7,8 @@ const { readPersistentOwnTextManifest: readManifest,
   assemblePersistentOwnTextSegments: assemble } = require('./friends-persistent-own-text-segments.cjs');
 const { listCurrentPersistentOwnTransferJobsFromTransaction: listJobs } =
   require('./friends-persistent-own-device-transfer-gate.cjs');
+const { recordPersistentOwnTransferApplied: recordApplied,
+  recordPersistentOwnTransferAck: recordAck } = require('./friends-persistent-own-transfer-receipts.cjs');
 
 const space = 'own-device-persistent-text-inbox';
 const indexSpace = 'own-device-persistent-text-inbox-index';
@@ -42,14 +44,19 @@ async function readSegment(tx, key) {
   try {
     if (!Buffer.isBuffer(raw) || !raw.length || raw.length > 40 * 1024) throw invalid();
     const saved = JSON.parse(raw.toString('utf8'));
+    if (JSON.stringify(readOffer(saved.offer)) !== JSON.stringify(saved.offer) ||
+        JSON.stringify(saved) !== raw.toString('utf8')) throw invalid();
+    if (saved.version === 2) {
+      if (!exact(saved, ['version', 'offer', 'digests']) || !Array.isArray(saved.digests) ||
+          saved.digests.length !== saved.offer.n || saved.digests.some(value => !id(value))) throw invalid();
+      return saved;
+    }
     if (!exact(saved, ['version', 'offer', 'pages']) || saved.version !== 1 ||
-        JSON.stringify(readOffer(saved.offer)) !== JSON.stringify(saved.offer) ||
         !Array.isArray(saved.pages) || saved.pages.length !== saved.offer.n ||
         saved.pages.some((candidate, index) => candidate !== null &&
           (JSON.stringify(readPage(candidate)) !== JSON.stringify(candidate) ||
           candidate.d !== saved.offer.d || candidate.t !== saved.offer.t ||
-          candidate.s !== saved.offer.s || candidate.i !== index || candidate.n !== saved.offer.n)) ||
-        JSON.stringify(saved) !== raw.toString('utf8')) throw invalid();
+          candidate.s !== saved.offer.s || candidate.i !== index || candidate.n !== saved.offer.n))) throw invalid();
     return saved;
   } finally { raw.fill(0); }
 }
@@ -90,14 +97,16 @@ function createPersistentOwnTextInbox({ storage, localDeviceId, terms, approvalD
   const indexKey = keyFor(terms, localDeviceId, 'index', 'index');
 
   async function authorized(tx, body) {
-    if (!current() || !['text-manifest', 'text-segment', 'text-page'].includes(body.kind) ||
+    if (!current() || !['text-manifest', 'text-segment', 'text-page', 'transfer-receipt'].includes(body.kind) ||
         body.payload?.d !== approvalDigest || body.expiresAtMs > terms.expiresAtMs) return false;
     if (!(await listJobs(tx, scope())).some(job => job.role === 'recipient' &&
         job.peerId === terms.peerId && job.episodeId === terms.episodeId)) return false;
     try {
       if (body.kind === 'text-manifest') readManifest(body.payload);
       else if (body.kind === 'text-segment') readOffer(body.payload);
-      else readPage(body.payload);
+      else if (body.kind === 'text-page') readPage(body.payload);
+      else if (!exact(body.payload, ['d', 't', 's', 'phase']) || body.payload.phase !== 'ack' ||
+          !transferId(body.payload.t) || !id(body.payload.s)) return false;
       return current();
     } catch { return false; }
   }
@@ -108,6 +117,12 @@ function createPersistentOwnTextInbox({ storage, localDeviceId, terms, approvalD
     if (!transferId(payload.t)) return null;
     const key = headKey(payload.t);
     const head = await readHead(tx, key);
+    if (body.kind === 'transfer-receipt') {
+      if (!head?.complete || head.manifest.h !== payload.s) return null;
+      const scoped = { terms, localDeviceId, approvalDigest, role: 'recipient', nowMs: clock() };
+      const previous = await recordAck(tx, scoped, payload.t, payload.s);
+      return previous ? 'applied' : null;
+    }
     if (body.kind === 'text-manifest') {
       const selected = readManifest(payload);
       if (head) return JSON.stringify(head.manifest) === JSON.stringify(selected) ? 'duplicate' : null;
@@ -124,10 +139,16 @@ function createPersistentOwnTextInbox({ storage, localDeviceId, terms, approvalD
       await saveIndex(tx, indexKey, retained);
       return current() ? 'applied' : null;
     }
-    if (!head || head.complete || payload.s >= head.manifest.g) return null;
+    if (!head || payload.s >= head.manifest.g) return null;
     const index = payload.s;
     const partKey = segmentKey(payload.t, index);
     const part = await readSegment(tx, partKey);
+    if (head.complete) {
+      if (body.kind === 'text-segment') return part?.version === 2 &&
+        JSON.stringify(part.offer) === JSON.stringify(readOffer(payload)) ? 'duplicate' : null;
+      const selected = readPage(payload);
+      return part?.version === 2 && part.digests[selected.i] === hash(selected) ? 'duplicate' : null;
+    }
     if (body.kind === 'text-segment') {
       const selected = readOffer(payload);
       const expectedPages = index + 1 < head.manifest.g ? 32 : head.manifest.p - index * 32;
@@ -160,7 +181,12 @@ function createPersistentOwnTextInbox({ storage, localDeviceId, terms, approvalD
         rows: captured.slice(offset, offset + 25) });
     }
     await save(tx, key, { ...head, complete: true });
-    for (let s = 0; s < head.manifest.g; s++) await tx.removeState(space, segmentKey(payload.t, s));
+    await recordApplied(tx, { terms, localDeviceId, approvalDigest, role: 'recipient', nowMs: clock() },
+      payload.t, head.manifest.h);
+    for (let s = 0; s < head.manifest.g; s++) {
+      await save(tx, segmentKey(payload.t, s), { version: 2, offer: segments[s],
+        digests: allPages[s].map(hash) });
+    }
     return current() ? 'applied' : null;
   }
 

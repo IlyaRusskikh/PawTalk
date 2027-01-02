@@ -521,7 +521,8 @@ test('content transport has a separate protected ratchet and cannot authorize da
     contentOutbox: { kind: 'consent-vote', keyId: '8'.repeat(64), requireCurrent: () => true,
       capture: () => packet.payload, authorizeData: () => false, check: () => true } });
   assert.deepEqual(Object.keys(contentOutbox), ['stageContentPacket', 'sendPending',
-    'readContentProgress', 'retireAcceptedContentInTransaction']);
+    'readContentProgress', 'retireAcceptedContentInTransaction',
+    'discardExpiredContentInTransaction']);
   assert.throws(() => createDMOwnDeviceSync({ api: { CiphertextMessageType: { Whisper: 2 } },
     storage: { transaction() {}, delivery() {} }, capability: legacy,
     contentInbox: { requireCurrent: () => true, apply: () => 'applied' } }));

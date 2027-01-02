@@ -13,6 +13,9 @@ const { readCurrentPersistentOwnDeviceContentTransportFromTransaction: readTrans
   require('./friends-persistent-own-device-content-transport.cjs');
 const { createPersistentOwnPreviewInbox } = require('./friends-persistent-own-preview-inbox.cjs');
 const { createPersistentOwnTextInbox } = require('./friends-persistent-own-text-inbox.cjs');
+const { createPersistentOwnTextReceipt } = require('./friends-persistent-own-text-receipt.cjs');
+const { createPersistentOwnPreviewReceipt } = require('./friends-persistent-own-preview-receipt.cjs');
+const { dispatchPersistentOwnTransferReceiptSend } = require('./friends-persistent-own-transfer-receipt-send.cjs');
 const { dispatchPersistentOwnPreviewSend } = require('./friends-persistent-own-preview-send.cjs');
 const { dispatchPersistentOwnTextSend } = require('./friends-persistent-own-text-send.cjs');
 
@@ -59,6 +62,11 @@ async function dispatchPersistentOwnDeviceContentControl({ api, storage, sender,
   const textInboxes = new Map([...termsByDigest].filter(([, terms]) => terms.category === 'text-history')
     .map(([approvalDigest, terms]) => [approvalDigest, createPersistentOwnTextInbox({
       storage, localDeviceId, terms, approvalDigest, requireCurrent: live, clock })]));
+  const appliedReceipts = new Map([...termsByDigest].filter(([, terms]) =>
+    ['text-history', 'thumbnail'].includes(terms.category)).map(([approvalDigest, terms]) =>
+    [approvalDigest, (terms.category === 'text-history' ? createPersistentOwnTextReceipt :
+      createPersistentOwnPreviewReceipt)({ storage, localDeviceId, terms, approvalDigest,
+      requireCurrent: live, clock })]));
   const currentTransport = async (tx, terms) => {
     const row = await readTransport(tx, { profileId, deviceId: localDeviceId,
       peerDeviceId: terms.deviceIds.find(deviceId => deviceId !== localDeviceId),
@@ -96,13 +104,17 @@ async function dispatchPersistentOwnDeviceContentControl({ api, storage, sender,
     contentInbox: { requireCurrent: () => !signal.aborted && inbound.current(),
       async authorizeData(tx, body) {
         const terms = termsByDigest.get(body.payload?.d);
-        const inbox = previewInboxes.get(body.payload?.d) ?? textInboxes.get(body.payload?.d);
+        const inbox = body.kind === 'transfer-receipt' && body.payload?.phase === 'applied'
+          ? appliedReceipts.get(body.payload?.d)
+          : previewInboxes.get(body.payload?.d) ?? textInboxes.get(body.payload?.d);
         return !!terms && !!inbox && live(terms) && await currentTransport(tx, terms) &&
           await inbox.authorized(tx, body);
       },
       async apply(tx, body) {
         if (body.kind !== 'consent-vote') {
-          const inbox = previewInboxes.get(body.payload?.d) ?? textInboxes.get(body.payload?.d);
+          const inbox = body.kind === 'transfer-receipt' && body.payload?.phase === 'applied'
+            ? appliedReceipts.get(body.payload?.d)
+            : previewInboxes.get(body.payload?.d) ?? textInboxes.get(body.payload?.d);
           return inbox ? inbox.apply(tx, body) : null;
         }
         const { approvalDigest, deviceId, signature } = body.payload;
@@ -120,15 +132,24 @@ async function dispatchPersistentOwnDeviceContentControl({ api, storage, sender,
     progress.references = [...items];
     progress.nextCursor = nextCursor;
   }
+  let unacknowledged = false;
   for (const reference of progress.references.splice(0, maxReceivePerPass)) {
     if (signal.aborted || !inbound.current()) return;
-    await receive.receive({ reference, transport, signal });
+    const result = await receive.receive({ reference, transport, signal });
+    if (result?.acknowledged !== true) unacknowledged = true;
   }
-  if (!progress.references.length) progress.cursor = progress.nextCursor !== progress.cursor ? progress.nextCursor : null;
+  if (!progress.references.length) progress.cursor = unacknowledged ? null :
+    progress.nextCursor !== progress.cursor ? progress.nextCursor : null;
   progress.transferReason = null;
   for (const [approvalDigest, terms] of termsByDigest) {
     if (!live(terms) || !['thumbnail', 'text-history'].includes(terms.category)) continue;
     try {
+      await dispatchPersistentOwnTransferReceiptSend({ api, storage, sender, recipient,
+        terms, approvalDigest, role: 'recipient', openTransport,
+        transportCurrent: currentTransport, requireCurrent: live, signal, packetTTL, clock });
+      await dispatchPersistentOwnTransferReceiptSend({ api, storage, sender, recipient,
+        terms, approvalDigest, role: 'sender', openTransport,
+        transportCurrent: currentTransport, requireCurrent: live, signal, packetTTL, clock });
       await (terms.category === 'thumbnail' ? dispatchPersistentOwnPreviewSend : dispatchPersistentOwnTextSend)({ api, storage, sender, recipient,
         terms, approvalDigest, openTransport, signal, requireCurrent: live, packetTTL, clock });
     } catch {

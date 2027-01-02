@@ -1,0 +1,56 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import test from 'node:test';
+import receipts from '../electron/friends-persistent-own-transfer-receipts.cjs';
+
+const id = value => createHash('sha256').update(value).digest('hex');
+
+function fixture() {
+  const states = new Map();
+  const devices = [id('device-a'), id('device-b')].sort();
+  const terms = { category: 'text-history', profileId: id('profile'), peerId: id('peer'),
+    episodeId: id('episode'), relayId: id('relay'), generationId: id('generation'),
+    deviceIds: devices, expiresAtMs: 2000 };
+  const common = { terms, approvalDigest: id('approval'), nowMs: 1000 };
+  const sender = { ...common, localDeviceId: devices[0], role: 'sender' };
+  const recipient = { ...common, localDeviceId: devices[1], role: 'recipient' };
+  const storage = { async transaction(work) {
+    const staged = new Map(states);
+    const result = await work({
+      async getState(space, key) { const data = staged.get(`${space}.${key}`); return data ? Buffer.from(data) : null; },
+      async putState(space, key, bytes) { staged.set(`${space}.${key}`, Buffer.from(bytes)); },
+      async removeState(space, key) { staged.delete(`${space}.${key}`); },
+    });
+    states.clear(); for (const [key, value] of staged) states.set(key, value);
+    return result;
+  } };
+  return { storage, sender, recipient, t: id('transfer').slice(0, 32), s: id('snapshot') };
+}
+
+test('applied receipt retries after broker TTL, ack stops recipient, duplicate applied restarts sender ack', async () => {
+  const { storage, sender, recipient, t, s } = fixture();
+  await storage.transaction(tx => receipts.recordPersistentOwnTransferApplied(tx, recipient, t, s));
+  assert.equal((await storage.transaction(tx => receipts.listDuePersistentOwnTransferReceipts(tx, recipient))).length, 1);
+  await storage.transaction(tx => receipts.recordPersistentOwnTransferReceiptSent(tx, recipient, t, s, 1200));
+  assert.equal((await storage.transaction(tx => receipts.listDuePersistentOwnTransferReceipts(tx, recipient))).length, 0);
+  assert.equal((await storage.transaction(tx => receipts.listDuePersistentOwnTransferReceipts(tx,
+    { ...recipient, nowMs: 1200 }))).length, 1);
+  await storage.transaction(tx => receipts.recordPersistentOwnTransferAppliedReceipt(tx, sender, t, s));
+  assert.equal((await storage.transaction(tx => receipts.listDuePersistentOwnTransferReceipts(tx, sender))).length, 1);
+  await storage.transaction(tx => receipts.recordPersistentOwnTransferReceiptSent(tx, sender, t, s, 1200));
+  await storage.transaction(tx => receipts.recordPersistentOwnTransferAck(tx, recipient, t, s));
+  assert.equal((await storage.transaction(tx => receipts.listDuePersistentOwnTransferReceipts(tx,
+    { ...recipient, nowMs: 1200 }))).length, 0);
+  await storage.transaction(tx => receipts.recordPersistentOwnTransferAppliedReceipt(tx, sender, t, s));
+  assert.equal((await storage.transaction(tx => receipts.listDuePersistentOwnTransferReceipts(tx, sender))).length, 1);
+  assert.equal((await storage.transaction(tx => receipts.readPersistentOwnTransferReceipt(tx, sender, t))).confirmed, true);
+});
+
+test('conflicting digest cannot replace an applied transfer', async () => {
+  const { storage, recipient, t, s } = fixture();
+  await storage.transaction(tx => receipts.recordPersistentOwnTransferApplied(tx, recipient, t, s));
+  assert.equal(await storage.transaction(tx => receipts.recordPersistentOwnTransferAck(tx,
+    recipient, t, id('different'))), null);
+  assert.equal((await storage.transaction(tx => receipts.readPersistentOwnTransferReceipt(tx,
+    recipient, t))).s, s);
+});

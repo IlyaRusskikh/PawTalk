@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 import codec, { splitPersistentOwnTextSegments } from '../electron/friends-persistent-own-text-segments.cjs';
+import receipts from '../electron/friends-persistent-own-transfer-receipts.cjs';
 
 const id = value => createHash('sha256').update(value).digest('hex');
 const approvalDigest = id('text consent');
@@ -30,6 +31,7 @@ function fixture() {
   const module = { exports: {} };
   const names = {
     './friends-persistent-own-text-segments.cjs': codec,
+    './friends-persistent-own-transfer-receipts.cjs': receipts,
     './friends-persistent-own-device-transfer-gate.cjs': {
       listCurrentPersistentOwnTransferJobsFromTransaction: () => allowed ?
         [{ role: 'recipient', peerId: terms.peerId, episodeId: terms.episodeId }] : [] },
@@ -40,7 +42,8 @@ function fixture() {
     terms, approvalDigest, requireCurrent: () => allowed, clock: () => 1000 });
   const apply = (kind, payload) => storage.transaction(tx => inbox.apply(tx, {
     kind, payload, expiresAtMs: 1500 }));
-  return { apply, imported, setAllowed(value) { allowed = value; }, states };
+  return { apply, imported, setAllowed(value) { allowed = value; }, states,
+    storage, terms, localDeviceId: terms.deviceIds[0] };
 }
 
 test('protected receiver imports 800 reviewed rows only after every exact segment is complete', async () => {
@@ -53,8 +56,18 @@ test('protected receiver imports 800 reviewed rows only after every exact segmen
     if (s + 1 < package_.segments.length) assert.equal(item.imported.length, 0);
   }
   assert.deepEqual(item.imported, source);
+  assert.equal(await item.apply('text-page', package_.pages[0][0]), 'duplicate');
+  assert.equal(item.imported.length, source.length);
   assert.equal(await item.apply('text-manifest', package_.manifest), 'duplicate');
-  assert.equal(await item.apply('text-page', package_.pages[0][0]), null);
+  assert.equal(await item.apply('text-page', package_.pages[0][0]), 'duplicate');
+  const scope = { terms: item.terms, localDeviceId: item.localDeviceId,
+    approvalDigest, role: 'recipient', nowMs: 1000 };
+  assert.equal((await item.storage.transaction(tx =>
+    receipts.listDuePersistentOwnTransferReceipts(tx, scope))).length, 1);
+  assert.equal(await item.apply('transfer-receipt', { d: approvalDigest,
+    t: transferId, s: package_.manifest.h, phase: 'ack' }), 'applied');
+  assert.equal((await item.storage.transaction(tx =>
+    receipts.listDuePersistentOwnTransferReceipts(tx, scope))).length, 0);
 });
 
 test('protected receiver rejects a conflict or revoked category without importing', async () => {

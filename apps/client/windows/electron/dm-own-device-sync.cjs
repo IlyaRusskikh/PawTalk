@@ -859,6 +859,16 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     return true;
   }
 
+  async function discardExpiredContentInTransaction(tx, operationId, nowMs) {
+    if (!contentOutbox || role !== 'sender' || !isOperation(operationId) ||
+        !Number.isSafeInteger(nowMs) || nowMs <= 0) return false;
+    const row = await readState(tx, outbox, key, sentRow);
+    if (!row || row.binding !== binding || row.operationId !== operationId ||
+        row.accepted !== false || row.expiresAtMs > nowMs) return false;
+    await tx.removeState(outbox, key);
+    return true;
+  }
+
   async function stageCompletion({ operationId, expectedRevision, expiresAtMs } = {}) {
     if (!interactiveCompletion || role !== 'sender') return unavailable;
     return stage(operationId, expectedRevision, expiresAtMs, tx => interactiveCompletion.capture(tx, expiresAtMs));
@@ -1482,7 +1492,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   if (outboundClosure) return Object.freeze({ planClosure, stageClosure, sendPending });
   if (relationshipScope) return Object.freeze({ planRelationship, stageRelationship, sendPending, receive, readRelationshipSubmission: readSubmission });
   if (contentOutbox) return Object.freeze({ stageContentPacket, sendPending,
-    readContentProgress: readOfferProgress, retireAcceptedContentInTransaction });
+    readContentProgress: readOfferProgress, retireAcceptedContentInTransaction,
+    discardExpiredContentInTransaction });
   if (contentInbox) return Object.freeze({ receive });
   if (offer) return role === 'sender' ? Object.freeze({ stageOffer, sendPending, readOfferProgress }) : Object.freeze({ receive });
   if (interactiveCompletion) return role === 'sender'

@@ -10,6 +10,8 @@ const { listCurrentPersistentOwnTransferJobsFromTransaction: listJobs } =
 const { captureFriendsHistoryTransferTextFromTransaction: captureText,
   friendsHistoryTextSnapshotDigest: snapshotDigest } = require('./friends-history-transfer.cjs');
 const { splitPersistentOwnTextSegments } = require('./friends-persistent-own-text-segments.cjs');
+const { readPersistentOwnTransferReceipt: readReceipt } =
+  require('./friends-persistent-own-transfer-receipts.cjs');
 
 const space = 'own-device-persistent-text-send-progress';
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -37,22 +39,31 @@ function progressKey(terms, localDeviceId, transferId) {
 
 async function readProgress(tx, key, manifestDigest, total) {
   const raw = await tx.getState(space, key);
-  if (raw === null) return 0;
+  if (raw === null) return null;
   try {
-    if (!Buffer.isBuffer(raw) || !raw.length || raw.length > 256) throw invalid();
+    if (!Buffer.isBuffer(raw) || !raw.length || raw.length > 384) throw invalid();
     const saved = JSON.parse(raw.toString('utf8'));
     if (JSON.stringify(saved) !== raw.toString('utf8') ||
-        JSON.stringify(Object.keys(saved)) !== JSON.stringify(['version', 'manifestDigest', 'total', 'next']) ||
-        saved.version !== 1 || saved.manifestDigest !== manifestDigest || saved.total !== total ||
-        !Number.isSafeInteger(saved.next) || saved.next < 0 || saved.next > total) throw invalid();
-    return saved.next;
+        JSON.stringify(Object.keys(saved)) !== JSON.stringify(['version', 'manifestDigest', 'total', 'next',
+        'attempt', 'lastExpiresAtMs']) || saved.version !== 2 ||
+        !/^[a-f0-9]{64}$/.test(saved.manifestDigest) ||
+        (manifestDigest !== undefined && saved.manifestDigest !== manifestDigest) ||
+        !Number.isSafeInteger(saved.total) || saved.total < 1 ||
+        (total !== undefined && saved.total !== total) ||
+        !Number.isSafeInteger(saved.next) || saved.next < 0 || saved.next > saved.total ||
+        !Number.isSafeInteger(saved.attempt) || saved.attempt < 0 ||
+        !Number.isSafeInteger(saved.lastExpiresAtMs) || saved.lastExpiresAtMs < 0) throw invalid();
+    return saved;
   } finally { raw.fill(0); }
 }
 
-async function saveProgress(tx, key, manifestDigest, total, next) {
-  const bytes = Buffer.from(JSON.stringify({ version: 1, manifestDigest, total, next }));
+async function saveProgress(tx, key, row) {
+  const bytes = Buffer.from(JSON.stringify(row));
   try { await tx.putState(space, key, bytes); } finally { bytes.fill(0); }
 }
+
+const initial = (manifestDigest, total) => ({ version: 2, manifestDigest, total,
+  next: 0, attempt: 0, lastExpiresAtMs: 0 });
 
 async function dispatchPersistentOwnTextSend({ api, storage, sender, recipient,
   terms, approvalDigest, openTransport, signal, requireCurrent, packetTTL, clock = Date.now }) {
@@ -81,6 +92,8 @@ async function dispatchPersistentOwnTextSend({ api, storage, sender, recipient,
   const transferId = operation(JSON.stringify(['pawtalk-persistent-text-transfer-v1', approvalDigest, job.operationId]));
   const liveJob = async tx => {
     if (!current() || !await transportCurrent(tx)) return false;
+    if ((await readReceipt(tx, { terms, localDeviceId, approvalDigest,
+      role: 'sender', nowMs: clock() }, transferId))?.confirmed) return false;
     return (await listJobs(tx, scope())).some(item => item.operationId === job.operationId &&
       JSON.stringify(item) === JSON.stringify(job));
   };
@@ -96,13 +109,38 @@ async function dispatchPersistentOwnTextSend({ api, storage, sender, recipient,
   if (!prepared || !current()) return;
   const total = count(prepared);
   const key = progressKey(terms, localDeviceId, transferId);
-  let next = await storage.transaction(tx => readProgress(tx, key, prepared.manifest.h, total));
-  if (!Number.isSafeInteger(next) || next >= total || !current()) return;
+  let state = await storage.transaction(async tx => {
+    const saved = await readProgress(tx, key, prepared.manifest.h, total);
+    if (saved) return saved;
+    if (!await liveJob(tx)) return null;
+    const fresh = initial(prepared.manifest.h, total);
+    await saveProgress(tx, key, fresh);
+    return fresh;
+  });
+  if (!state || !current()) return;
+  if ((await storage.transaction(tx => readReceipt(tx, { terms, localDeviceId,
+    approvalDigest, role: 'sender', nowMs: clock() }, transferId)))?.confirmed) return;
+  if (state.next === total) {
+    const backoff = state.attempt === 0 ? 0 :
+      Math.min(60 * 60 * 1000, packetTTL * 2 ** Math.min(state.attempt, 10));
+    if (state.lastExpiresAtMs + backoff > clock() ||
+        !Number.isSafeInteger(state.attempt + 1)) return;
+    state = await storage.transaction(async tx => {
+      if (!await liveJob(tx)) return null;
+      const held = await readProgress(tx, key, prepared.manifest.h, total);
+      if (!held || JSON.stringify(held) !== JSON.stringify(state)) return null;
+      const restarted = { ...held, next: 0, attempt: held.attempt + 1, lastExpiresAtMs: 0 };
+      await saveProgress(tx, key, restarted);
+      return restarted;
+    });
+    if (!state) return;
+  }
+  let next = state.next;
   let transport;
   for (let attempt = 0; attempt < maxAttemptsPerPass && next < total && current(); attempt++) {
     const packet = packetAt(prepared, next);
     if (!packet) throw invalid();
-    const name = `pawtalk-persistent-text:${transferId}:${next}`;
+    const name = `pawtalk-persistent-text:${transferId}:${state.attempt}:${next}`;
     const operationId = operation(name);
     const engine = createDMOwnDeviceSync({ api, storage, capability: sender, clock,
       contentOutbox: { kind: packet.kind, keyId: hash(name), requireCurrent: current,
@@ -112,14 +150,27 @@ async function dispatchPersistentOwnTextSend({ api, storage, sender, recipient,
           return fresh?.manifest.h === prepared.manifest.h &&
             JSON.stringify(packetAt(fresh, next)) === JSON.stringify(packet) ? packet.payload : null;
         } } });
-    const state = await engine.readContentProgress();
-    if (state.status !== 'progress') return;
+    const outboxState = await engine.readContentProgress();
+    if (outboxState.status !== 'progress') return;
+    if (outboxState.revision === 1 && !outboxState.accepted &&
+        outboxState.expiresAtMs <= clock()) {
+      await storage.transaction(async tx => {
+        if (!await liveJob(tx)) return;
+        const held = await readProgress(tx, key, prepared.manifest.h, total);
+        if (!held || held.next !== next || held.attempt !== state.attempt ||
+            !Number.isSafeInteger(held.attempt + 1) ||
+            !await engine.discardExpiredContentInTransaction(tx, operationId, clock())) return;
+        await saveProgress(tx, key, { ...held, next: 0,
+          attempt: held.attempt + 1, lastExpiresAtMs: 0 });
+      });
+      return;
+    }
     const expiresAtMs = Math.min(job.expiresAtMs, sender.context.expiresAtMs,
       recipient.context.expiresAtMs, clock() + packetTTL);
     if (expiresAtMs <= clock()) return;
-    if (state.revision === 0 && (await engine.stageContentPacket({ operationId,
+    if (outboxState.revision === 0 && (await engine.stageContentPacket({ operationId,
       expectedRevision: 0, expiresAtMs })).status !== 'staged') return;
-    if (state.revision === 0 || !state.accepted) {
+    if (outboxState.revision === 0 || !outboxState.accepted) {
       transport ??= await openTransport(sender);
       if (!transport || !current()) return;
       await engine.sendPending({ transport, signal });
@@ -129,9 +180,10 @@ async function dispatchPersistentOwnTextSend({ api, storage, sender, recipient,
     const advanced = await storage.transaction(async tx => {
       if (!await liveJob(tx)) return null;
       const held = await readProgress(tx, key, prepared.manifest.h, total);
-      if (held !== next) return null;
+      if (!held || held.next !== next || held.attempt !== state.attempt) return null;
       if (!await engine.retireAcceptedContentInTransaction(tx, operationId)) return null;
-      await saveProgress(tx, key, prepared.manifest.h, total, next + 1);
+      await saveProgress(tx, key, { ...held, next: next + 1,
+        lastExpiresAtMs: Math.max(held.lastExpiresAtMs, accepted.expiresAtMs) });
       return true;
     });
     if (!advanced) return;
@@ -139,4 +191,6 @@ async function dispatchPersistentOwnTextSend({ api, storage, sender, recipient,
   }
 }
 
-module.exports = { dispatchPersistentOwnTextSend, persistentOwnTextPacketAt: packetAt };
+module.exports = { dispatchPersistentOwnTextSend, persistentOwnTextPacketAt: packetAt,
+  readPersistentOwnTextSendProgressFromTransaction: (tx, terms, localDeviceId, transferId) =>
+    readProgress(tx, progressKey(terms, localDeviceId, transferId), undefined, undefined) };
