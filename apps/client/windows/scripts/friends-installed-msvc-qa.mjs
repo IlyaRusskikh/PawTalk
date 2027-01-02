@@ -144,6 +144,7 @@ if (process.env.PAWTALK_INSTALLED_QA_FIXTURE === '1') {
     'dm-qualified-attachment-preview-relay-native.cjs',
     'ear17-notification-activation-native.cjs',
     'ear16-hello-installed-native.cjs',
+    'ear16-hello-installed-negative.cjs',
     'dm-typing-go-native.cjs',
     'qa-dispatch-smoke.cjs',
   ]);
@@ -220,6 +221,22 @@ const dispatchResult = spawnSync(exe, [dispatchSmoke], {
 if (dispatchResult.error) throw dispatchResult.error;
 assert.equal(dispatchResult.status, 0, `Installed QA dispatch failed: ${dispatchResult.stderr}`);
 assert.equal(await readFile(dispatchMarker, 'utf8'), 'installed-qa-dispatch-ok');
+const ear16NegativePath = path.join(work, 'ear16-negative.json');
+const ear16NegativeFixture = path.join(project, 'apps/client/windows/tests/ear16-hello-installed-negative.cjs');
+const ear16NegativeRun = spawnSync(exe, [ear16NegativeFixture], {
+  cwd: installed, windowsHide: true, timeout: 30_000, encoding: 'utf8', maxBuffer: 1024 * 1024,
+  env: friendsStockProbeEnv(process.env, { PAWTALK_INSTALLED_QA_FIXTURE: '1',
+    PAWTALK_EAR16_INSTALLED_NEGATIVE: '1', PAWTALK_EAR16_NEGATIVE_RESULT_PATH: ear16NegativePath }),
+});
+if (ear16NegativeRun.error) throw ear16NegativeRun.error;
+assert.equal(ear16NegativeRun.status, 0,
+  `Installed EAR-16 negative Hello failed: ${ear16NegativeRun.stderr || ear16NegativeRun.stdout}`);
+const ear16NegativeReport = JSON.parse(await readFile(ear16NegativePath, 'utf8'));
+assert.deepEqual({ result: ear16NegativeReport.result, installedQa: ear16NegativeReport.installedQa,
+  invalidHandle: ear16NegativeReport.invalidHandle, hiddenWindow: ear16NegativeReport.hiddenWindow,
+  destroyedWindow: ear16NegativeReport.destroyedWindow, nativeVerifyCalls: ear16NegativeReport.nativeVerifyCalls },
+{ result: 'PASS', installedQa: true, invalidHandle: 'unavailable', hiddenWindow: 'unavailable',
+  destroyedWindow: 'unavailable', nativeVerifyCalls: 0 });
 const ear17Reports = [];
 if (process.env.PAWTALK_EAR17_INSTALLED_QA === '1') {
   const fixture = path.join(project, 'apps/client/windows/tests/ear17-notification-activation-native.cjs');
@@ -370,6 +387,7 @@ const report = { result: 'INSTALLED_QA_NATIVE_PASS', sourceHead, electron: '45.2
   installerSha256: await digest(installer), nativeSha256: hashes,
   work, installed, nativeRelayFixture: true, nativeTypingFixture: true, stockFriendsWindows: false,
   noProductionActivation: true,
+  ear16Negative: ear16NegativeReport,
   ...(ear16Report && { ear16: { installedNativePrompt: ear16Report,
     lockLifecycle: 'not-tested', productionActivation: false } }),
   ...(ear17Reports.length && { ear17: { cases: ear17Reports,
