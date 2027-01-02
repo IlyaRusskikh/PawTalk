@@ -531,14 +531,33 @@ func (driver *relayCapacityManagedDriver) waitForLiveAuthoritySuccessor(ctx cont
 		if neutral {
 			// A malformed or unavailable neutral channel is never itself an
 			// authority proof. Retry it only after this exact old owner has
-			// already been synchronously fenced by a writer transition.
+			// already been synchronously fenced by a writer transition. The
+			// first failed poll may have drained that owner while Manager has
+			// not yet published its successor DRAIN; keep the exact closed
+			// REFRESH retryable across later neutral polls.
 			driver.lifecycle.mu.Lock()
 			fencedOwner := driver.lifecycle.managed && driver.lifecycle.active != nil &&
 				driver.lifecycle.managedClosed && driver.lifecycle.managedAction == "OPEN" &&
 				!driver.lifecycle.managedDraining
+			pausedOwner := driver.lifecycle.managed && driver.lifecycle.active == nil &&
+				driver.lifecycle.managedClosed && driver.lifecycle.managedAction == "REFRESH" &&
+				!driver.lifecycle.managedDraining
+			pausedRevision, pausedOperation, pausedDigest := driver.lifecycle.managedRevision,
+				driver.lifecycle.managedOperation, driver.lifecycle.managedCommandDigest
 			driver.lifecycle.mu.Unlock()
-			if !fencedOwner {
+			if !fencedOwner && !pausedOwner {
 				return false
+			}
+			if pausedOwner {
+				prior, err := driver.store.readRelayCapacityProjection(ctx)
+				if err != nil || prior.revision != pausedRevision || prior.digest != pausedDigest {
+					return false
+				}
+				command, err := decodeRelayCapacityCommand(prior.command)
+				if err != nil || relayCapacityString(command.record, "desiredState") != "OPEN" ||
+					relayCapacityString(command.record, "operationID") != pausedOperation {
+					return false
+				}
 			}
 		}
 		currentF, err := driver.readF(ctx)

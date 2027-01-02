@@ -540,6 +540,57 @@ func TestRelayCapacityManagedDriverWaitsClosedForLiveAuthoritySuccessor(t *testi
 			}
 		})
 	}
+	// The first stale-OPEN poll can close the exact owner before Manager
+	// publishes DRAIN. A second neutral poll must not retire that already
+	// closed session, but cannot keep an unrelated or unchanged owner alive.
+	for _, tc := range []struct {
+		name             string
+		changedF, exact bool
+		changedStoredC   bool
+		want             bool
+	}{
+		{"paused exact old owner", true, true, false, true},
+		{"paused unchanged F", false, true, false, false},
+		{"paused wrong command digest", true, false, false, false},
+		{"paused changed durable C", true, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.changedStoredC {
+				if _, err := store.db.ExecContext(t.Context(),
+					`UPDATE relay_capacity_projection SET command_digest=? WHERE id=1`, strings.Repeat("e", 64)); err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if _, err := store.db.ExecContext(t.Context(),
+						`UPDATE relay_capacity_projection SET command_digest=? WHERE id=1`, command.digest); err != nil {
+						t.Fatal(err)
+					}
+				}()
+			}
+			candidate := newManagedRelayLifecycleHTTP(http.NotFoundHandler())
+			candidate.managedClosed = true
+			candidate.managedAction = "REFRESH"
+			candidate.managedRevision = command.revision
+			candidate.managedOperation = relayCapacityString(command.record, "operationID")
+			candidate.managedCommandDigest = command.digest
+			if !tc.exact {
+				candidate.managedCommandDigest = strings.Repeat("f", 64)
+			}
+			observedF := fixture.initial
+			if tc.changedF {
+				observedF.Digest = strings.Repeat("9", 64)
+			}
+			candidateDriver := &relayCapacityManagedDriver{lifecycle: candidate, store: store,
+				allowLiveAuthorityRefresh: true,
+				readF: func(context.Context) (relayHostAuthorityHead, error) { return observedF, nil }}
+			if got := candidateDriver.waitForLiveAuthoritySuccessor(t.Context(), errRelayCapacityNeutral); got != tc.want {
+				t.Fatalf("paused neutral successor wait = %v, want %v", got, tc.want)
+			}
+			if candidate.active != nil || !candidate.managedClosed || candidate.managedAction != "REFRESH" {
+				t.Fatal("paused neutral poll changed the closed owner")
+			}
+		})
+	}
 	host.before = func(index int) {
 		if index == 4 {
 			if lifecycle.active != nil || !lifecycle.managedClosed {
