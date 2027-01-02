@@ -25,6 +25,11 @@ if (input.dm03SiblingProfile !== undefined) {
   assert.ok(path.isAbsolute(input.dm03SiblingProfile));
   assert.ok(!input.profiles.includes(input.dm03SiblingProfile), 'DM-03 sibling must use a separate installed profile');
 }
+if (input.dm03TextQualification === true) {
+  assert.equal(input.managed, true, 'DM-03 text qualification requires the installed Manager issuer');
+  assert.ok(input.dm03SiblingProfile && input.barrierDir,
+    'DM-03 text qualification requires a third installed SQLCipher profile and Manager barriers');
+}
 const managed = input.managed === true;
 // The ordinary source-built installer is verified against the production
 // profile, which deliberately omits the unpublished B38 qualification lane.
@@ -315,7 +320,7 @@ const outcomeNotices = {
 const clients = [];
 const InstalledClient = installedFriendsClient({ input, clients, eventually, approveModal, dismissOutcomeNotice, outcomeNotices });
 
-async function qualifyLinkedSibling() {
+async function qualifyLinkedSibling(sampleText) {
   if (!input.dm03SiblingProfile) return null;
   // The new device starts with its own empty protected store. The installed
   // pairing UI must establish a common Friends root without copying keys.
@@ -365,6 +370,61 @@ async function qualifyLinkedSibling() {
   const evidence = { profileId: source.identity.profileId, rosterHead: primary.rosterHead,
     firstDeviceId, siblingDeviceId };
   console.log(JSON.stringify({ result: 'FRIENDS_INSTALLED_SIBLING_ROUTE_PASS', ...evidence }));
+  if (input.dm03TextQualification === true) {
+    const peerId = clients[1].identity.profileId;
+    writeFileSync(path.join(input.barrierDir, 'dm03-roster-ready'), JSON.stringify(evidence), { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'dm03-transport-review.json')),
+      Boolean, 'Manager exact-pair transport review', 600_000);
+    const review = JSON.parse(readFileSync(path.join(input.barrierDir, 'dm03-transport-review.json'), 'utf8'));
+    assert.equal(typeof review.reviewText, 'string');
+    const votes = [];
+    for (const [client, other] of [[source, siblingDeviceId], [sibling, firstDeviceId]]) {
+      const signed = await client.callWithConfirmation('signPersistentOwnDeviceTransportVote',
+        source.identity.profileId, other, primary.rosterHead, review.reviewText);
+      assert.equal(signed?.status, 'signed', 'installed exact transport vote unavailable');
+      votes.push(signed.code);
+    }
+    writeFileSync(path.join(input.barrierDir, 'dm03-transport-votes.json'),
+      JSON.stringify({ votes }), { flag: 'wx' });
+    await eventually(() => existsSync(path.join(input.barrierDir, 'continue-dm03-transport')),
+      Boolean, 'Manager issued exact own-device pair', 600_000);
+    await eventually(() => sibling.call('getFriendsRelationship', peerId),
+      row => row?.status === 'ready' && row.relationship === 'friends',
+      'sibling imported original friendship proof', 180_000);
+    const first = await source.callWithConfirmation('signPersistentOwnDeviceContentVote',
+      source.identity.profileId, siblingDeviceId, primary.rosterHead, peerId, 'text-history', null);
+    assert.equal(first?.status, 'signed');
+    const second = await sibling.callWithConfirmation('signPersistentOwnDeviceContentVote',
+      source.identity.profileId, firstDeviceId, primary.rosterHead, peerId, 'text-history', first.code);
+    assert.equal(second?.status, 'signed');
+    assert.equal(second.approvalDigest, first.approvalDigest);
+    for (const [client, other] of [[source, siblingDeviceId], [sibling, firstDeviceId]]) {
+      await eventually(() => client.call('checkPersistentOwnTextConsent',
+        source.identity.profileId, other, primary.rosterHead, peerId),
+      result => result?.status === 'ready' && result.approvalDigest === first.approvalDigest,
+      'both installed content votes', 180_000);
+    }
+    assert.equal((await sibling.callWithConfirmation('queuePersistentOwnTextTransfer',
+      source.identity.profileId, firstDeviceId, primary.rosterHead, peerId,
+      first.approvalDigest, 'recipient'))?.status, 'queued');
+    assert.equal((await source.callWithConfirmation('queuePersistentOwnTextTransfer',
+      source.identity.profileId, siblingDeviceId, primary.rosterHead, peerId,
+      first.approvalDigest, 'sender'))?.status, 'queued');
+    await eventually(async () => {
+      await source.call('resumeFriendsConversation');
+      await sibling.call('resumeFriendsConversation');
+      return sibling.call('openFriendsConversation', peerId);
+    }, page => page?.status === 'ready' && page.items?.some(item => item.text === sampleText),
+    'installed protected own-device text transfer', 240_000);
+    await sibling.close();
+    await sibling.start();
+    const reopened = await sibling.call('openFriendsConversation', peerId);
+    assert.ok(reopened?.items?.some(item => item.text === sampleText),
+      'own-device text import was lost after SQLCipher reopen');
+    console.log(JSON.stringify({ result: 'FRIENDS_INSTALLED_DM03_TEXT_PASS',
+      approvalDigest: first.approvalDigest, profileId: source.identity.profileId,
+      sourceDeviceId: firstDeviceId, siblingDeviceId }));
+  }
   return evidence;
 }
 
@@ -1104,7 +1164,7 @@ try {
     return postReopenDelivery();
   }, hasPostReopenStatus(['device-delivered', 'read']),
   'post-restart authenticated device receipt', managed ? 300_000 : 120_000);
-  const linkedSibling = await qualifyLinkedSibling();
+  const linkedSibling = await qualifyLinkedSibling(postReopenText);
   console.log(JSON.stringify({ result: managed ? 'FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS' : 'FRIENDS_STOCK_INSTALLED_RELAY_E2E_PASS',
     profiles: clients.map(client => client.identity.profileId), relayId: input.relayId, syntheticPublicAlias: true,
     internetReachabilityQualified: false, messageId: sent.messageId, receiptQualified: true,
