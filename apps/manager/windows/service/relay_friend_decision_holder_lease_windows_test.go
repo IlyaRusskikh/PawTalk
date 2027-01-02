@@ -28,7 +28,7 @@ func TestWindowsFriendDecisionHolderLeaseExactFrame(t *testing.T) {
 			FriendRequestDigest: strings.Repeat("c", 64), RecipientID: strings.Repeat("d", 64),
 			CurrentDeviceID: strings.Repeat("e", 64), Epoch: 2, HeadDigest: strings.Repeat("f", 64), Phase: "ACTIVE"},
 		Holder: windowsFriendDecisionLeaseHolder{DeviceID: hex.EncodeToString(digest[:]), DeviceKey: base64.RawURLEncoding.EncodeToString(device),
-			RosterHead: strings.Repeat("0", 64), SignalPublicKey: base64.RawURLEncoding.EncodeToString(signal), GrantID: strings.Repeat("1", 64)},
+			RosterHead: strings.Repeat("0", 64), SignalPublicKey: base64.RawURLEncoding.EncodeToString(signal), GrantCommitment: strings.Repeat("1", 64)},
 		CapabilityDigest: strings.Repeat("2", 64), ClientNonce: strings.Repeat("3", 64),
 		IssuedAtMS: 1800000000000, ExpiresAtMS: 1800000029999}
 	signed, err := signWindowsFriendDecisionHolderLease(a, []byte(strings.Repeat("q", 32)), time.UnixMilli(a.IssuedAtMS))
@@ -45,7 +45,7 @@ func TestWindowsFriendDecisionHolderLeaseExactFrame(t *testing.T) {
 		t.Fatal("invalid Host lease signature")
 	}
 	mutated := signed
-	mutated.Holder.GrantID = strings.Repeat("a", 64)
+	mutated.Holder.GrantCommitment = strings.Repeat("a", 64)
 	other, err := windowsFriendDecisionHolderLeaseFrame(mutated)
 	if err != nil || ed25519.Verify(private.Public().(ed25519.PublicKey), other, sig) {
 		t.Fatal("changed holder grant verified")
@@ -60,4 +60,22 @@ func TestWindowsFriendDecisionHolderLeaseExactFrame(t *testing.T) {
 	if _, err := windowsFriendDecisionHolderLeaseFrame(mutated); err == nil {
 		t.Fatal("changed holder key")
 	}
+	// The same public test vector is checked by Server Go and Linux Host Python.
+	vector := a
+	vector.Holder.DeviceKey = base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("r", 32)))
+	vector.Holder.DeviceID = hex.EncodeToString(sha256Sum([]byte(strings.Repeat("r", 32))))
+	vector.IssuerKeyID = strings.Repeat("4", 64)
+	vectorFrame, err := windowsFriendDecisionHolderLeaseFrame(vector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vectorDigest := sha256.Sum256(vectorFrame)
+	if hex.EncodeToString(vectorDigest[:]) != "651c822d76ae7304c73828b890d850b9d4d2e769c82aeab6231f74dd465ec275" {
+		t.Fatal("Windows F7 lease frame differs from Server and Linux")
+	}
+}
+
+func sha256Sum(data []byte) []byte {
+	digest := sha256.Sum256(data)
+	return digest[:]
 }

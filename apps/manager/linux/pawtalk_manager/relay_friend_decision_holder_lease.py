@@ -24,7 +24,7 @@ _SCOPE = ('project', 'serverId', 'cutoverDigest', 'relayId', 'generationId')
 _DECISION = ('requesterId', 'requestId', 'friendRequestDigest', 'recipientId',
              'currentDeviceId', 'epoch', 'headDigest', 'phase', 'pendingDigest',
              'ackDigest', 'closedAtMs')
-_HOLDER = ('deviceId', 'deviceKey', 'rosterHead', 'signalPublicKey', 'grantId')
+_HOLDER = ('deviceId', 'deviceKey', 'rosterHead', 'signalPublicKey', 'grantCommitment')
 
 
 def _key(encoded, length):
@@ -58,7 +58,7 @@ def lease_frame(artifact):
         raise ValueError('F7 holder decision is not active')
     holder = artifact['holder']
     if (type(holder) is not dict or set(holder) != set(_HOLDER) or
-            any(not _hex(holder[name]) for name in ('deviceId', 'rosterHead', 'grantId'))):
+            any(not _hex(holder[name]) for name in ('deviceId', 'rosterHead', 'grantCommitment'))):
         raise ValueError('Invalid F7 holder identity')
     device = _key(holder['deviceKey'], 32)
     signal = _key(holder['signalPublicKey'], 33)

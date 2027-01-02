@@ -15,7 +15,7 @@ type relayFriendDecisionV7LeaseHolder struct {
 	DeviceKey       string `json:"deviceKey"`
 	RosterHead      string `json:"rosterHead"`
 	SignalPublicKey string `json:"signalPublicKey"`
-	GrantID         string `json:"grantId"`
+	GrantCommitment string `json:"grantCommitment"`
 }
 
 // Type-neutral: neither an event kind nor an event digest is in the artifact.
@@ -44,7 +44,7 @@ func (lease relayFriendDecisionV7HolderLease) frame() ([]byte, error) {
 		!validHexID(d.FriendRequestDigest, 64) || !validHexID(d.RecipientID, 64) ||
 		!validHexID(d.CurrentDeviceID, 64) || !validHexID(d.HeadDigest, 64) ||
 		!validHexID(holder.DeviceID, 64) || !validHexID(holder.RosterHead, 64) ||
-		!validHexID(holder.GrantID, 64) || !validHexID(lease.CapabilityDigest, 64) ||
+		!validHexID(holder.GrantCommitment, 64) || !validHexID(lease.CapabilityDigest, 64) ||
 		!validHexID(lease.ClientNonce, 64) || !validHexID(lease.IssuerKeyID, 64) ||
 		lease.IssuedAtMS <= 0 || lease.IssuedAtMS > relayHostSafeInteger ||
 		lease.ExpiresAtMS <= lease.IssuedAtMS || lease.ExpiresAtMS > relayHostSafeInteger ||
@@ -69,7 +69,7 @@ func (lease relayFriendDecisionV7HolderLease) frame() ([]byte, error) {
 		d.RecipientID, d.CurrentDeviceID, strconv.Itoa(d.Epoch), d.HeadDigest,
 		d.Phase, d.PendingDigest, d.AckDigest, strconv.FormatInt(d.ClosedAtMS, 10),
 		holder.DeviceID, holder.DeviceKey, holder.RosterHead, holder.SignalPublicKey,
-		holder.GrantID, lease.CapabilityDigest, lease.ClientNonce,
+		holder.GrantCommitment, lease.CapabilityDigest, lease.ClientNonce,
 		strconv.FormatInt(lease.IssuedAtMS, 10), strconv.FormatInt(lease.ExpiresAtMS, 10), lease.IssuerKeyID)
 	return signatureFrame(fields...)
 }

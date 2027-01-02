@@ -22,7 +22,7 @@ def fixture():
               'deviceKey': base64.urlsafe_b64encode(device).rstrip(b'=').decode(),
               'rosterHead': '0' * 64,
               'signalPublicKey': base64.urlsafe_b64encode(b'\x05' + bytes(32)).rstrip(b'=').decode(),
-              'grantId': '1' * 64}
+              'grantCommitment': '1' * 64}
     head = {'revision': 7, 'operation': '5' * 64, 'digest': '6' * 64}
     lineage = {'predecessorHead': {'revision': 6, 'operation': '7' * 64, 'digest': '8' * 64},
                'transitionHead': head, 'approvalDigest': '9' * 64}
@@ -44,11 +44,13 @@ class FriendDecisionHolderLeaseTests(unittest.TestCase):
     def test_type_neutral_frame_rejects_changed_holder_and_expiry(self):
         value = fixture()
         frame = lease_frame(value)
+        self.assertEqual(hashlib.sha256(frame).hexdigest(),
+                         '651c822d76ae7304c73828b890d850b9d4d2e769c82aeab6231f74dd465ec275')
         self.assertIn(b'pawtalk-friend-decision-holder-lease-v1', frame)
         self.assertNotIn(b'withdraw', frame)
         self.assertNotIn(b'deadline', frame)
         changed = dict(value)
-        changed['holder'] = {**value['holder'], 'grantId': '5' * 64}
+        changed['holder'] = {**value['holder'], 'grantCommitment': '5' * 64}
         self.assertNotEqual(lease_frame(changed), frame)
         with self.assertRaises(ValueError):
             lease_frame({**value, 'expiresAtMs': value['issuedAtMs'] + 30001})

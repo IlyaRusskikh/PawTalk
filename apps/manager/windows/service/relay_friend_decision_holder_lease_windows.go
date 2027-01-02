@@ -18,7 +18,7 @@ type windowsFriendDecisionLeaseHolder struct {
 	DeviceKey       string `json:"deviceKey"`
 	RosterHead      string `json:"rosterHead"`
 	SignalPublicKey string `json:"signalPublicKey"`
-	GrantID         string `json:"grantId"`
+	GrantCommitment string `json:"grantCommitment"`
 }
 
 type windowsFriendDecisionHolderLease struct {
@@ -43,7 +43,7 @@ func windowsFriendDecisionHolderLeaseFrame(a windowsFriendDecisionHolderLease) (
 		!windowsRelayLaunchHex(a.Scope.ServerID, 32) || !windowsRelayLaunchHex(a.Scope.CutoverDigest, 64) ||
 		!windowsRelayLaunchHex(a.Scope.RelayID, 64) || !windowsRelayLaunchHex(a.Scope.GenerationID, 64) ||
 		!windowsRelayLaunchHex(h.DeviceID, 64) || !windowsRelayLaunchHex(h.RosterHead, 64) ||
-		!windowsRelayLaunchHex(h.GrantID, 64) || !windowsRelayLaunchHex(a.CapabilityDigest, 64) ||
+		!windowsRelayLaunchHex(h.GrantCommitment, 64) || !windowsRelayLaunchHex(a.CapabilityDigest, 64) ||
 		!windowsRelayLaunchHex(a.ClientNonce, 64) || !windowsRelayLaunchHex(a.IssuerKeyID, 64) ||
 		a.IssuedAtMS < 1 || a.ExpiresAtMS > 1<<53-1 || a.ExpiresAtMS <= a.IssuedAtMS ||
 		a.ExpiresAtMS-a.IssuedAtMS > 30000 {
@@ -70,7 +70,7 @@ func windowsFriendDecisionHolderLeaseFrame(a windowsFriendDecisionHolderLease) (
 	fields = append(fields, d.RequesterID, d.RequestID, d.FriendRequestDigest,
 		d.RecipientID, d.CurrentDeviceID, strconv.Itoa(d.Epoch), d.HeadDigest,
 		d.Phase, d.PendingDigest, d.AckDigest, strconv.FormatInt(d.ClosedAtMS, 10),
-		h.DeviceID, h.DeviceKey, h.RosterHead, h.SignalPublicKey, h.GrantID,
+		h.DeviceID, h.DeviceKey, h.RosterHead, h.SignalPublicKey, h.GrantCommitment,
 		a.CapabilityDigest, a.ClientNonce, strconv.FormatInt(a.IssuedAtMS, 10),
 		strconv.FormatInt(a.ExpiresAtMS, 10), a.IssuerKeyID)
 	return windowsRelayHostFrame(windowsFriendDecisionHolderLeaseDomain, fields)
