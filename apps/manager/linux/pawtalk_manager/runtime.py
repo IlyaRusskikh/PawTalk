@@ -684,6 +684,7 @@ class Runtime:
     def __init__(self, template, control=None):
         self.template = Path(template)
         self.control = control
+        self._qa_f8_image = None
 
     def command(self, state, config, *args):
         container = self.container(state, config)['Id']
@@ -1472,8 +1473,9 @@ class Runtime:
         launch_guard = nullcontext()
         community_only = False
         if self.control is not None and args[0] in ('up', 'start', 'restart'):
-            mode = community_start_mode(self.control, state, windows=False)
-            fenced = mode == 'relay-eligible' and require_compatible_relay_server(self.control, state, windows=False)
+            mode = community_start_mode(self.control, state, windows=False, qa_f8_image=self._qa_f8_image)
+            fenced = mode == 'relay-eligible' and require_compatible_relay_server(
+                self.control, state, windows=False, qa_f8_image=self._qa_f8_image)
             if mode == 'community-only':
                 community_only = True
                 if _override is not None or _RELAY_DOCKER_SCOPE.get():
@@ -1574,7 +1576,8 @@ class Runtime:
         if sys.platform != 'linux' or os.geteuid() != 0 or self.control is None:
             raise ValueError('Relay process binding requires the local host Manager')
         run_directory = Path(run_directory)
-        if not run_directory.is_absolute() or not require_compatible_relay_server(self.control, state, windows=False):
+        if not run_directory.is_absolute() or not require_compatible_relay_server(
+                self.control, state, windows=False, qa_f8_image=self._qa_f8_image):
             raise ValueError('Missing verified Relay Compose launch')
         floor = read_relay_recovery_floor(self.control)
         if floor is None:
@@ -1729,7 +1732,8 @@ class Runtime:
     def start(self,state,config):
         if (not _RELAY_DOCKER_SCOPE.get() and self.control is not None
                 and community_start_mode(self.control, state, windows=False) == 'relay-eligible'
-                and require_compatible_relay_server(self.control, state, windows=False)):
+                and require_compatible_relay_server(self.control, state, windows=False,
+                                                    qa_f8_image=self._qa_f8_image)):
             with self.relay_reset_daemon():
                 return self.start(state, config)
         self._check_managed_start(state, config)
@@ -1870,7 +1874,7 @@ class Runtime:
             if (len(raw_issuer) != 32 or base64.urlsafe_b64encode(raw_issuer).rstrip(b'=').decode('ascii')
                     != friend_decision_issuer_public):
                 raise ValueError('Invalid friend decision Host issuer key')
-        require_compatible_relay_server(self.control, state, windows=False)
+        require_compatible_relay_server(self.control, state, windows=False, qa_f8_image=self._qa_f8_image)
         floor = read_relay_recovery_floor(self.control)
         if floor is None or floor['schema'] != 2 or floor['authority'].get('generation') != binding['generation']:
             raise ValueError('Missing matching Relay recovery authority')

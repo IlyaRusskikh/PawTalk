@@ -163,6 +163,13 @@ def verify_live_issuer(c, installed, identity, authority, issuer, runtime_root,
 
     journal = CapacityCommandJournal(c.directory, installed['project'], identity)
     previous = int(journal.read()[-1]['command']['commandRevision'])
+    image = installed.get('image', '')
+    prefix = release.IMAGE + '@'
+    if not isinstance(image, str) or not image.startswith(prefix) or not release.DIGEST.fullmatch(image[len(prefix):]):
+        raise AssertionError('F8 QA image digest is not exact')
+    qa_image = image[len(prefix):]
+    if release.RELAY_RECOVERY_ARTIFACTS['compose'].get(qa_image) != 8:
+        raise AssertionError('F8 QA image lacks exact protocol-8 qualification')
 
     def observe(_operator, current):
         prefix = 'PAWTALK_RELAY_DECISION_ISSUER_PUBLIC='
@@ -187,7 +194,8 @@ def verify_live_issuer(c, installed, identity, authority, issuer, runtime_root,
         b38_friendship_proof('f8_live')
         print('PASS F8 QA two authenticated pinned HTTPS holder-lease capabilities')
 
-    with patch.multiple(controller, _F8_FRIEND_DECISION_HOST_QUALIFIED=True,
+    with patch.object(c, '_qa_f8_image', qa_image), patch.object(c.runtime, '_qa_f8_image', qa_image), \
+            patch.multiple(controller, _F8_FRIEND_DECISION_HOST_QUALIFIED=True,
                         _F8_LIVE_BROKER_STATUS_QUALIFIED=True,
                         _F8_HOLDER_LEASE_QUALIFIED=True, _F8_LIVE_BUDGET_READ_QUALIFIED=True):
         capacity_supervisor(observe, installed_closed_observer_factory(

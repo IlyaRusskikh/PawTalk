@@ -335,7 +335,7 @@ def read_relay_installation(directory):
     return _read_relay_record(directory / 'installed.json', 4 * 1024 * 1024, 'installed Server state')
 
 
-def require_compatible_relay_server(directory, state, *, windows):
+def require_compatible_relay_server(directory, state, *, windows, qa_f8_image=None):
     """Fence managed launches after Relay provisioning, without opening Relay."""
     # A retained native Windows lineage cannot be checked by the Python
     # launcher. The exact qualified Community-only bridge remains available.
@@ -365,14 +365,29 @@ def require_compatible_relay_server(directory, state, *, windows):
             or has_relay_decision_evidence(directory) or has_relay_successor_prekey_evidence(directory)
             or has_relay_v2_budget_evidence(directory)
             or has_relay_f7_lease_marker_evidence(directory)):
-        raise ValueError('Relay pre-accept Host startup is not qualified')
+        if qa_f8_image is None:
+            raise ValueError('Relay pre-accept Host startup is not qualified')
+        if (windows or not isinstance(qa_f8_image, str) or not DIGEST.fullmatch(qa_f8_image)
+                or state.get('image') != IMAGE + '@' + qa_f8_image
+                or floor['project'] != state.get('project')
+                or RELAY_RECOVERY_ARTIFACTS['compose'].get(qa_f8_image) != RELAY_F7_LEASE_PROTOCOL
+                or floor['minimumProtocol'] != RELAY_F7_LEASE_PROTOCOL
+                or floor['authority']['pending'] is not None
+                or not all(check(directory) for check in (
+                    has_relay_deny_policy_evidence, has_relay_capacity_evidence,
+                    has_relay_preaccept_evidence, has_relay_decision_evidence,
+                    has_relay_successor_prekey_evidence, has_relay_v2_budget_evidence,
+                    has_relay_f7_lease_marker_evidence))):
+            raise ValueError('F8 QA image or Host migration is not qualified')
+        from .relay_f7_lease_marker_migration import qualified_host_marker
+        qualified_host_marker(directory, state, floor, live=True)
     return True
 
 
-def community_start_mode(directory, state, *, windows):
+def community_start_mode(directory, state, *, windows, qa_f8_image=None):
     """Select an exact, authority-free Community launch or keep Relay fenced."""
     try:
-        require_compatible_relay_server(directory, state, windows=windows)
+        require_compatible_relay_server(directory, state, windows=windows, qa_f8_image=qa_f8_image)
     except ValueError:
         if not has_relay_recovery_evidence(directory):
             raise

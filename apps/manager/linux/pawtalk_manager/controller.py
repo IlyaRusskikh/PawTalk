@@ -1792,6 +1792,7 @@ class Controller:
         self.relay_restore_receipt = self.directory/'relay-restore-receipt.json'
         self.relay_recovery = RelayRecoveryAuthority(self.directory)
         self._capacity_live_f_observation = None
+        self._qa_f8_image = None
         if runtime is None and WINDOWS:
             from .native import NativeRuntime
             runtime = NativeRuntime(self.root)
@@ -1810,7 +1811,8 @@ class Controller:
         return observer.initialize_fresh(self.directory)
 
     def require_compatible_server(self, state):
-        require_compatible_relay_server(self.directory, state, windows=WINDOWS)
+        require_compatible_relay_server(self.directory, state, windows=WINDOWS,
+                                        qa_f8_image=self._qa_f8_image)
 
     def config(self):
         return read_config(self.etc/'config.env')
@@ -2454,7 +2456,8 @@ class Controller:
             raise ValueError('Complete the pending Relay generation reset before starting')
         state = read_relay_installation(self.directory)
         if state is not None:
-            require_compatible_relay_server(self.directory, state, windows=WINDOWS)
+            require_compatible_relay_server(self.directory, state, windows=WINDOWS,
+                                            qa_f8_image=self._qa_f8_image)
         floor = read_relay_recovery_floor(self.directory)
         if state is None or floor is None or floor['schema'] != 2:
             raise ValueError('Relay recovery authority is not provisioned')
