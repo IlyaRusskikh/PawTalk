@@ -28,6 +28,7 @@ import { PawLockSettings } from '/src/PawLockSettings.tsx';
 import { FriendsConversations } from '/src/FriendsConversations.tsx';
 import { FriendsDeliveryDialog } from '/src/FriendsMessageDelivery.tsx';
 import { FriendsDirectory } from '/src/FriendsDirectory.tsx';
+import { FriendsRelayNodes } from '/src/FriendsRelayNodes.tsx';
 import { FriendsDeviceLinkDialog } from '/src/FriendsDeviceLinkDialog.tsx';
 import { FriendsNotificationDialog } from '/src/FriendsNotificationDialog.tsx';
 import { initializeLanguage } from '/src/i18n.ts';
@@ -3317,6 +3318,19 @@ async function run() {
   const staleRevokeAction = button('Отключить для контакта');
   staleRevokeAction.focus();
   staleRevokeAction.click();
+  const revokeDialog = () => document.querySelector('dialog[open][aria-label="Отключить узел для контакта?"]');
+  const revokeAction = label => [...(revokeDialog()?.querySelectorAll('button') ?? [])]
+    .find(control => control.textContent.trim() === label);
+  await until(revokeDialog, 'Disconnecting a Relay did not request confirmation');
+  check(revokeDialog().textContent.includes(node.alias) && revokeDialog().textContent.includes(route.origin) &&
+    revokeDialog().textContent.includes('Переписка, черновики') && relayPreviews.length === 0,
+    'Relay disconnect did not explain its scope before invoking the native path');
+  revokeAction('Оставить узел').click();
+  await until(() => !revokeDialog() && document.activeElement === staleRevokeAction,
+    'Cancelling Relay disconnect did not return focus to its action');
+  staleRevokeAction.click();
+  await until(revokeDialog, 'Relay disconnect could not be reopened');
+  revokeAction('Отключить узел').click();
   (await request(relayPreviews, 0, [peerId])).resolve({ status:'ready', peerProfileId:peerId,
     choices:[{ token:'changed-selection', route:{ ...route, generationId:'d'.repeat(64) } }] });
   (await request(relayLists, 3, [null])).resolve({ status:'ready', items:[node], nextCursor:null });
@@ -3324,6 +3338,8 @@ async function run() {
   check(relayChanges.length === 0, 'The changed route reached native confirmation');
   check(document.activeElement === staleRevokeAction, 'Stale Relay revoke did not return focus to the retained action');
   await click('Отключить для контакта');
+  await until(revokeDialog, 'A second Relay disconnect did not request confirmation');
+  revokeAction('Отключить узел').click();
   (await request(relayPreviews, 1, [peerId])).resolve({ status:'ready', peerProfileId:peerId,
     choices:[{ token:'exact-selection', route }] });
   (await request(relayChanges, 0, ['exact-selection'])).resolve({ status:'revoked' });
@@ -3485,6 +3501,34 @@ async function run() {
     if (previous === undefined) delete window.desktop[key];
     else window.desktop[key] = previous;
   }
+
+  const pagedRoutes = [];
+  root.render(createElement(FriendsRelayNodes, {
+    list: (...args) => deferred(pagedRoutes, args), onClear: () => () => {},
+  }));
+  (await request(pagedRoutes, 0, [null])).resolve({ status:'ready', items:[node], nextCursor:'next-relay-page' });
+  const pagedList = () => document.querySelector('.friends-relay-nodes');
+  const moreRoutes = () => [...(pagedList()?.querySelectorAll('button') ?? [])]
+    .find(control => control.textContent.trim() === 'Показать ещё');
+  await until(() => pagedList()?.textContent.includes(node.alias) && moreRoutes(), 'First Relay page disappeared');
+  moreRoutes().click();
+  (await request(pagedRoutes, 1, ['next-relay-page'])).resolve({ status:'unavailable' });
+  await until(() => pagedList()?.textContent.includes('Показанные маршруты сохранены'),
+    'Continuation failure did not explain the retained routes');
+  check(pagedList().textContent.includes(node.alias) && moreRoutes() && !pagedList().querySelector('.friends-relay-count'),
+    'Continuation failure cleared known routes or claimed a complete count');
+  moreRoutes().click();
+  (await request(pagedRoutes, 2, ['next-relay-page'])).resolve({ status:'ready', items:[], nextCursor:'next-relay-page' });
+  await until(() => pagedRoutes.length === 3 && pagedList()?.textContent.includes('Показанные маршруты сохранены'),
+    'A repeated Relay cursor was accepted');
+  check(pagedList().textContent.includes(node.alias) && moreRoutes(), 'Invalid cursor destroyed the first Relay page');
+  moreRoutes().click();
+  (await request(pagedRoutes, 3, ['next-relay-page'])).resolve({ status:'ready', items:[otherNode], nextCursor:null });
+  await until(() => pagedList()?.textContent.includes(otherNode.alias) && pagedList()?.querySelector('.friends-relay-count'),
+    'Retry did not complete the retained Relay list');
+  check(!pagedList().textContent.includes('Показанные маршруты сохранены') &&
+    pagedList().querySelector('.friends-relay-count').textContent.trim() === '0/1',
+    'A successful continuation retained the stale error or counted a shared Relay twice');
 
   await enterFriends([{ peerId }]);
   const mixedOpen = opens.length;

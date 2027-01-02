@@ -60,6 +60,7 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
   const [report, setReport] = useState<{ row: FriendsRelaySelectionRow; trigger: HTMLButtonElement }>();
   const [candidateDialog, setCandidateDialog] = useState<{ row: FriendsRelaySelectionRow; trigger: HTMLButtonElement }>();
   const [hostPinDialog, setHostPinDialog] = useState<{ row: FriendsRelaySelectionRow; trigger: HTMLButtonElement }>();
+  const [pendingRevocation, setPendingRevocation] = useState<{ row: FriendsRelaySelectionRow; trigger: HTMLButtonElement }>();
   const [observations, setObservations] = useState(() => new Map<string, Probe>());
   const [checking, setChecking] = useState<string>();
   const [deniedRelayIds, setDeniedRelayIds] = useState<string[]>();
@@ -77,6 +78,8 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
   const readDenylist = denylist?.read;
   const overview = useRef<HTMLDivElement>(null);
   const focusAfterOperation = useRef<HTMLElement | null>(null);
+  const restoreRevocationFocus = useRef<HTMLButtonElement | null>(null);
+  const seenCursors = useRef(new Set<string>());
 
   const operate = useCallback(async (work: (mayDisplay: () => boolean) => Promise<void>) => {
     if (!access.current || active.current || document.hidden || !document.hasFocus()) return;
@@ -101,13 +104,19 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
   const fetchPage = useCallback(async (cursor: string | null, mayDisplay: () => boolean) => {
     const result = await list(cursor).catch(() => ({ status: 'unavailable' as const }));
     if (!mayDisplay()) return;
-    if (result.status !== 'ready') {
-      setPage(null);
-      setDeniedRelayIds(undefined);
-      setAutoAdd(undefined);
-      setObservations(new Map());
+    if (result.status !== 'ready' || (result.nextCursor !== null &&
+        (!result.nextCursor || result.nextCursor === cursor || seenCursors.current.has(result.nextCursor)))) {
+      if (cursor === null) {
+        setPage(null);
+        setDeniedRelayIds(undefined);
+        setAutoAdd(undefined);
+        setObservations(new Map());
+        seenCursors.current.clear();
+      }
       throw new Error('Relay selections unavailable');
     }
+    if (cursor === null) seenCursors.current.clear();
+    if (result.nextCursor !== null) seenCursors.current.add(result.nextCursor);
     setObservations(previous => retainedProbes(previous, result, cursor === null));
     setPage(previous => {
       if (!previous || cursor === null) return result;
@@ -130,6 +139,7 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
       access.current = null;
       active.current = null;
       focusAfterOperation.current = null;
+      restoreRevocationFocus.current = null;
       setPage(null);
       setWorking(false);
       setFailed(false);
@@ -139,11 +149,13 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
       setReport(undefined);
       setCandidateDialog(undefined);
       setHostPinDialog(undefined);
+      setPendingRevocation(undefined);
       setObservations(new Map());
       setChecking(undefined);
       setDeniedRelayIds(undefined);
       setAutoAdd(undefined);
       setAutoAddFailed(false);
+      seenCursors.current.clear();
       restoreAddFocus.current = false;
       restoreReportFocus.current = null;
       restoreCandidateFocus.current = null;
@@ -216,6 +228,26 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
     restoreInviteFocus.current = false;
     if (!document.hidden && document.hasFocus()) inviteTrigger.current?.focus();
   }, [showInvitation]);
+
+  useLayoutEffect(() => {
+    if (pendingRevocation && !page?.items.some(row => row.peerProfileId === pendingRevocation.row.peerProfileId &&
+        sameRelayRoute(row.route, pendingRevocation.row.route))) {
+      restoreRevocationFocus.current = pendingRevocation.trigger;
+      setPendingRevocation(undefined);
+    }
+  }, [page, pendingRevocation]);
+
+  useEffect(() => {
+    if (pendingRevocation || !restoreRevocationFocus.current) return;
+    const trigger = restoreRevocationFocus.current;
+    restoreRevocationFocus.current = null;
+    if (!document.hidden && document.hasFocus()) (trigger.isConnected ? trigger : overview.current)?.focus();
+  }, [pendingRevocation]);
+
+  function closeRevocation() {
+    restoreRevocationFocus.current = pendingRevocation?.trigger ?? null;
+    setPendingRevocation(undefined);
+  }
 
   function revoke(row: FriendsRelaySelectionRow) {
     if (!choices) return;
@@ -348,7 +380,9 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
         onClick={event => { inviteTrigger.current = event.currentTarget; setShowInvitation(true); }}>{t('Ввести приглашение Relay')}</Button>}
     </div>
     {working && !page && <p role="status">{t('Загружаем список…')}</p>}
-    {failed && <p role="alert" className="text-error">{t('Не удалось обновить список узлов. Проверьте его ещё раз.')}</p>}
+    {failed && <p role="alert" className="text-error">{t(page?.nextCursor
+      ? 'Не удалось загрузить остальные узлы. Показанные маршруты сохранены; повторите загрузку.'
+      : 'Не удалось обновить список узлов. Проверьте его ещё раз.')}</p>}
     {next === null && enabled.length > 0 && reachableNodes === 0 && uncheckedRoutes &&
       <p role="status" className="friends-relay-unverified">
         {t('Доступность выбранных маршрутов ещё не подтверждена. Проверьте их состояние и разрешения; переписка и черновики сохраняются.')}
@@ -370,9 +404,8 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
             {probe && !row.blocked && <Button type="button" aria-disabled={working || undefined} onClick={() => checkRoute(row)}>
               {t('Проверить связь')}
             </Button>}
-            {choices && <Button type="button" disabled={working} onClick={event => {
-              focusAfterOperation.current = event.currentTarget;
-              revoke(row);
+            {choices && <Button type="button" aria-haspopup="dialog" disabled={working} onClick={event => {
+              setPendingRevocation({ row, trigger: event.currentTarget });
             }}>{t('Отключить для контакта')}</Button>}
             {denylist && !row.blocked && <Button type="button" disabled={working || !deniedRelayIds}
               onClick={event => {
@@ -401,6 +434,19 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
         }}>{t('Разблокировать Relay')}</Button>
       </li>)}</ul>
     </section>}
+    {pendingRevocation && <Modal title={t('Отключить узел для контакта?')} onClose={closeRevocation}
+      footer={<div className="modal-actions">
+        <Button type="button" onClick={closeRevocation}>{t('Оставить узел')}</Button>
+        <Button type="button" variant="primary" onClick={() => {
+          const { row, trigger } = pendingRevocation;
+          setPendingRevocation(undefined);
+          focusAfterOperation.current = trigger;
+          revoke(row);
+        }}>{t('Отключить узел')}</Button>
+      </div>}>
+      <p>{t('Текущий выбор узла для этого контакта будет снят. Переписка, черновики и уже полученные подтверждения сохранятся.')}</p>
+      <p><bdi>{pendingRevocation.row.alias ?? pendingRevocation.row.peerProfileId}</bdi>{' · '}<bdi>{pendingRevocation.row.route.origin}</bdi></p>
+    </Modal>}
     {showCard && inspect && choices && <FriendsContactCardVerifier inspect={inspect} relayChoices={choices} onClear={onClear}
       onClose={() => { restoreAddFocus.current = true; setShowCard(false); void refresh(); }}/>}
     {showInvitation && invitation && <FriendsRelayInvitationDialog access={invitation} onClear={onClear}
