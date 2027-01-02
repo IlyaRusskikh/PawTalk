@@ -2582,7 +2582,7 @@ class Controller:
                 if floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL:
                     self.relay_recovery.require_deny_policy_startup(state, {
                         'project': state['project'], 'relayId': relay_id,
-                        'generation': authority['generation']}, floor)
+                        'generation': authority['generation']}, floor, live=True)
                 else:
                     require_legacy_relay_authority(self.directory, floor)
                 binding = {'project': state['project'], 'relayId': relay_id, 'generation': authority['generation'],
@@ -2671,7 +2671,7 @@ class Controller:
                     from .relay_f7_lease_marker_migration import (qualified_host_marker,
                         verify_stopped_f8_broker)
                     marker, approved, _, max_envelope, checkpoint = qualified_host_marker(
-                        self.directory, state, floor)
+                        self.directory, state, floor, live=True)
                     verify_stopped_f8_broker(self, state, floor, marker, approved,
                                              max_envelope, checkpoint)
                 _invalidate_checkpoint_for_writer_launch_locked(self, monotonic() + 5)

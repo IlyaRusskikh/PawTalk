@@ -88,7 +88,7 @@ class F7LeaseMarkerMigrationTests(unittest.TestCase):
 
     def broker_request(self, binding, head, policy, max_envelope, physical, secret, *, protocol):
         self.assertEqual((head, max_envelope, physical, protocol),
-                         (self.successor, '900', '3' * 64, 8))
+                         (getattr(self, 'expected_broker_head', self.successor), '900', '3' * 64, 8))
         return {'version': 1, 'binding': binding, 'head': head, 'nonce': '1' * 64,
                 'key': secret.hex(), 'policy': policy, 'policyDigest': '6' * 64,
                 'maxEnvelopeBytes': max_envelope, 'expectedPhysicalDigest': physical,
@@ -111,7 +111,7 @@ class F7LeaseMarkerMigrationTests(unittest.TestCase):
         return self._reply(request, 'verify-head')
 
     def run_relay_f7_lease_marker_broker_verify_worker(self, state, request):
-        self.assertEqual(request['head'], self.successor)
+        self.assertEqual(request['head'], getattr(self, 'expected_broker_head', self.successor))
         reply = {name: request[name] for name in
                  ('version', 'binding', 'head', 'nonce', 'policyDigest', 'maxEnvelopeBytes')}
         reply.update(physicalDigest=request['expectedPhysicalDigest'],
@@ -155,6 +155,14 @@ class F7LeaseMarkerMigrationTests(unittest.TestCase):
             lineage.append_transition(floor, current, 'ADVANCE')
             marker, *_ = migration.qualified_host_marker(self.directory, self.installed, current, live=True)
             self.assertEqual(marker['successor'], self.successor)
+            self.expected_broker_head = next_head
+            self.assertEqual(migration.verify_stopped_f8_broker(
+                self.manager, self.installed, current, marker, self.approved, '900', self.checkpoint),
+                self.manifest)
+            self.broker_ready = False
+            with self.assertRaisesRegex(ValueError, 'broker continuity changed'):
+                migration.verify_stopped_f8_broker(
+                    self.manager, self.installed, current, marker, self.approved, '900', self.checkpoint)
             with self.assertRaisesRegex(ValueError, 'marker changed'):
                 migration.qualified_host_marker(self.directory, self.installed, current)
             fork = {**current, 'authority': {**current['authority'],

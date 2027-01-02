@@ -80,9 +80,15 @@ def _binding(state, authority):
 
 
 def verify_stopped_f8_broker(manager, state, floor, marker, approved, max_envelope, checkpoint):
+    head = floor['authority']['committed']
+    if head != marker['successor']:
+        verified = qualified_host_marker(manager.directory, state, floor, live=True)
+        if (verified[0] != marker or verified[1] != approved or
+                verified[3] != max_envelope or verified[4] != checkpoint):
+            raise ValueError('F8 stopped broker evidence changed')
     secret = secrets.token_bytes(32)
     request = make_broker_verify_request(_binding(state, floor['authority']),
-        marker['successor'], approved['policy'], max_envelope,
+        head, approved['policy'], max_envelope,
         checkpoint['physicalDigest'], secret, protocol=8)
     worker = getattr(manager.runtime, 'run_relay_f7_lease_marker_broker_verify_worker', None)
     if not callable(worker):
