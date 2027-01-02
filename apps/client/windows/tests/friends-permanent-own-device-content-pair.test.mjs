@@ -3,11 +3,30 @@ import { createPrivateKey, sign } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import pair from '../electron/friends-permanent-own-device-pair.cjs';
+import { dm03DialogReview } from '../scripts/friends-dm03-installed-dialog.mjs';
 
 const golden = JSON.parse(await readFile(new URL('./friends-permanent-own-device-pair.golden.json', import.meta.url), 'utf8'));
 const floor = 2 ** 50;
 const terms = { ...golden.terms, category: 'content-transfer', permissionRevisions: [floor, floor] };
 const digest = pair.permanentOwnDevicePairDigest(terms);
+
+test('installed DM03 confirmation binds exact transport and directional text actions', () => {
+  const { grantId, ...common } = terms;
+  const v2 = { ...common, category: 'content-transfer-v2', grantIds: ['a'.repeat(64), 'b'.repeat(64)] };
+  const args = [v2.profileId, v2.deviceIds[1], v2.rosterHead, JSON.stringify(v2)];
+  const transport = dm03DialogReview({ name: 'signPersistentOwnDeviceTransportVote', args });
+  assert.deepEqual(transport.ids, [...v2.deviceIds, v2.relayId, v2.generationId,
+    pair.permanentOwnDevicePairDigest(v2)]);
+  assert.throws(() => dm03DialogReview({ name: 'signPersistentOwnDeviceTransportVote',
+    args: [args[0], 'f'.repeat(64), args[2], args[3]] }));
+  const peerId = 'c'.repeat(64);
+  const action = role => dm03DialogReview({ name: 'queuePersistentOwnTextTransfer',
+    args: [...args.slice(0, 3), peerId, digest, role] });
+  assert.notEqual(action('sender').title, action('recipient').title);
+  assert.deepEqual(action('recipient').ids, [args[1], peerId]);
+  assert.throws(() => action('unknown'));
+  assert.equal(dm03DialogReview({ name: 'unrelated', args }), null);
+});
 const key = seed => createPrivateKey({ format: 'der', type: 'pkcs8',
   key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.alloc(32, seed)]) });
 

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { verifyInstalledCommunityJoin } from './friends-stock-community-join-result.mjs';
 import { installedFriendsClient } from './installed-friends-client.mjs';
+import { dm03DialogReview } from './friends-dm03-installed-dialog.mjs';
 
 // Go owns the authenticated Relay. The stock fixture issues invitations here;
 // managed QA supplies invitations issued by the installed Manager and Server.
@@ -124,12 +125,15 @@ async function readRelayPreviewCount(deviceId) {
   return count;
 }
 
-function approveModal(pid, pairing = null) {
+function approveModal(pid, pairing = null, confirmation) {
   if (pairing) {
     assert.ok(['writer', 'joining', 'route'].includes(pairing.role));
     assert.match(pairing.fingerprint, /^[a-f0-9]{64}$/u);
   }
   const pairRole = pairing?.role ?? '';
+  const review = input.dm03TextQualification === true && confirmation ? dm03DialogReview(confirmation) : null;
+  const reviewFields = review ? [review.title, review.englishTitle, ...review.ids] : [];
+  const expectedReview = Buffer.from(JSON.stringify(reviewFields)).toString('base64');
   const pairFingerprint = pairing?.role === 'route' ? pairing.fingerprint : pairing?.fingerprint.match(/.{8}/gu).join(' ') ?? '';
   const command = `
 $ErrorActionPreference = 'Stop'
@@ -209,9 +213,18 @@ $detail = ($found | ForEach-Object { $_.Current.Name }) -join ' '
 $pairValid = $pairRole -and $title -in $pairTitle -and
   $approve.Count -eq 1 -and $approve[0].Current.Name -in $approveNames -and
   $detail.Contains($pairFingerprint)
-$ordinaryValid = -not $pairRole -and $approve.Count -eq 1 -and
+$review = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${expectedReview}')) | ConvertFrom-Json
+$reviewValid = $false
+if ($review.Count -gt 0 -and $approve.Count -eq 1) {
+  $reviewValid = ($title -ceq $review[0] -and $approve[0].Current.Name -ceq 'Подтвердить') -or
+    ($title -ceq $review[1] -and $approve[0].Current.Name -ceq 'Confirm')
+  for ($i = 2; $i -lt $review.Count; $i++) {
+    if (-not $detail.Contains($review[$i])) { $reviewValid = $false }
+  }
+}
+$ordinaryValid = -not $pairRole -and -not $review.Count -and $approve.Count -eq 1 -and
   -not [string]::IsNullOrWhiteSpace($approve[0].Current.Name) -and $title -ceq $approve[0].Current.Name
-if ($buttons.Count -ne 2 -or $cancel.Count -ne 1 -or -not ($pairValid -or $ordinaryValid)) {
+if ($buttons.Count -ne 2 -or $cancel.Count -ne 1 -or -not ($pairValid -or $ordinaryValid -or $reviewValid)) {
   throw ('Installed confirmation controls ambiguous: ' + (($buttons | ForEach-Object { $_.Current.Name }) -join ', '))
 }
 [PawInstalledDialog]::ClickSecondCustomButton($dialog)
@@ -389,7 +402,7 @@ async function qualifyTemporaryOriginalFriendship(source, sibling, sourceDeviceI
       return states.every(state => state?.status === 'ready' && state.devices?.some(device =>
         device.status === 'approved' && device.category === 'friendship'));
     }, Boolean, 'bilateral temporary friendship consent', 90_000);
-    await eventually(() => source.call('listTemporaryFriendsRelationships', room.serverId),
+    await eventually(() => sibling.call('listTemporaryFriendsRelationships', room.serverId),
       page => page?.status === 'ready' && page.contacts?.some(contact =>
         contact.peerId === peerId && contact.sourceDeviceId === sourceDeviceId),
       'original signed friendship offered through temporary room', 90_000);
@@ -404,7 +417,7 @@ async function qualifyTemporaryOriginalFriendship(source, sibling, sourceDeviceI
   }
 }
 
-async function qualifyLinkedSibling(sampleText) {
+async function qualifyLinkedSibling(sampleText, sampleMessageId) {
   if (!input.dm03SiblingProfile) return null;
   // The new device starts with its own empty protected store. The installed
   // pairing UI must establish a common Friends root without copying keys.
@@ -437,6 +450,8 @@ async function qualifyLinkedSibling(sampleText) {
   const publication = await source.call('publishFriendsOwnRoster', source.identity.profileId, primary.rosterHead);
   assert.equal(publication?.status, 'checked', `Linked signed roster was not published: ${JSON.stringify(publication)}`);
   if (input.dm03TextQualification === true) {
+    assert.ok(publication.accepted > 0 && publication.quarantined === 0,
+      'The permanent Relay has not accepted the linked roster');
     await qualifyTemporaryOriginalFriendship(source, sibling, firstDeviceId, siblingDeviceId,
       clients[1].identity.profileId);
   }
@@ -484,6 +499,10 @@ async function qualifyLinkedSibling(sampleText) {
         JSON.stringify({ status: siblingFriendship?.status ?? 'absent' }), { flag: 'wx' });
       throw new Error('DM03_ORIGINAL_FRIENDSHIP_PROOF_MISSING_ON_SIBLING');
     }
+    const before = await sibling.call('openFriendsConversation', peerId);
+    assert.equal(before?.status, 'ready');
+    assert.ok(!before.items.some(item => item.messageId === sampleMessageId || item.text === sampleText),
+      'temporary friendship authorization already imported the text sample');
     writeFileSync(path.join(input.barrierDir, 'dm03-roster-ready'), JSON.stringify(evidence), { flag: 'wx' });
     await eventually(() => existsSync(path.join(input.barrierDir, 'dm03-transport-review.json')),
       Boolean, 'Manager exact-pair transport review', 600_000);
@@ -500,11 +519,13 @@ async function qualifyLinkedSibling(sampleText) {
       JSON.stringify({ votes }), { flag: 'wx' });
     await eventually(() => existsSync(path.join(input.barrierDir, 'continue-dm03-transport')),
       Boolean, 'Manager issued exact own-device pair', 600_000);
-    const first = await source.callWithConfirmation('signPersistentOwnDeviceContentVote',
-      source.identity.profileId, siblingDeviceId, primary.rosterHead, peerId, 'text-history', null);
+    const first = await eventually(() => source.callWithConfirmation('signPersistentOwnDeviceContentVote',
+      source.identity.profileId, siblingDeviceId, primary.rosterHead, peerId, 'text-history', null),
+    value => value?.status === 'signed', 'installed source content transport', 90_000);
     assert.equal(first?.status, 'signed');
-    const second = await sibling.callWithConfirmation('signPersistentOwnDeviceContentVote',
-      source.identity.profileId, firstDeviceId, primary.rosterHead, peerId, 'text-history', first.code);
+    const second = await eventually(() => sibling.callWithConfirmation('signPersistentOwnDeviceContentVote',
+      source.identity.profileId, firstDeviceId, primary.rosterHead, peerId, 'text-history', first.code),
+    value => value?.status === 'signed', 'installed sibling content transport', 90_000);
     assert.equal(second?.status, 'signed');
     assert.equal(second.approvalDigest, first.approvalDigest);
     for (const [client, other] of [[source, siblingDeviceId], [sibling, firstDeviceId]]) {
@@ -519,17 +540,21 @@ async function qualifyLinkedSibling(sampleText) {
     assert.equal((await source.callWithConfirmation('queuePersistentOwnTextTransfer',
       source.identity.profileId, siblingDeviceId, primary.rosterHead, peerId,
       first.approvalDigest, 'sender'))?.status, 'queued');
+    const hasImportedSample = page => page?.status === 'ready' && page.items?.filter(item =>
+      item.messageId === sampleMessageId && item.text === sampleText).length === 1;
     await eventually(async () => {
       await source.call('resumeFriendsConversation');
       await sibling.call('resumeFriendsConversation');
       return sibling.call('openFriendsConversation', peerId);
-    }, page => page?.status === 'ready' && page.items?.some(item => item.text === sampleText),
+    }, hasImportedSample,
     'installed protected own-device text transfer', 240_000);
     await sibling.close();
     await sibling.start();
     const reopened = await sibling.call('openFriendsConversation', peerId);
-    assert.ok(reopened?.items?.some(item => item.text === sampleText),
+    assert.ok(hasImportedSample(reopened),
       'own-device text import was lost after SQLCipher reopen');
+    evidence.textTransferQualified = true;
+    evidence.approvalDigest = first.approvalDigest;
     console.log(JSON.stringify({ result: 'FRIENDS_INSTALLED_DM03_TEXT_PASS',
       approvalDigest: first.approvalDigest, profileId: source.identity.profileId,
       sourceDeviceId: firstDeviceId, siblingDeviceId }));
@@ -1273,7 +1298,7 @@ try {
     return postReopenDelivery();
   }, hasPostReopenStatus(['device-delivered', 'read']),
   'post-restart authenticated device receipt', managed ? 300_000 : 120_000);
-  const linkedSibling = await qualifyLinkedSibling(postReopenText);
+  const linkedSibling = await qualifyLinkedSibling(postReopenText, postReopenSend.messageId);
   console.log(JSON.stringify({ result: managed ? 'FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS' : 'FRIENDS_STOCK_INSTALLED_RELAY_E2E_PASS',
     profiles: clients.map(client => client.identity.profileId), relayId: input.relayId, syntheticPublicAlias: true,
     internetReachabilityQualified: false, messageId: sent.messageId, receiptQualified: true,

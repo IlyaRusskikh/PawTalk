@@ -891,6 +891,15 @@ def verify_managed_friends_clients(relay_id, generation, cutover_digest, communi
     assert report['postReopenDeliveryQualified']
     assert report['managedRelayRestartQualified']
     assert report['managedRelayQualified'] and not report['internetReachabilityQualified']
+    if friends_managed_dm03:
+        sibling = report['linkedSibling']
+        assert sibling['textTransferQualified'] is True
+        assert sibling['profileId'] == linked['profileId']
+        assert sibling['firstDeviceId'] == linked['firstDeviceId']
+        assert sibling['siblingDeviceId'] == linked['siblingDeviceId']
+        assert sibling['rosterHead'] == linked['rosterHead']
+        assert re.fullmatch(r'[a-f0-9]{64}', sibling['approvalDigest'])
+        print('PASS installed DM03 original friendship and confirmed text import after SQLCipher reopen')
     print('PASS installed Manager → Go Relay → two Friends clients: friendship, text, receipt, '
           'attachment, rendered history and delivery after Client and Server restart')
 

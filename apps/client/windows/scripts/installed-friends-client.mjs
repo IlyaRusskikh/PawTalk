@@ -192,7 +192,7 @@ public static class PawInstalledForeground {
     await this.focus(name);
     this.phase = `confirmation-start:${name}`;
     await this.evaluate(`window.__stockRelayConfirmation = window.desktop[${JSON.stringify(name)}](...${JSON.stringify(args)}); true`);
-    approveModal(this.mainPid);
+    approveModal(this.mainPid, null, { name, args });
     this.phase = `confirmation-result:${name}`;
     const outcome = await this.evaluate('window.__stockRelayConfirmation');
     dismissOutcomeNotice(this.mainPid, outcomeNotices[name]?.[outcome?.status]);

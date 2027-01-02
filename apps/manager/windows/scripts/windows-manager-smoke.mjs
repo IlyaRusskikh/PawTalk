@@ -62,6 +62,13 @@ try{
   if(install.error)throw install.error;
   if(install.status!==0)throw Error(`Unpublished Friends QA installer failed: ${install.stderr}`);
   if((await stat(path.join(installed,'PawTalk.exe'))).size<=0)throw Error('Installed Friends Client missing');
+  if(dm03Installed){
+   const {extractFile}=await import('@electron/asar');
+   const {parseStockProfile}=createRequire(import.meta.url)('../../../client/windows/electron/friends-stock-messaging.cjs');
+   const metadata=JSON.parse(extractFile(path.join(installed,'resources','app.asar'),'package.json').toString('utf8'));
+   const profile=parseStockProfile(metadata.pawtalkFriendsNativeMessaging);
+   if(profile.ownContentQualification!==true)throw Error('DM03 requires the unpublished V6 installer built with PAWTALK_DM03_INSTALLED_QA=persistent-content');
+  }
   env.PAWTALK_FRIENDS_STOCK_INSTALLED=installed;
   env.PAWTALK_FRIENDS_STOCK_QA='qualified-native-candidate';
   env.PAWTALK_FRIENDS_STOCK_RELAY_E2E='1';
