@@ -437,26 +437,33 @@ async function exercise(fixture, api, native) {
         ordinaryIdle: current, qualifyOrdinaryIdle: async () => current() });
       return driver.openCurrent({ audience, signal, requested });
     };
-    controlStage = 'stock conversation driver';
+    controlStage = 'stock receiver open';
     let stockReceiver = await stockPair(receiver, sender, false);
+    controlStage = 'stock sender open';
     let stockSender = await stockPair(sender, receiver, true);
     assert.ok(stockReceiver?.canReceive && stockSender?.canSend,
       'stock driver did not qualify the exact two-profile control exchange');
     try {
       routeAuthorized = false;
+      controlStage = 'stock revoked publish';
       await assert.rejects(stockSender.publish(), /authority|expired/,
         'stock driver must close immediately when the route is revoked');
       assert.deepEqual(await budget(), Buffer.from([1, 3]));
     } finally { stockSender.close(); stockReceiver.close(); }
     routeAuthorized = true;
+    controlStage = 'stock restored receiver open';
     stockReceiver = await stockPair(receiver, sender, false);
+    controlStage = 'stock restored sender open';
     stockSender = await stockPair(sender, receiver, true);
     assert.ok(stockReceiver?.canReceive && stockSender?.canSend,
       'restored route requires a fresh qualified foreground pair');
     try {
+      controlStage = 'stock receiver wait';
       const stockWaiting = stockReceiver.receiveOnce();
       try {
+        controlStage = 'stock sender publish';
         await stockSender.publish();
+        controlStage = 'stock receiver receipt';
         assert.ok((await stockWaiting).expiresAtMs > Date.now());
       } catch (error) {
         await stockWaiting.catch(() => {});
