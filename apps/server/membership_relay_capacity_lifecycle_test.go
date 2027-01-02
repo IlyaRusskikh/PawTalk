@@ -728,6 +728,64 @@ func TestRelayCapacityLaterConfirmedOpenAfterHostProofDelay(t *testing.T) {
 	if err := driver.step(t.Context()); err != nil || lifecycle.active == nil || lifecycle.managedClosed {
 		t.Fatalf("C6 did not open after exact Host confirmation: %v", err)
 	}
+	// The Server can publish S/C before Manager durably records the same
+	// OPEN_CONFIRMED. Close the active route on a failed retain proof, then
+	// reopen only after a new exact Host proof becomes available.
+	host.commands = append(host.commands, latest, latest)
+	host.denyGet = true
+	if err := driver.step(t.Context()); !errors.Is(err, errRelayCapacityFirstConfirmationPending) ||
+		lifecycle.active != nil || !lifecycle.managedClosed || lifecycle.managedAction != "REFRESH" {
+		t.Fatalf("active C6 stayed open without Host confirmation: %v", err)
+	}
+	host.denyGet = false
+	if err := driver.step(t.Context()); err != nil || lifecycle.active == nil || lifecycle.managedClosed {
+		t.Fatalf("C6 did not reopen after fresh exact Host proof: %v", err)
+	}
+	for _, tc := range []struct {
+		name             string
+		wrongRevision    bool
+		wrongDigest      bool
+		nonSuccessor     bool
+		staleF           bool
+	}{
+		{name: "wrong active revision", wrongRevision: true},
+		{name: "wrong active digest", wrongDigest: true},
+		{name: "non successor", nonSuccessor: true},
+		{name: "stale F", staleF: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := newManagedRelayLifecycleHTTP(http.NotFoundHandler())
+			candidate.active = &relayLifecycleInstance{handler: http.NotFoundHandler(), release: func() {},
+				drained: make(chan struct{}), released: make(chan struct{})}
+			candidate.managedClosed = false
+			candidate.managedRevision = latest.revision
+			candidate.managedOperation = relayCapacityString(latest.record, "operationID")
+			candidate.managedCommandDigest = latest.digest
+			candidate.managedAction = "OPEN"
+			if tc.wrongRevision {
+				candidate.managedRevision--
+			}
+			if tc.wrongDigest {
+				candidate.managedCommandDigest = strings.Repeat("f", 64)
+			}
+			currentF := fixture.initial
+			if tc.staleF {
+				currentF.Digest = strings.Repeat("9", 64)
+			}
+			candidateHost := &relayCapacityLifecycleTestHost{denyGet: true}
+			candidateDriver := &relayCapacityManagedDriver{host: candidateHost, lifecycle: candidate,
+				store: store, clock: time.Now, allowSuccessorConfirmation: !tc.nonSuccessor,
+				readF: func(context.Context) (relayHostAuthorityHead, error) { return currentF, nil }}
+			stored, err := store.readRelayCapacityProjection(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := candidateDriver.retainOpen(t.Context(), latest, fixture.initial, stored); err == nil ||
+				errors.Is(err, errRelayCapacityFirstConfirmationPending) || candidate.active == nil || candidate.managedClosed {
+				t.Fatalf("unqualified retain became pending or closed exact owner: %v", err)
+			}
+		})
+	}
 }
 
 func TestRelayCapacityManagedDriverRejectsMissingRestoredProjection(t *testing.T) {

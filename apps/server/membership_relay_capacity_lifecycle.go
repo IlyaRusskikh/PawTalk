@@ -297,13 +297,28 @@ func (driver *relayCapacityManagedDriver) retainOpen(ctx context.Context, comman
 			driver.allowSuccessorConfirmation && policyErr == nil && policyRevision >= 2 &&
 				policyRevision <= relayHostSafeInteger/2 && command.revision == policyRevision*2)
 	if err != nil && confirmedTransition {
+		// A failed GET during OPEN_INTENT may only be treated as pending for
+		// the same live F. A concurrent F change takes the ordinary closed
+		// successor path; this confirmation cannot extend that authority.
+		currentF, readErr := driver.readF(ctx)
+		if readErr != nil || currentF != localF {
+			return fmt.Errorf("CAPACITY_RETAIN_F: %w", errRelayCapacityLifecycle)
+		}
 		driver.lifecycle.mu.Lock()
+		opened := driver.lifecycle.active != nil && !driver.lifecycle.managedClosed &&
+			driver.lifecycle.managedAction == "OPEN" &&
+			driver.lifecycle.managedRevision == command.revision &&
+			driver.lifecycle.managedOperation == relayCapacityString(command.record, "operationID") &&
+			driver.lifecycle.managedCommandDigest == command.digest
 		closed := driver.lifecycle.active == nil && driver.lifecycle.managedClosed &&
 			!driver.lifecycle.managedDraining &&
 			(driver.lifecycle.managedRevision == command.revision-1 && driver.lifecycle.managedAction == "DRAIN" ||
 				driver.lifecycle.managedRevision == command.revision &&
 					(driver.lifecycle.managedAction == "OPEN" || driver.lifecycle.managedAction == "REFRESH"))
 		driver.lifecycle.mu.Unlock()
+		if opened && driver.lifecycle.pauseManagedForHostRefresh(ctx, false) == nil {
+			return errRelayCapacityFirstConfirmationPending
+		}
 		if closed {
 			return errRelayCapacityFirstConfirmationPending
 		}
