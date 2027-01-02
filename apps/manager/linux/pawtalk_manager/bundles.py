@@ -47,6 +47,14 @@ LINUX_RELAY_OPERATOR_MODULES = LINUX_RELAY_BOOTSTRAP_MODULES | {
 LINUX_RELAY_OPERATOR_FILES = LINUX_RELAY_FILES | {
     'manager/pawtalk_manager/'+name+'.py' for name in LINUX_RELAY_OPERATOR_MODULES
 }
+LINUX_RELAY_B38_MODULES = {
+    'relay_community_disclosure_authority', 'relay_community_disclosure_attestation',
+    'relay_community_disclosure_runtime', 'relay_community_disclosure_verify',
+    'relay_community_disclosure_guard_live',
+}
+LINUX_RELAY_B38_FILES = LINUX_RELAY_OPERATOR_FILES | {
+    'manager/pawtalk_manager/'+name+'.py' for name in LINUX_RELAY_B38_MODULES
+}
 
 
 def has_linux_relay_modules(package=None):
@@ -62,6 +70,14 @@ def has_required_linux_relay_modules(controller, package=None):
     package = Path(package)
     if not has_linux_relay_modules(package):
         return False
+    # Once any independent disclosure record exists, a downgrade that omits
+    # its verifier must not regain Relay authority from a restored volume.
+    if any((controller.directory / name).exists() or (controller.directory / name).is_symlink()
+           for name in ('relay-community-disclosure-authority.json',
+                        'relay-community-disclosure-activated.json',
+                        'relay-community-disclosure-migration.json')):
+        if not all((package/f'{module}.py').is_file() for module in LINUX_RELAY_B38_MODULES):
+            return False
     floor = read_relay_recovery_floor(controller.directory)
     # Legacy signed layouts remain usable before EAR-23 activation. Once a
     # Host witness or capacity intent survives, an old package cannot regain
@@ -106,7 +122,7 @@ def linux_relay_state_present(controller):
 
 def unpack(file,destination):
     seen,total = set(),0
-    allowed = FILES if WINDOWS else LINUX_RELAY_OPERATOR_FILES
+    allowed = FILES if WINDOWS else LINUX_RELAY_B38_FILES
     with tarfile.open(file,'r:gz') as contents:
         for item in contents:
             if item.name not in allowed or item.name in seen or not item.isfile() or not 0 <= item.size <= 4*1024*1024:
@@ -123,7 +139,7 @@ def unpack(file,destination):
     layouts = (FILES,) if WINDOWS else (
         FILES, LINUX_RELAY_LEGACY_FILES, LINUX_RELAY_FILES,
         LINUX_RELAY_DENY_POLICY_FILES, LINUX_RELAY_BOOTSTRAP_FILES,
-        LINUX_RELAY_OPERATOR_FILES)
+        LINUX_RELAY_OPERATOR_FILES, LINUX_RELAY_B38_FILES)
     if seen not in layouts:
         raise ValueError('Incomplete Manager bundle')
 
