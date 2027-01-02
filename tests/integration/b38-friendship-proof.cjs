@@ -373,13 +373,22 @@ async function prove(input, first, second, state, denied = false, allowClosed = 
 }
 
 async function run(input) {
-  assert.ok(['positive', 'revoke', 'rollback_prepare', 'rollback_assert'].includes(input.phase));
+  assert.ok(['positive', 'revoke', 'rollback_prepare', 'rollback_assert', 'f8_live'].includes(input.phase));
   assert.notEqual(input.first.friendsProfileId, input.second.friendsProfileId);
   const first = await participant(input, 'first');
   const second = await participant(input, 'second');
   const work = async () => {
     first.connection = await first.openConnection();
     second.connection = await second.openConnection();
+    if (input.phase === 'f8_live') {
+      for (const party of [first, second]) {
+        await mailboxAction(input, party, box => {
+          assert.equal(box.supportsDecisionV7HolderLease, true, 'F8 Host issuer is unavailable');
+          assert.equal(box.supportsDecisionV7Transfer, false, 'F8 must not offer F7 transfer');
+        });
+      }
+      return { status: 'passed' };
+    }
     let state = input.phase === 'positive' ? await establishRoute(input, first, second) : loadState(input);
     if (input.phase === 'positive') {
       await recordConsent(input, first, second, 'first', state, 1, 'active');

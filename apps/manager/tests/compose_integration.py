@@ -421,7 +421,7 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
         assert set(result) == {'first', 'second'}
         return result
     def b38_friendship_proof(phase):
-        assert b38_full and enrolled_parties is not None
+        assert (b38_full or (phase == 'f8_live' and after_verified_b38 is not None)) and enrolled_parties is not None
         confirmed = CapacityCommandJournal(c.directory, installed['project'],
             InstalledCapacityHostIdentity(c.directory)).read()[-1]
         assert confirmed['phase'] == 'OPEN_CONFIRMED'
@@ -1052,6 +1052,10 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                     if after_verified_b38 is not None:
                         after_verified_b38(c, installed, config, Path(runtime_root), relay_id,
                                            generation, enrolled_parties, selection, image_digest, source)
+                        if '--f8-qa-live' in sys.argv[1:]:
+                            from f8_installed_qa import verify_live_issuer
+                            verify_live_issuer(c, installed, identity, authority, b38_issuer['publicKey'],
+                                Path(runtime_root), capacity_supervisor, b38_friendship_proof)
                 if not (kill_f_v2 or kill_after_f_v2 or kill_after_closed_v2 or kill_twice_v2):
                     print('PASS EAR-24 exact retired runtime and second OPEN' if reopen_v2 else
                           'PASS EAR-24 prior installed OPEN retired before replacement; new Relay closed')
@@ -1146,7 +1150,8 @@ def main():
     b38_full_stock = '--b38-qa-compose-full-stock' in sys.argv[1:]
     b38_qa_full = '--b38-qa-compose-full' in sys.argv[1:] or b38_full_stock
     b38_stock_roster = '--b38-qa-compose-stock-roster' in sys.argv[1:] or b38_full_stock
-    f8_qa = '--f8-qa-compose' in sys.argv[1:]
+    f8_live = '--f8-qa-live' in sys.argv[1:]
+    f8_qa = '--f8-qa-compose' in sys.argv[1:] or f8_live
     if b38_full_stock and ('--b38-qa-compose-full' in sys.argv[1:] or
                            '--b38-qa-compose-stock-roster' in sys.argv[1:]):
         raise SystemExit('Choose exactly one B38 QA scenario')
@@ -1176,7 +1181,8 @@ def main():
     if exact_archive is None and (ear23 or ear24 or not subprocess.run(['docker','image','inspect',base],capture_output=True).returncode == 0):
         dockerfile = source/('tests/integration/b38-qa.Dockerfile' if b38_qa_base else
                              'apps/server/deploy/standalone.Dockerfile')
-        docker('build','-f',str(dockerfile),'-t',base,str(source))
+        tags = ['--build-arg', 'QA_TAGS=pawtalk_b38_qa,pawtalk_f8_issuer_qa'] if f8_live else []
+        docker('build','-f',str(dockerfile),'-t',base,*tags,str(source))
     registry,project = prefix+'-registry',None
     fixture = ReleaseTests()
     fixture.setUp()

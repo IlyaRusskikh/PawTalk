@@ -7,8 +7,9 @@ COPY --from=media /livekit-server /livekit-server
 COPY apps/client/windows/tests/friends-permanent-own-device-pair.golden.json \
      apps/client/windows/tests/friends-temporary-sibling-reactivation.golden.json \
      /client/windows/tests/
-RUN go test -tags pawtalk_b38_qa -run '^TestCommonCommunityTwoMemberHTTPSHostPositive$' -count=1 .
-RUN CGO_ENABLED=0 go build -tags pawtalk_b38_qa -trimpath -o /out/pawtalk .
+ARG QA_TAGS=pawtalk_b38_qa
+RUN go test -tags "$QA_TAGS" -run '^(TestCommonCommunityTwoMemberHTTPSHostPositive|TestLinuxF8IssuerRequiresQABuildExactHostPlanAndGuard)$' -count=1 .
+RUN CGO_ENABLED=0 go build -tags "$QA_TAGS" -trimpath -o /out/pawtalk .
 
 FROM alpine:3.23
 RUN apk add --no-cache ca-certificates \

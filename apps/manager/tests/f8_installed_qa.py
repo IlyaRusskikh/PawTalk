@@ -1,9 +1,9 @@
-"""Stopped F3→F8 acceptance callback for the ordinary installed Compose Server.
+"""F3→F8 acceptance callbacks for the installed Compose QA Server.
 
 This module is deliberately separate from compose_integration.py, whose B38
 scenario owns enrollment and live capacity refresh. The callback starts only
-after that scenario has stopped its verified successor Server. It never turns
-on the F7 public lease issuer or a Client-facing operation.
+after that scenario has stopped its verified successor Server. The additional
+live check is opt-in and requires its own unpublished dual-tag build.
 """
 
 import hashlib
@@ -123,3 +123,44 @@ def after_verified_b38(c, installed, config, runtime_root, relay_id, generation,
     if c.establish_relay_f7_lease_marker_migration() != result:
         raise AssertionError('F8 installed repeat changed the committed Host head')
     print('PASS F8 QA idempotent finalization on exact stopped image')
+
+
+def verify_live_issuer(c, installed, identity, authority, issuer, runtime_root,
+                       capacity_supervisor, b38_friendship_proof):
+    """Observe an exact post-migration OPEN and authenticate both mailbox sessions."""
+    import time
+    from unittest.mock import patch
+    from pawtalk_manager import controller, release
+    from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal
+    from pawtalk_manager.relay_capacity_installed_observer import installed_closed_observer_factory
+
+    journal = CapacityCommandJournal(c.directory, installed['project'], identity)
+    previous = int(journal.read()[-1]['command']['commandRevision'])
+
+    def observe(_operator, current):
+        prefix = 'PAWTALK_RELAY_DECISION_ISSUER_PUBLIC='
+        values = [value for value in current['Config']['Env'] if value.startswith(prefix)]
+        if values != [prefix + issuer]:
+            raise AssertionError('F8 installed issuer binding unavailable')
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            last = journal.read()[-1]
+            floor = release.read_relay_recovery_floor(c.directory)
+            if (last['phase'] == 'OPEN_CONFIRMED' and last['containerID'] == current['Id'] and
+                    int(last['command']['commandRevision']) > previous and
+                    last['command']['hostAuthorityHead'] == floor['authority']['committed']['digest'] and
+                    floor['minimumProtocol'] == 8 and floor['authority']['pending'] is None):
+                guard = authority._read()
+                if guard['phase'] == 'clean' and guard['runtimeId'] is not None:
+                    break
+            time.sleep(0.25)
+        else:
+            raise AssertionError('F8 installed successor OPEN unavailable')
+        print('PASS F8 QA exact installed Host issuer, guard and successor OPEN')
+        b38_friendship_proof('f8_live')
+        print('PASS F8 QA two authenticated pinned HTTPS holder-lease capabilities')
+
+    with patch.multiple(controller, _F8_LIVE_BROKER_STATUS_QUALIFIED=True,
+                        _F8_HOLDER_LEASE_QUALIFIED=True, _F8_LIVE_BUDGET_READ_QUALIFIED=True):
+        capacity_supervisor(observe, installed_closed_observer_factory(
+            c.directory, runtime_root=runtime_root), expected_relay=200)
