@@ -110,6 +110,7 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 	installed := os.Getenv("PAWTALK_FRIENDS_STOCK_INSTALLED")
 	first := os.Getenv("PAWTALK_FRIENDS_STOCK_PROFILE_ONE")
 	second := os.Getenv("PAWTALK_FRIENDS_STOCK_PROFILE_TWO")
+	sibling := os.Getenv("PAWTALK_DM03_INSTALLED_SIBLING_PROFILE")
 	for _, candidate := range []string{installed, first, second} {
 		if !filepath.IsAbs(candidate) {
 			t.Fatal("installed package and both independent profiles require absolute paths")
@@ -118,11 +119,18 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 	if first == second {
 		t.Fatal("stock Relay qualification requires independent Client profiles")
 	}
+	if sibling != "" && (!filepath.IsAbs(sibling) || sibling == first || sibling == second) {
+		t.Fatal("optional DM-03 sibling requires a third independent installed Client profile")
+	}
 	listener, err := net.Listen("tcp4", net.JoinHostPort(stockInstalledRelayAlias, "0"))
 	if err != nil {
 		t.Fatalf("disposable public-address alias is unavailable: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+	maximumDuration := 6 * time.Minute
+	if sibling != "" {
+		maximumDuration = 9 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), maximumDuration)
 	defer cancel()
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	fixture.advance = 0
@@ -313,7 +321,7 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 	defer publicationProbe.Close()
 	origin := "https://" + net.JoinHostPort(stockInstalledRelayName, strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))
 	pin := sha256.Sum256(certificate.Certificate[0])
-	input, err := json.Marshal(map[string]any{
+	inputFields := map[string]any{
 		"origin": origin, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
 		"fingerprint": hex.EncodeToString(pin[:]), "serverId": community.serverID, "cutoverDigest": community.cutoverDigest,
 		"relayId": fixture.scope.RelayID, "generationId": fixture.scope.GenerationID,
@@ -321,7 +329,11 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 		"credentials": map[string]string{"root": hex.EncodeToString(fixture.communityKey.root.Seed()),
 			"device": hex.EncodeToString(fixture.communityKey.device.Seed())},
 		"installed": installed, "profiles": []string{first, second},
-	})
+	}
+	if sibling != "" {
+		inputFields["dm03SiblingProfile"] = sibling
+	}
+	input, err := json.Marshal(inputFields)
 	if err != nil {
 		t.Fatal(err)
 	}

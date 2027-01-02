@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { friendsStockProbeEnv } from './friends-stock-probe-env.mjs';
-import { requireInstalledMainForeground } from './friends-stock-main-foreground.mjs';
 import { verifyInstalledCommunityJoin } from './friends-stock-community-join-result.mjs';
+import { installedFriendsClient } from './installed-friends-client.mjs';
 
 // Go owns the authenticated Relay. The stock fixture issues invitations here;
 // managed QA supplies invitations issued by the installed Manager and Server.
@@ -22,6 +21,10 @@ const require = createRequire(import.meta.url);
 assert.equal(input.profiles.length, 2);
 assert.notEqual(input.profiles[0], input.profiles[1]);
 assert.ok(input.installed && input.profiles.every(path.isAbsolute));
+if (input.dm03SiblingProfile !== undefined) {
+  assert.ok(path.isAbsolute(input.dm03SiblingProfile));
+  assert.ok(!input.profiles.includes(input.dm03SiblingProfile), 'DM-03 sibling must use a separate installed profile');
+}
 const managed = input.managed === true;
 const publicationProbe = managed ? null : new URL(input.publicationProbe);
 if (managed) {
@@ -108,7 +111,13 @@ async function readRelayPreviewCount(deviceId) {
   return count;
 }
 
-function approveModal(pid) {
+function approveModal(pid, pairing = null) {
+  if (pairing) {
+    assert.ok(['writer', 'joining'].includes(pairing.role));
+    assert.match(pairing.fingerprint, /^[a-f0-9]{64}$/u);
+  }
+  const pairRole = pairing?.role ?? '';
+  const pairFingerprint = pairing?.fingerprint.match(/.{8}/gu).join(' ') ?? '';
   const command = `
 $ErrorActionPreference = 'Stop'
 Add-Type @'
@@ -176,9 +185,18 @@ for ($i = 0; $i -lt $found.Count; $i++) {
 }
 $cancel = @($buttons | Where-Object { $_.Current.Name -in @('Отмена', 'Cancel') })
 $approve = @($buttons | Where-Object { $_.Current.Name -notin @('Отмена', 'Cancel') })
-if ($buttons.Count -ne 2 -or $cancel.Count -ne 1 -or $approve.Count -ne 1 -or
-    [string]::IsNullOrWhiteSpace($approve[0].Current.Name) -or
-    [PawInstalledDialog]::Title($dialog) -cne $approve[0].Current.Name) {
+$pairRole = '${pairRole}'
+$pairFingerprint = '${pairFingerprint}'
+$title = [PawInstalledDialog]::Title($dialog)
+$pairTitle = if ($pairRole -eq 'writer') { @('Добавить устройство Paw', 'Add Paw device') }
+  elseif ($pairRole -eq 'joining') { @('Подключить профиль Paw', 'Connect Paw profile') } else { @() }
+$detail = ($found | ForEach-Object { $_.Current.Name }) -join ' '
+$pairValid = $pairRole -and $title -in $pairTitle -and
+  $approve.Count -eq 1 -and $approve[0].Current.Name -in @('Код совпадает', 'Code matches') -and
+  $detail.Contains($pairFingerprint)
+$ordinaryValid = -not $pairRole -and $approve.Count -eq 1 -and
+  -not [string]::IsNullOrWhiteSpace($approve[0].Current.Name) -and $title -ceq $approve[0].Current.Name
+if ($buttons.Count -ne 2 -or $cancel.Count -ne 1 -or -not ($pairValid -or $ordinaryValid)) {
   throw ('Installed confirmation controls ambiguous: ' + (($buttons | ForEach-Object { $_.Current.Name }) -join ', '))
 }
 [PawInstalledDialog]::ClickSecondCustomButton($dialog)
@@ -286,211 +304,43 @@ const outcomeNotices = {
   queueFriendsFirstContact: { queued: { ru: 'Запрос в друзья добавлен в очередь.', en: 'Friend request queued.' } },
 };
 
-class InstalledClient {
-  constructor(profile) { this.profile = profile; this.id = 0; this.pending = new Map(); this.stderr = ''; this.phase = 'startup'; }
-  async start() {
-    this.port = undefined;
-    this.mainEndpoint = undefined;
-    this.stderr = '';
-    this.phase = 'startup';
-    const env = friendsStockProbeEnv(process.env);
-    delete env.ELECTRON_RUN_AS_NODE;
-    delete env.PAWTALK_DEV_URL;
-    this.child = spawn(path.join(input.installed, 'PawTalk.exe'), [
-      '--smoke', '--friends-stock-qa-visible', '--inspect=127.0.0.1:0',
-      '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
-      `--user-data-dir=${this.profile}`,
-    ], { cwd: input.installed, env, stdio: ['ignore', 'ignore', 'pipe'] });
-    assert.ok(Number.isInteger(this.child.pid) && this.child.pid > 0, 'Installed Client Main PID is unavailable');
-    this.mainPid = this.child.pid;
-    this.child.stderr.on('data', bytes => {
-      this.stderr = (this.stderr + bytes.toString()).slice(-16384);
-      const match = this.stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\//u);
-      if (match) this.port = Number(match[1]);
-    });
-    const target = await eventually(async () => {
-      if (this.child.exitCode !== null) throw new Error(`installed Client exited: ${this.stderr}`);
-      if (!this.port) return null;
-      const response = await fetch(`http://127.0.0.1:${this.port}/json/list`, { signal: AbortSignal.timeout(1500) });
-      return (await response.json()).find(item => item.type === 'page' && item.url.startsWith('file:'));
-    }, Boolean, 'installed Client page');
-    this.socket = new WebSocket(target.webSocketDebuggerUrl);
-    await new Promise((resolve, reject) => {
-      this.socket.addEventListener('open', resolve, { once: true });
-      this.socket.addEventListener('error', reject, { once: true });
-    });
-    this.socket.addEventListener('message', event => {
-      const reply = JSON.parse(event.data), task = this.pending.get(reply.id);
-      if (!task) return;
-      this.pending.delete(reply.id);
-      clearTimeout(task.timer);
-      if (reply.error) task.reject(new Error(JSON.stringify(reply.error)));
-      else task.resolve(reply.result);
-    });
-    this.mainEndpoint = await eventually(() =>
-      Promise.resolve(this.stderr.match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+)/u)?.[1]),
-    Boolean, 'installed Main inspector');
-    this.phase = 'friends-preload';
-    await eventually(() => this.evaluate('typeof window.desktop?.getFriendsIdentity === "function"'), Boolean, 'Friends preload');
-    this.phase = 'friends-access';
-    await eventually(() => this.evaluate('window.desktop.getFriendsSystemAccess()'), value => value === 'available', 'Friends access');
-    this.phase = 'friends-identity';
-    this.identity = await this.evaluate('window.desktop.getFriendsIdentity()');
-    assert.match(this.identity?.profileId ?? '', /^[a-f0-9]{64}$/u);
-  }
-  rpc(method, params = {}) {
-    return new Promise((resolve, reject) => {
-      const id = ++this.id;
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`${method} timed out during ${this.phase}`)); }, 30_000);
-      this.pending.set(id, { resolve, reject, timer });
-      this.socket.send(JSON.stringify({ id, method, params }));
-    });
-  }
-  async evaluate(expression) {
-    const result = await this.rpc('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
-    if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
-    return result.result.value;
-  }
-  async mainEvaluate(expression) {
-    const socket = new WebSocket(this.mainEndpoint);
-    await new Promise((resolve, reject) => {
-      socket.addEventListener('open', resolve, { once: true });
-      socket.addEventListener('error', reject, { once: true });
-    });
-    try {
-      const reply = await new Promise((resolve, reject) => {
-        let settled = false;
-        const fail = reason => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          reject(new Error(`Installed Main inspector ${reason} during ${this.phase}; ` +
-            `client exited=${this.child?.exitCode !== null}; signal=${this.child?.signalCode ?? 'none'}`));
-        };
-        const timer = setTimeout(() => fail('timed out'), 20_000);
-        socket.addEventListener('error', () => fail('socket error'), { once: true });
-        socket.addEventListener('close', () => fail('socket closed'), { once: true });
-        socket.addEventListener('message', event => {
-          const value = JSON.parse(event.data);
-          if (value.id !== 1) return;
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          if (value.error || value.result?.exceptionDetails) reject(new Error(JSON.stringify(value.error ?? value.result.exceptionDetails)));
-          else resolve(value.result.result.value);
-        });
-        socket.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate',
-          params: { expression, awaitPromise: true, returnByValue: true } }));
-      });
-      return reply;
-    } finally { socket.close(); }
-  }
-  async focus(operation = 'unknown') {
-    this.phase = `foreground:${operation}`;
-    // Repeated read-only polling must not restore the already active window:
-    // restore/show can revoke and restart protected workers on every sample.
-    let stable = 0;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const current = await this.evaluate('(async () => ({ nativeActive: await window.desktop.windowActive(), ' +
-        'documentFocused: document.visibilityState === "visible" && document.hasFocus() }))()').catch(() => null);
-      if (current?.nativeActive !== true || current.documentFocused !== true) break;
-      stable++;
-      if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 100));
-    }
-    if (stable === 3) return;
-    // Both installed profiles stay running for delivery. Only the target may
-    // own the native foreground while Main authorizes a protected operation.
-    for (const other of clients) {
-      if (other === this || !other.mainEndpoint || other.child?.exitCode !== null ||
-          other.child?.signalCode !== null) continue;
-      await other.mainEvaluate(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
-        window.minimize();return true})()`);
-      // Another live Client can restore its window before the observation.
-      // Only the target's native foreground, checked below, authorizes the call.
-    }
-    const installedWindow = await this.mainEvaluate(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
-      window.restore();window.show();window.focus();return {pid:process.pid,visible:window.isVisible(),
-        minimized:window.isMinimized(),handle:window.getNativeWindowHandle().readBigUInt64LE(0).toString()}})()`);
-    assert.equal(installedWindow.visible, true, 'Installed Client window remained hidden');
-    assert.equal(installedWindow.minimized, false, 'Installed Client window remained minimized');
-    assert.ok(Number.isInteger(installedWindow.pid) && installedWindow.pid > 0);
-    assert.equal(installedWindow.pid, this.mainPid, 'Installed Client Main PID changed');
-    assert.match(installedWindow.handle, /^[1-9][0-9]*$/u);
-    try { await requireInstalledMainForeground({
-      bringToFront: () => this.rpc('Page.bringToFront'),
-      focusDocument: () => this.evaluate('window.focus()'),
-      documentFocused: () => this.evaluate('document.visibilityState === "visible" && document.hasFocus()'),
-      windowActive: () => this.evaluate('window.desktop.windowActive()'),
-      activateWindow: async () => {
-        const command = `
-          Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-public static class PawInstalledForeground {
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
-}
-'@
-          $target = [IntPtr]::new([Int64]::Parse('${installedWindow.handle}'));
-          $shell = New-Object -ComObject WScript.Shell;
-          $deadline = [DateTime]::UtcNow.AddSeconds(3);
-          do {
-            [void]$shell.AppActivate(${installedWindow.pid});
-            [void][PawInstalledForeground]::SetForegroundWindow($target);
-            if ([PawInstalledForeground]::GetForegroundWindow() -eq $target) { exit 0 }
-            Start-Sleep -Milliseconds 100
-          } while ([DateTime]::UtcNow -lt $deadline)
-          $foreground = [PawInstalledForeground]::GetForegroundWindow();
-          [uint32]$foregroundPid = 0;
-          [void][PawInstalledForeground]::GetWindowThreadProcessId($foreground, [ref]$foregroundPid);
-          Write-Error "Target handle ${installedWindow.handle} did not gain foreground; current process $foregroundPid";
-          exit 1`;
-        const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
-          { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
-        if (result.error) throw result.error;
-        assert.equal(result.status, 0, `Could not activate installed Client: ${result.stderr}`);
-        // Reassert focus from the installed Main after the short-lived PowerShell
-        // helper exits. The protected call still requires stable native focus.
-        await this.mainEvaluate(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
-          window.focus();return window.isFocused()})()`);
-      },
-    }); } catch (error) {
-      const state = await this.evaluate('(async () => ({ nativeActive: await window.desktop.windowActive(), ' +
-        'documentVisible: document.visibilityState, documentFocused: document.hasFocus() }))()').catch(() => null);
-      throw new Error(`${error.message}: ${JSON.stringify({ state, mainPid: this.mainPid, stderr: this.stderr })}`);
-    }
-  }
-  async call(name, ...args) {
-    await this.focus(name);
-    this.phase = `call:${name}`;
-    return this.evaluate(`window.desktop[${JSON.stringify(name)}](...${JSON.stringify(args)})`);
-  }
-  async callWithConfirmation(name, ...args) {
-    await this.focus(name);
-    this.phase = `confirmation-start:${name}`;
-    await this.evaluate(`window.__stockRelayConfirmation = window.desktop[${JSON.stringify(name)}](...${JSON.stringify(args)}); true`);
-    approveModal(this.mainPid);
-    this.phase = `confirmation-result:${name}`;
-    const outcome = await this.evaluate('window.__stockRelayConfirmation');
-    dismissOutcomeNotice(this.mainPid, outcomeNotices[name]?.[outcome?.status]);
-    return outcome;
-  }
-  async close() {
-    this.socket?.close();
-    if (this.child && this.child.exitCode === null && this.child.signalCode === null) {
-      const result = spawnSync('taskkill.exe', ['/PID', String(this.child.pid), '/T', '/F'],
-        { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
-      if (result.error) throw result.error;
-      await new Promise(resolve => {
-        if (this.child.exitCode !== null || this.child.signalCode !== null) return resolve();
-        const timer = setTimeout(() => { this.child.kill(); resolve(); }, 10_000);
-        this.child.once('exit', () => { clearTimeout(timer); resolve(); });
-      });
-      assert.ok(this.child.exitCode !== null || this.child.signalCode !== null,
-        `Installed Client did not exit before profile reopen: ${result.stderr}`);
-    }
-  }
+const clients = [];
+const InstalledClient = installedFriendsClient({ input, clients, eventually, approveModal, dismissOutcomeNotice, outcomeNotices });
+
+async function qualifyLinkedSibling() {
+  if (!input.dm03SiblingProfile) return null;
+  // The new device starts with its own empty protected store. The installed
+  // pairing UI must establish a common Friends root without copying keys.
+  const sibling = new InstalledClient(input.dm03SiblingProfile);
+  clients.push(sibling);
+  await sibling.start({ allowMissingIdentity: true });
+  const source = clients[0];
+  const invitation = await source.call('linkFriendsDevice', 'issue', source.identity.profileId);
+  assert.equal(invitation?.status, 'invitation');
+  const response = await sibling.call('linkFriendsDevice', 'respond', invitation.code);
+  assert.equal(response?.status, 'response');
+  assert.match(response.fingerprint, /^[a-f0-9]{64}$/u);
+  const approved = await source.callDeviceLinkWithConfirmation('approve',
+    [source.identity.profileId, invitation.code, response.code], response.fingerprint);
+  assert.equal(approved?.status, 'approved');
+  const linked = await sibling.callDeviceLinkWithConfirmation('adopt', [approved.code], response.fingerprint);
+  assert.deepEqual(linked, { status: 'linked', profileId: source.identity.profileId });
+  sibling.identity = await sibling.call('getFriendsIdentity');
+  assert.equal(sibling.identity?.profileId, source.identity.profileId);
+  const primary = await source.call('listFriendsOwnDevices', source.identity.profileId);
+  const joined = await sibling.call('listFriendsOwnDevices', source.identity.profileId);
+  assert.equal(primary?.status, 'ready');
+  assert.equal(joined?.status, 'ready');
+  assert.equal(primary.rosterHead, joined.rosterHead, 'installed devices disagree on the signed roster head');
+  const firstDeviceId = primary.devices.find(device => device.current)?.deviceId;
+  const siblingDeviceId = joined.devices.find(device => device.current)?.deviceId;
+  assert.match(firstDeviceId ?? '', /^[a-f0-9]{64}$/u);
+  assert.match(siblingDeviceId ?? '', /^[a-f0-9]{64}$/u);
+  assert.notEqual(firstDeviceId, siblingDeviceId, 'installed sibling reused the first device identity');
+  const evidence = { profileId: source.identity.profileId, rosterHead: primary.rosterHead,
+    firstDeviceId, siblingDeviceId };
+  console.log(JSON.stringify({ result: 'FRIENDS_INSTALLED_SIBLING_LINK_PASS', ...evidence }));
+  return evidence;
 }
 
 async function issueAdmission(profileId) {
@@ -516,7 +366,7 @@ async function issueAdmission(profileId) {
   return copiedInvite;
 }
 
-const clients = input.profiles.map(profile => new InstalledClient(profile));
+clients.push(...input.profiles.map(profile => new InstalledClient(profile)));
 try {
   await clients[0].start();
   await clients[1].start();
@@ -1228,6 +1078,7 @@ try {
     return postReopenDelivery();
   }, hasPostReopenStatus(['device-delivered', 'read']),
   'post-restart authenticated device receipt', managed ? 300_000 : 120_000);
+  const linkedSibling = await qualifyLinkedSibling();
   console.log(JSON.stringify({ result: managed ? 'FRIENDS_MANAGED_INSTALLED_RELAY_E2E_PASS' : 'FRIENDS_STOCK_INSTALLED_RELAY_E2E_PASS',
     profiles: clients.map(client => client.identity.profileId), relayId: input.relayId, syntheticPublicAlias: true,
     internetReachabilityQualified: false, messageId: sent.messageId, receiptQualified: true,
@@ -1237,7 +1088,8 @@ try {
     renderedConversationUIQualified: true, postReopenDeliveryQualified: true,
     sharedCommunityInstalledConsentCardRevokeQualified: managed,
     sharedCommunityQACapabilityQualified: true, sharedCommunityDisclosureQualified: false,
-    managedRelayRestartQualified: managed, managedRelayQualified: managed }));
+    managedRelayRestartQualified: managed, managedRelayQualified: managed,
+    linkedSibling }));
 } finally {
   for (const client of clients) await client.close();
 }
