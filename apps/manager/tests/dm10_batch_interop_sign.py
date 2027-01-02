@@ -43,7 +43,8 @@ def main(source, target):
                                         'c' * 64, value['markerDigest'], len(value['leases']),
                                         int(time.time() * 1000) + 5000)
     output = {'fixture': value, 'hostPublicKey': identity['publicKey'], 'artifact': artifact}
-    Path(target).write_text(json.dumps(output, separators=(',', ':')))
+    with Path(target).open('x', encoding='utf-8') as stream:
+        json.dump(output, stream, separators=(',', ':'))
 
 
 if __name__ == '__main__':

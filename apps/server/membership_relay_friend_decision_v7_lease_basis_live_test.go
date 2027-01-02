@@ -818,8 +818,16 @@ func TestFriendDecisionV7LeaseBasisUsesSignedOriginAndCurrentHolder(t *testing.T
 			Leases        []relayFriendDecisionV7HolderLease `json:"leases"`
 		}{workerRequest.Scope, leaseHead, successor, current.RequesterID, current.RecipientID,
 			requestID, requestDigest, confirmed.MarkerDigest, signedLeases})
-		if marshalErr != nil || os.WriteFile(output, fixtureBytes, 0600) != nil {
+		if marshalErr != nil {
 			t.Fatal("cannot write public DM10 interop fixture", marshalErr)
+		}
+		file, err := os.OpenFile(output, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			t.Fatal("cannot create new DM10 interop fixture", err)
+		}
+		_, writeErr := file.Write(fixtureBytes)
+		if closeErr := file.Close(); writeErr != nil || closeErr != nil {
+			t.Fatal("cannot save public DM10 interop fixture", writeErr, closeErr)
 		}
 	}
 	publicReceipt, _ := json.Marshal(confirmed)
