@@ -15,6 +15,10 @@ Pass --ear24-exact-archive PATH with that mode to use the prepared OCI index
 for the installed Server instead of building a source-derived test image.
 Pass --ear24-v2-open to verify first and second exact OPEN through retained
 Host P v2 and retired-runtime F renewal (test-scoped image admission).
+Pass --b38-qa-compose-base to run that installed Host/Relay baseline with the
+unpublished B38 QA-tag Server. This does not qualify disclosure by itself.
+Pass --b38-qa-compose-full for the separate route-level friendship and
+disclosure checks. Native Signal/SQLCipher acceptance remains separate.
 --ear24-v2-reopen is an alias for the same acceptance path.
 Pass --ear24-v2-reconcile to interrupt the second Host OPEN intent once and
 verify the installed coordinator resumes the exact retained transition.
@@ -316,7 +320,8 @@ def ear24_test_only_host_genesis(c, installed, runtime_root, relay_id, generatio
 def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                     reconcile_v2=False, kill_f_v2=False, kill_after_f_v2=False,
                     kill_after_closed_v2=False, kill_twice_v2=False,
-                    changed_epoch_v2=False, foreign_f_v2=False, b38_qa=False):
+                    changed_epoch_v2=False, foreign_f_v2=False, b38_qa=False,
+                    b38_full=False):
     """Use the ordinary Supervisor path and a real sibling Compose Server.
 
     This is a Linux test: Docker must see the same runtime mount source as
@@ -334,14 +339,16 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
     authority = None
     enrolled_parties = None
     b38_guest_file = client_file.with_name('b38-guest-credentials.json')
-    def b38_enrollment(phase, participant=None, operation=None):
+    def b38_input(phase, participant=None, operation=None):
         certificate = ssl.get_server_certificate(('127.0.0.1', int(config['PAWTALK_PORT'])), timeout=10)
-        request = {'phase': phase, 'ownerFile': str(client_file), 'guestFile': str(b38_guest_file),
-                   'origin': 'https://127.0.0.1:' + str(config['PAWTALK_PORT']),
-                   'certPem': certificate, 'serverId': client.server_id,
-                   'cutoverDigest': cutover_digest, 'relayId': relay_id,
-                   'generationId': generation,
-                   'participant': participant, 'operation': operation}
+        return {'phase': phase, 'ownerFile': str(client_file), 'guestFile': str(b38_guest_file),
+                'origin': 'https://127.0.0.1:' + str(config['PAWTALK_PORT']),
+                'certPem': certificate, 'serverId': client.server_id,
+                'cutoverDigest': cutover_digest, 'relayId': relay_id,
+                'generationId': generation,
+                'participant': participant, 'operation': operation}
+    def b38_enrollment(phase, participant=None, operation=None):
+        request = b38_input(phase, participant, operation)
         run = subprocess.run(['node', str(source/'tests/integration/b38-enrollment.cjs')],
                              input=json.dumps(request), capture_output=True, text=True, timeout=90)
         if run.returncode:
@@ -362,12 +369,21 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                 return result['party']
         assert set(result) == {'first', 'second'}
         return result
+    def b38_friendship_proof(phase):
+        assert b38_full and enrolled_parties is not None
+        request = {**b38_input(phase), **enrolled_parties}
+        run = subprocess.run(['node', str(source/'tests/integration/b38-friendship-proof.cjs')],
+                             input=json.dumps(request), capture_output=True, text=True, timeout=90)
+        if run.returncode:
+            raise AssertionError('B38 installed route ' + phase + ' failed: '
+                                 + run.stderr[-1200:])
+        assert json.loads(run.stdout) == {'status': 'passed'}, 'B38 route result was not passed'
     if b38_qa:
         prepared_parties = b38_enrollment('prepare')
         assert prepared_parties['first']['communityProfileId'] != prepared_parties['second']['communityProfileId']
         print('PASS B38 installed API 3 second Community member before Host arm')
 
-    def assert_community_http(expected_relay=404):
+    def assert_community_api3():
         certificate = ssl.get_server_certificate(('127.0.0.1', int(config['PAWTALK_PORT'])), timeout=10)
         context = ssl.create_default_context(cadata=certificate)
         with contextlib.closing(http.client.HTTPSConnection('127.0.0.1', int(config['PAWTALK_PORT']),
@@ -376,6 +392,12 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
             response = connection.getresponse()
             assert response.status == 200
             assert json.loads(response.read())['apiProtocolVersion'] == 3
+    def assert_community_http(expected_relay=404):
+        assert_community_api3()
+        certificate = ssl.get_server_certificate(('127.0.0.1', int(config['PAWTALK_PORT'])), timeout=10)
+        context = ssl.create_default_context(cadata=certificate)
+        with contextlib.closing(http.client.HTTPSConnection('127.0.0.1', int(config['PAWTALK_PORT']),
+                                                       context=context, timeout=10)) as connection:
             connection.request('GET', '/api/dm/v1/capabilities')
             response = connection.getresponse()
             assert response.status == expected_relay, response.status
@@ -479,7 +501,10 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                         current = c.runtime.container(installed, config)
                         assert current['Config']['User'] == '65532:65532'
                         action(operator, current)
-                        assert_community_http(expected_relay)
+                        if expected_relay is None:
+                            assert_community_api3()
+                        else:
+                            assert_community_http(expected_relay)
                     finally:
                         c.runtime.stop(installed, config)
                         future.result(timeout=30)
@@ -743,6 +768,25 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                                 assert enrolled_parties['first']['friendsProfileId'] != enrolled_parties['second']['friendsProfileId']
                                 print('PASS B38 installed bilateral Community-backed Relay grants and rosters')
                                 print('PASS B38 installed automatic live F refresh and exact successor OPEN')
+                                if b38_full:
+                                    before_consent_head = authority._read()
+                                    assert before_consent_head['phase'] == 'clean'
+                                    b38_friendship_proof('positive')
+                                    assert_community_http(200)
+                                    print('PASS B38 installed route-level bilateral disclosure proof')
+                                    b38_friendship_proof('revoke')
+                                    assert_community_api3()
+                                    print('PASS B38 installed revoked consent denies disclosure; Community healthy')
+                                    b38_friendship_proof('rollback_prepare')
+                                    after_consent_head = authority._read()
+                                    assert (after_consent_head['committed']['sequence'] >
+                                            before_consent_head['committed']['sequence'])
+                                    with lock(authority.lock_file, timeout=5):
+                                        save(authority.path, before_consent_head)
+                                    assert authority._read() == before_consent_head
+                                    b38_friendship_proof('rollback_assert')
+                                    assert_community_api3()
+                                    print('PASS B38 installed Host rollback denies disclosure; Community healthy')
                             break
                         if time.monotonic() >= deadline:
                             relay_logs = subprocess.run(['docker', 'logs', current['Id']],
@@ -940,10 +984,15 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                 else:
                     capacity_supervisor(retired_restart, installed_closed_observer_factory(c.directory,
                         runtime_root=runtime_root if b38_qa else None),
-                                        expected_relay=200 if reopen_v2 else 503)
+                                        expected_relay=None if b38_full else 200 if reopen_v2 else 503)
                 if not (kill_f_v2 or kill_after_f_v2 or kill_after_closed_v2 or kill_twice_v2):
                     print('PASS EAR-24 exact retired runtime and second OPEN' if reopen_v2 else
                           'PASS EAR-24 prior installed OPEN retired before replacement; new Relay closed')
+
+        if b38_full:
+            # This disposable fixture has intentionally restored an older
+            # independent Host head. Never use it for subsequent recovery tests.
+            return
 
         # A lost P cannot qualify another Host launch. The exact stock Server
         # can still be started without the Host binding and serves Community.
@@ -1024,7 +1073,8 @@ def main():
     kill_twice_v2 = '--ear24-v2-host-kill-twice' in sys.argv[1:]
     changed_epoch_v2 = '--ear24-v2-changed-epoch' in sys.argv[1:]
     foreign_f_v2 = '--ear24-v2-foreign-f' in sys.argv[1:]
-    b38_qa_base = '--b38-qa-compose-base' in sys.argv[1:]
+    b38_qa_full = '--b38-qa-compose-full' in sys.argv[1:]
+    b38_qa_base = '--b38-qa-compose-base' in sys.argv[1:] or b38_qa_full
     ear24_open = ('--ear24-v2-open' in sys.argv[1:] or
                   '--ear24-v2-reopen' in sys.argv[1:] or b38_qa_base or reconcile_v2 or kill_f_v2 or
                   kill_after_f_v2 or kill_after_closed_v2 or kill_twice_v2 or
@@ -1196,7 +1246,8 @@ def main():
                                         kill_after_closed_v2=kill_after_closed_v2,
                                         kill_twice_v2=kill_twice_v2,
                                         changed_epoch_v2=changed_epoch_v2,
-                                        foreign_f_v2=foreign_f_v2, b38_qa=b38_qa_base)
+                                        foreign_f_v2=foreign_f_v2, b38_qa=b38_qa_base,
+                                        b38_full=b38_qa_full)
                 else:
                     with lock(c.directory/'operation.lock'):
                         if ear23:
