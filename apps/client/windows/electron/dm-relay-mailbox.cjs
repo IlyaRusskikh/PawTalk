@@ -72,6 +72,29 @@ function isShape(value, keys) {
     && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 }
 
+function f7Proof(value, kind) {
+  return Boolean(prepareF7DecisionFrame(kind, value) && base64url(value.signature, 64) &&
+    Buffer.byteLength(JSON.stringify(value)) <= 2048);
+}
+
+function f7Handoff(input) {
+  const { decisionGenesis: genesis, decisionTransfer: transfer, decisionAck: ack } = input;
+  const scope = genesis?.scope;
+  if (!f7Proof(genesis, 'genesis') || !f7Proof(transfer, 'transfer') ||
+      !f7Proof(ack, 'ack') || transfer.predecessorProtocol !== 7 ||
+      ack.predecessorProtocol !== 7 ||
+      scope.localProfileId !== transfer.scope.localProfileId ||
+      scope.peerProfileId !== transfer.scope.peerProfileId ||
+      scope.requestId !== input.requestId || scope.requestId !== transfer.scope.requestId ||
+      scope.requestDigest !== transfer.scope.requestDigest ||
+      ack.requestId !== input.requestId || ack.requestDigest !== scope.requestDigest ||
+      ack.intentDigest !== createHash('sha256').update(JSON.stringify(transfer)).digest('hex') ||
+      ack.fromEpoch !== transfer.fromEpoch || ack.toEpoch !== transfer.toEpoch ||
+      ack.fromDeviceId !== transfer.fromDeviceId || ack.toDeviceId !== transfer.toDeviceId ||
+      ack.predecessor !== transfer.predecessor) return false;
+  return true;
+}
+
 function base64url(value, bytes) {
   if (typeof value !== 'string' || value.length !== Math.ceil(bytes * 4 / 3)) return false;
   const decoded = Buffer.from(value, 'base64url');
@@ -1732,6 +1755,19 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         return true;
       }, 128, beforeSend, operationSignal, withSend);
     },
+    // Transport surface only. The protected caller and complete recipient
+    // fanout are not enabled by this negotiated mailbox capability.
+    async ackFriendDecisionTransferV7(input, { signal: operationSignal, beforeSend, withSend } = {}) {
+      if (!supportsDecisionV7Transfer || !(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
+      if (!isShape(input, ['requesterId', 'requestId', 'decisionGenesis', 'decisionTransfer', 'decisionAck']) ||
+          input.requesterId !== selected.profileId || !hex(input.requestId) || !f7Handoff(input) ||
+          input.decisionGenesis.scope.peerProfileId !== selected.profileId ||
+          !validSendGuards(beforeSend, withSend)) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'ackFriendDecisionTransferV7', ...input }), reply => {
+        if (!isShape(reply, ['ok']) || reply.ok !== true) throw mailboxError('PROTOCOL');
+        return true;
+      }, 128, beforeSend, operationSignal, withSend);
+    },
     async claimFriendDecisionSuccessorPreKey(input, { signal: operationSignal, beforeSend, withSend } = {}) {
       if (!supportsDecisionHead || !(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
       if (!isShape(input, ['requesterId', 'requestId', 'decisionTransfer', 'decisionAck']) ||
@@ -1786,6 +1822,32 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
           input.decisionConfirmation.deviceId !== selected.deviceId ||
           !validSendGuards(beforeSend, withSend)) throw mailboxError('INVALID');
       return serial(() => ({ op: 'confirmFriendDecisionTransfer', ...input }), reply => {
+        if (!isShape(reply, ['ok']) || reply.ok !== true) throw mailboxError('PROTOCOL');
+        return true;
+      }, 128, beforeSend, operationSignal, withSend);
+    },
+    async confirmFriendDecisionTransferV7(input, { signal: operationSignal, beforeSend, withSend } = {}) {
+      if (!supportsDecisionV7Transfer || !(selected.scopes & friendRequestScopes.receive)) throw mailboxError('DENIED');
+      if (!isShape(input, ['requesterId', 'requestId', 'decisionGenesis', 'decisionTransfer',
+            'decisionAck', 'decisionConfirmation']) ||
+          !hex(input.requesterId) || input.requesterId === selected.profileId ||
+          !hex(input.requestId) || !f7Handoff(input) ||
+          input.decisionGenesis.scope.localProfileId !== selected.profileId ||
+          input.decisionGenesis.scope.peerProfileId !== input.requesterId ||
+          input.decisionTransfer.toDeviceId !== selected.deviceId ||
+          !f7Proof(input.decisionConfirmation, 'confirm') ||
+          input.decisionConfirmation.predecessorProtocol !== 7 ||
+          input.decisionConfirmation.scope.localProfileId !== selected.profileId ||
+          input.decisionConfirmation.scope.peerProfileId !== input.requesterId ||
+          input.decisionConfirmation.scope.requestId !== input.requestId ||
+          input.decisionConfirmation.scope.requestDigest !== input.decisionGenesis.scope.requestDigest ||
+          input.decisionConfirmation.deviceId !== selected.deviceId ||
+          input.decisionConfirmation.transferDigest !== createHash('sha256')
+            .update(JSON.stringify(input.decisionTransfer)).digest('hex') ||
+          input.decisionConfirmation.requesterAckDigest !== createHash('sha256')
+            .update(JSON.stringify(input.decisionAck)).digest('hex') ||
+          !validSendGuards(beforeSend, withSend)) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'confirmFriendDecisionTransferV7', ...input }), reply => {
         if (!isShape(reply, ['ok']) || reply.ok !== true) throw mailboxError('PROTOCOL');
         return true;
       }, 128, beforeSend, operationSignal, withSend);

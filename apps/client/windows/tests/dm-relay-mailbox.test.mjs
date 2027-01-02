@@ -2315,6 +2315,70 @@ test('F7 transfer uses its own explicit qualified header and exact two-proof bod
   }
 });
 
+test('F7 ACK and confirmation require exact bound proofs and never use F6 operations', async t => {
+  const respond = (input, response, reply) => {
+    if (!['ackFriendDecisionTransferV7', 'confirmFriendDecisionTransferV7'].includes(input.op)) return false;
+    reply(response, 200, { ok: true });
+    return true;
+  };
+  const capabilities = { relayStorageHeader: 'persistent', preacceptEventsHeader: '1',
+    preacceptControlHeader: '1', decisionHeadHeader: '1', decisionHostHeader: '1',
+    decisionV7TransferHeader: '1' };
+  function proofs(scope, toDeviceId) {
+    const decisionGenesis = { version: 2, originProtocol: 7, scope,
+      holderDeviceId: hexId('b'), holderDeviceKey: Buffer.alloc(32, 1).toString('base64url'),
+      rosterHead: hexId('c'), issuedAtMs: 1800000000000, expiresAtMs: 1800000010000,
+      signature: Buffer.alloc(64, 2).toString('base64url') };
+    const decisionTransfer = { version: 2, originProtocol: 7, predecessorProtocol: 7, scope,
+      fromEpoch: 1, toEpoch: 2, fromDeviceId: hexId('b'), toDeviceId,
+      toDeviceKey: Buffer.alloc(32, 3).toString('base64url'), rosterHead: hexId('d'),
+      predecessor: hexId('e'), issuedAtMs: 1800000000100, expiresAtMs: 1800000010000,
+      signature: Buffer.alloc(64, 4).toString('base64url') };
+    const intentDigest = createHash('sha256').update(JSON.stringify(decisionTransfer)).digest('hex');
+    const decisionAck = { version: 2, originProtocol: 7, predecessorProtocol: 7,
+      kind: 'handoff-ack', requestId: scope.requestId, requestDigest: scope.requestDigest,
+      intentDigest, fromEpoch: 1, toEpoch: 2, fromDeviceId: decisionTransfer.fromDeviceId,
+      toDeviceId, predecessor: decisionTransfer.predecessor, issuedAtMs: 1800000000101,
+      signature: Buffer.alloc(64, 5).toString('base64url') };
+    const decisionConfirmation = { version: 2, originProtocol: 7, predecessorProtocol: 7, scope,
+      transferDigest: intentDigest, requesterAckDigest: createHash('sha256')
+        .update(JSON.stringify(decisionAck)).digest('hex'), deviceId: toDeviceId,
+      issuedAtMs: 1800000000102, signature: Buffer.alloc(64, 6).toString('base64url') };
+    return { decisionGenesis, decisionTransfer, decisionAck, decisionConfirmation };
+  }
+  const requester = await fixture(t, respond, undefined, { ...capabilities, scopes: 1 });
+  const requesterMailbox = await requester.open();
+  const requestId = friendReference.requestId;
+  const requesterScope = { localProfileId: hexId('a'), peerProfileId: requester.expected.profileId,
+    requestId, requestDigest: hexId('f') };
+  const requesterProofs = proofs(requesterScope, hexId('7'));
+  const ackInput = { requesterId: requester.expected.profileId, requestId,
+    decisionGenesis: requesterProofs.decisionGenesis,
+    decisionTransfer: requesterProofs.decisionTransfer, decisionAck: requesterProofs.decisionAck };
+  assert.equal(await requesterMailbox.ackFriendDecisionTransferV7(ackInput), true);
+  assert.deepEqual(requester.seen.at(-1), { op: 'ackFriendDecisionTransferV7', ...ackInput });
+  await assert.rejects(requesterMailbox.ackFriendDecisionTransferV7({ ...ackInput,
+    decisionAck: { ...ackInput.decisionAck, intentDigest: hexId('0') } }), invalid);
+  await assert.rejects(requesterMailbox.ackFriendDecisionTransferV7({ ...ackInput,
+    decisionGenesis: { ...ackInput.decisionGenesis, originProtocol: 6 } }), invalid);
+  const receiver = await fixture(t, respond, undefined, { ...capabilities, scopes: 2 });
+  const receiverMailbox = await receiver.open();
+  const receiverScope = { localProfileId: receiver.expected.profileId, peerProfileId: hexId('a'),
+    requestId, requestDigest: hexId('f') };
+  const receiverProofs = proofs(receiverScope, receiver.expected.deviceId);
+  const confirmInput = { requesterId: receiverScope.peerProfileId, requestId, ...receiverProofs };
+  assert.equal(await receiverMailbox.confirmFriendDecisionTransferV7(confirmInput), true);
+  assert.deepEqual(receiver.seen.at(-1), { op: 'confirmFriendDecisionTransferV7', ...confirmInput });
+  await assert.rejects(receiverMailbox.confirmFriendDecisionTransferV7({ ...confirmInput,
+    decisionConfirmation: { ...confirmInput.decisionConfirmation,
+      requesterAckDigest: hexId('0') } }), invalid);
+  await assert.rejects(receiverMailbox.confirmFriendDecisionTransferV7({ ...confirmInput,
+    decisionTransfer: { ...confirmInput.decisionTransfer, toDeviceId: hexId('0') } }), invalid);
+  const old = await fixture(t, respond, undefined, { ...capabilities, scopes: 1,
+    decisionV7TransferHeader: undefined });
+  await assert.rejects((await old.open()).ackFriendDecisionTransferV7(ackInput), denied);
+});
+
 test('addressed friend request rejects invalid device proofs and scope before traffic', async t => {
   const sender = await fixture(t, undefined, undefined, { scopes: 1 });
   const outbound = await sender.open();
