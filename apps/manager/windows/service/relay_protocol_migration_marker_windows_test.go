@@ -78,6 +78,26 @@ func TestWindowsSuccessorPrekeyMigrationMarkerCannotMasqueradeAsDecision(t *test
 	}
 }
 
+func TestWindowsF7LeaseMarkerIsDistinctDurableIntent(t *testing.T) {
+	key := [32]byte{1, 2, 3}
+	marker := testWindowsRelayMigrationMarker(windowsRelayF7LeaseMarkerMigration)
+	raw, err := encodeWindowsRelayProtocolMigrationMarker(marker, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := decodeWindowsRelayProtocolMigrationMarker(raw, key)
+	if err != nil || decoded.Kind != windowsRelayF7LeaseMarkerMigration || decoded.Successor != marker.Successor {
+		t.Fatal("exact F7 migration marker rejected", err)
+	}
+	changed := bytes.Replace(raw, []byte(`"f7-lease-marker"`), []byte(`"decision"`), 1)
+	if _, err := decodeWindowsRelayProtocolMigrationMarker(changed, key); err == nil {
+		t.Fatal("F7 marker reused as earlier decision migration")
+	}
+	if _, target, ok := windowsRelayMigrationTarget(marker.Kind); !ok || target != 8 {
+		t.Fatal("F7 marker did not target protocol 8")
+	}
+}
+
 func TestWindowsRelayMigrationMarkerWriteNeverReplacesIntent(t *testing.T) {
 	if _, err := localWindowsRelaySystem(); err != nil {
 		t.Skip("requires installed LocalSystem Manager and protected NTFS control directory")
@@ -133,6 +153,15 @@ func TestWindowsRelayMigrationStartupEvidenceRequiresAppliedAdvance(t *testing.T
 	}
 	if required, valid := windowsRelayMigrationEvidenceRequirement(7, windowsRelaySuccessorPrekeyMigration); !valid || !required {
 		t.Fatal("protocol 7 bypassed retained successor-prekey evidence")
+	}
+	if required, valid := windowsRelayMigrationEvidenceRequirement(7, windowsRelayF7LeaseMarkerMigration); !valid || required {
+		t.Fatal("protocol 7 incorrectly requires v8 marker")
+	}
+	if required, valid := windowsRelayMigrationEvidenceRequirement(8, windowsRelayF7LeaseMarkerMigration); !valid || !required {
+		t.Fatal("protocol 8 bypassed retained F7 marker evidence")
+	}
+	if required, valid := windowsRelayMigrationEvidenceRequirement(9, windowsRelayF7LeaseMarkerMigration); valid || !required {
+		t.Fatal("unqualified future protocol accepted")
 	}
 	marker := testWindowsRelayMigrationMarker(windowsRelayPreacceptMigration)
 	predecessor := windowsRelayMigrationFloorHead(marker.Predecessor)

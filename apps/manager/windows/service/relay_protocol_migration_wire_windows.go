@@ -23,6 +23,7 @@ const (
 	windowsRelayDecisionMigration        windowsRelayMigrationKind = "decision"
 	windowsRelaySuccessorPrekeyMigration windowsRelayMigrationKind = "successor-prekey"
 	windowsRelayV2BudgetMigration        windowsRelayMigrationKind = "v2-budget"
+	windowsRelayF7LeaseMarkerMigration   windowsRelayMigrationKind = "f7-lease-marker"
 )
 
 type windowsRelayMigrationFrame struct {
@@ -53,6 +54,11 @@ func windowsRelayMigrationDomains(kind windowsRelayMigrationKind, commit bool) (
 			return "pawtalk-relay-successor-prekey-commit-request-v1", "pawtalk-relay-successor-prekey-commit-response-v1", true
 		}
 		return "pawtalk-relay-successor-prekey-plan-request-v1", "pawtalk-relay-successor-prekey-plan-response-v1", true
+	case windowsRelayF7LeaseMarkerMigration:
+		if commit {
+			return "pawtalk-relay-f7-lease-marker-commit-request-v1", "pawtalk-relay-f7-lease-marker-commit-response-v1", true
+		}
+		return "pawtalk-relay-f7-lease-marker-plan-request-v1", "pawtalk-relay-f7-lease-marker-plan-response-v1", true
 	default:
 		return "", "", false
 	}
@@ -190,6 +196,8 @@ func windowsRelayMigrationVerifyHeadDomains(kind windowsRelayMigrationKind) (str
 		return "pawtalk-relay-successor-prekey-verify-head-request-v1", "pawtalk-relay-successor-prekey-verify-head-response-v1", true
 	case windowsRelayV2BudgetMigration:
 		return "pawtalk-relay-v2-budget-verify-head-request-v1", "pawtalk-relay-v2-budget-verify-head-response-v1", true
+	case windowsRelayF7LeaseMarkerMigration:
+		return "pawtalk-relay-f7-lease-marker-verify-head-request-v1", "pawtalk-relay-f7-lease-marker-verify-head-response-v1", true
 	default:
 		return "", "", false
 	}

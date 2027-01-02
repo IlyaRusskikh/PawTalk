@@ -31,6 +31,8 @@ func windowsRelayMigrationTarget(kind windowsRelayMigrationKind) (int, int, bool
 		return 4, 5, true
 	case windowsRelaySuccessorPrekeyMigration:
 		return 5, 6, true
+	case windowsRelayF7LeaseMarkerMigration:
+		return 7, 8, true
 	default:
 		return 0, 0, false
 	}
@@ -155,6 +157,11 @@ func driveWindowsRelayProtocolMigrationHeld(ctx context.Context, root string,
 	if err != nil {
 		return denied, errWindowsRelayProtocolMigrationDrive
 	}
+	if kind == windowsRelayF7LeaseMarkerMigration && floor.MinimumProtocol == source &&
+		verifyWindowsRelayProtocolMigrationEvidenceForTransitionHeld(lease, dir, root,
+			snapshot, floor, marker != nil) != nil {
+		return denied, errWindowsRelayProtocolMigrationDrive
+	}
 	if marker == nil {
 		if floor.MinimumProtocol != source || floor.Authority.Pending != nil ||
 			snapshot.state != windowsRelayFloorClean || policy.state["pending"] != nil ||
@@ -210,6 +217,10 @@ func driveWindowsRelayProtocolMigrationHeld(ctx context.Context, root string,
 			!windowsRelayMigrationPolicyReconcile(lease, &policy, rows, *marker, owner) {
 			return denied, errWindowsRelayProtocolMigrationDrive
 		}
+		if kind == windowsRelayF7LeaseMarkerMigration &&
+			verifyWindowsRelayF7CompletedMigrationEvidenceHeld(lease, dir, root, key) != nil {
+			return denied, errWindowsRelayProtocolMigrationDrive
+		}
 		return marker.Successor, nil
 	}
 	if floor.Authority.Committed != prior || verifyStopped() != nil || ctx.Err() != nil ||
@@ -250,7 +261,25 @@ func driveWindowsRelayProtocolMigrationHeld(ctx context.Context, root string,
 		!windowsRelayMigrationPolicyReconcile(lease, &policy, rows, *marker, owner) {
 		return denied, errWindowsRelayProtocolMigrationDrive
 	}
+	if kind == windowsRelayF7LeaseMarkerMigration &&
+		verifyWindowsRelayF7CompletedMigrationEvidenceHeld(lease, dir, root, key) != nil {
+		return denied, errWindowsRelayProtocolMigrationDrive
+	}
 	return marker.Successor, nil
+}
+
+func verifyWindowsRelayF7CompletedMigrationEvidenceHeld(lease *windowsRelayHostOperationLease,
+	dir *windowsRelayFloorDirectory, root string, key [32]byte) error {
+	snapshot, err := dir.readVerifiedSnapshot(key)
+	if err != nil {
+		return errWindowsRelayProtocolMigrationDrive
+	}
+	floor, err := relayfloor.Decode(snapshot.raw)
+	if err != nil || floor.MinimumProtocol != 8 ||
+		verifyWindowsRelayProtocolMigrationEvidenceHeld(lease, dir, root, snapshot, floor) != nil {
+		return errWindowsRelayProtocolMigrationDrive
+	}
+	return nil
 }
 
 func windowsRelayMigrationPolicyMatches(value any, head windowsRelayAuthorityHead) bool {

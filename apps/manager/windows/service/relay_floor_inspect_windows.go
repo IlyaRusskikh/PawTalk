@@ -12,6 +12,11 @@ import (
 
 var errWindowsRelayFloorInspection = errors.New("Windows Relay Host floor inspection was rejected")
 
+// Protocol 8 may be installed while the F7 public route and installed native
+// acceptance are incomplete. Its Host evidence is readable, but startup stays
+// closed until a separately qualified launch contract is enabled.
+const windowsRelayF7LeaseMarkerStartupQualified = false
+
 type windowsRelayNativeFloorView struct {
 	floor   relayfloor.Floor
 	rawHash [sha256.Size]byte
@@ -39,7 +44,8 @@ func inspectWindowsRelayNativeHostFloor(ctx context.Context, selectedRoot string
 	view, err := qualifyWindowsRelayNativeFloorSnapshot(snapshot)
 	if err != nil || verifyWindowsRelayProtocolMigrationEvidenceHeld(lease, dir, selectedRoot,
 		snapshot, view.floor) != nil ||
-		view.floor.MinimumProtocol == 7 && !windowsRelayV2BudgetStartupQualified {
+		view.floor.MinimumProtocol == 7 && !windowsRelayV2BudgetStartupQualified ||
+		view.floor.MinimumProtocol == 8 && !windowsRelayF7LeaseMarkerStartupQualified {
 		return denied, errWindowsRelayFloorInspection
 	}
 	return view, nil

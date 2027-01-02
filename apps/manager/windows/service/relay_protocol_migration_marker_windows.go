@@ -43,6 +43,8 @@ func windowsRelayProtocolMarkerFilename(kind windowsRelayMigrationKind) (string,
 		return "relay-decision-migration-v1.json", true
 	case windowsRelaySuccessorPrekeyMigration:
 		return "relay-successor-prekey-migration-v1.json", true
+	case windowsRelayF7LeaseMarkerMigration:
+		return "relay-f7-lease-marker-migration-v1.json", true
 	default:
 		return "", false
 	}
@@ -206,7 +208,7 @@ func windowsRelayMigrationEvidenceInLineage(snapshot windowsRelayFloorSnapshot,
 func windowsRelayMigrationEvidenceRequirement(protocol int,
 	kind windowsRelayMigrationKind) (bool, bool) {
 	_, target, known := windowsRelayMigrationTarget(kind)
-	return protocol >= target, known && protocol >= 1 && protocol <= 7
+	return protocol >= target, known && protocol >= 1 && protocol <= 8
 }
 
 // The retained intent is a negative startup fence until its exact Host
@@ -215,8 +217,18 @@ func windowsRelayMigrationEvidenceRequirement(protocol int,
 func verifyWindowsRelayProtocolMigrationEvidenceHeld(lease *windowsRelayHostOperationLease,
 	dir *windowsRelayFloorDirectory, selectedRoot string,
 	snapshot windowsRelayFloorSnapshot, floor relayfloor.Floor) error {
+	return verifyWindowsRelayProtocolMigrationEvidenceForTransitionHeld(lease, dir, selectedRoot,
+		snapshot, floor, false)
+}
+
+// A retained F7 intent is a startup fence on protocol 7. During an explicitly
+// stopped migration only, verify every predecessor proof while allowing that
+// one pending marker to exist for crash replay.
+func verifyWindowsRelayProtocolMigrationEvidenceForTransitionHeld(lease *windowsRelayHostOperationLease,
+	dir *windowsRelayFloorDirectory, selectedRoot string,
+	snapshot windowsRelayFloorSnapshot, floor relayfloor.Floor, allowPendingF7 bool) error {
 	if lease == nil || dir == nil || snapshot.state != windowsRelayFloorClean ||
-		floor.MinimumProtocol < 1 || floor.MinimumProtocol > 7 {
+		floor.MinimumProtocol < 1 || floor.MinimumProtocol > 8 {
 		return errWindowsRelayProtocolMigrationMarker
 	}
 	key, err := readWindowsRelayFloorHostKey(dir, selectedRoot)
@@ -224,7 +236,7 @@ func verifyWindowsRelayProtocolMigrationEvidenceHeld(lease *windowsRelayHostOper
 		return errWindowsRelayProtocolMigrationMarker
 	}
 	defer clear(key[:])
-	for _, kind := range []windowsRelayMigrationKind{windowsRelayPreacceptMigration, windowsRelayDecisionMigration, windowsRelaySuccessorPrekeyMigration} {
+	for _, kind := range []windowsRelayMigrationKind{windowsRelayPreacceptMigration, windowsRelayDecisionMigration, windowsRelaySuccessorPrekeyMigration, windowsRelayF7LeaseMarkerMigration} {
 		marker, err := readWindowsRelayProtocolMigrationMarkerHeld(lease, kind, key)
 		if err != nil {
 			return errWindowsRelayProtocolMigrationMarker
@@ -240,7 +252,9 @@ func verifyWindowsRelayProtocolMigrationEvidenceHeld(lease *windowsRelayHostOper
 				!windowsRelayMigrationEvidenceInLineage(snapshot, *marker) {
 				return errWindowsRelayProtocolMigrationMarker
 			}
-		} else if marker != nil {
+		} else if marker != nil && !(allowPendingF7 && kind == windowsRelayF7LeaseMarkerMigration &&
+			floor.MinimumProtocol == 7 && marker.Project == floor.Project &&
+			marker.RelayID == floor.Authority.RelayID && marker.Generation == floor.Authority.Generation) {
 			return errWindowsRelayProtocolMigrationMarker
 		}
 	}

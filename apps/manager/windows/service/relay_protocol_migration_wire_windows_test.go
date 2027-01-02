@@ -51,7 +51,7 @@ func testWindowsRelayMigrationFrame(t *testing.T, kind windowsRelayMigrationKind
 }
 
 func TestWindowsRelayMigrationWireExactPlanCommitAndRetry(t *testing.T) {
-	for _, kind := range []windowsRelayMigrationKind{windowsRelayPreacceptMigration, windowsRelayDecisionMigration, windowsRelaySuccessorPrekeyMigration} {
+	for _, kind := range []windowsRelayMigrationKind{windowsRelayPreacceptMigration, windowsRelayDecisionMigration, windowsRelaySuccessorPrekeyMigration, windowsRelayF7LeaseMarkerMigration} {
 		for _, commit := range []bool{false, true} {
 			name := string(kind) + "/plan"
 			if commit {
@@ -105,7 +105,7 @@ func TestWindowsRelayMigrationVerifyHeadWireBindsProtocolAndExactHead(t *testing
 	binding := windowsRelayWorkerBinding{Project: "pawtalk-aaaaaaaaaaaa",
 		RelayID: strings.Repeat("1", 64), Generation: strings.Repeat("2", 64), RuntimeID: strings.Repeat("3", 32)}
 	head := windowsRelayAuthorityHead{Revision: 7, Operation: strings.Repeat("4", 64), Digest: strings.Repeat("5", 64)}
-	for _, kind := range []windowsRelayMigrationKind{windowsRelayPreacceptMigration, windowsRelayDecisionMigration, windowsRelaySuccessorPrekeyMigration} {
+	for _, kind := range []windowsRelayMigrationKind{windowsRelayPreacceptMigration, windowsRelayDecisionMigration, windowsRelaySuccessorPrekeyMigration, windowsRelayF7LeaseMarkerMigration} {
 		request, err := makeWindowsRelayMigrationVerifyHeadRequest(kind, binding,
 			head, strings.Repeat("6", 64), secret)
 		if err != nil {

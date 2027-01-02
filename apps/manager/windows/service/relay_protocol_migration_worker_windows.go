@@ -71,6 +71,11 @@ func windowsRelayMigrationWorkerArgument(kind windowsRelayMigrationKind, commit 
 			return "relay-successor-prekey-commit-worker", true
 		}
 		return "relay-successor-prekey-plan-worker", true
+	case windowsRelayF7LeaseMarkerMigration:
+		if commit {
+			return "relay-f7-lease-marker-commit-worker", true
+		}
+		return "relay-f7-lease-marker-plan-worker", true
 	default:
 		return "", false
 	}
@@ -140,6 +145,8 @@ func runWindowsRelayStoppedMigrationVerifyHead(ctx context.Context,
 		argument = "relay-successor-prekey-verify-head-worker"
 	case windowsRelayV2BudgetMigration:
 		argument = "relay-v2-budget-verify-head-worker"
+	case windowsRelayF7LeaseMarkerMigration:
+		argument = "relay-f7-lease-marker-verify-head-worker"
 	default:
 		return errWindowsRelayProtocolMigrationWorker
 	}
