@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const { X509Certificate } = require('node:crypto');
 const { readFileSync, writeFileSync, mkdirSync, existsSync } = require('node:fs');
 const { dirname, resolve } = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 const { MembershipClient } = require('../../apps/client/windows/electron/membership-client.cjs');
 const { createPinnedFixtureFetch } = require('../../apps/client/windows/scripts/protected-fixture-fetch.cjs');
 const { FriendsIdentity } = require('../../apps/client/windows/electron/friends-identity.cjs');
@@ -31,6 +32,19 @@ function credentialsAt(file, { mustExist = false } = {}) {
       writeFileSync(path, JSON.stringify(entries), { mode: 0o600, flag: 'w' });
     },
   };
+}
+
+async function retryExplicitEnrollmentUnavailable(method, action, pause = delay, attempts = 8) {
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try { return await action(); }
+    catch (error) {
+      if (error?.message !== 'RELAY_UNAVAILABLE' || attempt === attempts) {
+        throw new Error(`B38 ${method} failed after ${attempt} attempt(s): ${error?.message ?? String(error)}`);
+      }
+      await pause(1000);
+    }
+  }
+  throw new Error(`B38 ${method} exhausted bounded admission warmup`);
 }
 
 function makeClient(file, input, { mustExist = false } = {}) {
@@ -71,9 +85,9 @@ async function friendsDevice(credentials) {
   const rosters = new DMRosterReader(new DMRosterCheckpointStore(credentials));
   const root = await identity.create();
   const current = await identity.initializeLocalRoster({ expectedProfileId: root.profileId, devices, rosters,
-    // The installed capacity plan permits at most 32 minutes from publication.
-    // Leave room for the stopped Host bootstrap between preparation and publish.
-    expiresAtMs: Date.now() + 15 * 60_000, writerValidUntilMs: Date.now() + 30 * 60_000,
+    // The exact installed Host choice permits only a one-minute publication
+    // window. Create this genesis immediately before enrollment, after boot.
+    expiresAtMs: Date.now() + 45_000, writerValidUntilMs: Date.now() + 90_000,
     requireCurrent: () => true });
   assert.equal(current.status, 'ready');
   const device = await devices.get(root.profileId);
@@ -108,12 +122,8 @@ async function prepare(input, factory = makeClient) {
   assert.equal(joined.profileId, guestIdentity.profileId);
   assert.equal(joined.deviceId, guestIdentity.deviceId);
   assert.notEqual(ownerIdentity.profileId, guestIdentity.profileId);
-  const firstFriends = ownerSet.client.credentials ? await friendsDevice(ownerSet.client.credentials) : {};
-  const secondFriends = guestSet.client.credentials ? await friendsDevice(guestSet.client.credentials) : {};
-  return { first: { communityProfileId: ownerIdentity.profileId, communityDeviceId: ownerIdentity.deviceId,
-      ...firstFriends },
-    second: { communityProfileId: guestIdentity.profileId, communityDeviceId: guestIdentity.deviceId,
-      ...secondFriends } };
+  return { first: { communityProfileId: ownerIdentity.profileId, communityDeviceId: ownerIdentity.deviceId },
+    second: { communityProfileId: guestIdentity.profileId, communityDeviceId: guestIdentity.deviceId } };
 }
 
 async function enroll(input, factory = makeClient) {
@@ -121,6 +131,8 @@ async function enroll(input, factory = makeClient) {
   assert.match(serverId, /^[a-f0-9]{32}$/);
   for (const value of [relayId, generationId]) assert.match(value, /^[a-f0-9]{64}$/);
   const parties = [];
+  const startedAt = Date.now();
+  let firstGrantElapsedMs = null;
   for (const file of [input.ownerFile, input.guestFile]) {
     const { client: membership, fingerprint, approvedOrigin, openTLS } = factory(file, input, { mustExist: true });
     assert.ok(approvedOrigin && openTLS);
@@ -142,17 +154,27 @@ async function enroll(input, factory = makeClient) {
     const identity = new FriendsIdentity(credentials);
     const devices = new FriendsDeviceIdentity({ credentials, friendsIdentity: identity });
     const rosters = new DMRosterReader(new DMRosterCheckpointStore(credentials));
-    const root = await identity.get();
-    assert.ok(root, 'Friends root must exist from prepare');
-    const local = await devices.get(root.profileId);
-    assert.ok(local, 'Friends device must exist from prepare');
-    const admissions = new FriendsRelayAdmissions({ storage: fixtureAdmissionStorage(credentials),
-      profileId: root.profileId, clock: Date.now });
     const policy = await membership.readFriendsRelayEnrollmentPolicy({ connection, route, requireCurrent,
       withSend: withCurrentCommunity });
     assert.ok(policy, 'installed Relay enrollment policy required');
+    // The Server's signed one-minute roster window cannot begin during the
+    // several-minute stopped Host bootstrap. Generate each real device and
+    // initial signed roster only once its live Relay is ready.
+    await friendsDevice(credentials);
+    const root = await identity.get();
+    assert.ok(root, 'current Friends root required');
+    const local = await devices.get(root.profileId);
+    assert.ok(local, 'current Friends device required');
+    const admissions = new FriendsRelayAdmissions({ storage: fixtureAdmissionStorage(credentials),
+      profileId: root.profileId, clock: Date.now });
     const common = { membership, connection, identity, devices, rosters, admissions, profileId: root.profileId,
       route, requireCurrent, withCurrentCommunity };
+    // Keep diagnostics on the QA caller. The product API intentionally gives
+    // both paused ingress and resource pressure the same public 503 response.
+    for (const method of ['prepareFriendsRelayEnrollment', 'commitFriendsRelayEnrollment']) {
+      const original = membership[method].bind(membership);
+      membership[method] = (...args) => retryExplicitEnrollmentUnavailable(method, () => original(...args));
+    }
     let grant;
     try {
       grant = await enrollCurrentFriendsDevice({ ...common, ...policy });
@@ -160,6 +182,7 @@ async function enroll(input, factory = makeClient) {
       throw new Error(`B38 public grant enrollment failed: ${error?.message ?? String(error)}`);
     }
     assert.ok(grant, 'current Community-backed Relay grant required');
+    if (firstGrantElapsedMs === null) firstGrantElapsedMs = Date.now() - startedAt;
     let publication;
     try {
       publication = await publishCurrentFriendsRoster({ ...common, openTLS });
@@ -172,7 +195,7 @@ async function enroll(input, factory = makeClient) {
       friendsRosterHead: publication.rosterHead, grantId: grant.grantId });
   }
   assert.notEqual(parties[0].friendsProfileId, parties[1].friendsProfileId);
-  return { first: parties[0], second: parties[1] };
+  return { first: parties[0], second: parties[1], qa: { firstGrantElapsedMs } };
 }
 
 async function main(input) {
@@ -190,4 +213,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { credentialsAt, makeClient, friendsDevice, prepare, enroll, main };
+module.exports = { credentialsAt, retryExplicitEnrollmentUnavailable, makeClient, friendsDevice, prepare, enroll, main };

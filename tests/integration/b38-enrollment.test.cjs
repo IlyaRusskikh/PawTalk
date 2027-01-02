@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { mkdtempSync, readFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
-const { credentialsAt, friendsDevice, prepare, main } = require('./b38-enrollment.cjs');
+const { credentialsAt, retryExplicitEnrollmentUnavailable, friendsDevice, prepare, main } = require('./b38-enrollment.cjs');
 const { FriendsIdentity } = require('../../apps/client/windows/electron/friends-identity.cjs');
 const { DMRosterReader } = require('../../apps/client/windows/electron/dm-roster-reader.cjs');
 const { DMRosterCheckpointStore } = require('../../apps/client/windows/electron/dm-roster-checkpoint-store.cjs');
@@ -37,9 +37,9 @@ test('real Friends root, device, and signed roster persist without changing IDs 
     localProfileId: first.friendsProfileId, pinnedRoot: root.profileKey,
     deviceId: first.friendsDeviceId, nowMs: Date.now(),
   });
-  assert.ok(roster.record.expiresAtMs > started + 10 * 60_000);
-  assert.ok(roster.record.expiresAtMs < started + 32 * 60_000,
-    'fixture roster must fit the installed Host capacity publication window');
+  assert.ok(roster.record.expiresAtMs > started + 30_000);
+  assert.ok(roster.record.expiresAtMs < started + 60_000,
+    'fixture roster must fit the exact one-minute Host capacity publication window');
 });
 
 test('prepare uses protected invite, preserves separate exact Community devices, and is idempotent', async () => {
@@ -83,4 +83,21 @@ test('prepare rejects a guest profile identical to owner and refuses unsupported
     : { identity, registry: async () => [], redeemProtectedInvite: async () => ({ profileId: 'same', deviceId: 'same-device' }) } });
   await assert.rejects(prepare({ ownerFile: '/owner.json', guestFile: '/guest.json', serverId }, factory));
   await assert.rejects(main({ phase: 'unknown' }), /unsupported B38 phase/);
+});
+
+test('admission warmup repeats only explicit 503 and preserves the exact operation', async () => {
+  let calls = 0;
+  let waits = 0;
+  const intent = { nonce: 'same-intent' };
+  const answer = await retryExplicitEnrollmentUnavailable('commit', async () => {
+    calls++;
+    if (calls < 3) throw new Error('RELAY_UNAVAILABLE');
+    return intent;
+  }, async ms => { assert.equal(ms, 1000); waits++; }, 4);
+  assert.equal(answer, intent);
+  assert.equal(calls, 3);
+  assert.equal(waits, 2);
+  await assert.rejects(retryExplicitEnrollmentUnavailable('prepare', async () => {
+    throw new Error('RELAY_ENROLLMENT_DENIED');
+  }, async () => { throw new Error('unexpected retry'); }), /after 1 attempt/);
 });
