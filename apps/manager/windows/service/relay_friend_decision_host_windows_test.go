@@ -156,6 +156,41 @@ func TestWindowsFriendDecisionV7CrossPlatformFrameVector(t *testing.T) {
 	}
 }
 
+func TestWindowsFriendDecisionV7SignsHostDerivedLineage(t *testing.T) {
+	_, request, secret := testWindowsFriendDecisionObserve(t)
+	request.Version = 3
+	domain, _, _, _ := windowsFriendDecisionHostDomains(3)
+	proof, err := windowsRelayHostFrameMAC(secret, domain, request.fields())
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.MAC = hex.EncodeToString(proof)
+	raw, _ := json.Marshal(windowsFriendDecisionObserveEnvelope{Operation: "friend-decision-observe-v7", Request: request})
+	if _, err := decodeWindowsFriendDecisionObserve(raw, request.Binding, secret, time.Now()); err != nil {
+		t.Fatalf("lineage-free authenticated request rejected: %v", err)
+	}
+	hostLineage := &windowsFriendDecisionLineage{
+		PredecessorHead: windowsRelayAuthorityHead{Revision: 5, Operation: strings.Repeat("1", 64), Digest: strings.Repeat("2", 64)},
+		TransitionHead: windowsRelayAuthorityHead{Revision: 6, Operation: strings.Repeat("3", 64), Digest: strings.Repeat("4", 64)},
+		ApprovalDigest: strings.Repeat("5", 64)}
+	signedRequest := request
+	signedRequest.Lineage = hostLineage
+	decision := windowsFriendDecisionHead{RequesterID: request.RequesterID, RequestID: request.RequestID,
+		FriendRequestDigest: request.FriendRequestDigest, RecipientID: strings.Repeat("d", 64),
+		CurrentDeviceID: strings.Repeat("e", 64), Epoch: 1, HeadDigest: strings.Repeat("f", 64), Phase: "ACTIVE"}
+	artifact, err := signWindowsFriendDecisionAttestation(signedRequest, decision, bytes.Repeat([]byte{7}, 32), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := windowsFriendDecisionObserveResponse(request, artifact, secret); err != nil {
+		t.Fatalf("Host-derived signed lineage rejected: %v", err)
+	}
+	artifact.Lineage = nil
+	if _, err := windowsFriendDecisionObserveResponse(request, artifact, secret); err == nil {
+		t.Fatal("unsigned lineage-free v7 response accepted")
+	}
+}
+
 func TestWindowsFriendDecisionAttestationMatchesClientFrame(t *testing.T) {
 	_, request, secret := testWindowsFriendDecisionObserve(t)
 	decision := windowsFriendDecisionHead{RequesterID: request.RequesterID,

@@ -136,7 +136,7 @@ func (request windowsFriendDecisionObserveRequest) fields() []string {
 
 func (request windowsFriendDecisionObserveRequest) valid(binding windowsRelayWorkerBinding, now int64) bool {
 	_, _, _, known := windowsFriendDecisionHostDomains(request.Version)
-	return known && (request.Version == 3 && request.Lineage != nil && request.Lineage.valid(request.Head) ||
+	return known && (request.Version == 3 && (request.Lineage == nil || request.Lineage.valid(request.Head)) ||
 		request.Version != 3 && request.Lineage == nil) && request.Binding == binding &&
 		request.Scope.Project == binding.Project && request.Scope.RelayID == binding.RelayID &&
 		request.Scope.GenerationID == binding.Generation &&
@@ -264,7 +264,7 @@ func signWindowsFriendDecisionAttestation(request windowsFriendDecisionObserveRe
 func windowsFriendDecisionObserveResponse(request windowsFriendDecisionObserveRequest,
 	artifact windowsFriendDecisionAttestation, secret [32]byte) ([]byte, error) {
 	if secret == [32]byte{} || artifact.Scope != request.Scope || artifact.Head != request.Head ||
-		!windowsFriendDecisionSameLineage(artifact.Lineage, request.Lineage) ||
+		!windowsFriendDecisionResponseLineageValid(request, artifact) ||
 		artifact.ClientNonce != request.ClientNonce || artifact.ExpiresAtMS != request.ExpiresAtMS {
 		return nil, errWindowsFriendDecisionHost
 	}
@@ -283,6 +283,14 @@ func windowsFriendDecisionObserveResponse(request windowsFriendDecisionObserveRe
 		Attestation windowsFriendDecisionAttestation `json:"attestation"`
 		MAC         string                           `json:"mac"`
 	}{request.Version, request.Nonce, artifact, hex.EncodeToString(proof)})
+}
+
+func windowsFriendDecisionResponseLineageValid(request windowsFriendDecisionObserveRequest,
+	artifact windowsFriendDecisionAttestation) bool {
+	if request.Version == 3 && request.Lineage == nil {
+		return artifact.Lineage != nil && artifact.Lineage.valid(request.Head)
+	}
+	return windowsFriendDecisionSameLineage(artifact.Lineage, request.Lineage)
 }
 
 func windowsFriendDecisionHostSnapshotsUnchanged(before, after windowsRelayFloorSnapshot,
@@ -339,6 +347,7 @@ func (owner *windowsRelayResidentOwner) handleFriendDecisionObserveHost(ctx cont
 		floor.Authority.Committed != windowsRelayMigrationFloorHead(request.Head) {
 		return nil, errWindowsFriendDecisionHost
 	}
+	var hostLineage *windowsFriendDecisionLineage
 	if request.Version == 3 {
 		key, err := readWindowsRelayFloorHostKey(dir, owner.root)
 		if err != nil {
@@ -348,16 +357,19 @@ func (owner *windowsRelayResidentOwner) handleFriendDecisionObserveHost(ctx cont
 		marker, markerErr := readWindowsRelayV2BudgetMarkerHeld(lease, key)
 		checkpoint, checkpointErr := readWindowsRelayV2BrokerCheckpointHeld(lease, key)
 		if markerErr != nil || checkpointErr != nil || marker == nil || checkpoint == nil ||
-			request.Lineage == nil ||
-			marker.Predecessor != request.Lineage.PredecessorHead ||
-			marker.Successor != request.Lineage.TransitionHead ||
-			marker.ApprovalDigest != request.Lineage.ApprovalDigest ||
 			!windowsRelayV2BudgetEvidenceInLineage(snapshot, *marker) ||
 			!windowsRelayV2BrokerCheckpointMatchesMarker(*checkpoint, *marker) ||
 			!active.consumeWindowsRelayV2BrokerStatus(binding, request.Head, checkpoint.PhysicalDigest) ||
 			active.host == nil || !active.host.matchesPinnedProcess() {
 			return nil, errWindowsFriendDecisionHost
 		}
+		derived := windowsFriendDecisionLineage{PredecessorHead: marker.Predecessor,
+			TransitionHead: marker.Successor, ApprovalDigest: marker.ApprovalDigest}
+		if !derived.valid(request.Head) ||
+			request.Lineage != nil && !windowsFriendDecisionSameLineage(request.Lineage, &derived) {
+			return nil, errWindowsFriendDecisionHost
+		}
+		hostLineage = &derived
 	}
 	policy, err := readWindowsRelayDenyPolicyDocument(lease, binding.Project,
 		binding.RelayID, binding.Generation)
@@ -400,7 +412,13 @@ func (owner *windowsRelayResidentOwner) handleFriendDecisionObserveHost(ctx cont
 		return nil, errWindowsFriendDecisionHost
 	}
 	defer clear(seed)
-	artifact, err := signWindowsFriendDecisionAttestation(request, decision, seed, time.Now())
+	// The v3 proof names the Host-retained marker, never an unverified Server
+	// claim. The request MAC remains bound to its original canonical fields.
+	signedRequest := request
+	if request.Version == 3 {
+		signedRequest.Lineage = hostLineage
+	}
+	artifact, err := signWindowsFriendDecisionAttestation(signedRequest, decision, seed, time.Now())
 	if err != nil || !live() || ctx.Err() != nil || time.Now().UnixMilli() >= request.ExpiresAtMS {
 		return nil, errWindowsFriendDecisionHost
 	}

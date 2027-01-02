@@ -63,7 +63,8 @@ func attachFriendDecisionHostIssuer(handler *relayMailboxHTTPHandler, binding re
 	scope relayCommunityAuthorityScope, secret [32]byte, public ed25519.PublicKey,
 	clock func() time.Time, exchange exchangeCommunityDisclosureHost) error {
 	if handler == nil || handler.mailbox.gate == nil ||
-		(handler.mailbox.gate.authority.protocol != 5 && handler.mailbox.gate.authority.protocol != 6) ||
+		(handler.mailbox.gate.authority.protocol != 5 && handler.mailbox.gate.authority.protocol != 6 &&
+			handler.mailbox.gate.authority.protocol != 7) ||
 		!binding.valid() || !scope.valid() || scope.Project != binding.Project ||
 		scope.RelayID != binding.RelayID || scope.GenerationID != binding.Generation ||
 		handler.mailbox.gate.project != binding.Project || secret == [32]byte{} ||

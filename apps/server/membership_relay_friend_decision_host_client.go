@@ -90,7 +90,7 @@ type relayFriendDecisionHostResponse struct {
 
 func (request relayFriendDecisionHostRequest) valid() bool {
 	lineageValid := request.Lineage == nil && (request.Version == 1 || request.Version == 2) ||
-		request.Version == 3 && request.Lineage.valid(request.Head)
+		request.Version == 3 && (request.Lineage == nil || request.Lineage.valid(request.Head))
 	return lineageValid && request.Binding.valid() && request.Scope.valid() && request.Head.valid() &&
 		request.Binding.Project == request.Scope.Project && request.Binding.RelayID == request.Scope.RelayID &&
 		request.Binding.Generation == request.Scope.GenerationID &&
@@ -192,7 +192,7 @@ func (request relayFriendDecisionHostRequest) verifyResponse(secret [32]byte,
 	if !request.valid() || response.Version != request.Version || response.Nonce != request.Nonce ||
 		artifact.Schema != request.Version ||
 		artifact.Scope != request.Scope || artifact.Head != request.Head ||
-		!friendDecisionLineageEqual(artifact.Lineage, request.Lineage) ||
+		!friendDecisionResponseLineageValid(request, artifact) ||
 		artifact.Decision.RequesterID != request.RequesterID ||
 		artifact.Decision.RequestID != request.RequestID ||
 		artifact.Decision.FriendRequestDigest != request.FriendRequestDigest ||
@@ -211,6 +211,17 @@ func (request relayFriendDecisionHostRequest) verifyResponse(secret [32]byte,
 	}
 	got, err := hex.DecodeString(response.MAC)
 	return err == nil && hmac.Equal(want, got)
+}
+
+// For v3 the Host may derive lineage from its independently protected F7
+// migration marker. The signed response must still carry a valid lineage and
+// match any exact lineage explicitly requested by an older caller.
+func friendDecisionResponseLineageValid(request relayFriendDecisionHostRequest,
+	artifact relayFriendDecisionHostAttestation) bool {
+	if request.Version == 3 && request.Lineage == nil {
+		return artifact.Lineage.valid(request.Head)
+	}
+	return friendDecisionLineageEqual(artifact.Lineage, request.Lineage)
 }
 
 func friendDecisionLineageEqual(left, right *relayFriendDecisionHostLineage) bool {

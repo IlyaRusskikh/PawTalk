@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -9,6 +10,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFriendDecisionHostV7LineageFrameCrossLanguageVector(t *testing.T) {
@@ -88,8 +90,71 @@ func TestFriendDecisionHostV7LineageFrameCrossLanguageVector(t *testing.T) {
 	if request.verifyResponse(secret, public, response, request.IssuedAtMS) {
 		t.Fatal("F6 proof accepted without F7 lineage")
 	}
+	// The installed Server cannot read the Host's protected migration marker.
+	// It sends a v3 request without lineage and verifies the Host-derived,
+	// signed lineage in the response.
 	request.Lineage = nil
-	if _, err := request.mac(secret, ""); err == nil {
-		t.Fatal("F7 request accepted without Host lineage")
+	response.Attestation.Lineage = lineage
+	mac, err = request.mac(secret, artifact.Signature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.MAC = hex.EncodeToString(mac)
+	if !request.verifyResponse(secret, public, response, request.IssuedAtMS) {
+		t.Fatal("Host-derived F7 lineage refused")
+	}
+	response.Attestation.Lineage = nil
+	if request.verifyResponse(secret, public, response, request.IssuedAtMS) {
+		t.Fatal("missing Host-derived lineage accepted")
+	}
+}
+
+func TestFriendDecisionHostV7QueryAcceptsSignedHostLineage(t *testing.T) {
+	secret := [32]byte{1, 2, 3}
+	private := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, 32))
+	public := private.Public().(ed25519.PublicKey)
+	scope := relayCommunityAuthorityScope{Project: "pawtalk-012345abcdef", ServerID: strings.Repeat("d", 32),
+		CutoverDigest: strings.Repeat("e", 64), RelayID: strings.Repeat("a", 64), GenerationID: strings.Repeat("b", 64)}
+	binding := relayHostBinding{Project: scope.Project, RelayID: scope.RelayID,
+		Generation: scope.GenerationID, RuntimeID: strings.Repeat("c", 32)}
+	head := relayHostAuthorityHead{Revision: 10, Operation: strings.Repeat("f", 64), Digest: strings.Repeat("1", 64)}
+	lineage := &relayFriendDecisionHostLineage{
+		PredecessorHead: relayHostAuthorityHead{Revision: 8, Operation: strings.Repeat("2", 64), Digest: strings.Repeat("3", 64)},
+		TransitionHead: relayHostAuthorityHead{Revision: 9, Operation: strings.Repeat("4", 64), Digest: strings.Repeat("5", 64)},
+		ApprovalDigest: strings.Repeat("6", 64)}
+	now := time.UnixMilli(1_800_000_000_000)
+	exchange := func(_ context.Context, raw []byte) ([]byte, error) {
+		var envelope struct {
+			Operation string                         `json:"operation"`
+			Request relayFriendDecisionHostRequest `json:"request"`
+		}
+		if json.Unmarshal(raw, &envelope) != nil || envelope.Operation != "friend-decision-observe-v7" ||
+			envelope.Request.Lineage != nil {
+			t.Fatal("Server supplied an unverified Host lineage")
+		}
+		request := envelope.Request
+		artifact := relayFriendDecisionHostAttestation{Schema: 3, Scope: request.Scope, Head: request.Head,
+			Lineage: lineage, Decision: friendDecisionVerifyHead{RequesterID: request.RequesterID,
+				RequestID: request.RequestID, FriendRequestDigest: request.FriendRequestDigest,
+				RecipientID: strings.Repeat("0", 64), CurrentDeviceID: strings.Repeat("a", 64),
+				Epoch: 1, HeadDigest: strings.Repeat("b", 64), Phase: "ACTIVE"},
+			ClientNonce: request.ClientNonce, ExpiresAtMS: request.ExpiresAtMS, IssuerKeyID: publicKeyID(public)}
+		frame, err := artifact.frame()
+		if err != nil {
+			return nil, err
+		}
+		artifact.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(private, frame))
+		mac, err := request.mac(secret, artifact.Signature)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(relayFriendDecisionHostResponse{Version: 3, Nonce: request.Nonce,
+			Attestation: artifact, MAC: hex.EncodeToString(mac)})
+	}
+	proof, err := queryFriendDecisionHostObserveProtocol(t.Context(), binding, scope, head,
+		strings.Repeat("7", 64), strings.Repeat("8", 64), strings.Repeat("9", 64),
+		strings.Repeat("0", 64), secret, public, func() time.Time { return now }, exchange, 7)
+	if err != nil || proof.Schema != 3 || proof.Lineage == nil || *proof.Lineage != *lineage {
+		t.Fatalf("Host-derived F7 proof unavailable: %+v %v", proof, err)
 	}
 }
