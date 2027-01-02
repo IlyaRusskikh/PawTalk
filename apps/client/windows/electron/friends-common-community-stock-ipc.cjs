@@ -20,9 +20,19 @@ const unavailable = Object.freeze({ status: 'unavailable' });
 const sameRoute = (left, right) => Boolean(left && right &&
   ['origin', 'relayId', 'generationId', 'tlsFingerprint'].every(key => left[key] === right[key]));
 
+function registerFriendsCommonCommunityUnavailableIPC({ ipcMain, authorized }) {
+  if (typeof ipcMain?.handle !== 'function' || typeof authorized !== 'function') {
+    throw new TypeError('Trusted shared Community availability required');
+  }
+  ipcMain.handle('friends-common-community-availability', event => {
+    authorized(event);
+    return unavailable;
+  });
+}
+
 // This IPC is an opt-in native qualification lane. The packaged stock profile
-// does not expose a sharedCommunity capability until the installed two-client
-// and independent review gates pass. No renderer-supplied identity, grant or
+// exposes only the unavailable status until the installed two-client and
+// independent review gates pass. No renderer-supplied identity, grant or
 // Community membership is treated as authority.
 function registerFriendsCommonCommunityStockIPC({ ipcMain, authorized, captureForeground,
   captureDocument, withSelectionAccess, identity, devices, rosters, membership,
@@ -43,7 +53,7 @@ function registerFriendsCommonCommunityStockIPC({ ipcMain, authorized, captureFo
   }
 
   // The renderer only offers disclosure actions when this exact trusted lane
-  // was installed. An ordinary packaged Client never registers this handler.
+  // was installed. An ordinary packaged Client registers the unavailable handler.
   ipcMain.handle('friends-common-community-availability', (event, ...extra) => {
     authorized(event);
     return extra.length ? unavailable : Object.freeze({ status: 'ready' });
@@ -399,4 +409,5 @@ function registerFriendsCommonCommunityStockIPC({ ipcMain, authorized, captureFo
     }));
 }
 
-module.exports = { registerFriendsCommonCommunityStockIPC };
+module.exports = { registerFriendsCommonCommunityStockIPC,
+  registerFriendsCommonCommunityUnavailableIPC };

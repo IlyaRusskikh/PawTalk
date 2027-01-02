@@ -13,6 +13,19 @@ const scope = { project: 'pawtalk-123456abcdef', serverId: '1'.repeat(32),
 const bundle = JSON.stringify({ version: 1, scope, publicKey: key,
   issuerKeyId: createHash('sha256').update(Buffer.from(key, 'base64url')).digest('hex') });
 
+test('ordinary Client exposes only an authenticated unavailable status', () => {
+  const handlers = new Map();
+  const event = {};
+  ipc.registerFriendsCommonCommunityUnavailableIPC({
+    ipcMain: { handle(name, work) { handlers.set(name, work); } },
+    authorized(request) { if (request !== event) throw new Error('Unauthorized'); },
+  });
+  assert.deepEqual([...handlers.keys()], ['friends-common-community-availability']);
+  assert.throws(() => handlers.get('friends-common-community-availability')({}));
+  assert.deepEqual(handlers.get('friends-common-community-availability')(event),
+    { status: 'unavailable' });
+});
+
 test('QA consent IPC refuses unauthenticated and malformed requests before protected access', async () => {
   const handlers = new Map();
   let accessed = 0, confirmed = 0;

@@ -22,7 +22,8 @@ const { FriendsIdentity } = require('./friends-identity.cjs');
 const { FriendsDeviceIdentity } = require('./friends-device-identity.cjs');
 const { registerFriendsRelaySelectionIPC } = require('./friends-relay-selection-ipc.cjs');
 const { registerFriendsCommonCommunityHostPinIPC } = require('./friends-common-community-host-pin-ipc.cjs');
-const { registerFriendsCommonCommunityStockIPC } = require('./friends-common-community-stock-ipc.cjs');
+const { registerFriendsCommonCommunityStockIPC,
+  registerFriendsCommonCommunityUnavailableIPC } = require('./friends-common-community-stock-ipc.cjs');
 const { registerFriendsRelayEnrollmentIPC } = require('./friends-relay-enrollment-ipc.cjs');
 const { registerFriendsRelayInvitationIPC } = require('./friends-relay-invitation-ipc.cjs');
 const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
@@ -1287,7 +1288,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
         await new Promise(resolve => setImmediate(resolve));
         return result.response === 1;
       } });
-  }
+  } else registerFriendsCommonCommunityUnavailableIPC({ ipcMain, authorized });
   let enrollmentForeground;
   let relayInvitationForeground;
   clearRelayInvitationPreview = registerFriendsRelayInvitationIPC({
