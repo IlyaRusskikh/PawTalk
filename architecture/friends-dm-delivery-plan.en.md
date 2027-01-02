@@ -4,6 +4,8 @@ Updated: 2 January 2027. This document is the **single tracked task queue** for 
 
 ## Current integration snapshot — 2 January
 
+- **Snapshot `9440bcdc`:** the full local Server, Node, and Linux Manager suites passed on `60806a71`; only a test-only DM-04 block followed, and its native Windows Go/Electron/SQLCipher typing scenario passed on exact `9440bcdc`. B38, F7, and DM-04 remain disabled pending installed and security checks. Grouped CI has not yet run on this batch.
+
 - **Snapshot `a9b80e84`:** two DM-07 UI blocks and Linux B38/F7 continuity are integrated after review. Client build, two Chromium tests, Manager UI test/typecheck/build, three layout tests, `check-docs`, `check-agents`, and `check:public` passed in their respective snapshots. The full Linux Manager suite and installed Compose are still running; B38, remote cancellation, and live typing remain disabled. A new grouped CI run is needed on the exact final SHA of this batch.
 
 - **Snapshot `5a8acaef`:** Paw Lock QA, disabled F7 Client helpers, and the correct Windows broker-snapshot test boundary are integrated. [CI 53245750262](https://github.com/IlyaRusskikh/PawTalk/actions/runs/53245750262) on earlier `00aa89f3` passed infrastructure, Windows Server, and Windows Client on 2022/2025; Windows Manager failed on the now-fixed test, while Linux x64/ARM were still running. Linux B38/F7 and two UI blocks are in separate worktrees. B38, mandatory remote cancellation, and live typing are not accepted. The final combined CI and installed acceptance remain ahead; the snapshots below are historical.

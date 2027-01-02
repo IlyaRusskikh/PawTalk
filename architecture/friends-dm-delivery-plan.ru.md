@@ -4,6 +4,8 @@
 
 ## Текущий интеграционный срез — 2 января
 
+- **Срез `9440bcdc`:** полные локальные Server, Node и Linux Manager наборы прошли на `60806a71`; после них добавлен только тестовый DM-04 блок, на точном `9440bcdc` прошёл нативный Windows Go/Electron/SQLCipher typing-сценарий. В38, F7 и DM-04 остаются выключенными до установленных и security-проверок. Сгруппированный CI на этом пакете ещё не запускался.
+
 - **Срез `a9b80e84`:** после ревью объединены два UI-блока DM-07 и Linux B38/F7 continuity. Client build, два Chromium теста, Manager UI test/typecheck/build, три теста layout, `check-docs`, `check-agents` и `check:public` прошли в соответствующих срезах. Linux full Manager suite и установленный Compose ещё выполняются; В38, удалённая отмена и live typing выключены. Новый сгруппированный CI нужен на точном финальном SHA этого пакета.
 
 - **Срез `5a8acaef`:** Paw Lock QA, выключенные F7 Client helpers и корректная Windows-тестовая граница broker snapshot интегрированы. [CI 53245750262](https://github.com/IlyaRusskikh/PawTalk/actions/runs/53245750262) на старом `00aa89f3` прошёл infrastructure, Windows Server и Windows Client 2022/2025; Windows Manager отказал из-за уже исправленного теста, Linux x64/ARM ещё выполняются. Linux B38/F7 и два UI-блока разрабатываются в отдельных worktree. Ни В38, ни обязательная удалённая отмена, ни live typing не приняты. Итоговый объединённый CI и установленная приёмка впереди; нижние срезы исторические.
