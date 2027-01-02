@@ -1,0 +1,113 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { readPersistentOwnPreviewPage, assemblePersistentOwnPreviewPages,
+  maxPersistentOwnPreviewPages } = require('./friends-persistent-own-preview-pages.cjs');
+const { listCurrentPersistentOwnTransferJobsFromTransaction } =
+  require('./friends-persistent-own-device-transfer-gate.cjs');
+
+const namespace = 'own-device-persistent-preview-inbox';
+const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const operation = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
+const invalid = () => new Error('Invalid protected persistent preview import');
+const digest = value => createHash('sha256').update(value).digest('hex');
+const exact = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+const keyFor = (terms, localDeviceId, transferId) => digest(JSON.stringify([
+  'pawtalk-persistent-preview-inbox-v1', terms.profileId, localDeviceId, terms.relayId,
+  terms.generationId, terms.peerId, terms.episodeId, terms.category, transferId]));
+
+function offer(value) {
+  if (!exact(value, ['d', 't', 's', 'n', 'm']) || !hex(value.d) || !operation(value.t) ||
+      !hex(value.s) || !hex(value.m) || !Number.isSafeInteger(value.n) ||
+      value.n < 1 || value.n > maxPersistentOwnPreviewPages) throw invalid();
+  return Object.freeze({ ...value });
+}
+
+async function read(tx, key) {
+  const raw = await tx.getState(namespace, key);
+  if (raw === null) return null;
+  try {
+    if (!Buffer.isBuffer(raw) || !raw.length || raw.length > 32 * 1100 + 1024) throw invalid();
+    const row = JSON.parse(raw.toString('utf8'));
+    if (!exact(row, ['version', 'offer', 'pages', 'complete']) || row.version !== 1 ||
+        JSON.stringify(offer(row.offer)) !== JSON.stringify(row.offer) ||
+        !Array.isArray(row.pages) || row.pages.length !== row.offer.n ||
+        row.pages.some((page, index) => page !== null &&
+          (!exact(page, ['d', 't', 'i', 'n', 'f']) ||
+          JSON.stringify(readPersistentOwnPreviewPage(page.d, page.t, page.i, page.n, page.f)) !== JSON.stringify(page) ||
+          page.d !== row.offer.d || page.t !== row.offer.t || page.i !== index || page.n !== row.offer.n)) ||
+        typeof row.complete !== 'boolean' || row.complete && row.pages.some(page => page === null) ||
+        JSON.stringify(row) !== raw.toString('utf8')) throw invalid();
+    return row;
+  } finally { raw.fill(0); }
+}
+
+async function save(tx, key, row) {
+  const bytes = Buffer.from(JSON.stringify(row));
+  try { await tx.putState(namespace, key, bytes); } finally { bytes.fill(0); }
+}
+
+function createPersistentOwnPreviewInbox({ storage, localDeviceId, terms, approvalDigest,
+  requireCurrent, clock = Date.now }) {
+  if (terms?.category !== 'thumbnail' || !hex(localDeviceId) || !terms.deviceIds?.includes(localDeviceId) ||
+      !hex(approvalDigest) || typeof requireCurrent !== 'function') throw invalid();
+  const current = () => requireCurrent(terms) === true && clock() < terms.expiresAtMs;
+  const scope = () => ({ storage, terms, localDeviceId, requireCurrent, nowMs: clock() });
+  async function authorized(tx, body) {
+    if (!current() || !['transfer-offer', 'transfer-page'].includes(body.kind) ||
+        body.payload?.d !== approvalDigest || body.expiresAtMs > terms.expiresAtMs) return false;
+    const jobs = await listCurrentPersistentOwnTransferJobsFromTransaction(tx, scope());
+    if (!jobs.some(job => job.role === 'recipient' && job.peerId === terms.peerId &&
+        job.episodeId === terms.episodeId &&
+        (body.kind !== 'transfer-offer' || !job.messageId || job.messageId === body.payload.m))) return false;
+    if (body.kind === 'transfer-offer') {
+      try { offer(body.payload); } catch { return false; }
+    } else {
+      try { readPersistentOwnPreviewPage(body.payload.d, body.payload.t,
+        body.payload.i, body.payload.n, body.payload.f); } catch { return false; }
+    }
+    return current();
+  }
+  async function apply(tx, body) {
+    if (!await authorized(tx, body)) return null;
+    const payload = body.payload;
+    const key = keyFor(terms, localDeviceId, payload.t);
+    const prior = await read(tx, key);
+    if (body.kind === 'transfer-offer') {
+      const selected = offer(payload);
+      if (prior) return JSON.stringify(prior.offer) === JSON.stringify(selected) ? 'duplicate' : null;
+      await save(tx, key, { version: 1, offer: selected, pages: Array(selected.n).fill(null), complete: false });
+      return current() ? 'applied' : null;
+    }
+    const selected = readPersistentOwnPreviewPage(payload.d, payload.t, payload.i, payload.n, payload.f);
+    if (!prior || prior.offer.d !== selected.d || prior.offer.t !== selected.t ||
+        prior.offer.n !== selected.n) return null;
+    const jobs = await listCurrentPersistentOwnTransferJobsFromTransaction(tx, scope());
+    if (!jobs.some(job => job.role === 'recipient' && job.peerId === terms.peerId &&
+        job.episodeId === terms.episodeId && (!job.messageId || job.messageId === prior.offer.m))) return null;
+    if (prior.pages[selected.i] !== null) {
+      return JSON.stringify(prior.pages[selected.i]) === JSON.stringify(selected) ? 'duplicate' : null;
+    }
+    if (prior.complete) return null;
+    const pages = [...prior.pages];
+    pages[selected.i] = selected;
+    if (pages.includes(null)) {
+      await save(tx, key, { ...prior, pages });
+      return current() ? 'applied' : null;
+    }
+    const transfer = assemblePersistentOwnPreviewPages(pages, { profileId: terms.profileId,
+      peerId: terms.peerId, episodeId: terms.episodeId, direction: 'incoming',
+      messageId: prior.offer.m, approvalDigest, transferId: selected.t,
+      snapshotDigest: prior.offer.s });
+    if (!current()) return null;
+    await tx.importFriendsHistoryPreview({ profileId: terms.profileId, peerId: terms.peerId,
+      episodeId: terms.episodeId, direction: 'incoming', messageId: prior.offer.m,
+      transfer, requireCurrent: current });
+    await save(tx, key, { ...prior, pages, complete: true });
+    return current() ? 'applied' : null;
+  }
+  return Object.freeze({ authorized, apply });
+}
+
+module.exports = { createPersistentOwnPreviewInbox, readPersistentOwnPreviewOffer: offer };

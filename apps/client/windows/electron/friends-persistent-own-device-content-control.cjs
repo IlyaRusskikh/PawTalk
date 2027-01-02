@@ -9,6 +9,10 @@ const { listPersistentOwnDeviceContentVotesFromTransaction: listVotes,
   capturePersistentOwnDeviceContentVoteInTransaction: captureVote,
   applyPersistentOwnDeviceContentVoteInTransaction: applyVote } =
   require('./friends-persistent-own-device-content-votes.cjs');
+const { readCurrentPersistentOwnDeviceContentTransportFromTransaction: readTransport } =
+  require('./friends-persistent-own-device-content-transport.cjs');
+const { createPersistentOwnPreviewInbox } = require('./friends-persistent-own-preview-inbox.cjs');
+const { dispatchPersistentOwnPreviewSend } = require('./friends-persistent-own-preview-send.cjs');
 
 const maxSendPerPass = 3;
 const maxReceivePerPass = 8;
@@ -47,6 +51,16 @@ async function dispatchPersistentOwnDeviceContentControl({ api, storage, sender,
     exactDirection(terms, sender.context) && exactDirection(terms, recipient.context))
     .map(terms => [digest(terms), terms]));
   if (!termsByDigest.size) return;
+  const previewInboxes = new Map([...termsByDigest].filter(([, terms]) => terms.category === 'thumbnail')
+    .map(([approvalDigest, terms]) => [approvalDigest, createPersistentOwnPreviewInbox({
+      storage, localDeviceId, terms, approvalDigest, requireCurrent: live, clock })]));
+  const currentTransport = async (tx, terms) => {
+    const row = await readTransport(tx, { profileId, deviceId: localDeviceId,
+      peerDeviceId: terms.deviceIds.find(deviceId => deviceId !== localDeviceId),
+      route: recipient.context.route, rosterHead: terms.rosterHead, nowMs: clock() });
+    return row?.approvalDigest === terms.transportDigest &&
+      row.permissionRevisions.join('.') === terms.permissionRevisions.join('.');
+  };
   const scope = terms => ({ terms, localDeviceId, deviceKeys, requireCurrent: live, nowMs: clock() });
   let sendTransport;
   for (const [approvalDigest, terms] of [...termsByDigest].slice(0, maxSendPerPass)) {
@@ -75,9 +89,17 @@ async function dispatchPersistentOwnDeviceContentControl({ api, storage, sender,
   if (!transport || signal.aborted) return;
   const receive = createDMOwnDeviceSync({ api, storage, capability: recipient, clock,
     contentInbox: { requireCurrent: () => !signal.aborted && inbound.current(),
-      authorizeData: () => false,
+      async authorizeData(tx, body) {
+        const terms = termsByDigest.get(body.payload?.d);
+        const inbox = previewInboxes.get(body.payload?.d);
+        return !!terms && !!inbox && live(terms) && await currentTransport(tx, terms) &&
+          await inbox.authorized(tx, body);
+      },
       async apply(tx, body) {
-        if (body.kind !== 'consent-vote') return null;
+        if (body.kind !== 'consent-vote') {
+          const inbox = previewInboxes.get(body.payload?.d);
+          return inbox ? inbox.apply(tx, body) : null;
+        }
         const { approvalDigest, deviceId, signature } = body.payload;
         const terms = termsByDigest.get(approvalDigest);
         if (!terms || !live(terms) || deviceId !== recipient.context.senderDeviceId) return null;
@@ -98,6 +120,18 @@ async function dispatchPersistentOwnDeviceContentControl({ api, storage, sender,
     await receive.receive({ reference, transport, signal });
   }
   if (!progress.references.length) progress.cursor = progress.nextCursor !== progress.cursor ? progress.nextCursor : null;
+  progress.transferReason = null;
+  for (const [approvalDigest, terms] of termsByDigest) {
+    if (!live(terms) || terms.category !== 'thumbnail') continue;
+    try {
+      await dispatchPersistentOwnPreviewSend({ api, storage, sender, recipient,
+        terms, approvalDigest, openTransport, signal, requireCurrent: live, packetTTL, clock });
+    } catch {
+      // Do not expose a preview, message ID, peer or consent digest through
+      // runtime diagnostics. Ordinary control votes remain available.
+      progress.transferReason = 'transfer-failed';
+    }
+  }
 }
 
 module.exports = { dispatchPersistentOwnDeviceContentControl };

@@ -102,7 +102,8 @@ test('maximum accepted JPEG fits the 32-page plaintext budget with all bindings'
   const grouped = splitOwnPreviewTransfer(createOwnPreviewTransfer({ ...input, group }), now + 60_000);
   assert.ok(grouped.fragments.length <= 32, 'the largest gallery must fit without increasing the queue');
   const consentDigest = id('d');
-  const compact = splitPersistentOwnPreviewPages(createOwnPreviewTransfer({ ...input, group }), consentDigest);
+  const transferId = 'c'.repeat(32);
+  const compact = splitPersistentOwnPreviewPages(createOwnPreviewTransfer({ ...input, group }), consentDigest, transferId);
   assert.ok(compact.pages.length <= 32, 'the largest gallery fits the permanent content queue');
   let maxPayload = 0;
   let maxPlaintext = 0;
@@ -116,13 +117,17 @@ test('maximum accepted JPEG fits the 32-page plaintext budget with all bindings'
   t.diagnostic(`permanent JPEG worst case: ${compact.pages.length} pages, ` +
     `${maxPayload} bytes/page payload, ${maxPlaintext} bytes/page Signal plaintext; native ciphertext and HTTP remain unmeasured`);
   assert.deepEqual(assemblePersistentOwnPreviewPages(compact.pages,
-    { profileId, peerId, episodeId, approvalDigest: consentDigest, snapshotDigest: compact.snapshotDigest }),
+    { profileId, peerId, episodeId, approvalDigest: consentDigest, transferId,
+      snapshotDigest: compact.snapshotDigest }),
   createOwnPreviewTransfer({ ...input, group }));
   assert.throws(() => assemblePersistentOwnPreviewPages(compact.pages,
-    { profileId, peerId, episodeId, approvalDigest: id('e'), snapshotDigest: compact.snapshotDigest }), /Invalid protected/);
+    { profileId, peerId, episodeId, approvalDigest: id('e'), transferId,
+      snapshotDigest: compact.snapshotDigest }), /Invalid protected/);
   assert.throws(() => assemblePersistentOwnPreviewPages(compact.pages.map((page, index) => index === 1
     ? { ...page, f: compact.pages[0].f } : page),
-  { profileId, peerId, episodeId, approvalDigest: consentDigest, snapshotDigest: compact.snapshotDigest }), /Invalid protected/);
+  { profileId, peerId, episodeId, approvalDigest: consentDigest, transferId,
+    snapshotDigest: compact.snapshotDigest }), /Invalid protected/);
   assert.throws(() => assemblePersistentOwnPreviewPages(compact.pages.slice(1),
-    { profileId, peerId, episodeId, approvalDigest: consentDigest, snapshotDigest: compact.snapshotDigest }), /Invalid protected/);
+    { profileId, peerId, episodeId, approvalDigest: consentDigest, transferId,
+      snapshotDigest: compact.snapshotDigest }), /Invalid protected/);
 });

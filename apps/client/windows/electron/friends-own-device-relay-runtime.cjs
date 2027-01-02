@@ -334,7 +334,8 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
             try {
               const contentResult = await contentWorker.poll();
               contentStatuses.set(candidate.key, { revision: choice.revision,
-                reason: contentResult?.status === 'ready' ? 'ready' : 'transport-pending' });
+                reason: content.state.transferReason ??
+                  (contentResult?.status === 'ready' ? 'ready' : 'transport-pending') });
             } catch {
               // Keep the ordinary lane available while exposing a bounded
               // diagnostic reason. Never include a vote or ciphertext here.
