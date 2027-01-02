@@ -179,6 +179,23 @@ class CommunityDisclosureRuntimeTests(unittest.TestCase):
                 time.time_ns() // 1_000_000, lambda *_: True, lambda: None, signer)
         self.assertEqual(len(signed), 1)
 
+    def test_observe_refuses_signature_when_guard_changes_during_signing(self):
+        self.exchange(self.request('beginRuntime', head=self.prior))
+        observe = self.request('observe', head=self.prior,
+                               requestDigest='c' * 64, proofNonce='d' * 64)
+        checks = []
+        def verify(*_):
+            checks.append(True)
+            return len(checks) == 1
+        def signer(scope, head, request_digest, proof_nonce, expires):
+            return {'schema': 1, 'scope': scope, 'head': head,
+                    'requestDigest': request_digest, 'proofNonce': proof_nonce,
+                    'expiresAtMs': expires, 'issuerKeyId': '9' * 64, 'signature': 'A' * 86}
+        with self.assertRaisesRegex(ValueError, 'guard changed'):
+            handle_disclosure_runtime(self.root, self.binding, observe, self.secret,
+                time.time_ns() // 1_000_000, verify, lambda: None, signer)
+        self.assertEqual(len(checks), 2)
+
     def test_existing_runtime_socket_rejects_unqualified_disclosure(self):
         request = self.request('beginRuntime', head=self.prior)
         frame = json.dumps({'operation': 'community-disclosure', 'request': request},

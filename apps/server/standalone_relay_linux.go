@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"log"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -80,6 +81,18 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 			},
 		}
 	}
+	// The private status offer can attest the registered writer guard only
+	// while this exact owner is serving. A missing embedded status endpoint
+	// keeps disclosure closed without affecting Community or ordinary Relay.
+	var disclosureServing atomic.Bool
+	disclosureServing.Store(true)
+	var disclosureProbe *communityDisclosureGuardProbe
+	if policy.embeddedBroker && policy.checkpoint != nil {
+		disclosureProbe = &communityDisclosureGuardProbe{live: func() bool {
+			return disclosureServing.Load() && ctx.Err() == nil
+		}}
+		policy.communityDisclosureProbe = disclosureProbe
+	}
 	handler, release, err := prepareStandaloneRelay(ctx, store, binding, genesis, secret, transport, policy)
 	if err != nil {
 		return nil, nil, err
@@ -96,11 +109,7 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 			log.Printf("Friend decision Host observation unavailable: %v", scopeErr)
 		}
 	}
-	// The Linux Host has no authenticated live-guard challenge for its public
-	// bundle yet. Do not initialize a disclosure runtime whose SQL snapshot
-	// could look valid after this process unregisters its writer guard.
-	const linuxCommunityGuardLiveQualified = false
-	if !linuxCommunityGuardLiveQualified {
+	if disclosureProbe == nil {
 		return handler, release, nil
 	}
 	plan, present, err := configuredCommunityDisclosureLaunchPlan(binding)
@@ -112,11 +121,12 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 	var closeGuard func(context.Context) error
 	if plan.MigrationOperationID != nil {
 		closeGuard, err = migrateCommunityDisclosureConsentUnderHost(ctx, store.db, plan.Scope,
-			*plan.MigrationOperationID, client)
+			*plan.MigrationOperationID, client, disclosureProbe)
 	} else if plan.OperationID == nil {
-		closeGuard, err = openCommunityDisclosureGuard(ctx, store.db, plan.Scope, client)
+		closeGuard, err = openCommunityDisclosureGuard(ctx, store.db, plan.Scope, client, disclosureProbe)
 	} else {
-		closeGuard, err = installCommunityDisclosureGenesisUnderGuard(ctx, store.db, plan.Scope, *plan.OperationID, client)
+		closeGuard, err = openOrInstallCommunityDisclosureGuard(ctx, store.db, plan.Scope,
+			*plan.OperationID, client, disclosureProbe)
 	}
 	if err != nil || closeGuard == nil {
 		// A failed V38 Host operation is an independent quarantine. Ordinary
@@ -124,11 +134,12 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 		return handler, release, nil
 	}
 	if err := attachCommonCommunityHostIssuer(handler, client, plan.IssuerPublicKey,
-		relayStockCommonCommunityNativeQualified); err != nil {
+		relayStockCommonCommunityNativeQualified, disclosureProbe); err != nil {
 		// Invalid issuer data closes only the optional public disclosure lane.
 		log.Printf("Community disclosure Host issuer unavailable: %v", err)
 	}
 	return handler, func() {
+		disclosureServing.Store(false)
 		release()
 		if err := closeGuard(context.Background()); err != nil {
 			log.Printf("Community disclosure Host runtime close failed: %v", err)

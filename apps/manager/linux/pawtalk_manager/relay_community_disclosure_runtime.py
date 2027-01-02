@@ -200,8 +200,10 @@ def handle_disclosure_runtime(directory, binding, request, secret, now_ms, verif
         response['attestation'] = sign_attestation(scope, request['head'],
             request['requestDigest'], request['proofNonce'], request['expiresAtMs'])
         artifact_digest = _attestation_digest(response['attestation'], request)
-        if authority.current(runtime) != _head(request['head']):
-            raise ValueError('Community disclosure authority changed while signing')
+        # A signed artifact is not released if the exact registered Server
+        # guard disappeared or changed while the Host signer was active.
+        if authority.current(runtime) != _head(request['head']) or not verified(request['head']):
+            raise ValueError('Community disclosure authority or guard changed while signing')
         require_live()
         if time.time_ns() // 1_000_000 >= request['expiresAtMs']:
             raise ValueError('Community disclosure Host response expired')
