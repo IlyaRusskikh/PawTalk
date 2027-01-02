@@ -127,7 +127,9 @@ async function applyReviewed({ scope, peerDeviceId, reviewedDigest, receipt, ide
     observedAt = now;
     return true;
   }
-  if (pinned?.purpose !== 'content-transfer-v2' || ![profileId, deviceId, peerDeviceId, reviewedDigest].every(id) ||
+  const validPurpose = pinned?.purpose === 'content-transfer-v2' ||
+    (receipt.revoked === true && pinned?.purpose === 'content-transfer');
+  if (!validPurpose || ![profileId, deviceId, peerDeviceId, reviewedDigest].every(id) ||
       !current() || peerDeviceId === deviceId || pinned.profileId !== profileId ||
       receipt.approvalDigest !== reviewedDigest || !pinned.deviceIds.includes(deviceId) ||
       !pinned.deviceIds.includes(peerDeviceId) ||

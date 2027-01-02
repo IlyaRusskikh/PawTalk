@@ -232,6 +232,38 @@ test('pinned operator content receipt creates separate protected exact transport
   assert.equal(await apply(retired), true);
   assert.equal(await read(), null);
   assert.equal(await apply(receipt), false, 'old issue cannot revive revoked content transport');
+  // A protected V1 row from an older client must remain revocable after V2
+  // issuance becomes the only supported way to open new content transport.
+  const legacyTerms = { relayId: route.relayId, generationId: route.generationId,
+    profileId, deviceIds, category: 'content-transfer', rosterHead: response.rosterHead,
+    grantId: admission.grantId, nonce: '2'.repeat(64),
+    permissionRevisions: [2 ** 50, 2 ** 50], expiresAtMs: response.expiresAtMs,
+    confirmUntilMs: clock() + 5000 };
+  const legacyDigest = permanentOwnDevicePairDigest(legacyTerms);
+  const legacyKey = createHash('sha256').update(JSON.stringify(['pawtalk-own-content-transport-scope-v1',
+    profileId, local.deviceId, peer.deviceId, route.relayId, route.generationId, route.origin,
+    route.tlsFingerprint])).digest('hex');
+  const legacyRoute = { relayId: route.relayId, generationId: route.generationId,
+    origin: route.origin, tlsFingerprint: route.tlsFingerprint };
+  await storage.transaction(tx => tx.putState('odm3-transport-approval-v1', legacyKey,
+    Buffer.from(JSON.stringify({ version: 1, profileId, deviceId: local.deviceId, peerDeviceId: peer.deviceId,
+      route: legacyRoute, rosterHead: response.rosterHead, approvalDigest: legacyDigest,
+      approvalRevision: 2 ** 50 + 1, approvalOperation: '3'.repeat(64),
+      permissionRevisions: [2 ** 50 + 1, 2 ** 50 + 1], expiresAtMs: response.expiresAtMs,
+      grantId: admission.grantId, admissionRevision: 1, choiceRevision: 1, revoked: false }))));
+  const legacyRevoke = preparePermanentOwnDevicePairOperatorAction({ ...access, head: issued.head },
+    { kind: 'revoke', purpose: 'content-transfer', openedAtMs: clock(), validUntilMs: clock() + 1000,
+      profileId, deviceIds, permissionRevisions: [2 ** 50 + 1, 2 ** 50 + 1],
+      approvalDigest: legacyDigest, expiresAtMs: legacyTerms.expiresAtMs }, '4'.repeat(64), clock());
+  const legacyRetired = readPermanentOwnDevicePairOperatorReceipt({ head: {
+    revision: 9, operation: '4'.repeat(64), digest: '5'.repeat(64) },
+    approvalDigest: legacyDigest, revisions: [2 ** 50 + 2, 2 ** 50 + 2],
+    expiresAtMs: legacyTerms.expiresAtMs, revoked: true }, legacyRevoke,
+  { base: route.origin, fingerprint: route.tlsFingerprint });
+  assert.equal(await contentTransport.applyReviewedPersistentOwnDeviceContentTransport({ scope,
+    peerDeviceId: peer.deviceId, reviewedDigest: legacyDigest, receipt: legacyRetired,
+    identity: input.identity, devices: input.devices, rosters: input.rosters, clock }), true);
+  assert.equal(await read(), null, 'the V1 row remains closed after its signed revoke');
   const routeB = { ...route, relayId: 'a'.repeat(64), generationId: 'b'.repeat(64) };
   const grantB = { ...admission, relayId: routeB.relayId, generationId: routeB.generationId };
   assert.equal((await input.admissions.save({ result: grantB, expectedRevision: 0,

@@ -271,8 +271,14 @@ func (gate *relayAuthorityGate) changeRelayPermanentOwnDevicePair(ctx context.Co
 		if !request.revoke {
 			permission := result.permission(request.terms.pair, 0)
 			permission.Content = request.content
-			if _, err := relayOwnDeviceRoster(ctx, tx, scope, permission, gate.clock()); err != nil {
-				return err
+			if request.content {
+				if err := requireRelayPermanentOwnDeviceContentPair(ctx, tx, scope, permission, gate.clock()); err != nil {
+					return err
+				}
+			} else {
+				if _, err := relayOwnDeviceRoster(ctx, tx, scope, permission, gate.clock()); err != nil {
+					return err
+				}
 			}
 		}
 		replay = true

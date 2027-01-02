@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -247,5 +248,71 @@ func TestProtectedRelayOperatorPermanentOwnDevicePair(t *testing.T) {
 		return err
 	}); err != nil {
 		t.Fatalf("pair revoke disturbed the independent grant: %v", err)
+	}
+	// An idempotent content issue must still check both live grants. The old
+	// response cannot authorize the pair after the second invitation is revoked.
+	gate.runtime.ownDeviceContent = true
+	contentGrants := [2]string{strings.Repeat("6", 64), strings.Repeat("7", 64)}
+	if _, err := gate.change(ctx, strings.Repeat("c", 64), func(ctx context.Context, tx *sql.Tx) error {
+		if err := ensureRelayInvitations(ctx, tx); err != nil {
+			return err
+		}
+		for i, device := range key.devices {
+			record := relayInvitationRecord{relayInvitation: relayInvitation{ID: contentGrants[i], ProfileID: key.profile,
+				ExpiresMS: stamp.Add(time.Minute).UnixMilli(), GrantExpiresMS: stamp.Add(5 * time.Minute).UnixMilli()},
+				digest: strings.Repeat(string(rune('d'+i)), 64), issuer: actor, issuerRevision: 1}
+			if err := createRelayInvitation(ctx, tx, relayInvitationPolicy{maxStored: 16,
+				maxOutstandingPerIssuer: 16}, record, stamp.UnixMilli()); err != nil {
+				return fmt.Errorf("create invitation %d: %w", i, err)
+			}
+			if err := relaypolicy.IssueGrant(ctx, tx, stamp, policy, relaypolicy.GrantRequest{ID: contentGrants[i],
+				ProfileID: key.profile, Source: relaypolicy.OperatorGrant, ExpiresAt: stamp.Add(5 * time.Minute)}); err != nil {
+				return err
+			}
+			if err := finishRelayInvitation(ctx, tx, fixture.scope, contentGrants[i], relayInvitationRedeemed, device); err != nil {
+				return fmt.Errorf("redeem invitation %d: %w", i, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var contentAccess relayOperatorAccessReply
+	if code, raw := call(http.MethodGet, relayOperatorAccessPath, nil); code != http.StatusOK || json.Unmarshal(raw, &contentAccess) != nil {
+		t.Fatalf("content operator access: %d %s", code, raw)
+	}
+	contentTerms := relayPermanentOwnDeviceTerms{pair: key, category: relayOwnDeviceContentPurposeV2,
+		rosterHead: roster.head, grants: contentGrants, nonce: strings.Repeat("e", 64),
+		revisions: [2]int64{relayOwnDeviceContentRevisionFloor, relayOwnDeviceContentRevisionFloor},
+		expiresMS: stamp.Add(3 * time.Minute).UnixMilli(), confirmUntilMS: until}
+	contentDigest, err := contentTerms.digest(fixture.scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contentRequest := relayPermanentOwnDevicePairRequest{serverID: contentAccess.ServerID, actor: actor,
+		head: contentAccess.Head, operation: strings.Repeat("f", 64), untilMS: until,
+		terms: contentTerms, approvalDigest: contentDigest, content: true}
+	contentIssue := signed(contentRequest)
+	delete(contentIssue, "grantId")
+	contentIssue["firstGrantId"], contentIssue["secondGrantId"] = contentGrants[0], contentGrants[1]
+	for i, field := range [2]string{"firstConfirmation", "secondConfirmation"} {
+		frame, frameErr := relayOwnDeviceContentConfirmationFrameVersion(contentDigest, key.devices[i], true)
+		if frameErr != nil {
+			t.Fatal(frameErr)
+		}
+		contentIssue[field] = b64.EncodeToString(ed25519.Sign(signers[i], frame))
+	}
+	contentApproved := post(relayOperatorOwnDeviceContentIssuePath, contentIssue, http.StatusOK)
+	if retry := post(relayOperatorOwnDeviceContentIssuePath, contentIssue, http.StatusOK); retry != contentApproved {
+		t.Fatalf("content issue replay changed result: %+v", retry)
+	}
+	if _, err := gate.change(ctx, strings.Repeat("0", 64), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := relaypolicy.RevokeGrantLineage(ctx, tx, stamp, contentGrants[1])
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if code, raw := call(http.MethodPost, relayOperatorOwnDeviceContentIssuePath, contentIssue); code == http.StatusOK {
+		t.Fatalf("replay accepted after revoking second grant: %s", raw)
 	}
 }
