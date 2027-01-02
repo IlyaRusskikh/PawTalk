@@ -11,6 +11,8 @@ const require = createRequire(import.meta.url);
 const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.cjs');
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
 const lifecycleJournal = require('../electron/friends-lifecycle-journal.cjs');
+const { persistentOwnDeviceContentConsentDigest, persistentOwnDeviceContentVoteFrame } =
+  require('../electron/friends-persistent-own-device-content-consent.cjs');
 
 const rootSlot = 'pawtalk:friends:root:v1';
 const communitySlot = 'pawtalk:identity:v2';
@@ -50,6 +52,28 @@ function deviceFixture(credentials = credentialFixture()) {
 function publicVerifier(deviceKey) {
   return createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519', x: deviceKey } });
 }
+
+test('persistent content vote signs only the reviewed exact scope under a current device lease', async () => {
+  const { device } = deviceFixture();
+  const local = await device.create(profileId);
+  const peerDeviceId = local.deviceId === '0'.repeat(64) ? '1'.repeat(64) : '0'.repeat(64);
+  const deviceIds = [local.deviceId, peerDeviceId].sort();
+  const terms = { profileId, deviceIds, relayId: '3'.repeat(64), generationId: '4'.repeat(64),
+    origin: 'https://relay.example', tlsFingerprint: '5'.repeat(64), rosterHead: '6'.repeat(64),
+    transportDigest: '7'.repeat(64), permissionRevisions: [1, 1], category: 'thumbnail',
+    peerId: '8'.repeat(64), episodeId: '9'.repeat(64), nonce: 'a'.repeat(64), expiresAtMs: 2000 };
+  const reviewedDigest = persistentOwnDeviceContentConsentDigest(terms);
+  let current = true;
+  const input = { terms, localDeviceId: local.deviceId, reviewedDigest,
+    withCurrent: work => work(() => current), clock: () => 1000 };
+  const vote = await device.signPersistentOwnDeviceContentVote(input);
+  assert.equal(vote.deviceId, local.deviceId);
+  assert.equal(verify(null, persistentOwnDeviceContentVoteFrame(reviewedDigest, local.deviceId),
+    publicVerifier(local.deviceKey), Buffer.from(vote.signature, 'base64url')), true);
+  assert.equal(await device.signPersistentOwnDeviceContentVote({ ...input, reviewedDigest: 'f'.repeat(64) }), null);
+  current = false;
+  assert.equal(await device.signPersistentOwnDeviceContentVote(input), null);
+});
 
 test('preaccept receipt signer loads the device key before protected work and cannot escape its lease', async () => {
   const credentials = credentialFixture();
