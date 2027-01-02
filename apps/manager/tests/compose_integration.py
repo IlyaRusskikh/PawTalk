@@ -1055,8 +1055,11 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
         # A lost P cannot qualify another Host launch. The exact stock Server
         # can still be started without the Host binding and serves Community.
         policy_file = c.directory / 'relay-deny-policy-v1.json'
+        # The F8 callback has verified the same stopped image through protocol 8.
+        # Keep that exact qualification when testing damaged policy separately.
+        verified_protocol = 8 if after_verified_b38 is not None else 3
         with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS',
-                          {'compose': {image_digest: 3}, 'windows': {}}):
+                          {'compose': {image_digest: verified_protocol}, 'windows': {}}):
             for damaged in (b'corrupt policy', None):
                 if damaged is None:
                     policy_file.unlink()
