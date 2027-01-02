@@ -9,7 +9,7 @@ const channels = ['friends-typing-window-open', 'friends-typing-window-request',
 // native Signal, protected-store, HTTPS mux and installed-client gates.
 function registerFriendsTypingWindowBridge({ ipcMain, authorized, mayRead, contents,
   history, openCurrent, enabled = false }) {
-  if (!enabled) return Object.freeze({ enabled: false, wake() {}, dispose() {} });
+  if (!enabled) return Object.freeze({ enabled: false, wake() {}, revoke() {}, dispose() {} });
   if (typeof ipcMain?.handle !== 'function' || typeof ipcMain?.removeHandler !== 'function' ||
       typeof authorized !== 'function' || typeof mayRead !== 'function' ||
       typeof contents?.send !== 'function') throw new Error('Typing window bridge unavailable');
@@ -34,6 +34,7 @@ function registerFriendsTypingWindowBridge({ ipcMain, authorized, mayRead, conte
       if (mayRead() !== true) lane.dispose();
       else lane.wake(notification);
     },
+    revoke() { if (!disposed) lane.dispose(); },
     dispose() {
       if (disposed) return;
       disposed = true;

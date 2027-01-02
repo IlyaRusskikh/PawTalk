@@ -662,6 +662,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   let clearRelayInvitationPreview;
   function revokeHistory({ preserveGallery = false } = {}) {
     foregroundRevision++;
+    typingBridge?.revoke();
     clearFirstContactPreview?.();
     clearOwnInvitePreview?.();
     clearTemporaryOwnInvites?.();

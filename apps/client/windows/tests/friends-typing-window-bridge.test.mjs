@@ -15,7 +15,45 @@ test('stock typing bridge registers no transport while its gate is closed', () =
   assert.equal(bridge.enabled, false);
   assert.equal(handlers.size, 0);
   bridge.wake({ peerId });
+  bridge.revoke();
   bridge.dispose();
+});
+
+test('foreground revocation closes the live pair without removing future IPC', async () => {
+  const handlers = new Map();
+  const events = [];
+  let closed = 0;
+  let finishReceive;
+  const bridge = registerFriendsTypingWindowBridge({ enabled: true,
+    ipcMain: { handle(name, handler) { handlers.set(name, handler); },
+      removeHandler(name) { handlers.delete(name); } },
+    authorized() {}, mayRead: () => true,
+    contents: { send: (...args) => events.push(args) },
+    history: { withTypingAudience: async (_scope, work) =>
+      work({ requireCurrent: () => true }) },
+    openCurrent: async () => ({ requireCurrent: () => true, canReceive: true,
+      publish: async () => {}, receiveOnce: () => new Promise(resolve => { finishReceive = resolve; }),
+      close() { closed++; } }) });
+  const open = handlers.get('friends-typing-window-open');
+  const first = open(null, { peerId, token });
+  await tick();
+  assert.equal(events.some(([name, event]) => name === 'friends-typing-window-event' &&
+    event.sessionId === first && event.type === 'connected'), true);
+  bridge.revoke();
+  finishReceive({ expiresAtMs: Date.now() + 1000 });
+  await tick();
+  assert.equal(closed, 1, 'revocation must close the network pair immediately');
+  assert.equal(events.some(([name, event]) => name === 'friends-typing-window-event' &&
+    event.sessionId === first && event.type === 'typing'), false,
+  'a late receive after revocation must not reach the renderer');
+  assert.equal(handlers.size, 4, 'revocation must preserve IPC for a later foreground lease');
+  assert.equal(await handlers.get('friends-typing-window-publish')(null, first), false);
+  const second = open(null, { peerId, token });
+  await tick();
+  assert.notEqual(second, first);
+  bridge.dispose();
+  assert.equal(closed, 2);
+  assert.equal(handlers.size, 0);
 });
 
 test('typing bridge binds IPC to authorized active window and closes on dispose', async () => {
