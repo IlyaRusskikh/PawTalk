@@ -3150,7 +3150,7 @@ def relay_authority_command(controller, args):
 
     try:
         relay_id = controller.registered_relay_id(closed_launch=True)
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         if start_f7_closed_community():
             return 0
         raise
@@ -3183,7 +3183,7 @@ def relay_authority_command(controller, args):
                                              launch_guard=lambda: _linux_require_no_stop_intent(controller),
                                              capacity_wire_factory=capacity_factory,
                                              capacity_observation_only=capacity_factory is not None)
-        except (OSError, ValueError):
+        except (OSError, RuntimeError, ValueError):
             if not start_f7_closed_community():
                 raise
     finally:

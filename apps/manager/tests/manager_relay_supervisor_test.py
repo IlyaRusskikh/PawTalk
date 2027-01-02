@@ -499,11 +499,13 @@ class RelaySupervisorCommandTests(unittest.TestCase):
             self.controller.closed_result = False
             with self.assertRaisesRegex(ValueError, 'F7 broker checkpoint changed'):
                 cli.relay_authority_command(self.controller, self.arguments('supervise'))
-        self.assertEqual(self.controller.closed_calls, 2)
+            self.controller.closed_result = True
+            self.controller.registered_relay_id.side_effect = RuntimeError('F7 worker failed')
+            self.assertEqual(cli.relay_authority_command(self.controller, self.arguments('supervise')), 0)
+        self.assertEqual(self.controller.closed_calls, 3)
         self.controller.serve_relay_authority.assert_not_called()
         atomic.assert_not_called()
         run.assert_not_called()
-
 
     def test_f7_closed_community_requires_retained_evidence_and_exact_bridge(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -519,6 +521,11 @@ class RelaySupervisorCommandTests(unittest.TestCase):
                 self.assertFalse(manager.start_f7_community_only())
                 mode.assert_not_called()
                 (manager.directory / 'relay-v2-broker-checkpoint-v1.json').write_bytes(b'damaged')
+                stop_intent = manager.directory / 'community-stop-intent.json'
+                stop_intent.write_bytes(b'pending stop')
+                self.assertFalse(manager.start_f7_community_only())
+                runtime.start.assert_not_called()
+                stop_intent.unlink()
                 self.assertTrue(manager.start_f7_community_only())
                 runtime.start.assert_called_once_with(state, {})
                 mode.assert_called_once_with(manager.directory, state, windows=False)
@@ -530,7 +537,7 @@ class RelaySupervisorCommandTests(unittest.TestCase):
                 return True
 
         self.controller = ClosedController(**vars(self.controller), closed_calls=0)
-        self.controller.serve_relay_authority.side_effect = ValueError('F7 stopped broker changed')
+        self.controller.serve_relay_authority.side_effect = RuntimeError('F7 stopped broker worker failed')
         stack, atomic, run = self.host_operations()
         with stack:
             stack.enter_context(patch.object(cli, '_registered_relay_unit',

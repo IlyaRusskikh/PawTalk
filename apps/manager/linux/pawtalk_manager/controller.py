@@ -2375,6 +2375,10 @@ class Controller:
                                raw_floor['minimumProtocol'] >= RELAY_V2_BUDGET_PROTOCOL)
             if not retained_f7:
                 return False
+            stop_intent = self.directory / 'community-stop-intent.json'
+            if stop_intent.exists() or stop_intent.is_symlink():
+                # An explicit Community stop wins over Relay recovery.
+                return False
             state = self.state()
             installed = read_relay_installation(self.directory)
             if installed != state:
