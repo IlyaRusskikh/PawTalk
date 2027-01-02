@@ -85,9 +85,11 @@ def verify_live_friend_decision(runtime, state, config, process, binding, scope,
                           'requestId': request_id, 'friendRequestDigest': request_digest,
                           'clientNonce': client_nonce, 'nonce': nonce},
                          separators=(',', ':'), sort_keys=True).encode('ascii')
-    if type(version) is not int or version not in (1, 2):
+    if type(version) is not int or version not in (1, 2, 3):
         raise ValueError('Friend decision verifier protocol changed')
-    command = 'relay-friend-decision-verify' if version == 1 else 'relay-friend-decision-verify-v6'
+    command = ('relay-friend-decision-verify' if version == 1 else
+               'relay-friend-decision-verify-v6' if version == 2 else
+               'relay-friend-decision-verify-v7')
     result = _docker_run('exec', '-i', epoch[0], '/pawtalk', 'serve',
                          command, input=request, timeout=4)
     if len(result) > 4096:

@@ -14,6 +14,25 @@ import (
 	"time"
 )
 
+func TestWindowsFriendDecisionObserveDispatchIncludesV7(t *testing.T) {
+	for _, operation := range []string{"friend-decision-observe", "friend-decision-observe-v6",
+		"friend-decision-observe-v7"} {
+		raw := []byte(`{"operation":"` + operation + `","request":{}}`)
+		if !windowsFriendDecisionObserveOperation(raw) {
+			t.Fatalf("Host operation %q was not dispatched", operation)
+		}
+	}
+	for _, raw := range [][]byte{
+		[]byte(`{"operation":"friend-decision-observe-v8","request":{}}`),
+		[]byte(`{"operation":"friend-decision-observe-v7-extra","request":{}}`),
+		[]byte(`{"request":{},"operation":"friend-decision-observe-v7"}`),
+	} {
+		if windowsFriendDecisionObserveOperation(raw) {
+			t.Fatalf("foreign Host operation was dispatched: %s", raw)
+		}
+	}
+}
+
 func testWindowsFriendDecisionObserve(t *testing.T) ([]byte, windowsFriendDecisionObserveRequest, [32]byte) {
 	t.Helper()
 	secret := [32]byte{1, 2, 3}
@@ -171,8 +190,8 @@ func TestWindowsFriendDecisionV7SignsHostDerivedLineage(t *testing.T) {
 	}
 	hostLineage := &windowsFriendDecisionLineage{
 		PredecessorHead: windowsRelayAuthorityHead{Revision: 5, Operation: strings.Repeat("1", 64), Digest: strings.Repeat("2", 64)},
-		TransitionHead: windowsRelayAuthorityHead{Revision: 6, Operation: strings.Repeat("3", 64), Digest: strings.Repeat("4", 64)},
-		ApprovalDigest: strings.Repeat("5", 64)}
+		TransitionHead:  windowsRelayAuthorityHead{Revision: 6, Operation: strings.Repeat("3", 64), Digest: strings.Repeat("4", 64)},
+		ApprovalDigest:  strings.Repeat("5", 64)}
 	signedRequest := request
 	signedRequest.Lineage = hostLineage
 	decision := windowsFriendDecisionHead{RequesterID: request.RequesterID, RequestID: request.RequestID,

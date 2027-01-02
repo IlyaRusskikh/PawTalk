@@ -34,6 +34,17 @@ class FriendDecisionAttestationFrameTests(unittest.TestCase):
         self.assertIn(b'pawtalk-friend-decision-host-attestation-v1', old)
         self.assertIn(b'pawtalk-friend-decision-host-attestation-v2', new)
 
+        lineage = {'predecessorHead': {'revision': 6, 'operation': '1' * 64,
+                                        'digest': '2' * 64},
+                   'transitionHead': artifact['head'], 'approvalDigest': '3' * 64}
+        v7 = attestation_frame({**artifact, 'schema': 3, 'lineage': lineage})
+        self.assertIn(b'pawtalk-friend-decision-host-attestation-v3', v7)
+        self.assertNotEqual(v7, new)
+        with self.assertRaises(ValueError):
+            attestation_frame({**artifact, 'schema': 3})
+        with self.assertRaises(ValueError):
+            attestation_frame({**artifact, 'schema': 2, 'lineage': lineage})
+
 
 @unittest.skipUnless(sys.platform == 'linux' and shutil.which('node'), 'requires Linux Host signer and Node')
 class FriendDecisionAttestationTests(unittest.TestCase):
@@ -68,6 +79,29 @@ class FriendDecisionAttestationTests(unittest.TestCase):
             module = ROOT / 'apps/client/windows/electron/friends-decision-host-proof.cjs'
             payload = json.dumps({'artifact': artifact, 'publicKey': identity['publicKey']}).encode()
             result = subprocess.run(['node', '-e', script, str(module)], input=payload,
+                                    capture_output=True, timeout=10, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+            lineage = {'predecessorHead': {'revision': 6, 'operation': '1' * 64,
+                                            'digest': '2' * 64},
+                       'transitionHead': head, 'approvalDigest': '3' * 64}
+            artifact = sign_attestation(home, scope, head, decision, 'e' * 64, 5000,
+                                        now_ms=1000, schema=3, lineage=lineage)
+            v7_script = """
+              const fs = require('node:fs');
+              const { verifyFriendDecisionHostProof } = require(process.argv[1]);
+              const { artifact, publicKey } = JSON.parse(fs.readFileSync(0, 'utf8'));
+              const input = { artifact, pinnedPublicKey: Buffer.from(publicKey, 'base64url'),
+                expectedScope: artifact.scope, expectedRequesterId: artifact.decision.requesterId,
+                expectedRequestId: artifact.decision.requestId,
+                expectedRequestDigest: artifact.decision.friendRequestDigest,
+                expectedClientNonce: artifact.clientNonce, expectedSchema: 3,
+                expectedLineage: artifact.lineage, nowMs: 1000 };
+              if (!verifyFriendDecisionHostProof(input)) process.exit(1);
+              if (verifyFriendDecisionHostProof({ ...input,
+                expectedLineage: { ...artifact.lineage, approvalDigest: '4'.repeat(64) } })) process.exit(2);
+            """
+            payload = json.dumps({'artifact': artifact, 'publicKey': identity['publicKey']}).encode()
+            result = subprocess.run(['node', '-e', v7_script, str(module)], input=payload,
                                     capture_output=True, timeout=10, check=False)
             self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
 

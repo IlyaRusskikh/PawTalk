@@ -41,6 +41,10 @@ _MANAGER_UNIT_NAMES = frozenset({
 })
 _MANAGER_TIMER_NAMES = ('pawtalk-health.timer', 'pawtalk-update.timer')
 
+# A retained stopped F7 checkpoint is not a live physical broker attestation.
+# Keep the v7 issuer closed until that runtime qualification is implemented.
+_F7_FRIEND_DECISION_HOST_QUALIFIED = False
+
 
 def _manager_timer_snapshot():
     """Record host timer state before an update mutates systemd."""
@@ -388,7 +392,7 @@ def _decode_relay_host_request(data):
             or type(envelope['operation']) is not str
             or (envelope['operation'] not in ('observe', 'transition', 'genesis', 'reset',
                                               'community-disclosure', 'friend-decision-observe',
-                                              'friend-decision-observe-v6')
+                                              'friend-decision-observe-v6', 'friend-decision-observe-v7')
                 and envelope['operation'] not in _DENY_POLICY_REQUEST_FIELDS)
             or type(envelope['request']) is not dict):
         raise ValueError('Invalid Relay host socket envelope')
@@ -1017,6 +1021,8 @@ class RelayRecoveryAuthority:
         if WINDOWS or not callable(_require_live):
             raise ValueError('Linux friend decision Host runtime unavailable')
         scope, head, fields = request_fields(binding, request, secret, now_ms)
+        if request['version'] == 3 and not _F7_FRIEND_DECISION_HOST_QUALIFIED:
+            raise ValueError('Friend decision F7 live Host issuer is not qualified')
         deadline = started + (request['expiresAtMs'] - now_ms) / 1000
         if _connection_deadline is not None:
             deadline = min(deadline, _connection_deadline)
@@ -1030,7 +1036,9 @@ class RelayRecoveryAuthority:
             current = self._read(scope['project'], scope['generationId'], require_artifact=True,
                                  relay_id=scope['relayId'])
             authority = current['authority']
-            expected_protocol = RELAY_DECISION_PROTOCOL if request['version'] == 1 else RELAY_SUCCESSOR_PREKEY_PROTOCOL
+            expected_protocol = (RELAY_DECISION_PROTOCOL if request['version'] == 1 else
+                                 RELAY_SUCCESSOR_PREKEY_PROTOCOL if request['version'] == 2 else
+                                 RELAY_V2_BUDGET_PROTOCOL)
             if (current['minimumProtocol'] != expected_protocol or
                     authority['committed'] != head or authority['pending'] is not None or
                     authority.get('genesisAvailable') is True or 'reset' in authority or
@@ -1046,13 +1054,31 @@ class RelayRecoveryAuthority:
             if (protected['generation'] != scope['generationId'] or
                     protected['head'] != head or protected['pending'] is not None):
                 raise ValueError('Friend decision Host policy head diverged')
+            lineage = None
+            if request['version'] == 3:
+                from .relay_friend_decision_runtime import lineage_fields
+                from .relay_v2_budget_migration import qualified_host_checkpoint
+                state = read_relay_installation(self.directory)
+                if state is None or state['project'] != scope['project']:
+                    raise ValueError('Friend decision F7 installation changed')
+                marker, _, _, _, checkpoint = qualified_host_checkpoint(self.directory, state, current)
+                if checkpoint['successor'] != head:
+                    raise ValueError('Friend decision F7 broker checkpoint changed')
+                lineage = {'predecessorHead': marker['predecessor'],
+                           'transitionHead': marker['successor'],
+                           'approvalDigest': marker['approvalDigest']}
+                lineage_fields(lineage, head)
+                if 'lineage' in request and request['lineage'] != lineage:
+                    raise ValueError('Friend decision F7 lineage changed')
             arguments = (scope, head, request['requesterId'], request['requestId'],
                          request['friendRequestDigest'], request['clientNonce'])
-            decision = verifier(*arguments) if request['version'] == 1 else verifier(*arguments, 2)
+            decision = verifier(*arguments) if request['version'] == 1 else verifier(*arguments, request['version'])
             _require_live()
             _remaining_relay_host_window(deadline, 'friend decision')
             arguments = (scope, head, decision, request['clientNonce'], request['expiresAtMs'])
-            artifact = signer(*arguments) if request['version'] == 1 else signer(*arguments, 2)
+            artifact = (signer(*arguments) if request['version'] == 1 else
+                        signer(*arguments, 2) if request['version'] == 2 else
+                        signer(*arguments, 3, lineage))
             if self._read(scope['project'], scope['generationId'], require_artifact=True,
                           relay_id=scope['relayId']) != current:
                 raise ValueError('Friend decision Host floor changed while signing')
@@ -1387,8 +1413,12 @@ class RelayRecoveryAuthority:
             response = handle_disclosure_runtime(self.directory, binding, request, secret,
                 time.time_ns() // 1_000_000, verifier,
                 require_live, getattr(self, '_community_disclosure_signer', None))
-        elif operation in ('friend-decision-observe', 'friend-decision-observe-v6'):
-            if (operation == 'friend-decision-observe') != (type(request) is dict and request.get('version') == 1):
+        elif operation in ('friend-decision-observe', 'friend-decision-observe-v6',
+                           'friend-decision-observe-v7'):
+            expected_version = {'friend-decision-observe': 1,
+                                'friend-decision-observe-v6': 2,
+                                'friend-decision-observe-v7': 3}[operation]
+            if type(request) is not dict or request.get('version') != expected_version:
                 raise ValueError('Friend decision Host operation version changed')
             response = self.observe_friend_decision_runtime(binding, request, secret,
                 time.time_ns() // 1_000_000, _connection_deadline=deadline, _require_live=require_live)
@@ -2697,8 +2727,8 @@ class Controller:
                     raise ValueError('Another friend decision Host verifier is active')
                 self.relay_recovery._friend_decision_verifier = lambda scope, head, requester, request_id, digest, nonce, version=1: verify_live_friend_decision(
                     self.runtime, state, config, process, binding, scope, head, requester, request_id, digest, nonce, version=version)
-                self.relay_recovery._friend_decision_signer = lambda scope, head, decision, nonce, expires, version=1: sign_friend_decision(
-                    self.directory, scope, head, decision, nonce, expires, schema=version)
+                self.relay_recovery._friend_decision_signer = lambda scope, head, decision, nonce, expires, version=1, lineage=None: sign_friend_decision(
+                    self.directory, scope, head, decision, nonce, expires, schema=version, lineage=lineage)
                 def clear_friend_decision():
                     self.relay_recovery._friend_decision_verifier = None
                     self.relay_recovery._friend_decision_signer = None

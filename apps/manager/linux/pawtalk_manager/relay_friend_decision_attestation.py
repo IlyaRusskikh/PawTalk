@@ -11,10 +11,12 @@ from .controller import _relay_authority_head
 from .relay_community_disclosure_attestation import (
     PUBLIC_DER_PREFIX, _frame, _host_private_key, _openssl, _scope)
 from .relay_friend_decision_verify import _hex, decision_head
+from .relay_friend_decision_runtime import lineage_fields
 
 
 DOMAIN = 'pawtalk-friend-decision-host-attestation-v1'
 DOMAIN_V2 = 'pawtalk-friend-decision-host-attestation-v2'
+DOMAIN_V3 = 'pawtalk-friend-decision-host-attestation-v3'
 _SCOPE = ('project', 'serverId', 'cutoverDigest', 'relayId', 'generationId')
 _DECISION = ('requesterId', 'requestId', 'friendRequestDigest', 'recipientId',
              'currentDeviceId', 'epoch', 'headDigest', 'phase', 'pendingDigest',
@@ -22,9 +24,11 @@ _DECISION = ('requesterId', 'requestId', 'friendRequestDigest', 'recipientId',
 
 
 def attestation_frame(artifact):
-    if (type(artifact) is not dict or set(artifact) !=
-            {'schema', 'scope', 'head', 'decision', 'clientNonce', 'expiresAtMs', 'issuerKeyId'}
-            or type(artifact['schema']) is not int or artifact['schema'] not in (1, 2)
+    expected = {'schema', 'scope', 'head', 'decision', 'clientNonce', 'expiresAtMs', 'issuerKeyId'}
+    if type(artifact) is dict and artifact.get('schema') == 3:
+        expected.add('lineage')
+    if (type(artifact) is not dict or set(artifact) != expected
+            or type(artifact['schema']) is not int or artifact['schema'] not in (1, 2, 3)
             or not _hex(artifact['clientNonce']) or not _hex(artifact['issuerKeyId'])
             or type(artifact['expiresAtMs']) is not int
             or not 1 <= artifact['expiresAtMs'] <= 2**53 - 1):
@@ -32,15 +36,18 @@ def attestation_frame(artifact):
     scope = _scope(artifact['scope'])
     head = _relay_authority_head(artifact['head'])
     decision = decision_head(artifact['decision'])
-    return _frame((DOMAIN if artifact['schema'] == 1 else DOMAIN_V2,
+    lineage = lineage_fields(artifact['lineage'], head) if artifact['schema'] == 3 else ()
+    return _frame((DOMAIN if artifact['schema'] == 1 else
+                   DOMAIN_V2 if artifact['schema'] == 2 else DOMAIN_V3,
                    *(scope[key] for key in _SCOPE), str(head['revision']),
-                   head['operation'], head['digest'],
+                   head['operation'], head['digest'], *lineage,
                    *(str(decision[key]) if key in ('epoch', 'closedAtMs') else decision[key]
                      for key in _DECISION), artifact['clientNonce'],
                    str(artifact['expiresAtMs']), artifact['issuerKeyId']))
 
 
-def sign_attestation(directory, scope, head, decision, client_nonce, expires_at_ms, *, now_ms=None, schema=1):
+def sign_attestation(directory, scope, head, decision, client_nonce, expires_at_ms, *,
+                     now_ms=None, schema=1, lineage=None):
     current = time.time_ns() // 1_000_000 if now_ms is None else now_ms
     if (type(current) is not int or type(expires_at_ms) is not int or
             not current < expires_at_ms <= current + 5000):
@@ -53,6 +60,8 @@ def sign_attestation(directory, scope, head, decision, client_nonce, expires_at_
     artifact = {'schema': schema, 'scope': scope, 'head': head, 'decision': decision,
                 'clientNonce': client_nonce, 'expiresAtMs': expires_at_ms,
                 'issuerKeyId': issuer}
+    if schema == 3:
+        artifact['lineage'] = lineage
     framed = attestation_frame(artifact)
     with TemporaryDirectory(prefix='.friend-decision-sign-', dir=directory) as temporary:
         frame_path = Path(temporary) / 'frame'

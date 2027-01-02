@@ -25,6 +25,12 @@ const windowsFriendDecisionRequestDomain = "pawtalk-relay-friend-decision-host-o
 const windowsFriendDecisionResponseDomain = "pawtalk-relay-friend-decision-host-observe-response-v1"
 const windowsFriendDecisionAttestationDomain = "pawtalk-friend-decision-host-attestation-v1"
 
+func windowsFriendDecisionObserveOperation(raw []byte) bool {
+	return bytes.HasPrefix(raw, []byte(`{"operation":"friend-decision-observe",`)) ||
+		bytes.HasPrefix(raw, []byte(`{"operation":"friend-decision-observe-v6",`)) ||
+		bytes.HasPrefix(raw, []byte(`{"operation":"friend-decision-observe-v7",`))
+}
+
 func windowsFriendDecisionHostDomains(version int) (string, string, string, bool) {
 	if version == 1 {
 		return windowsFriendDecisionRequestDomain, windowsFriendDecisionResponseDomain, windowsFriendDecisionAttestationDomain, true

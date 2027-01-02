@@ -11,7 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager.controller import RelayRecoveryAuthority, _relay_host_mac, _decode_relay_host_request
 from pawtalk_manager.relay_friend_decision_runtime import (REQUEST_DOMAIN, RESPONSE_DOMAIN,
-    REQUEST_DOMAIN_V2, RESPONSE_DOMAIN_V2)
+    REQUEST_DOMAIN_V2, RESPONSE_DOMAIN_V2, REQUEST_DOMAIN_V3, RESPONSE_DOMAIN_V3)
 
 
 class FriendDecisionRuntimeTests(unittest.TestCase):
@@ -112,6 +112,44 @@ class FriendDecisionRuntimeTests(unittest.TestCase):
         request['mac'] = _relay_host_mac(self.secret, REQUEST_DOMAIN, fields)
         with self.assertRaises(ValueError):
             self.observe(request)
+
+    def test_clean_v7_requires_host_retained_lineage_and_v3_mac(self):
+        request, fields = self.request()
+        request['version'] = 3
+        request['mac'] = _relay_host_mac(self.secret, REQUEST_DOMAIN_V3, fields)
+        self.assertEqual(_decode_relay_host_request(json.dumps(
+            {'operation': 'friend-decision-observe-v7', 'request': request}).encode())[0],
+            'friend-decision-observe-v7')
+        self.floor = {**self.floor, 'minimumProtocol': 7}
+        prior = {'revision': 2, 'operation': '1' * 64, 'digest': '2' * 64}
+        lineage = {'predecessorHead': prior, 'transitionHead': self.head,
+                   'approvalDigest': '3' * 64}
+        marker = {'predecessor': prior, 'successor': self.head,
+                  'approvalDigest': lineage['approvalDigest']}
+        self.authority._friend_decision_verifier = lambda *args: self.decision if args[-1] == 3 else None
+        self.authority._friend_decision_signer = lambda scope, head, decision, nonce, expires, version, retained: {
+            'schema': version, 'scope': scope, 'head': head, 'lineage': retained,
+            'decision': decision, 'clientNonce': nonce, 'expiresAtMs': expires,
+            'issuerKeyId': '0' * 64, 'signature': 'A' * 86}
+        with self.assertRaisesRegex(ValueError, 'not qualified'):
+            self.observe(request)
+        with patch('pawtalk_manager.controller._F7_FRIEND_DECISION_HOST_QUALIFIED', True), \
+             patch('pawtalk_manager.controller.read_relay_installation',
+                   return_value={'project': self.scope['project']}), \
+             patch('pawtalk_manager.relay_v2_budget_migration.qualified_host_checkpoint',
+                   return_value=(marker, {}, b'key', '1024', {'successor': self.head})):
+            result, _ = self.observe(request)
+            self.assertEqual(result['version'], 3)
+            self.assertEqual(result['attestation']['lineage'], lineage)
+            self.assertEqual(result['mac'], _relay_host_mac(self.secret, RESPONSE_DOMAIN_V3,
+                (*fields, result['attestation']['signature'])))
+            request['lineage'] = {**lineage, 'approvalDigest': '4' * 64}
+            lineage_fields = (*fields[:9], str(prior['revision']), prior['operation'], prior['digest'],
+                              str(self.head['revision']), self.head['operation'], self.head['digest'],
+                              '4' * 64, *fields[9:])
+            request['mac'] = _relay_host_mac(self.secret, REQUEST_DOMAIN_V3, lineage_fields)
+            with self.assertRaises(ValueError):
+                self.observe(request)
 
     def test_dirty_host_or_bad_mac_never_signs(self):
         request, _ = self.request()

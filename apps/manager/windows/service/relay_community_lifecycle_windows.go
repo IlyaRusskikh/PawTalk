@@ -202,8 +202,7 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 				}
 				return owner.handleWindowsFriendEventFenceFinish(call, active, request, live)
 			}
-			if bytes.HasPrefix(request, []byte(`{"operation":"friend-decision-observe",`)) ||
-				bytes.HasPrefix(request, []byte(`{"operation":"friend-decision-observe-v6",`)) {
+			if windowsFriendDecisionObserveOperation(request) {
 				return owner.handleFriendDecisionObserveHost(call, active, request, live)
 			}
 			if bytes.HasPrefix(request, []byte(`{"operation":"community-disclosure",`)) {
