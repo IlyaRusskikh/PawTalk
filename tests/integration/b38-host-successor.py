@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import re
 import sys
 from unittest.mock import patch
 
@@ -39,7 +40,7 @@ def classify_successor(record, floor, scope, request):
 
 def observe(request):
     fields = {'hostDirectory', 'hostCommandRevision', 'hostContainerID',
-              'project', 'relayId', 'generationId', 'hostImageDigest'}
+              'project', 'relayId', 'generationId', 'hostImage'}
     if (type(request) is not dict or request.keys() != fields or
             type(request['hostDirectory']) is not str or
             type(request['hostCommandRevision']) is not int or request['hostCommandRevision'] < 1 or
@@ -48,7 +49,10 @@ def observe(request):
     stage = 'identity'
     try:
         root = Path(request['hostDirectory']).resolve(strict=True)
-        digest = request['hostImageDigest']
+        repository, _, digest = request['hostImage'].partition('@')
+        if (not re.fullmatch(r'127\.0\.0\.1:[1-9][0-9]{0,4}/pawtalk-server', repository) or
+                not release.DIGEST.fullmatch(digest)):
+            return {'status': 'invalid'}
         identity = InstalledCapacityHostIdentity(root)
         if identity.record['project'] != request['project']:
             return {'status': 'invalid'}
@@ -57,8 +61,7 @@ def observe(request):
         with lock(root / 'operation.lock', timeout=2):
             stage = 'image'
             state = release.read_relay_installation(root)
-            if (not release.DIGEST.fullmatch(digest) or not state or
-                    state['image'] != release.IMAGE + '@' + digest or state['project'] != request['project']):
+            if (not state or state['image'] != request['hostImage'] or state['project'] != request['project']):
                 return {'status': 'invalid'}
             stage = 'snapshot'
             records = journal._records_locked()
@@ -68,7 +71,8 @@ def observe(request):
                 return {'status': 'pending'}
             # The Compose fixture qualifies only its exact installed image in this subprocess.
             stage = 'scope'
-            with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {digest: 3}, 'windows': {}}):
+            with patch.multiple(release, IMAGE=repository,
+                                RELAY_RECOVERY_ARTIFACTS={'compose': {digest: 3}, 'windows': {}}):
                 scope = identity.current_scope()
             stage = 'successor'
             return classify_successor(last, floor, scope, request)

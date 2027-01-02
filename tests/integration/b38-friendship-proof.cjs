@@ -27,7 +27,7 @@ const hostPaused = error => ['DM_RELAY_MAILBOX_BUSY', 'DM_RELAY_MAILBOX_UNAVAILA
 
 function observeHostSuccessor(input, afterRevision) {
   const request = { hostDirectory: input.hostDirectory, hostCommandRevision: afterRevision,
-    hostImageDigest: input.hostImageDigest,
+    hostImage: input.hostImage,
     hostContainerID: input.hostContainerID, project: input.project,
     relayId: input.relayId, generationId: input.generationId };
   const result = spawnSync('python3', [join(__dirname, 'b38-host-successor.py')], {

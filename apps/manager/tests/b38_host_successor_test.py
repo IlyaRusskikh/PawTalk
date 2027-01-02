@@ -12,18 +12,35 @@ spec.loader.exec_module(module)
 
 
 class B38HostSuccessorTests(unittest.TestCase):
-    def test_rejects_replaced_image_before_reading_host_identity(self):
+    def test_exact_disposable_repository_and_digest_required_for_host_scope(self):
         request = {'hostDirectory': str(path.parent), 'hostCommandRevision': 7,
                    'hostContainerID': 'c' * 64, 'project': 'qa',
                    'relayId': 'a' * 64, 'generationId': 'b' * 64,
-                   'hostImageDigest': 'sha256:' + 'd' * 64}
-        installed = {'image': module.release.IMAGE + '@sha256:' + 'e' * 64, 'project': 'qa'}
+                   'hostImage': '127.0.0.1:47301/pawtalk-server@sha256:' + 'd' * 64}
+        installed = {'image': '127.0.0.1:47301/pawtalk-server@sha256:' + 'e' * 64, 'project': 'qa'}
         with patch.object(module.release, 'read_relay_installation', return_value=installed), \
-                patch.object(module, 'lock'), patch.object(module, 'CapacityCommandJournal'), \
+                patch.object(module, 'lock'), patch.object(module, 'CapacityCommandJournal') as journal, \
+                patch.object(module.release, 'read_relay_recovery_floor') as floor, \
                 patch.object(module, 'InstalledCapacityHostIdentity') as identity:
             identity.return_value.record = {'project': 'qa'}
             self.assertEqual(module.observe(request), {'status': 'invalid'})
             identity.return_value.current_scope.assert_not_called()
+            installed['image'] = request['hostImage']
+            floor.return_value = {'authority': {'pending': None, 'committed': {'digest': 'd' * 64}}}
+            journal.return_value._records_locked.return_value = [{
+                'phase': 'OPEN_CONFIRMED', 'containerID': request['hostContainerID'],
+                'command': {'commandRevision': '8', 'hostAuthorityHead': 'd' * 64}}]
+
+            def qualified_scope():
+                self.assertEqual(module.release.IMAGE, '127.0.0.1:47301/pawtalk-server')
+                self.assertEqual(module.release.RELAY_RECOVERY_ARTIFACTS['compose'], {'sha256:' + 'd' * 64: 3})
+                return {'relayID': request['relayId'], 'relayGeneration': request['generationId']}
+
+            identity.return_value.current_scope.side_effect = qualified_scope
+            self.assertEqual(module.observe(request), {'status': 'ready', 'revision': 8})
+            self.assertNotEqual(module.release.IMAGE, '127.0.0.1:47301/pawtalk-server')
+            self.assertEqual(module.observe({**request, 'hostImage': 'example.org/pawtalk-server@sha256:' +
+                                             'd' * 64}), {'status': 'invalid'})
 
     def test_exact_newer_open_requires_same_process_and_current_f(self):
         request = {'hostCommandRevision': 7, 'relayId': 'a' * 64,
