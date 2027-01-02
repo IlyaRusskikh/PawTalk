@@ -80,6 +80,57 @@ func TestOwnDeviceContentHTTPSKeepsExistingOwnMailboxPrivate(t *testing.T) {
 	oldSend, oldReceive := open(fixture.writer, relayOwnDeviceSend), open(fixture.replica, relayOwnDeviceReceive)
 	contentSend, contentReceive := open(fixture.writer, relayOwnDeviceContentSend), open(fixture.replica, relayOwnDeviceContentReceive)
 	reverseSend, reverseReceive := open(fixture.replica, relayOwnDeviceContentSend), open(fixture.writer, relayOwnDeviceContentReceive)
+	publishContentIdentity := func(peer *relayAttachmentHTTPTestPeer, signer ed25519.PrivateKey,
+		scope relayRequestScope, marker byte) string {
+		t.Helper()
+		key := make([]byte, 33)
+		key[0] = 5
+		for i := 1; i < len(key); i++ {
+			key[i] = marker
+		}
+		signal := base64.RawURLEncoding.EncodeToString(key)
+		device := publicKeyID(signer.Public().(ed25519.PublicKey))
+		frame, err := signatureFrame(relaySignalIdentityDomain, "1", permission.ProfileID, device,
+			permission.RosterHead, signal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, map[string]any{
+			"op": "publishOwnDeviceContentIdentity", "scopes": scope,
+			"rosterHead": permission.RosterHead, "signalPublicKey": signal,
+			"signature": base64.RawURLEncoding.EncodeToString(ed25519.Sign(signer, frame)),
+		}), http.StatusOK, nil)
+		return signal
+	}
+	writerSignal := publishContentIdentity(contentSend, fixture.writer, relayOwnDeviceContentSend, 6)
+	replicaSignal := publishContentIdentity(contentReceive, fixture.replica, relayOwnDeviceContentReceive, 7)
+	for _, check := range []struct {
+		peer       *relayAttachmentHTTPTestPeer
+		scope      relayRequestScope
+		peerDevice string
+		peerSignal string
+	}{
+		{contentSend, relayOwnDeviceContentSend, permission.RecipientDevice, replicaSignal},
+		{contentReceive, relayOwnDeviceContentReceive, permission.SenderDevice, writerSignal},
+	} {
+		var observed relayOwnDeviceContentAuthorityReply
+		readRelayAttachmentHTTPTestResponse(t, check.peer.post(t, ctx, map[string]any{
+			"op": "lookupOwnDeviceContent", "scopes": check.scope,
+			"senderDeviceId": permission.SenderDevice, "recipientDeviceId": permission.RecipientDevice,
+		}), http.StatusOK, &observed)
+		if observed.ApprovalDigest != digest || observed.ApprovalOperation != strings.Repeat("9", 64) ||
+			observed.ApprovalRevision != contentRevision ||
+			observed.PermissionRevisions != [2]int64{contentRevision, contentRevision} ||
+			observed.RouteRevision != contentRevision || observed.RosterHead != permission.RosterHead ||
+			observed.PeerSignalProof.DeviceID != check.peerDevice ||
+			observed.PeerSignalProof.SignalPublicKey != check.peerSignal {
+			t.Fatalf("content lookup did not bind exact pair approval: %+v", observed)
+		}
+	}
+	readRelayAttachmentHTTPTestResponse(t, oldSend.post(t, ctx, map[string]any{
+		"op": "lookupOwnDeviceContent", "scopes": relayOwnDeviceContentSend,
+		"senderDeviceId": permission.SenderDevice, "recipientDeviceId": permission.RecipientDevice,
+	}), http.StatusForbidden, nil)
 	expiry := fixture.base.now.Add(40 * time.Second).UnixMilli()
 	send := func(peer *relayAttachmentHTTPTestPeer, op, recipient, id, body string, revision int64, status int) string {
 		t.Helper()

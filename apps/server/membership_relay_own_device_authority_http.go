@@ -14,6 +14,16 @@ type relayOwnDeviceSyncAuthorityReply struct {
 	PeerSignalProof relaySignalIdentityProof `json:"peerSignalProof"`
 }
 
+// Only the separately authorized content purpose exposes the exact pair
+// commitment. Legacy own-device lookup keeps its original wire shape.
+type relayOwnDeviceContentAuthorityReply struct {
+	relayOwnDeviceSyncAuthorityReply
+	ApprovalDigest      string   `json:"approvalDigest"`
+	ApprovalOperation   string   `json:"approvalOperation"`
+	ApprovalRevision    int64    `json:"approvalRevision"`
+	PermissionRevisions [2]int64 `json:"permissionRevisions"`
+}
+
 // The qualified lane already needs a live, independently granted device
 // session. These calls cannot create permissions or issue a session.
 func (mailbox relayDeviceMailbox) handleOwnDeviceSyncAuthorityHTTP(ctx context.Context, controller *http.ResponseController,
@@ -42,6 +52,7 @@ func (mailbox relayDeviceMailbox) handleOwnDeviceSyncAuthorityHTTP(ctx context.C
 	}
 	defer release()
 	var result relayOwnDeviceSyncAuthorityReply
+	var contentResult relayOwnDeviceContentAuthorityReply
 	var deadline int64
 	authorizedSession := false
 	if request.terminalOwnDeviceLookup {
@@ -78,6 +89,23 @@ func (mailbox relayDeviceMailbox) handleOwnDeviceSyncAuthorityHTTP(ctx context.C
 		if _, err := gate.runtime.ownDeviceRoster(ctx, tx, scope, permission, gate.clock()); err != nil {
 			return err
 		}
+		if content {
+			key := relayPermanentOwnDevicePairKey{profile: permission.ProfileID,
+				devices: [2]string{permission.SenderDevice, permission.RecipientDevice}}
+			if key.devices[0] > key.devices[1] {
+				key.devices[0], key.devices[1] = key.devices[1], key.devices[0]
+			}
+			pair, pairErr := readRelayOwnDeviceContentPair(ctx, tx, scope, key)
+			if pairErr != nil || pair.revokeOperation != "" ||
+				(pair.permissions[0] != permission && pair.permissions[1] != permission) ||
+				!validHexID(pair.digest, 64) || !validHexID(pair.issueOperation, 64) {
+				return errRelaySessionDenied
+			}
+			contentResult.ApprovalDigest = pair.digest
+			contentResult.ApprovalOperation = pair.issueOperation
+			contentResult.ApprovalRevision = pair.permissions[0].Revision
+			contentResult.PermissionRevisions = [2]int64{pair.permissions[0].Revision, pair.permissions[1].Revision}
+		}
 		stored, err := loadRelayRoster(ctx, tx, scope, permission.ProfileID)
 		if err != nil {
 			return err
@@ -88,6 +116,9 @@ func (mailbox relayDeviceMailbox) handleOwnDeviceSyncAuthorityHTTP(ctx context.C
 		}
 		result = relayOwnDeviceSyncAuthorityReply{RosterHead: permission.RosterHead, RouteRevision: permission.Revision,
 			ExpiresAtMS: permission.ExpiresMS, PeerSignalProof: proof}
+		if content {
+			contentResult.relayOwnDeviceSyncAuthorityReply = result
+		}
 		deadline = min(session.ExpiresMS, permission.ExpiresMS)
 		return nil
 	})
@@ -100,5 +131,10 @@ func (mailbox relayDeviceMailbox) handleOwnDeviceSyncAuthorityHTTP(ctx context.C
 	}
 	handoff, cancel := context.WithTimeout(held, remaining)
 	defer cancel()
-	return relayMailboxHandoff(handoff, controller, func() error { return reply(result) })
+	return relayMailboxHandoff(handoff, controller, func() error {
+		if content {
+			return reply(contentResult)
+		}
+		return reply(result)
+	})
 }
