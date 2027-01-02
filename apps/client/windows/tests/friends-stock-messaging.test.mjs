@@ -130,6 +130,19 @@ test('only an exact build-authored version 5 profile offers the shared Community
   assert.equal(parseStockProfile(candidate).sharedCommunityQualification, true);
 });
 
+test('only an exact v6 QA profile supplies persistent own-device content transport', async () => {
+  const candidate = { ...policy, version: 6, sharedCommunityQualification: true,
+    ownContentQualification: true, attachments: { fileTTL: 600_000,
+      relayGalleryCapability: true, previewQualification: true } };
+  const { input } = qualification({ packageMetadata: { pawtalkFriendsNativeMessaging: candidate } });
+  const messaging = await loadStockFriendsMessaging(input);
+  assert.equal(messaging.firstContactRequests.nativeSignal.ownDeviceSync.persistentContentTransport, true);
+  for (const bad of [{ ...candidate, version: 5 }, { ...candidate, ownContentQualification: false },
+    { ...candidate, sharedCommunityQualification: false }]) {
+    assert.throws(() => parseStockProfile(bad), /Unqualified Friends stock policy/);
+  }
+});
+
 test('Main selects only the build-authored stock profile and preserves the ordinary and development paths', async () => {
   const seen = [];
   const fallback = () => { seen.push('fallback'); return { acceptedConsent: true }; };

@@ -67,6 +67,11 @@ test('only an explicit unpublished profile selects the shared Community capabili
   assert.equal(Object.hasOwn(ordinary, 'sharedCommunityQualification'), false);
   assert.equal(unpublished.version, 5);
   assert.equal(unpublished.sharedCommunityQualification, true);
+  const content = createFriendsStockBuildProfile({ root, policy: {
+    ...qaPolicy, attachments, sharedCommunityQualification: true, ownContentQualification: true } });
+  assert.equal(content.version, 6);
+  assert.equal(content.ownContentQualification, true);
+  assert.equal(Object.hasOwn(ordinary, 'ownContentQualification'), false);
 });
 
 test('QA metadata rejects a different Signal lock or source version before packaging', t => {

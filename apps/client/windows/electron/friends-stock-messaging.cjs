@@ -38,11 +38,14 @@ function assertPinnedSignalNativeSelection({ platformIndexFile, platformPackage,
 }
 
 function parseStockProfile(profile) {
-  const withAttachments = [3, 4, 5].includes(profile?.version);
-  const withSharedCommunity = profile?.version === 5;
+  const withAttachments = [3, 4, 5, 6].includes(profile?.version);
+  const withSharedCommunity = [5, 6].includes(profile?.version);
+  const withOwnContent = profile?.version === 6;
   if (!exactKeys(profile, [...profileKeys, ...(withAttachments ? ['attachments'] : []),
-    ...(withSharedCommunity ? ['sharedCommunityQualification'] : [])]) ||
-      ![2, 3, 4, 5].includes(profile.version) ||
+    ...(withSharedCommunity ? ['sharedCommunityQualification'] : []),
+    ...(withOwnContent ? ['ownContentQualification'] : [])]) ||
+      ![2, 3, 4, 5, 6].includes(profile.version) ||
+      withOwnContent && profile.ownContentQualification !== true ||
       !['community-members', 'codes-only'].includes(profile.policy) ||
       !Number.isSafeInteger(profile.maximumRequests) || profile.maximumRequests < 1 || profile.maximumRequests > 16 ||
       !validDuration(profile.directTextTTL) || !validDuration(profile.rosterLifetimeMs) ||
@@ -70,6 +73,7 @@ function parseStockProfile(profile) {
     ordinaryPreKeys: Object.freeze({ lifetimeMs: profile.ordinaryPreKeys.lifetimeMs,
       pairsPerRelay: profile.ordinaryPreKeys.pairsPerRelay }),
     ...(withSharedCommunity && { sharedCommunityQualification: true }),
+    ...(withOwnContent && { ownContentQualification: true }),
     ...(withAttachments && { attachments: Object.freeze({ ...profile.attachments }) }) });
 }
 
@@ -149,6 +153,9 @@ async function loadStockFriendsMessaging({ packaged, platform, resourcesPath, pa
     firstContactRequests: Object.freeze({ nativeSignal: Object.freeze({ api, policy: profile.policy,
       maximumRequests: profile.maximumRequests, directTextTTL: profile.directTextTTL,
       requireCompleteTextRoster: true, ordinaryPreKeys: profile.ordinaryPreKeys,
+      ...(profile.ownContentQualification === true && { ownDeviceSync: Object.freeze({
+        packetTTL: 45_000, preKeyTTL: 50_000, persistentContentTransport: true,
+      }) }),
       ...(profile.sharedCommunityQualification === true && { sharedCommunity: Object.freeze({
         supportsPeer: supportsStockSharedCommunityPeer,
       }) }),

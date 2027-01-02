@@ -12,4 +12,7 @@ module.exports = Object.freeze({
   // Unpublished installed qualification only. The production policy omits
   // this capability until Host freshness and two-client acceptance pass.
   sharedCommunityQualification: true,
+  ...(process.env.PAWTALK_DM03_INSTALLED_QA === 'persistent-content' && {
+    ownContentQualification: true,
+  }),
 });
